@@ -21,13 +21,27 @@
  * whatever the clock. A pair either side of which has been merged away
  * since the workbench opened is refused with the conflict response, and
  * nothing is written: the action checks the rows it reads, and the batch
- * opens with a guard that fails it whole when either is merged by the
- * time it writes.
+ * opens with a guard that fails it whole when either is merged, or saved,
+ * by the time it writes.
  *
  * The loader reads the federation's role lists once (`readRolePickers`),
  * and the cards show its labels for the place roles.
  *
- * @version v0.9.0
+ * Every update this page makes for a person stamps `updatedBy` with that
+ * person (migration 0137); the stamp is attribution, not content, and is
+ * left out of the journal diff.
+ *
+ * The batch runs only while both places are unmerged and hold the
+ * versions read, so a save of either since the read returns the
+ * conflict, as in the entity merge. The stewardship journal records the
+ * merge in the same batch: each link moved is an `unlink` and a `link`
+ * row, each link dropped an `unlink` row (`composeLinkRepoint`,
+ * `composeLinkDrop`), read from the stored link and written only while
+ * the link is still the loser's; the loser's pointer, and the
+ * survivor's folded names when they change, are `update` rows with the
+ * steward's note.
+ *
+ * @version v0.10.0
  */
 
 import { useTranslation } from "react-i18next";
@@ -152,6 +166,9 @@ export async function action({ params, request, context }: Route.ActionArgs) {
   } catch {
     linkIds = [];
   }
+  // Each link once: a posted list that names one twice moves it once and
+  // counts it once in the ledger.
+  linkIds = Array.isArray(linkIds) ? [...new Set(linkIds.filter((l): l is string => typeof l === "string"))] : [];
 
   const survivor = await db
     .select()
@@ -194,6 +211,13 @@ export async function action({ params, request, context }: Route.ActionArgs) {
   const linkStatements: any[] = [];
   const droppedLinks: unknown[] = [];
   let movedLinks = 0;
+  // Each move and drop journals itself, read from the stored link at its
+  // point in the batch, and only while the link is still the loser's
+  // (`link-writes.server.ts`).
+  const { composeLinkDrop, composeLinkRepoint } = await import("~/lib/link-writes.server");
+  const linkJournal = { userId: user.id, now: Date.now() };
+  // The survivor's link each drop keeps in its place, as read.
+  const keptLinks: Array<import("~/lib/link-writes.server").KeptLink> = [];
   for (const linkId of linkIds) {
     const link = await db
       .select()
@@ -220,16 +244,13 @@ export async function action({ params, request, context }: Route.ActionArgs) {
       .get();
     if (conflict) {
       droppedLinks.push(link);
-      linkStatements.push(
-        db.delete(descriptionPlaces).where(eq(descriptionPlaces.id, linkId)),
-      );
+      const kept = { id: conflict.id, recordId: survivorId, descriptionId: link.descriptionId, role: link.role, donorId: linkId, donorRecordId: loserId };
+      keptLinks.push(kept);
+      linkStatements.push(...composeLinkDrop(db, { junction: "place", kept }, linkJournal));
     } else {
       movedLinks += 1;
       linkStatements.push(
-        db
-          .update(descriptionPlaces)
-          .set({ placeId: survivorId })
-          .where(eq(descriptionPlaces.id, linkId)),
+        ...composeLinkRepoint(db, { junction: "place", linkId, fromId: loserId, toId: survivorId }, linkJournal),
       );
     }
   }
@@ -275,38 +296,63 @@ export async function action({ params, request, context }: Route.ActionArgs) {
   // clock, so a save that read it before the merge fails after it.
   const { nextVersionSql } = await import("~/lib/record-version.server");
   // The batch opens with a guard that both records are still unmerged
-  // when it writes: `json()` of text that is not JSON raises the error
-  // that fails the batch, and D1 runs a batch as one transaction, so a
-  // merge that lands between the reads above and this batch leaves
-  // nothing of it written.
-  const unmerged = (placeId: string) =>
-    sql`(SELECT ${places.mergedInto} FROM ${places} WHERE ${places.id} = ${placeId}) IS NULL`;
-  const bothUnmergedGuard = db
+  // and hold the versions read when it writes: `json()` of text that is
+  // not JSON raises the error that fails the batch, and D1 runs a batch
+  // as one transaction, so a merge or a save that lands between the
+  // reads above and this batch leaves nothing of it written, and the
+  // journal's `old` values are the ones overwritten.
+  const asRead = (placeId: string, version: number) =>
+    sql`EXISTS (SELECT 1 FROM ${places} WHERE ${places.id} = ${placeId} AND ${places.mergedInto} IS NULL AND ${places.updatedAt} = ${version})`;
+  const bothAsReadGuard = db
     .select({
-      unmerged: sql<number>`CASE WHEN ${unmerged(loserId)} AND ${unmerged(survivorId)} THEN 1 ELSE json('a place was merged since it was read') END`,
+      asRead: sql<number>`CASE WHEN ${asRead(loserId, loser.updatedAt)} AND ${asRead(survivorId, survivor.updatedAt)} THEN 1 ELSE json('a place changed since it was read') END`,
     })
     .from(sql`(SELECT 1)`);
+  const { composeJournalEntry } = await import("~/lib/stewardship.server");
   const batch: any[] = [
-    bothUnmergedGuard,
+    bothAsReadGuard,
     ...linkStatements,
     db
       .update(places)
-      .set({ mergedInto: survivorId, updatedAt: nextVersionSql(places.updatedAt, timestamp) })
+      .set({ mergedInto: survivorId, updatedBy: user.id, updatedAt: nextVersionSql(places.updatedAt, timestamp) })
       .where(and(authorityScope(places, tenant.federationId, tenant.id), eq(places.id, loserId))),
+    composeJournalEntry(db, {
+      recordId: loserId,
+      recordType: "place",
+      userId: user.id,
+      kind: "update",
+      diff: { mergedInto: { old: loser.mergedInto, new: survivorId } },
+      note: reason,
+      now: timestamp,
+    }),
   ];
   // The survivor's version moves on every merge, since it publishes the
   // loser's retired codes and current code as its own `former_codes`,
-  // whether or not names fold.
+  // whether or not names fold; its row is written only when its names
+  // change.
   batch.push(
     db
       .update(places)
       .set(
         addVariants
-          ? { nameVariants: survivorVariants, updatedAt: nextVersionSql(places.updatedAt, timestamp) }
-          : { updatedAt: nextVersionSql(places.updatedAt, timestamp) },
+          ? { nameVariants: survivorVariants, updatedBy: user.id, updatedAt: nextVersionSql(places.updatedAt, timestamp) }
+          : { updatedBy: user.id, updatedAt: nextVersionSql(places.updatedAt, timestamp) },
       )
       .where(and(authorityScope(places, tenant.federationId, tenant.id), eq(places.id, survivorId))),
   );
+  if (addVariants && survivorVariants !== survivor.nameVariants) {
+    batch.push(
+      composeJournalEntry(db, {
+        recordId: survivorId,
+        recordType: "place",
+        userId: user.id,
+        kind: "update",
+        diff: { nameVariants: { old: survivor.nameVariants, new: survivorVariants } },
+        note: reason,
+        now: timestamp,
+      }),
+    );
+  }
   batch.push(
     logAuthorityOperation(db, {
       federationId: tenant.federationId,
@@ -322,16 +368,26 @@ export async function action({ params, request, context }: Route.ActionArgs) {
   try {
     await db.batch(batch as any);
   } catch (err) {
-    // The guard failed when either record is now merged away: the same
-    // conflict as when the reads found it so.
+    // The guard failed when either record is now merged away or holds
+    // another version: the same conflict as when the reads found it so.
     const now = await db
       .select({ id: places.id, mergedInto: places.mergedInto, updatedAt: places.updatedAt })
       .from(places)
       .where(and(authorityScope(places, tenant.federationId, tenant.id), inArray(places.id, [survivorId, loserId])))
       .all();
-    const merged = now.find((p) => p.mergedInto !== null);
-    if (!merged) throw err;
-    return { ok: false as const, error: "conflict" as const, modifiedAt: merged.updatedAt };
+    const read = new Map([[loserId, loser.updatedAt], [survivorId, survivor.updatedAt]]);
+    const changed = now.find((p) => p.mergedInto !== null || p.updatedAt !== read.get(p.id));
+    const { keptLinksHold } = await import("~/lib/link-writes.server");
+    if (!changed && !(await keptLinksHold(db, "place", keptLinks))) {
+      return { ok: false as const, error: "conflict" as const, modifiedAt: loser.updatedAt };
+    }
+    if (!changed) {
+      // A guard refused the batch: answered as the conflict, never raw.
+      const { isGuardRefusal } = await import("~/lib/link-writes.server");
+      if (!isGuardRefusal(err)) throw err;
+      return { ok: false as const, error: "conflict" as const, modifiedAt: loser.updatedAt };
+    }
+    return { ok: false as const, error: "conflict" as const, modifiedAt: changed.updatedAt };
   }
   return redirect(`/admin/places/${survivorId}`);
 }
@@ -412,4 +468,4 @@ export default function PlaceMergeWorkbench({ loaderData }: Route.ComponentProps
   );
 }
 
-// @version v0.9.0
+// @version v0.10.0

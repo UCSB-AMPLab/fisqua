@@ -147,7 +147,16 @@
  * the loser is in a description whose `tenant_id` is the acting
  * tenant's.
  *
- * @version v0.9.0
+ * The changelog rows of a row that cites a decision carry it in
+ * `decision_id` (`opts.decisionOf`, `./decisions.ts`); the merges'
+ * changelog rows, and their ledger rows' `detail`, carry the decision
+ * every merge-place row cites (`opts.mergeDecision`).
+ *
+ * A place the file creates takes the actor as `created_by` and
+ * `updated_by` (migration 0137); a place it updates or merges takes the
+ * actor as `updated_by`, which no diff carries.
+ *
+ * @version v0.10.0
  */
 
 import { and, eq } from "drizzle-orm";
@@ -170,6 +179,7 @@ import { newRecordId, readerDb, type RowReader } from "../authority-links";
 import { chunks, composer, guard, idList, inTenantDescriptions, matchingGuards, render, storedValue, typed } from "../authority-merges";
 import { blank, sameName, sameNfc, text } from "../entity-splits";
 import { escapeSql } from "../sql";
+import { citing, citingComposer } from "../cli/decision-citations";
 import {
   AuthoritiesStop,
   LINK_MOVE_OPS,
@@ -1062,9 +1072,17 @@ export interface PlacesBuild {
 export function buildPlaceStatements(
   plan: PlacesPlan,
   state: PlacesState,
-  opts: { userId: string; now: number; tenantId: string; federationId: string; owner: string | null; file: string; actedAs?: ChangelogActedAs | null },
+  opts: {
+    userId: string; now: number; tenantId: string; federationId: string; owner: string | null; file: string; actedAs?: ChangelogActedAs | null;
+    /** The decision a row cites, which the changelog rows it writes carry (`./decisions.ts`). */
+    decisionOf?: (row: ChangeRow) => string | null;
+    /** The decision every merge-place row cites, which the merges' changelog and ledger rows carry. */
+    mergeDecision?: string | null;
+  },
 ): PlacesBuild {
   const db = composer();
+  // The merges' changelog inserts carry the decision every merge-place row cites.
+  const mergeDb = citingComposer(db, opts.mergeDecision);
   const out: PlacesBuild = { before: [], merges: [], writes: [], after: [], created: 0, updated: 0, merged: 0, linksMoved: 0, linksDropped: 0, versions: new Map() };
   if (!state.read) return out;
   const F = escapeSql(opts.federationId);
@@ -1114,16 +1132,19 @@ export function buildPlaceStatements(
   }
 
   // Creates.
-  const journal = (id: string, recordId: string, kind: "create" | "update", diff: unknown, note: string) =>
-    render(db.insert(changelog).values({ id, recordId, recordType: "place", userId: opts.userId, note, diff: JSON.stringify(diff), runId: null, kind, createdAt: opts.now, actedAs: opts.actedAs ?? null }));
+  const journal = (id: string, recordId: string, kind: "create" | "update", diff: unknown, note: string, row: ChangeRow) =>
+    render(db.insert(changelog).values({
+      id, recordId, recordType: "place", userId: opts.userId, note, diff: JSON.stringify(diff), runId: null, kind, createdAt: opts.now, actedAs: opts.actedAs ?? null,
+      ...citing(opts.decisionOf?.(row)),
+    }));
   const created: unknown[][] = [];
   for (const p of plan.creates) {
     const values: Record<string, unknown> = {
       federationId: opts.federationId, tenantId: opts.owner, id: p.id, placeCode: state.minted.get(p.id)!, ...p.record, legacyIds: "[]",
-      internalNotes: null, mergedInto: null, createdAt: opts.now, updatedAt: opts.now,
+      internalNotes: null, mergedInto: null, createdBy: opts.userId, updatedBy: opts.userId, createdAt: opts.now, updatedAt: opts.now,
     };
     out.writes.push(render(db.insert(places).values(values as never)));
-    out.writes.push(journal(p.journalId, p.id, "create", createSnapshotDiff(values), p.note));
+    out.writes.push(journal(p.journalId, p.id, "create", createSnapshotDiff(values), p.note, p.row));
     created.push([p.id, opts.federationId, opts.owner, values.placeCode, values.label, values.displayName, null, values.parentId, opts.now]);
     out.created++;
   }
@@ -1134,8 +1155,8 @@ export function buildPlaceStatements(
     const s = state.byId.get(p.id)!;
     const to = version(s);
     out.versions.set(p.id, { from: Number(s.updated_at), to });
-    out.writes.push(render(db.update(places).set({ ...p.set, updatedAt: to } as never).where(and(scope, eq(places.id, p.id)))));
-    out.writes.push(journal(p.journalId, p.id, "update", p.changes, p.note));
+    out.writes.push(render(db.update(places).set({ ...p.set, updatedBy: opts.userId, updatedAt: to } as never).where(and(scope, eq(places.id, p.id)))));
+    out.writes.push(journal(p.journalId, p.id, "update", p.changes, p.note, p.row));
     updated.push([p.id, "label" in p.set ? p.set.label : s.label, "displayName" in p.set ? p.set.displayName : s.display_name, to]);
     out.updated++;
   }
@@ -1162,7 +1183,7 @@ export function buildPlaceStatements(
       const lid = text(loser.id);
       out.versions.set(lid, { from: Number(loser.updated_at), to: version(loser) });
       const links = linksOf(lid);
-      const linkPlan = composeLinkMoves(db, "place", sid, links, holds, opts.userId, opts.now, new Map(), opts.actedAs ?? null);
+      const linkPlan = composeLinkMoves(mergeDb, "place", sid, links, holds, opts.userId, opts.now, new Map(), opts.actedAs ?? null);
       for (const l of links) if (!holds.has(heldKey(l))) holds.set(heldKey(l), l.id);
       out.linksMoved += linkPlan.movedLinks;
       out.linksDropped += linkPlan.droppedLinks.length;
@@ -1173,7 +1194,7 @@ export function buildPlaceStatements(
         collisions.push({ survivorId: sid, descriptionId: d.descriptionId, role: d.role });
       }
       const carried = g.carried.filter((c) => c.line === row.line);
-      const { statements, survivorVariants } = composeMergeStatements(db, {
+      const { statements, survivorVariants } = composeMergeStatements(mergeDb, {
         recordType: "place",
         scope,
         federationId: opts.federationId,
@@ -1191,6 +1212,7 @@ export function buildPlaceStatements(
         excludeVariants: g.exclude,
         detailExtra: {
           file: opts.file, line: row.line,
+          ...(opts.mergeDecision ? { decision: opts.mergeDecision } : {}),
           ...(carried.length > 0 ? { carried: Object.fromEntries(carried.map((c) => [c.field, c.value])) } : {}),
         },
       });
@@ -1228,8 +1250,8 @@ export function buildPlaceStatements(
     }
     if (Object.keys(set).length > 0) {
       out.merges.push(
-        render(db.update(places).set({ ...set, updatedAt: to } as never).where(and(scope, eq(places.id, sid)))),
-        render(composeJournalEntry(db, {
+        render(db.update(places).set({ ...set, updatedBy: opts.userId, updatedAt: to } as never).where(and(scope, eq(places.id, sid)))),
+        render(composeJournalEntry(mergeDb, {
           recordId: sid, recordType: "place", userId: opts.userId, actedAs: opts.actedAs ?? null, kind: "update", diff,
           note: [...new Set(g.pairs.map((p) => p.note))].join("\n"), now: opts.now,
         }) as unknown as { toSQL(): { sql: string; params: unknown[] } }),
@@ -1303,4 +1325,4 @@ export function tenantLinkGuards(table: "description_places" | "description_enti
 /** Whether a row is a place operation. */
 export const isPlaceOp = (op: string) => (PLACE_OPS as readonly string[]).includes(op);
 
-// @version v0.9.0
+// @version v0.10.0

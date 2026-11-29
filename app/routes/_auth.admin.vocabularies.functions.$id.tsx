@@ -40,7 +40,16 @@
  * read; one that another save or rename landed before writes nothing and
  * answers `conflict`.
  *
- * @version v0.9.0
+ * Every update this page makes for a person stamps `updatedBy` with that
+ * person (migration 0137); the stamp is attribution, not content, and is
+ * left out of the journal diff.
+ *
+ * Each entity a merge or split remaps gets an `update` row of the
+ * stewardship journal, its `primaryFunctionId` from the old term to the
+ * new, in the batch of the remap and under the remap's own condition
+ * (`composeEntityFunctionRemap`).
+ *
+ * @version v0.10.0
  */
 
 import { useState, useEffect, useMemo } from "react";
@@ -363,18 +372,25 @@ export async function action({ params, request, context }: Route.ActionArgs) {
       entityChunks,
       entitiesOnTermStillAsRead,
       entityIdsRead,
+      composeEntityFunctionRemap,
     } = await import("~/lib/entity-functions.server");
     const scope = authorityScope(entities, tenant.federationId, tenant.id);
+    const remapNow = Date.now();
     const moved = entityIds.length > 0 ? await readEntitiesOnTerm(db, id, scope, entityIds) : [];
     const mergeStatements: any[] = [];
     if (moved.length > 0) {
       mergeStatements.push(
         ...entitiesOnTermAsReadGuards(db, id, moved),
-        ...entityChunks(moved).map((chunk) =>
-          db
-            .update(entities)
-            .set({ primaryFunctionId: targetId, updatedAt: nextVersionSql(entities.updatedAt) })
-            .where(and(scope, entityIdsRead(chunk), eq(entities.primaryFunctionId, id)))
+        // One `update` row of the journal per entity remapped, under the
+        // remap's own condition, a chunk at a time.
+        ...entityChunks(moved).flatMap((chunk) =>
+          composeEntityFunctionRemap(db, {
+            scope,
+            fromTermId: id,
+            toTermId: targetId,
+            only: entityIdsRead(chunk),
+            journal: { userId: user.id, now: remapNow },
+          })
         )
       );
     }
@@ -499,8 +515,10 @@ export async function action({ params, request, context }: Route.ActionArgs) {
       entityChunks,
       entitiesOnTermStillAsRead,
       entityIdsRead,
+      composeEntityFunctionRemap,
     } = await import("~/lib/entity-functions.server");
     const scope = authorityScope(entities, tenant.federationId, tenant.id);
+    const remapNow = Date.now();
     const moved = entityIds.length > 0 ? await readEntitiesOnTerm(db, id, scope, entityIds) : [];
     const newId = crypto.randomUUID();
     const splitStatements: any[] = [
@@ -518,11 +536,16 @@ export async function action({ params, request, context }: Route.ActionArgs) {
     ];
     if (moved.length > 0) {
       splitStatements.push(
-        ...entityChunks(moved).map((chunk) =>
-          db
-            .update(entities)
-            .set({ primaryFunctionId: newId, updatedAt: nextVersionSql(entities.updatedAt) })
-            .where(and(scope, entityIdsRead(chunk), eq(entities.primaryFunctionId, id)))
+        // One `update` row of the journal per entity moved to the new
+        // term, under the move's own condition, a chunk at a time.
+        ...entityChunks(moved).flatMap((chunk) =>
+          composeEntityFunctionRemap(db, {
+            scope,
+            fromTermId: id,
+            toTermId: newId,
+            only: entityIdsRead(chunk),
+            journal: { userId: user.id, now: remapNow },
+          })
         )
       );
     }
@@ -957,4 +980,4 @@ export default function AdminVocabularyFunctionDetailPage({
   );
 }
 
-// @version v0.9.0
+// @version v0.10.0

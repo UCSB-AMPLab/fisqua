@@ -96,7 +96,9 @@
  * of a label change; the command's are the list's. The command line's
  * `merge-entity` (`scripts/lib/authorities-cli/`) does so.
  *
- * @version v0.9.0
+ * Survivor and loser take the actor as `updated_by` (migration 0137).
+ *
+ * @version v0.10.0
  */
 
 import { and, eq } from "drizzle-orm";
@@ -702,7 +704,7 @@ export function buildEntityStatements(
   // They go first: the foreign key on `related_to` refuses the delete of
   // a link that is still named, so each link naming a dropped one names
   // the kept one before the drop.
-  const repoints = composeRepoints(db, repointed, pointing, droppedSet, opts.userId, opts.now, new Map(), opts.actedAs ?? null);
+  const repoints = composeRepoints(db, repointed, pointing, droppedSet, opts.userId, opts.now, opts.actedAs ?? null);
   appendAll(composed, repoints.statements);
 
   for (const g of plan.groups) {
@@ -775,7 +777,7 @@ export function buildEntityStatements(
       }
       labelChanges.push({ survivorCode: s.code, old: s.displayName, new: g.labelNew, sortName: s.sortName, oldKept: variants.includes(s.displayName) });
       composed.push(
-        db.update(entities).set({ ...set, updatedAt: nextVersion(s.updatedAt, opts.now) }).where(and(scope, eq(entities.id, s.id))),
+        db.update(entities).set({ ...set, updatedBy: opts.userId, updatedAt: nextVersion(s.updatedAt, opts.now) }).where(and(scope, eq(entities.id, s.id))),
         composeJournalEntry(db, {
           recordId: s.id,
           recordType: "entity",
@@ -905,4 +907,4 @@ export function buildEntityStatements(
 }
 
 
-// @version v0.9.0
+// @version v0.10.0

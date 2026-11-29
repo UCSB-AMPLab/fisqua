@@ -28,7 +28,11 @@
  * (`distinctFunctionLines`). The `entities.functions` column is not
  * written.
  *
- * @version v0.9.0
+ * The entity is written through `composeEntityCreate`, which stamps
+ * `createdBy` and `updatedBy` with the person saving and writes the
+ * `create` row of the journal in the same batch.
+ *
+ * @version v0.10.0
  */
 
 import { useState } from "react";
@@ -293,8 +297,9 @@ export async function action({ request, context }: Route.ActionArgs) {
   const { functions: _functionsText, ...entityData } = parsed.data;
 
   try {
+    const { composeEntityCreate } = await import("~/lib/authority-create.server");
     await db.batch([
-      db.insert(entities).values({
+      ...composeEntityCreate(db, {
       federationId: tenant.federationId,
       tenantId: ownerTenantId,
       id,
@@ -313,7 +318,7 @@ export async function action({ request, context }: Route.ActionArgs) {
       viafId: parsed.data.viafId ?? null,
       createdAt: now,
       updatedAt: now,
-      }),
+      }, { userId: user.id, now }),
       ...newEntityFunctions(db, id, lines, now),
     ]);
 
@@ -662,4 +667,4 @@ function FieldTextarea({
   );
 }
 
-// @version v0.9.0
+// @version v0.10.0

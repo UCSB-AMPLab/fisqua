@@ -43,7 +43,7 @@
  *
  * Every value here is a test value.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 import { describe, it, expect } from "vitest";
 import { DatabaseSync } from "node:sqlite";
@@ -85,12 +85,16 @@ ${descriptionsDdl()}
 CREATE TABLE drafts (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, record_id TEXT NOT NULL, record_type TEXT NOT NULL, user_id TEXT NOT NULL,
   snapshot TEXT NOT NULL, updated_at INTEGER NOT NULL);
 CREATE TABLE changelog (id TEXT PRIMARY KEY, record_id TEXT NOT NULL, record_type TEXT NOT NULL, user_id TEXT NOT NULL, note TEXT,
-  diff TEXT NOT NULL, run_id TEXT, kind TEXT NOT NULL DEFAULT 'update', created_at INTEGER NOT NULL, acted_as TEXT);
-CREATE TABLE description_entities (id TEXT PRIMARY KEY, description_id TEXT NOT NULL REFERENCES descriptions(id) ON DELETE CASCADE, entity_id TEXT);
-CREATE TABLE description_places (id TEXT PRIMARY KEY, description_id TEXT NOT NULL REFERENCES descriptions(id) ON DELETE CASCADE, place_id TEXT);
+  diff TEXT NOT NULL, run_id TEXT, kind TEXT NOT NULL DEFAULT 'update', created_at INTEGER NOT NULL, acted_as TEXT, decision_id TEXT, task_id TEXT, reviewed_by TEXT);
+CREATE TABLE description_entities (id TEXT PRIMARY KEY, description_id TEXT NOT NULL REFERENCES descriptions(id) ON DELETE CASCADE, entity_id TEXT,
+  role TEXT NOT NULL DEFAULT 'creator', role_note TEXT, role_raw TEXT, sequence INTEGER NOT NULL DEFAULT 0, honorific TEXT, name_as_recorded TEXT,
+  created_at INTEGER NOT NULL DEFAULT 0, related_to TEXT, relation_certainty TEXT, attributes TEXT NOT NULL DEFAULT '{}');
+CREATE TABLE description_places (id TEXT PRIMARY KEY, description_id TEXT NOT NULL REFERENCES descriptions(id) ON DELETE CASCADE, place_id TEXT,
+  role TEXT NOT NULL DEFAULT 'mentioned', role_note TEXT, role_raw TEXT, created_at INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE pipeline_volumes (id TEXT PRIMARY KEY, description_id TEXT REFERENCES descriptions(id) ON DELETE RESTRICT,
   recipe_scope_description_id TEXT REFERENCES descriptions(id) ON DELETE RESTRICT);
 CREATE TABLE pipeline_recipe_declarations (id TEXT PRIMARY KEY, scope_description_id TEXT REFERENCES descriptions(id) ON DELETE RESTRICT);
+CREATE TABLE volumes (id TEXT PRIMARY KEY, description_id TEXT REFERENCES descriptions(id) ON DELETE RESTRICT);
 CREATE TABLE entries (id TEXT PRIMARY KEY, promoted_description_id TEXT REFERENCES descriptions(id));
 CREATE VIRTUAL TABLE descriptions_fts USING fts5(reference_code, title, scope_content, notes, legacy_ids, tokenize='unicode61');
 CREATE TRIGGER descriptions_fts_ai AFTER INSERT ON descriptions BEGIN
@@ -677,7 +681,7 @@ describe("delete-description", () => {
     // The former code holder of d002 elsewhere follows the delete, as the editor's delete moves it.
     const holder = item(4, { legacy_ids: `[{"provider":"former-reference-code","id":"${D2.reference_code}"}]` });
     const db = database([F, L, D1, D2, D3, holder]);
-    db.exec(`INSERT INTO description_entities VALUES ('de-1', '${D2.id}', 'e-1'); INSERT INTO description_places VALUES ('dp-1', '${D2.id}', 'p-1');`);
+    db.exec(`INSERT INTO description_entities (id, description_id, entity_id) VALUES ('de-1', '${D2.id}', 'e-1'); INSERT INTO description_places (id, description_id, place_id) VALUES ('dp-1', '${D2.id}', 'p-1');`);
     const store = storeWith(legajo());
     const code = String(D1.reference_code);
     const rows = [
@@ -721,6 +725,31 @@ describe("delete-description", () => {
     expect(snapshot(db)).toBe(before);
   });
 
+  it("delete-description writes an unlink row for each link of the record, before its delete", async () => {
+    const db = database([F, L, item(1, { legacy_ids: `[{"provider":"former-reference-code","id":"${D2.reference_code}"}]` }), D2, D3, D4]);
+    db.exec(
+      `INSERT INTO description_entities (id, description_id, entity_id, role, sequence, attributes, created_at) ` +
+        `VALUES ('de-1', '${D2.id}', 'e-1', 'witness', 2, '{"office":"Alcalde"}', 5); ` +
+        `INSERT INTO description_places (id, description_id, place_id, role, created_at) VALUES ('dp-1', '${D2.id}', 'p-1', 'venue', 6);`,
+    );
+    const { report } = await run(db, storeWith(), [remove(String(D2.reference_code), String(D1.reference_code))], { apply: true });
+    expect(reasons(report)).toBe("");
+    expect(report.outcome).toBe("verified");
+    const rows = all(db, `SELECT * FROM changelog WHERE record_id = '${D2.id}' ORDER BY rowid`);
+    expect(rows.map((r) => r.kind)).toEqual(["unlink", "unlink", "delete"]);
+    expect(JSON.parse(rows[0].diff)).toEqual({
+      id: "de-1", descriptionId: D2.id, entityId: "e-1", role: "witness", roleNote: null, roleRaw: null, sequence: 2, honorific: null,
+      nameAsRecorded: null, createdAt: 5, relatedTo: null, relationCertainty: null, attributes: '{"office":"Alcalde"}',
+    });
+    expect(JSON.parse(rows[1].diff)).toEqual({ id: "dp-1", descriptionId: D2.id, placeId: "p-1", role: "venue", roleNote: null, roleRaw: null, createdAt: 6 });
+    for (const r of rows) expect(r).toMatchObject({ record_type: "description", user_id: rows[2].user_id, run_id: null, created_at: NOW, acted_as: rows[2].acted_as });
+    expect(rows[0].id).not.toBe(rows[1].id);
+    // Run again: the record is gone, so no link is read and no row is written.
+    const again = await run(db, storeWith(), [remove(String(D2.reference_code), String(D1.reference_code))], { apply: true });
+    expect(again.report.outcome).toBe("nothing to write");
+    expect(count(db, `SELECT count(*) AS n FROM changelog WHERE record_id = '${D2.id}'`)).toBe(3);
+  });
+
   it("deletes when the survivor already records the code, and refuses a code no description holds without this file's delete row", async () => {
     const db = database([F, L, item(1, { legacy_ids: `[{"provider":"former-reference-code","id":"${D2.reference_code}"}, 7]` }), D2, D3, D4]);
     const rows = [remove(String(D2.reference_code), String(D1.reference_code))];
@@ -755,6 +784,11 @@ describe("delete-description", () => {
     it("a record a pipeline record names", async () => {
       await refusedDelete([remove(String(D2.reference_code), into)], /1 pipeline volumes, recipe declarations or entries name it/,
         [F, L, recorded(String(D2.reference_code)), D2, D3, D4], (db) => db.exec(`INSERT INTO entries VALUES ('en-1', '${D2.id}')`));
+    });
+    it("a record that is a volume in cataloguing", async () => {
+      await refusedDelete([remove(String(D2.reference_code), into)],
+        new RegExp(`${D2.reference_code} is a volume in cataloguing: remove the volume from its projects before deleting the description`),
+        [F, L, recorded(String(D2.reference_code)), D2, D3, D4], (db) => db.exec(`INSERT INTO volumes VALUES ('vol-1', '${D2.id}')`));
     });
     it("a survivor that does not exist, is the record itself, is deleted in the same file, or is blank", async () => {
       const seeds = [F, L, recorded(String(D2.reference_code)), D2, D3, D4];
@@ -839,6 +873,19 @@ describe("the guards a review asked for", () => {
       ).run(),
     })).rejects.toThrow(/malformed JSON|ABORT/);
     later.exec(`DELETE FROM descriptions WHERE id = '${uuid(51)}'`);
+    expect(snapshot(later)).toBe(before);
+  });
+
+  it("refuses at apply a delete of a record that became a volume in cataloguing after the plan, and the foreign key backs it", async () => {
+    const recorded = item(1, { legacy_ids: `[{"provider":"former-reference-code","id":"${D2.reference_code}"}]` });
+    const later = database([F, L, recorded, D2, D3, D4]);
+    const before = snapshot(later);
+    await expect(run(later, storeWith(), [remove(String(D2.reference_code), String(D1.reference_code))], {
+      apply: true,
+      beforeApply: (x) => x.prepare(`INSERT INTO volumes VALUES ('vol-late', '${D2.id}')`).run(),
+    })).rejects.toThrow(/malformed JSON|ABORT/);
+    expect(() => later.exec(`DELETE FROM descriptions WHERE id = '${D2.id}'`)).toThrow(/FOREIGN KEY/);
+    later.exec("DELETE FROM volumes WHERE id = 'vol-late'");
     expect(snapshot(later)).toBe(before);
   });
 
@@ -963,4 +1010,4 @@ describe("the guards a second review asked for", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.10.0

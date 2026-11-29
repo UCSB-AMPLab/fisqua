@@ -18,7 +18,8 @@
  * still the tenant's; no description holds an id or, in the tenant, a code the
  * file creates; every description the file deletes still holds every
  * column read (`FULL_READ`), and no pipeline volume, recipe declaration
- * or entry names it, and no description has it as parent; the tenant's
+ * or entry names it, no cataloguing volume is anchored to it, and no
+ * description has it as parent; the tenant's
  * federation, its manifest address and bucket, when the file gives
  * images; no description of the tenant's federation, as it is when the
  * file is applied, but one the file deletes has a former code of the
@@ -43,6 +44,8 @@
  *     gives over the editor's keys, in `FIELDS` order and then
  *     `hasDigital` (a boolean, as the editor's diff has it) and
  *     `legacyIds`, under the id `descriptionJournalId` gives;
+ *   - the changelog row carries, in `decision_id`, the decision the
+ *     record's rows cite (`./decisions.ts`), or none;
  *   - for a parent the file creates under or deletes from, the child
  *     count raised by the records created and lowered by the records
  *     deleted, as the editor's create and delete move it, `updated_by`
@@ -70,11 +73,15 @@
  * `set-images` row gives images takes its address and the digital flag
  * in its INSERT.
  *
- * Deletes, after every other write, as the editor's delete deletes: a
- * DELETE conditioned on the tenant, the id and the version read (the
- * links go with it by the schema's cascade), and a `delete` changelog
- * row with every value the record held (`deleteSnapshotDiff`), the row's
- * note, under the id `descriptionDeleteJournalId` gives.
+ * Deletes, after every other write, as the editor's delete deletes: an
+ * `unlink` changelog row for each of the record's entity and place
+ * links, read from the stored junction rows (`composeStoredLinkJournal`,
+ * each under an id made in SQL), a DELETE conditioned on the tenant, the
+ * id and the version read (the links go with it by the schema's
+ * cascade), and a `delete` changelog row with every value the record
+ * held (`deleteSnapshotDiff`), the row's note, under the id
+ * `descriptionDeleteJournalId` gives. A rerun reads no links of a record
+ * already deleted, so it writes no `unlink` row.
  *
  * Last, as the editor's create and delete do in their batches, the
  * descriptions of the federation that record a created or deleted code
@@ -90,15 +97,15 @@
  * survivor records its code as a former one; each changelog row is
  * there.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 
 import { and, eq } from "drizzle-orm";
-import { changelog, descriptions, type ChangelogActedAs } from "../../../app/db/schema";
+import { changelog, descriptionEntities, descriptionPlaces, descriptions, type ChangelogActedAs } from "../../../app/db/schema";
 import { computeDiff } from "../../../app/lib/changelog.server";
 import { formerCodeHoldersFollow } from "../../../app/lib/export/former-codes.server";
 import { nextVersion } from "../../../app/lib/record-version.server";
-import { createSnapshotDiff } from "../../../app/lib/stewardship.server";
+import { composeStoredLinkJournal, createSnapshotDiff } from "../../../app/lib/stewardship.server";
 import { chunks, composer, guard, idList, matchingGuards, oversizedStatements, render } from "../authority-merges";
 import { escapeSql } from "../sql";
 import { FORMER_REFERENCE_PROVIDER } from "../../../app/lib/export/former-codes.server";
@@ -125,6 +132,8 @@ export interface RecordWrite {
   diff: Record<string, { old: unknown; new: unknown }>;
   note: string | null;
   journalId: string;
+  /** The decision the changelog row cites, or null. */
+  decisionId: string | null;
   /** The new child count, for a parent the file creates under. */
   childCount?: number;
   /** The new position, for a child an `after` moves. */
@@ -157,6 +166,7 @@ export const GUARD_MESSAGES = {
   journal: "a changelog row the file writes is already there",
   deleted: "a description the file deletes has changed since it was read",
   pipeline: "a pipeline record names a description the file deletes",
+  volume: "a description the file deletes is a volume in cataloguing; remove the volume from its projects first",
   deletedChildren: "a description the file deletes has a child",
   place: "the federation's manifest address or bucket has changed since it was read",
   formerLive: "a former code the file adds is the reference code of a description of the federation",
@@ -173,7 +183,7 @@ export function recordWritesOf(plan: DescriptionsPlan, state: DescriptionsState,
       const from = Number(read.updated_at);
       w = {
         id, code: text(read.reference_code), from, to: nextVersion(from, now), set: {}, diff: {}, note: null,
-        journalId: state.journalIds.get(id) ?? "", read,
+        journalId: state.journalIds.get(id) ?? "", decisionId: plan.citations.decisionOfRecord.get(id) ?? null, read,
       };
       out.set(id, w);
     }
@@ -331,6 +341,9 @@ export function buildDescriptionStatements(plan: DescriptionsPlan, state: Descri
     ));
   }
   for (const part of chunks(deletes.map((x) => x.id), 100)) {
+    before.push(guard(`NOT EXISTS (SELECT 1 FROM volumes WHERE description_id IN (${idList(part)}))`, GUARD_MESSAGES.volume));
+  }
+  for (const part of chunks(deletes.map((x) => x.id), 100)) {
     before.push(guard(`NOT EXISTS (SELECT 1 FROM descriptions WHERE parent_id IN (${idList(part)}))`, GUARD_MESSAGES.deletedChildren));
   }
   // The manifests' address and bucket, and the tenant's federation, as the plan read them.
@@ -371,6 +384,7 @@ export function buildDescriptionStatements(plan: DescriptionsPlan, state: Descri
     writes.push(render(db.insert(changelog).values({
       id: r.journalId, recordId: r.id, recordType: "description", userId: opts.userId, note: r.note, diff: JSON.stringify(r.diff),
       runId: null, kind: "update", createdAt: opts.now, actedAs: opts.actedAs ?? null,
+      ...(r.decisionId ? { decisionId: r.decisionId } : {}),
     })));
   }
 
@@ -383,8 +397,15 @@ export function buildDescriptionStatements(plan: DescriptionsPlan, state: Descri
       createdAt: opts.now, actedAs: opts.actedAs ?? null,
     })));
   }
-  // The editor's delete, after every other write: the record (its links follow by the schema's cascade) and its delete changelog row.
+  // The editor's delete, after every other write: an unlink changelog row for each of the record's links, the record (its links
+  // follow by the schema's cascade) and its delete changelog row.
   for (const x of deletes) {
+    const linkJournal = { userId: opts.userId, now: opts.now, actedAs: opts.actedAs ?? null, kind: "unlink" as const };
+    // The composer returns a batch item; it is an insert builder, which renders.
+    for (const junction of ["entity", "place"] as const) {
+      const where = junction === "entity" ? eq(descriptionEntities.descriptionId, x.id) : eq(descriptionPlaces.descriptionId, x.id);
+      writes.push(render(composeStoredLinkJournal(db, { ...linkJournal, junction, where }) as unknown as Parameters<typeof render>[0]));
+    }
     writes.push(render(db.delete(descriptions).where(
       and(eq(descriptions.tenantId, opts.tenantId), eq(descriptions.id, x.id), eq(descriptions.updatedAt, Number(x.read.updated_at))),
     )));
@@ -441,4 +462,4 @@ export function buildDescriptionStatements(plan: DescriptionsPlan, state: Descri
   return { sql, oversized: oversizedStatements(sql), records, created };
 }
 
-// @version v0.9.0
+// @version v0.10.0

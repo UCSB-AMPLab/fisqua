@@ -93,7 +93,22 @@
  * deprecated it. A refused role writes nothing and gets the generic
  * refusal.
  *
- * @version v0.9.0
+ * Every link this page makes, edits, reorders or removes leaves its
+ * `link` or `unlink` row in the journal, in the batch of the write and
+ * read from the stored junction row, so a write the database refuses
+ * leaves no row (`composeStoredLinkJournal`).
+ *
+ * A description is deleted through `deleteDescription`
+ * (`description-delete.server.ts`), which keeps the record and each of
+ * its links in the journal, in the batch of the delete.
+ *
+ * A save's `update` row of the stewardship journal, the fields it
+ * changed with the commit note, goes in the batch of the save, just
+ * before the UPDATE and under the UPDATE's own condition, so a save
+ * that lost the race leaves no row. The publish toggle does the same
+ * with its change of `isPublished`, and stamps `updatedBy`.
+ *
+ * @version v0.10.0
  */
 
 import { useState, useEffect } from "react";
@@ -124,6 +139,7 @@ import { TranscriptLine } from "~/components/descriptions/transcript-line";
 import { HandlistPicker } from "~/components/handlists/handlist-picker";
 import { AddToQueueButton } from "~/components/capture/add-to-queue";
 import { hasCapability } from "~/lib/tenant";
+import type { BatchItem } from "drizzle-orm/batch";
 import type { Route } from "./+types/_auth.admin.descriptions.$id";
 import { pageMeta, heading } from "../lib/page-title";
 
@@ -474,22 +490,39 @@ export async function action({ params, request, context }: Route.ActionArgs) {
       // one the toggle moved from.
       // The parent's version moves with it, in the same batch: the
       // child's publication changes the parent's `children_level`.
+      // Its journal row, the change of `isPublished`, goes in the same
+      // batch, just before the write and under the write's own
+      // condition, so a toggle that lost the race leaves no row.
       const { nextVersion } = await import("~/lib/record-version.server");
+      const { composeGuardedJournalEntry } = await import("~/lib/stewardship.server");
       const to = nextVersion(desc.updatedAt);
-      const [result] = await db.batch([
+      const toggleWhere = and(
+        eq(descriptions.tenantId, tenant.id),
+        eq(descriptions.id, id),
+        eq(descriptions.updatedAt, desc.updatedAt)
+      )!;
+      const [, result] = await db.batch([
+        composeGuardedJournalEntry(
+          db,
+          {
+            recordId: id,
+            recordType: "description",
+            userId: user.id,
+            kind: "update",
+            diff: { isPublished: { old: desc.isPublished, new: !desc.isPublished } },
+            note: null,
+            now: to,
+          },
+          sql`EXISTS (SELECT 1 FROM ${descriptions} WHERE ${toggleWhere})`
+        ),
         db
           .update(descriptions)
           .set({
             isPublished: !desc.isPublished,
+            updatedBy: user.id,
             updatedAt: to,
           })
-          .where(
-            and(
-              eq(descriptions.tenantId, tenant.id),
-              eq(descriptions.id, id),
-              eq(descriptions.updatedAt, desc.updatedAt)
-            )
-          ),
+          .where(toggleWhere),
         parentFollows(to),
       ]);
       if ((result.meta?.changes ?? 0) === 0) return { ok: false as const };
@@ -545,9 +578,12 @@ export async function action({ params, request, context }: Route.ActionArgs) {
         "language",
         "locationOfOriginals",
         "locationOfCopies",
+        "relatedMaterials",
+        "publicationNote",
         "findingAids",
         "notes",
         "internalNotes",
+        "processingInfo",
         "imprint",
         "editionStatement",
         "seriesStatement",
@@ -776,10 +812,38 @@ export async function action({ params, request, context }: Route.ActionArgs) {
       // before changes nothing, and its changes count says so.
       // A change of level changes the parent's `children_level`, so the
       // parent's version moves with it, in the same batch.
+      // The journal row of the fields that changed goes in the same
+      // batch, just before the write and under the write's own
+      // condition, so a save that lost the race leaves no row.
       const { nextVersion } = await import("~/lib/record-version.server");
+      const { computeDiff, composeGuardedJournalEntry } = await import("~/lib/stewardship.server");
       const savedVersion = nextVersion(original.updatedAt);
+      const saveWhere = and(
+        eq(descriptions.tenantId, tenant.id),
+        eq(descriptions.id, id),
+        eq(descriptions.updatedAt, original.updatedAt)
+      )!;
+      const diff = computeDiff(stored, changed);
+      const commitNote = (formData.get("commitNote") as string)?.trim() || null;
       try {
-        const [result] = await db.batch([
+        const results = await db.batch([
+          ...(diff
+            ? [
+                composeGuardedJournalEntry(
+                  db,
+                  {
+                    recordId: id,
+                    recordType: "description",
+                    userId: user.id,
+                    kind: "update",
+                    diff,
+                    note: commitNote,
+                    now: savedVersion,
+                  },
+                  sql`EXISTS (SELECT 1 FROM ${descriptions} WHERE ${saveWhere})`
+                ),
+              ]
+            : []),
           db
             .update(descriptions)
             .set({
@@ -787,15 +851,10 @@ export async function action({ params, request, context }: Route.ActionArgs) {
               updatedBy: user.id,
               updatedAt: savedVersion,
             })
-            .where(
-              and(
-                eq(descriptions.tenantId, tenant.id),
-                eq(descriptions.id, id),
-                eq(descriptions.updatedAt, original.updatedAt)
-              )
-            ),
+            .where(saveWhere),
           ...("descriptionLevel" in changed ? [parentFollows(savedVersion)] : []),
-        ]);
+        ] as unknown as [BatchItem<"sqlite">, ...BatchItem<"sqlite">[]]);
+        const result = results[diff ? 1 : 0] as { meta?: { changes?: number } };
         if ((result.meta?.changes ?? 0) === 0) {
           const current = await db
             .select({ updatedAt: descriptions.updatedAt, updatedBy: descriptions.updatedBy })
@@ -806,24 +865,6 @@ export async function action({ params, request, context }: Route.ActionArgs) {
         }
       } catch {
         return { ok: false as const, error: "generic" };
-      }
-
-      // Changelog entry for the fields that changed.
-      const { computeDiff, createChangelogEntry } = await import(
-        "~/lib/changelog.server"
-      );
-      const diff = computeDiff(stored, changed);
-      if (diff) {
-        const commitNote =
-          (formData.get("commitNote") as string)?.trim() || undefined;
-        await createChangelogEntry(
-          db,
-          id,
-          "description",
-          user.id,
-          diff,
-          commitNote
-        );
       }
 
       // The saved fields supersede the autosaved draft. A request that
@@ -840,72 +881,19 @@ export async function action({ params, request, context }: Route.ActionArgs) {
     case "delete": {
       // Deleting a record is administration, as publishing is.
       requireArea(user, "records");
-      // Check childCount > 0
-      const desc = await db
-        .select({
-          childCount: descriptions.childCount,
-          parentId: descriptions.parentId,
-          referenceCode: descriptions.referenceCode,
-        })
-        .from(descriptions)
-        .where(and(eq(descriptions.tenantId, tenant.id), eq(descriptions.id, id)))
-        .get();
-
-      if (!desc) {
-        throw new Response("Not found", { status: 404 });
-      }
-
-      if (desc.childCount > 0) {
-        return {
-          ok: false as const,
-          error: "delete_blocked",
-          count: desc.childCount,
-        };
-      }
-
-      // Delete description (entity/place links cascade per schema). The
-      // descriptions that record its code as a former one publish it
-      // again once the code is free, so their versions move in the same
-      // batch (`formerCodeHoldersFollow`).
-      const { formerCodeHoldersFollow } = await import("~/lib/export/former-codes.server");
-      const holders = formerCodeHoldersFollow(db, tenant.id, [desc.referenceCode]);
-      await db.batch([
-        db
-          .delete(descriptions)
-          .where(and(eq(descriptions.tenantId, tenant.id), eq(descriptions.id, id))),
-        ...(holders ? [holders] : []),
-      ] as any);
-
-      // Decrement parent's childCount if parentId exists
-      if (desc.parentId) {
-        const parent = await db
-          .select({ childCount: descriptions.childCount })
-          .from(descriptions)
-          .where(
-            and(
-              eq(descriptions.tenantId, tenant.id),
-              eq(descriptions.id, desc.parentId)
-            )
-          )
-          .get();
-
-        if (parent) {
-          // The count is part of the parent's published record: its
-          // version moves with it, past the version it holds.
-          const { nextVersionSql } = await import("~/lib/record-version.server");
-          await db
-            .update(descriptions)
-            .set({
-              childCount: Math.max(0, parent.childCount - 1),
-              updatedAt: nextVersionSql(descriptions.updatedAt),
-            })
-            .where(
-              and(
-                eq(descriptions.tenantId, tenant.id),
-                eq(descriptions.id, desc.parentId)
-              )
-            );
+      // The record, its links (by the schema's cascade), the former-code
+      // holders' versions and the parent's count go in one batch with
+      // the journal rows that keep the record and its links
+      // (`description-delete.server.ts`).
+      const { deleteDescription } = await import("~/lib/description-delete.server");
+      const outcome = await deleteDescription(db, { tenantId: tenant.id, descriptionId: id, userId: user.id, now: Date.now() });
+      if (!outcome.ok) {
+        if (outcome.reason === "not_found") throw new Response("Not found", { status: 404 });
+        if (outcome.reason === "has_children") {
+          return { ok: false as const, error: "delete_blocked", count: outcome.count };
         }
+        if (outcome.reason === "has_volume") return { ok: false as const, error: "delete_has_volume" };
+        return { ok: false as const, error: "generic" };
       }
 
       return redirect("/admin/descriptions");
@@ -955,7 +943,10 @@ export async function action({ params, request, context }: Route.ActionArgs) {
       if (!entity) throw notFound();
       // The role is checked inside the INSERT: a code the federation's
       // list does not approve, at the moment of the write, writes nothing.
+      // The link and its journal row go in one batch, the row read from
+      // the stored link, so a refused insert leaves no row.
       const { insertEntityLink } = await import("~/lib/link-roles.server");
+      const linkedAt = Date.now();
       try {
         const written = await insertEntityLink(db, tenant.federationId, {
           id: crypto.randomUUID(),
@@ -966,8 +957,8 @@ export async function action({ params, request, context }: Route.ActionArgs) {
           honorific: parsed.data.honorific ?? null,
           attributes: attributesJson(parsed.data.function),
           nameAsRecorded: parsed.data.nameAsRecorded ?? null,
-          createdAt: Date.now(),
-        });
+          createdAt: linkedAt,
+        }, { userId: user.id, now: linkedAt });
         if (!written) return { ok: false as const, error: "generic" };
       } catch (e: unknown) {
         const msg = e instanceof Error ? e.message : "";
@@ -1023,7 +1014,7 @@ export async function action({ params, request, context }: Route.ActionArgs) {
         honorific: parsed.data.honorific ?? null,
         attributes: withOfficeSql(parsed.data.function),
         nameAsRecorded: parsed.data.nameAsRecorded ?? null,
-      });
+      }, { userId: user.id, now: Date.now() });
       if (!updated) {
         const refusal = await relationRefusal(db, parsed.data.linkId, entityLinkHere, asRead, "save");
         if (refusal === null) throw notFound();
@@ -1051,7 +1042,7 @@ export async function action({ params, request, context }: Route.ActionArgs) {
       // change to it that lands in between is refused.
       const asRead = relationAsReadFrom(formData);
       if (asRead && isRelationSide(asRead)) return { ok: false as const, error: "relation_side_remove" as const };
-      if (!(await deleteLinkAsRead(db, linkId, entityLinkHere, asRead ?? OUTSIDE_RELATIONS))) {
+      if (!(await deleteLinkAsRead(db, linkId, entityLinkHere, asRead ?? OUTSIDE_RELATIONS, { userId: user.id, now: Date.now() }))) {
         const refusal = await relationRefusal(db, linkId, entityLinkHere, asRead, "remove");
         if (refusal === null) throw notFound();
         return { ok: false as const, error: refusal };
@@ -1096,15 +1087,16 @@ export async function action({ params, request, context }: Route.ActionArgs) {
 
       if (!adjacent) return { ok: false as const, error: "generic" };
 
-      // Swap sequences
-      await db
-        .update(descriptionEntities)
-        .set({ sequence: adjacent.sequence })
-        .where(eq(descriptionEntities.id, current.id));
-      await db
-        .update(descriptionEntities)
-        .set({ sequence: current.sequence })
-        .where(eq(descriptionEntities.id, adjacent.id));
+      // Swap sequences, in one batch with both links' journal rows; a
+      // link moved by another write in between refuses the swap.
+      const { swapEntityLinkSequences } = await import("~/lib/link-writes.server");
+      const swapped = await swapEntityLinkSequences(
+        db,
+        { id: current.id, sequence: current.sequence },
+        { id: adjacent.id, sequence: adjacent.sequence },
+        { userId: user.id, now: Date.now() },
+      );
+      if (!swapped) return { ok: false as const, error: "generic" };
 
       return { ok: true as const, message: "reordered" };
     }
@@ -1142,14 +1134,15 @@ export async function action({ params, request, context }: Route.ActionArgs) {
         .get();
       if (!place) throw notFound();
       const { insertPlaceLink } = await import("~/lib/link-roles.server");
+      const linkedAt = Date.now();
       try {
         const written = await insertPlaceLink(db, tenant.federationId, {
           id: crypto.randomUUID(),
           descriptionId: parsed.data.descriptionId,
           placeId: parsed.data.placeId,
           role: parsed.data.role,
-          createdAt: Date.now(),
-        });
+          createdAt: linkedAt,
+        }, { userId: user.id, now: linkedAt });
         if (!written) return { ok: false as const, error: "generic" };
       } catch (e: unknown) {
         const msg = e instanceof Error ? e.message : "";
@@ -1184,12 +1177,15 @@ export async function action({ params, request, context }: Route.ActionArgs) {
         .get();
       if (!placeLink) throw notFound();
       const { roleKeptOrApprovedSql } = await import("~/lib/link-roles.server");
-      const placeUpdated = await db
-        .update(descriptionPlaces)
-        .set({ role: parsed.data.role as (typeof PLACE_ROLES)[number] })
-        .where(and(placeLinkHere, roleKeptOrApprovedSql(descriptionPlaces.role, tenant.federationId, "place_role", parsed.data.role)))
-        .returning({ id: descriptionPlaces.id });
-      if (placeUpdated.length === 0) return { ok: false as const, error: "generic" };
+      const { updatePlaceLink } = await import("~/lib/link-writes.server");
+      const placeUpdated = await updatePlaceLink(
+        db,
+        parsed.data.linkId,
+        and(placeLinkHere, roleKeptOrApprovedSql(descriptionPlaces.role, tenant.federationId, "place_role", parsed.data.role))!,
+        { role: parsed.data.role as (typeof PLACE_ROLES)[number] },
+        { userId: user.id, now: Date.now() },
+      );
+      if (!placeUpdated) return { ok: false as const, error: "generic" };
       return { ok: true as const, message: "updated" };
     }
 
@@ -1206,7 +1202,10 @@ export async function action({ params, request, context }: Route.ActionArgs) {
         .where(placeLinkHere)
         .get();
       if (!placeLink) throw notFound();
-      await db.delete(descriptionPlaces).where(placeLinkHere);
+      const { deletePlaceLink } = await import("~/lib/link-writes.server");
+      if (!(await deletePlaceLink(db, linkId, placeLinkHere!, { userId: user.id, now: Date.now() }))) {
+        return { ok: false as const, error: "generic" };
+      }
       return { ok: true as const, message: "link_removed" };
     }
 
@@ -1489,7 +1488,9 @@ export default function DescriptionDetailPage({
                     ? actionData.count
                     : description.childCount,
               })
-            : t("error_generic")}
+            : globalError === "delete_has_volume"
+              ? t("error_delete_has_volume")
+              : t("error_generic")}
         </div>
       )}
 
@@ -1583,4 +1584,4 @@ export default function DescriptionDetailPage({
   );
 }
 
-// @version v0.9.0
+// @version v0.10.0

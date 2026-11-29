@@ -23,11 +23,16 @@
  *     that must refuse before it writes anything else (the decision
  *     ruling, which refuses before it mints a record).
  *   - `insertEntityLink` and `insertPlaceLink`: the inserts, written as
- *     `INSERT … SELECT … WHERE EXISTS (…)`. Each answers whether it wrote
+ *     `INSERT … SELECT … WHERE EXISTS (…)` through Drizzle's
+ *     `insert().select()`, which names every column in table order. Each answers whether it wrote
  *     the row; a duplicate of an existing link is the unique index's
  *     error, which the pages report as a duplicate. Each is one literal
  *     statement, so the journal coverage scan
- *     (`tests/lib/journal-coverage.test.ts`) sees both.
+ *     (`tests/lib/journal-coverage.test.ts`) sees both. Each runs in one
+ *     batch with its `link` row of the journal, read from the stored row
+ *     by the new link's id (`composeStoredLinkJournal`): a role the list
+ *     refuses writes no link, so no row; a duplicate fails the batch, so
+ *     no row.
  *   - `entityLinkInsertOrFail` and `placeLinkInsertOrFail`: the same
  *     insert as a statement for a caller's batch, which must fail the
  *     batch, and so every write in it, when the role is not approved.
@@ -35,17 +40,22 @@
  *     which is NULL for a code the list does not approve, and the role
  *     column's NOT NULL constraint refuses the row; a duplicate of an
  *     existing link is ignored. `isRefusedLinkRole` tells that refusal
- *     from any other error.
+ *     from any other error. Each returns the insert and its `link` row,
+ *     read by the new link's id, so an ignored duplicate, which leaves no
+ *     row under that id, writes no journal row either. A decision passes
+ *     its id, which the row carries as `decision_id`.
  *
  * A caller that writes nothing answers with its page's generic refusal.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 import { sql, type SQL } from "drizzle-orm";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import type { SQLiteColumn } from "drizzle-orm/sqlite-core";
 import type { BatchItem } from "drizzle-orm/batch";
+import { eq, getTableColumns } from "drizzle-orm";
 import { descriptionEntities, descriptionPlaces } from "../db/schema";
+import { composeStoredLinkJournal, type LinkJournal } from "./stewardship.server";
 
 export type LinkRoleList = "entity_role" | "place_role";
 
@@ -94,17 +104,55 @@ export interface PlaceLinkRow {
   createdAt: number;
 }
 
+/**
+ * The values of every column of `table`, in its column order, which is
+ * the order Drizzle's `insert().select()` names them. Throws if a column
+ * has no value, so a column added later cannot be filled by position.
+ */
+function inColumnOrder<T extends typeof descriptionEntities | typeof descriptionPlaces>(
+  table: T,
+  values: Record<keyof T["$inferSelect"], SQL>,
+): SQL {
+  const keys = Object.keys(getTableColumns(table)) as Array<keyof T["$inferSelect"]>;
+  return sql.join(
+    keys.map((key) => {
+      const v = values[key];
+      if (!v) throw new Error(`No value for ${String(key)}`);
+      return v;
+    }),
+    sql`, `,
+  );
+}
+
 /** Insert a description–entity link, only while the federation's list approves its role. */
 export async function insertEntityLink(
   db: DrizzleD1Database<any>,
   federationId: string,
   row: EntityLinkRow,
+  journal: LinkJournal,
 ): Promise<boolean> {
-  const rows = await db.all<{ id: string }>(sql`INSERT INTO description_entities
-    (id, description_id, entity_id, role, role_note, role_raw, sequence, honorific, name_as_recorded, attributes, created_at)
-    SELECT ${row.id}, ${row.descriptionId}, ${row.entityId}, ${row.role}, ${row.roleNote ?? null}, ${row.roleRaw ?? null},
-      ${row.sequence ?? 0}, ${row.honorific ?? null}, ${row.nameAsRecorded ?? null}, ${row.attributes ?? "{}"}, ${row.createdAt}
-    WHERE ${roleApprovedSql(federationId, "entity_role", row.role)} RETURNING id`);
+  const values = inColumnOrder(descriptionEntities, {
+    id: sql`${row.id}`,
+    descriptionId: sql`${row.descriptionId}`,
+    entityId: sql`${row.entityId}`,
+    role: sql`${row.role}`,
+    roleNote: sql`${row.roleNote ?? null}`,
+    roleRaw: sql`${row.roleRaw ?? null}`,
+    sequence: sql`${row.sequence ?? 0}`,
+    honorific: sql`${row.honorific ?? null}`,
+    nameAsRecorded: sql`${row.nameAsRecorded ?? null}`,
+    createdAt: sql`${row.createdAt}`,
+    relatedTo: sql`NULL`,
+    relationCertainty: sql`NULL`,
+    attributes: sql`${row.attributes ?? "{}"}`,
+  });
+  const [rows] = await db.batch([
+    db
+      .insert(descriptionEntities)
+      .select(sql`SELECT ${values} WHERE ${roleApprovedSql(federationId, "entity_role", row.role)}`)
+      .returning({ id: descriptionEntities.id }),
+    composeStoredLinkJournal(db, { ...journal, junction: "entity", where: eq(descriptionEntities.id, row.id), kind: "link" }),
+  ]);
   return rows.length === 1;
 }
 
@@ -113,11 +161,24 @@ export async function insertPlaceLink(
   db: DrizzleD1Database<any>,
   federationId: string,
   row: PlaceLinkRow,
+  journal: LinkJournal,
 ): Promise<boolean> {
-  const rows = await db.all<{ id: string }>(sql`INSERT INTO description_places
-    (id, description_id, place_id, role, role_note, role_raw, created_at)
-    SELECT ${row.id}, ${row.descriptionId}, ${row.placeId}, ${row.role}, ${row.roleNote ?? null}, ${row.roleRaw ?? null}, ${row.createdAt}
-    WHERE ${roleApprovedSql(federationId, "place_role", row.role)} RETURNING id`);
+  const values = inColumnOrder(descriptionPlaces, {
+    id: sql`${row.id}`,
+    descriptionId: sql`${row.descriptionId}`,
+    placeId: sql`${row.placeId}`,
+    role: sql`${row.role}`,
+    roleNote: sql`${row.roleNote ?? null}`,
+    roleRaw: sql`${row.roleRaw ?? null}`,
+    createdAt: sql`${row.createdAt}`,
+  });
+  const [rows] = await db.batch([
+    db
+      .insert(descriptionPlaces)
+      .select(sql`SELECT ${values} WHERE ${roleApprovedSql(federationId, "place_role", row.role)}`)
+      .returning({ id: descriptionPlaces.id }),
+    composeStoredLinkJournal(db, { ...journal, junction: "place", where: eq(descriptionPlaces.id, row.id), kind: "link" }),
+  ]);
   return rows.length === 1;
 }
 
@@ -127,8 +188,13 @@ function approvedCodeSql(federationId: string, list: LinkRoleList, code: string)
 }
 
 /** An entity link insert for a batch, failing the batch when the role is not approved. */
-export function entityLinkInsertOrFail(db: DrizzleD1Database<any>, federationId: string, row: EntityLinkRow): BatchItem<"sqlite"> {
-  return db
+export function entityLinkInsertOrFail(
+  db: DrizzleD1Database<any>,
+  federationId: string,
+  row: EntityLinkRow,
+  journal: LinkJournal,
+): BatchItem<"sqlite">[] {
+  const insert = db
     .insert(descriptionEntities)
     .values({
       id: row.id,
@@ -144,11 +210,20 @@ export function entityLinkInsertOrFail(db: DrizzleD1Database<any>, federationId:
       createdAt: row.createdAt,
     })
     .onConflictDoNothing();
+  return [
+    insert,
+    composeStoredLinkJournal(db, { ...journal, junction: "entity", where: eq(descriptionEntities.id, row.id), kind: "link" }),
+  ];
 }
 
 /** A place link insert for a batch, failing the batch when the role is not approved. */
-export function placeLinkInsertOrFail(db: DrizzleD1Database<any>, federationId: string, row: PlaceLinkRow): BatchItem<"sqlite"> {
-  return db
+export function placeLinkInsertOrFail(
+  db: DrizzleD1Database<any>,
+  federationId: string,
+  row: PlaceLinkRow,
+  journal: LinkJournal,
+): BatchItem<"sqlite">[] {
+  const insert = db
     .insert(descriptionPlaces)
     .values({
       id: row.id,
@@ -160,6 +235,10 @@ export function placeLinkInsertOrFail(db: DrizzleD1Database<any>, federationId: 
       createdAt: row.createdAt,
     })
     .onConflictDoNothing();
+  return [
+    insert,
+    composeStoredLinkJournal(db, { ...journal, junction: "place", where: eq(descriptionPlaces.id, row.id), kind: "link" }),
+  ];
 }
 
 /** Whether an error is the refusal of `entityLinkInsertOrFail` or `placeLinkInsertOrFail`. */
@@ -171,4 +250,4 @@ export function isRefusedLinkRole(err: unknown): boolean {
   return false;
 }
 
-// @version v0.9.0
+// @version v0.10.0

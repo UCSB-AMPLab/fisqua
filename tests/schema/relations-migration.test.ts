@@ -24,12 +24,12 @@
  *
  * Every value here is a test value.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 import { describe, it, expect, beforeAll } from "vitest";
 import { env } from "cloudflare:test";
 import { applyMigrations, cleanDatabase, seedFederations, seedTenants } from "../helpers/db";
-import { runMigrationFile } from "../helpers/migration-file";
+import { migrationStatements, runMigrationFile } from "../helpers/migration-file";
 import { createTestRepository } from "../helpers/repositories";
 import { createTestDescription } from "../helpers/descriptions";
 import { createTestEntity } from "../helpers/entities";
@@ -86,10 +86,11 @@ async function before0125(): Promise<void> {
   await run("CREATE INDEX de_desc_idx ON description_entities(description_id)");
   await run("CREATE INDEX de_entity_role_idx ON description_entities(entity_id, role)");
   await run("CREATE UNIQUE INDEX de_unique_idx ON description_entities(description_id, entity_id, role)");
-  // name_key arrived with 0129, after 0125: take it off as well, and put it
-  // back once 0125 has run, so the column order is the mirror's.
+  // name_key arrived with 0129 and the author columns with 0137, after
+  // 0125: take them off as well, and put them back once 0125 has run, so
+  // the column order is the mirror's.
   await run("DROP INDEX IF EXISTS entities_name_key_idx");
-  for (const column of ["name_key", "gender", "known_only_from_relation", "qualified_name"]) {
+  for (const column of ["updated_by", "created_by", "name_key", "gender", "known_only_from_relation", "qualified_name"]) {
     await run(`ALTER TABLE entities DROP COLUMN ${column}`);
   }
 }
@@ -135,6 +136,8 @@ describe("migration 0125 under D1", () => {
     await runMigrationFile("0125_relations.sql");
     await run("ALTER TABLE entities ADD COLUMN name_key TEXT");
     await run("CREATE INDEX entities_name_key_idx ON entities(federation_id, name_key)");
+    // 0137's entity statements; its place statements leave places as they are.
+    for (const statement of migrationStatements("0137_authority_authors.sql").filter((q) => /\bentities\b/.test(q))) await run(statement);
   });
 
   it("moves the link's function into attributes.office", async () => {
@@ -186,4 +189,4 @@ describe("migration 0125 under D1", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.10.0

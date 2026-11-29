@@ -39,7 +39,7 @@
  * nothing, so they isolate the DECISION-ownership gate from the
  * mint-owner gate entirely.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -527,6 +527,10 @@ describe("pending decisions — server core", () => {
       expect(created[0].runId).toBeNull();
       // The note names the decision that produced the record.
       expect(created[0].note).toContain(`Minted from pending decision ${id}`);
+      // The ruler is the record's author (migration 0137).
+      const minted = await db.select().from(schema.entities).where(eq(schema.entities.id, result.resultId!)).get();
+      expect(minted).toMatchObject({ createdBy: ALPHA_ADMIN_ID, updatedBy: ALPHA_ADMIN_ID });
+      expect(JSON.parse(created[0].diff).createdBy).toEqual({ old: null, new: ALPHA_ADMIN_ID });
 
       // A create diff is the full new row with a null before-image, so a
       // revert knows the record's before-image is non-existence.
@@ -1148,6 +1152,12 @@ describe("pending decisions — server core", () => {
       expect(links[0].entityId).toBe(result.resultId);
       expect(links[0].role).toBe("mentioned");
       expect(links[0].roleNote).toBeNull();
+
+      // The link is journalled with the ruling that made it.
+      const linkRows = (await db.select().from(schema.changelog).all()).filter((r) => r.kind === "link");
+      expect(linkRows).toHaveLength(1);
+      expect(linkRows[0]).toMatchObject({ recordId: descriptionId, recordType: "description", userId: ALPHA_ADMIN_ID, decisionId: id, runId: null });
+      expect(JSON.parse(linkRows[0].diff)).toEqual({ ...links[0] });
 
       // A person mint never touches the place junction.
       const placeLinks = await db.select().from(schema.descriptionPlaces).all();
@@ -1979,4 +1989,4 @@ describe("pending decisions — server core", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.10.0

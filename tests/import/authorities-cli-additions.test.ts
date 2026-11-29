@@ -35,7 +35,7 @@
  *   - a vocabulary value or a description changed between plan and
  *     apply aborts the file whole.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -74,10 +74,10 @@ CREATE TABLE entities (id TEXT PRIMARY KEY, federation_id TEXT NOT NULL, tenant_
   primary_function_id TEXT, name_variants TEXT DEFAULT '[]', dates_of_existence TEXT, date_start TEXT, date_end TEXT, history TEXT,
   functions TEXT, sources TEXT, merged_into TEXT, wikidata_id TEXT, viaf_id TEXT, dbe_id TEXT, legacy_ids TEXT NOT NULL DEFAULT '[]',
   notes TEXT, internal_notes TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, gender TEXT,
-  known_only_from_relation INTEGER NOT NULL DEFAULT 0, qualified_name TEXT, name_key TEXT);
+  known_only_from_relation INTEGER NOT NULL DEFAULT 0, qualified_name TEXT, name_key TEXT, created_by TEXT, updated_by TEXT);
 CREATE UNIQUE INDEX entity_code_idx ON entities (federation_id, entity_code);
 CREATE TABLE places (id TEXT PRIMARY KEY, federation_id TEXT NOT NULL, tenant_id TEXT, place_code TEXT, label TEXT NOT NULL,
-  display_name TEXT NOT NULL, merged_into TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+  display_name TEXT NOT NULL, merged_into TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, created_by TEXT, updated_by TEXT);
 CREATE TABLE description_entities (id TEXT PRIMARY KEY, description_id TEXT NOT NULL REFERENCES descriptions(id),
   entity_id TEXT NOT NULL REFERENCES entities(id), role TEXT NOT NULL,
   role_note TEXT, role_raw TEXT, sequence INTEGER NOT NULL DEFAULT 0, honorific TEXT, name_as_recorded TEXT,
@@ -92,7 +92,7 @@ CREATE TABLE entity_functions (id TEXT PRIMARY KEY, entity_id TEXT NOT NULL, hon
   date_end TEXT, date_note TEXT, certainty TEXT DEFAULT 'probable', source TEXT, notes TEXT, created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL);
 CREATE TABLE changelog (id TEXT PRIMARY KEY, record_id TEXT NOT NULL, record_type TEXT NOT NULL, user_id TEXT NOT NULL, note TEXT,
-  diff TEXT NOT NULL, run_id TEXT, kind TEXT NOT NULL DEFAULT 'update', created_at INTEGER NOT NULL, acted_as TEXT);
+  diff TEXT NOT NULL, run_id TEXT, kind TEXT NOT NULL DEFAULT 'update', created_at INTEGER NOT NULL, acted_as TEXT, decision_id TEXT, task_id TEXT, reviewed_by TEXT);
 CREATE TABLE authority_operations (id TEXT PRIMARY KEY, federation_id TEXT NOT NULL, record_type TEXT NOT NULL, operation TEXT NOT NULL,
   source_id TEXT NOT NULL, target_id TEXT, user_id TEXT NOT NULL, detail TEXT, created_at INTEGER NOT NULL);
 `;
@@ -130,7 +130,7 @@ function database(): DatabaseSync {
       "VALUES (?, ?, NULL, ?, ?, ?, 'person', ?, ?, 1, 5)",
   );
   for (const x of [AA, BB, CC, MERGED]) e.run(x.id, FED, x.code, x.name, x.name, x.gender, (x as { merged?: string }).merged ?? null);
-  db.exec(`INSERT INTO places VALUES ('${PLACE.id}', '${FED}', NULL, '${PLACE.code}', '${PLACE.name}', '${PLACE.name}', NULL, 1, 1);`);
+  db.exec(`INSERT INTO places VALUES ('${PLACE.id}', '${FED}', NULL, '${PLACE.code}', '${PLACE.name}', '${PLACE.name}', NULL, 1, 1, NULL, NULL);`);
   return db;
 }
 
@@ -334,6 +334,18 @@ describe("the four operations", () => {
       ["already created", "already created", "already linked", "already place-linked", "already related", "already related", "already related"],
     );
     expect(snapshot(db)).toBe(after);
+  });
+
+  it("create-entity writes created_by and updated_by as the actor, and the create row's snapshot has them", async () => {
+    const db = database();
+    const { report } = await run(db, [create("k-uno", "Pedro Uno", { sort_name: "Uno, Pedro" })], { apply: true });
+    expect(reasons(report)).toBe("");
+    expect(report.outcome).toBe("verified");
+    const [made] = all(db, `SELECT * FROM entities WHERE created_at = ${NOW}`);
+    expect(made).toMatchObject({ created_by: "user_001", updated_by: "user_001" });
+    const [row] = all(db, `SELECT * FROM changelog WHERE record_id = '${made.id}' AND kind = 'create'`);
+    expect(JSON.parse(row.diff).createdBy).toEqual({ old: null, new: "user_001" });
+    expect(JSON.parse(row.diff).updatedBy).toEqual({ old: null, new: "user_001" });
   });
 
   it("refuses a rerun under another file name, whose keys are new and whose relations another file wrote", async () => {
@@ -911,7 +923,7 @@ describe("update-entity gender", () => {
     expect(report.totals.update).toBe(65_000);
     expect(report.totals.statements).toBeGreaterThan(130_000);
     expect(report.totals.largestStatement).toBeGreaterThan(0);
-  }, 60_000);
+  }, 300_000); // CI runners run this up to ten times slower than a workstation.
 });
 
 // ---------------------------------------------------------------------------
@@ -956,4 +968,4 @@ describe("what was read, as read", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.10.0

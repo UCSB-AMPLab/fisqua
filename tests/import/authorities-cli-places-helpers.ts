@@ -9,7 +9,7 @@
  * a database and applies the SQL file it writes as one unit, as
  * `wrangler d1 execute --file` applies it. Nothing here reaches D1.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 import { DatabaseSync } from "node:sqlite";
 import { parseChangeFile } from "../../scripts/lib/authorities-cli/change-file";
@@ -40,13 +40,13 @@ CREATE TABLE entities (id TEXT PRIMARY KEY, federation_id TEXT NOT NULL, tenant_
   primary_function_id TEXT, name_variants TEXT DEFAULT '[]', dates_of_existence TEXT, date_start TEXT, date_end TEXT, history TEXT,
   functions TEXT, sources TEXT, merged_into TEXT, wikidata_id TEXT, viaf_id TEXT, dbe_id TEXT, legacy_ids TEXT NOT NULL DEFAULT '[]',
   notes TEXT, internal_notes TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, gender TEXT,
-  known_only_from_relation INTEGER NOT NULL DEFAULT 0, qualified_name TEXT, name_key TEXT);
+  known_only_from_relation INTEGER NOT NULL DEFAULT 0, qualified_name TEXT, name_key TEXT, created_by TEXT, updated_by TEXT);
 CREATE UNIQUE INDEX entity_code_idx ON entities (federation_id, entity_code);
 CREATE TABLE places (id TEXT PRIMARY KEY, federation_id TEXT NOT NULL, tenant_id TEXT, place_code TEXT, label TEXT NOT NULL,
   display_name TEXT NOT NULL, place_type TEXT, name_variants TEXT DEFAULT '[]', parent_id TEXT, latitude REAL, longitude REAL,
   coordinate_precision TEXT, merged_into TEXT, tgn_id TEXT, hgis_id TEXT, whg_id TEXT,
   fclass TEXT CHECK (fclass IS NULL OR fclass IN ('P','H','A','T','S')), legacy_ids TEXT NOT NULL DEFAULT '[]', notes TEXT,
-  internal_notes TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+  internal_notes TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, created_by TEXT, updated_by TEXT);
 CREATE UNIQUE INDEX place_code_idx ON places (federation_id, place_code);
 CREATE TABLE description_entities (id TEXT PRIMARY KEY, description_id TEXT NOT NULL REFERENCES descriptions(id),
   entity_id TEXT NOT NULL REFERENCES entities(id), role TEXT NOT NULL,
@@ -62,7 +62,7 @@ CREATE TABLE entity_functions (id TEXT PRIMARY KEY, entity_id TEXT NOT NULL, hon
   date_end TEXT, date_note TEXT, certainty TEXT DEFAULT 'probable', source TEXT, notes TEXT, created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL);
 CREATE TABLE changelog (id TEXT PRIMARY KEY, record_id TEXT NOT NULL, record_type TEXT NOT NULL, user_id TEXT NOT NULL, note TEXT,
-  diff TEXT NOT NULL, run_id TEXT, kind TEXT NOT NULL DEFAULT 'update', created_at INTEGER NOT NULL, acted_as TEXT);
+  diff TEXT NOT NULL, run_id TEXT, kind TEXT NOT NULL DEFAULT 'update', created_at INTEGER NOT NULL, acted_as TEXT, decision_id TEXT, task_id TEXT, reviewed_by TEXT);
 CREATE TABLE authority_operations (id TEXT PRIMARY KEY, federation_id TEXT NOT NULL, record_type TEXT NOT NULL, operation TEXT NOT NULL,
   source_id TEXT NOT NULL, target_id TEXT, user_id TEXT NOT NULL, detail TEXT, created_at INTEGER NOT NULL);
 `;
@@ -135,4 +135,4 @@ export async function runFile(
   return { report, applied, written };
 }
 
-// @version v0.9.0
+// @version v0.10.0

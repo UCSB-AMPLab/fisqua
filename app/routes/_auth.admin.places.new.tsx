@@ -18,7 +18,10 @@
  * its federation keeps authorities private, NULL when it shares them,
  * with the same setting deciding whether a steward is required.
  *
- * @version v0.9.0
+ * The place is written through `composePlaceCreate`, in one batch with
+ * its `create` row of the journal, stamped with the person saving.
+ *
+ * @version v0.10.0
  */
 
 import { useState } from "react";
@@ -162,7 +165,8 @@ export async function action({ request, context }: Route.ActionArgs) {
   const now = Date.now();
 
   try {
-    await db.insert(places).values({
+    const { composePlaceCreate } = await import("~/lib/authority-create.server");
+    await db.batch(composePlaceCreate(db, {
       federationId: tenant.federationId,
       tenantId: ownerTenantId,
       id,
@@ -177,7 +181,7 @@ export async function action({ request, context }: Route.ActionArgs) {
       mergedInto: null,
       createdAt: now,
       updatedAt: now,
-    });
+    }, { userId: user.id, now }));
   } catch (e) {
     if (String(e).includes("UNIQUE constraint failed")) {
       return { ok: false as const, error: "duplicate_code" };
@@ -450,4 +454,4 @@ function FieldInput({
   );
 }
 
-// @version v0.9.0
+// @version v0.10.0

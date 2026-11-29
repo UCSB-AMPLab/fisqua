@@ -1,19 +1,17 @@
 /**
  * Changelog Server Helpers
  *
- * This module deals with the audit-trail side of the description,
- * entity, place, and repository editors. Every explicit save writes a
- * row to the `changelog` table with a JSON diff of which fields
- * changed, the acting user, and an optional note. The record powers
- * the per-record history panel and makes it possible to investigate a
- * bad edit long after it landed without reaching for a database
- * backup.
+ * This module deals with the field-level diff the description, entity,
+ * place and repository editors record. `computeDiff` gives, for the
+ * fields an edit writes, the ones whose value changes, as
+ * `{ field: { old, new } }`. The editors put that diff in an `update`
+ * row of the `changelog` journal, composed in the batch of the save
+ * (`stewardship.server.ts`, which re-exports `computeDiff`), so the row
+ * and the write land together. The row powers the per-record history
+ * panel and lets a bad edit be read back long after it landed.
  *
- * @version v0.3.0
+ * @version v0.10.0
  */
-
-import type { DrizzleD1Database } from "drizzle-orm/d1";
-import { changelog } from "../db/schema";
 
 /**
  * Compute a field-level diff between two records.
@@ -33,24 +31,4 @@ export function computeDiff(
   return Object.keys(diff).length > 0 ? diff : null;
 }
 
-/**
- * Create a changelog entry recording a field-level diff.
- */
-export async function createChangelogEntry(
-  db: DrizzleD1Database,
-  recordId: string,
-  recordType: string,
-  userId: string,
-  diff: Record<string, { old: unknown; new: unknown }>,
-  note?: string
-): Promise<void> {
-  await db.insert(changelog).values({
-    id: crypto.randomUUID(),
-    recordId,
-    recordType,
-    userId,
-    note: note || null,
-    diff: JSON.stringify(diff),
-    createdAt: Date.now(),
-  });
-}
+// @version v0.10.0

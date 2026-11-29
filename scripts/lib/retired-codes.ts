@@ -73,7 +73,10 @@
  * `streamJsonArray` reads a top-level JSON array one element at a time,
  * so the 223 MB descriptions file never sits in memory whole.
  *
- * @version v0.9.0
+ * A run with an actor stamps `updated_by` on every record it writes,
+ * entities and places as well as descriptions (migration 0137).
+ *
+ * @version v0.10.0
  */
 
 import { createReadStream } from "node:fs";
@@ -760,7 +763,8 @@ export function buildStatements(
             `FROM ${table} WHERE ${where};`,
         );
       }
-      const by = plan.kind === "description" && opts.userId !== null ? `, updated_by = ${escapeSql(opts.userId)}` : "";
+      // Every record kind takes the actor as its last editor when the run has one.
+      const by = opts.userId !== null ? `, updated_by = ${escapeSql(opts.userId)}` : "";
       out.push(
         `UPDATE ${table} SET legacy_ids = ${escapeSql(w.newLegacyIds)}, updated_at = ${opts.now}${by} WHERE ${where};`,
       );
@@ -900,4 +904,4 @@ export async function* streamJsonArray(path: string): AsyncGenerator<unknown> {
   if (!started || !ended || depth !== 0 || inString) throw new Error(`${path}: JSON array is incomplete`);
 }
 
-// @version v0.9.0
+// @version v0.10.0

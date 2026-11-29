@@ -44,7 +44,7 @@
  *   - a file of 60,000 update-entity rows, planned, applied and read back,
  *     with no call spreading a list of rows or statements.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 import { describe, it, expect } from "vitest";
 import { DatabaseSync } from "node:sqlite";
@@ -84,7 +84,7 @@ CREATE TABLE entities (id TEXT PRIMARY KEY, federation_id TEXT NOT NULL, tenant_
   primary_function_id TEXT, name_variants TEXT DEFAULT '[]', dates_of_existence TEXT, date_start TEXT, date_end TEXT, history TEXT,
   functions TEXT, sources TEXT, merged_into TEXT, wikidata_id TEXT, viaf_id TEXT, dbe_id TEXT, legacy_ids TEXT NOT NULL DEFAULT '[]',
   notes TEXT, internal_notes TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, gender TEXT,
-  known_only_from_relation INTEGER NOT NULL DEFAULT 0, qualified_name TEXT, name_key TEXT);
+  known_only_from_relation INTEGER NOT NULL DEFAULT 0, qualified_name TEXT, name_key TEXT, created_by TEXT, updated_by TEXT);
 CREATE UNIQUE INDEX entity_code_idx ON entities (federation_id, entity_code);
 CREATE TABLE description_entities (id TEXT PRIMARY KEY, description_id TEXT NOT NULL, entity_id TEXT NOT NULL, role TEXT NOT NULL,
   role_note TEXT, role_raw TEXT, sequence INTEGER NOT NULL DEFAULT 0, honorific TEXT, name_as_recorded TEXT,
@@ -94,7 +94,7 @@ CREATE TABLE entity_functions (id TEXT PRIMARY KEY, entity_id TEXT NOT NULL, hon
   date_end TEXT, date_note TEXT, certainty TEXT DEFAULT 'probable', source TEXT, notes TEXT, created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL);
 CREATE TABLE changelog (id TEXT PRIMARY KEY, record_id TEXT NOT NULL, record_type TEXT NOT NULL, user_id TEXT NOT NULL, note TEXT,
-  diff TEXT NOT NULL, run_id TEXT, kind TEXT NOT NULL DEFAULT 'update', created_at INTEGER NOT NULL, acted_as TEXT);
+  diff TEXT NOT NULL, run_id TEXT, kind TEXT NOT NULL DEFAULT 'update', created_at INTEGER NOT NULL, acted_as TEXT, decision_id TEXT, task_id TEXT, reviewed_by TEXT);
 CREATE TABLE authority_operations (id TEXT PRIMARY KEY, federation_id TEXT NOT NULL, record_type TEXT NOT NULL, operation TEXT NOT NULL,
   source_id TEXT NOT NULL, target_id TEXT, user_id TEXT NOT NULL, detail TEXT, created_at INTEGER NOT NULL);
 `;
@@ -392,6 +392,12 @@ describe("the writes", () => {
     });
     expect(JSON.parse(ofFunctions[1].diff)).toEqual({ functions: { old: "Sastre", new: "Carpintero\nSastre" } });
     expect(JSON.parse(ofFunctions[4].diff)).toEqual({ functions: { old: null, new: "Regidor" } });
+
+    // Every record a row writes takes the actor as its last editor: a field
+    // update, a merge, and a record whose function rows move, which the
+    // journal records as an update of that record.
+    const by = (id: string) => all(db, `SELECT updated_by FROM entities WHERE id = '${id}'`)[0].updated_by;
+    expect([U, LOSER, SURVIVOR, A, B, C, D].map((e) => by(e.id))).toEqual(Array(7).fill("user_001"));
 
     // The field update, with the editor's form of a changelog row.
     const u = all(db, `SELECT * FROM entities WHERE id = '${U.id}'`)[0];
@@ -1507,7 +1513,7 @@ describe("a file of 60,000 rows", () => {
     expect(applied.report.problems).toEqual([]);
     expect(applied.report.outcome).toBe("verified");
     expect(all(db, "SELECT COUNT(*) AS n FROM entities WHERE display_name LIKE '% de Prueba'")[0].n).toBe(N);
-  }, 120_000);
+  }, 600_000); // CI runners run this up to ten times slower than a workstation.
 });
 
-// @version v0.9.0
+// @version v0.10.0

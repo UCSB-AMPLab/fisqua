@@ -6,10 +6,10 @@
  * junctions must EITHER compose a journal entry (call
  * `composeJournalEntry`) in the same handler, OR appear on an explicit,
  * commented allowlist. A new mutation site that does neither fails CI
- * here, before review. The point is not that every site journals TODAY
- * (stewardship stage 1 only wires the import write path; the hand-edit
- * surfaces close in stage 2) - it is that a NEW un-journaled site cannot
- * appear SILENTLY.
+ * here, before review. The import write path and every hand edit
+ * journal; what is left un-journaled is listed below with the
+ * reason it stays so, and a NEW un-journaled site cannot appear
+ * SILENTLY.
  *
  * Precedent: `tests/db/cross-tenant-coverage.test.ts` and
  * `tests/operator/audit-coverage.test.ts` are the two keystones this
@@ -38,8 +38,17 @@
  * ## What counts as "journaled" - per-scope COUNT pairing
  *
  * Mutation sites are grouped by their enclosing handler scope, and a
- * scope is compliant only if its `composeJournalEntry(` occurrence
- * count is >= its mutation-statement count against journaled tables.
+ * scope is compliant only if its count of journal-composer calls is >=
+ * its mutation-statement count against journaled tables. Four
+ * composers count: `composeJournalEntry(`, `composeStoredLinkJournal(`
+ * (link and unlink rows read from the stored junction row inside the
+ * batch), `composeGuardedJournalEntry(` (a row written only when the
+ * write's guard holds) and `composeMatchedRecordJournal(` (one update
+ * row per record a set-based UPDATE writes), all from
+ * `app/lib/stewardship.server.ts`; and, in the command line's scripts
+ * (`scripts/`, scanned with the app since its SQL files write the same
+ * tables), a changelog insert rendered into the file
+ * (`insert(changelog)` or `INSERT INTO changelog`).
  * This is SOURCE-LEVEL PAIRING, not data-flow matching: the scanner
  * cannot prove a given journal call describes a given mutation, only
  * that the scope pairs one composer occurrence per mutation occurrence.
@@ -50,11 +59,9 @@
  * this keystone polices. Under-paired scopes enter the tally like fully
  * unjournaled ones, with the scope's counts in the failure message.
  *
- * The legacy `createChangelogEntry(` (the non-atomic separate-insert
- * pattern) is INTENTIONALLY NOT a marker: the sites that call it are on
- * the allowlist precisely because stage 2 converts them to atomic
- * composition (spec §3). Treating the old pattern as coverage would
- * freeze the migration it is meant to drive.
+ * A journal row written outside the batch of its write (a separate
+ * awaited insert) is not coverage: the old changelog helper that did
+ * so was removed once every caller had moved into the batch.
  *
  * ## Known evasion shapes OUT OF SCOPE (do not mistake the guarantee)
  *
@@ -73,23 +80,26 @@
  * None of these shapes exist in the codebase today; introducing one to
  * dodge the keystone is a review-time offence, not a scanner bug.
  *
- * ## Allowlist - seeded with every currently-un-journaled site
+ * ## Allowlist - the sites that stay un-journaled
  *
  * Keyed by `file|verb|table`, each entry carries the COUNT of exempt
  * occurrences and a justification. Count-based (not line-based) so it is
  * robust to line drift while still catching a NEW occurrence: adding a
  * second `update(descriptions)` to an already-allowlisted file bumps the
- * actual count past the allowed count and fails. When stage 2 converts a
- * hand-edit site to `composeJournalEntry`, drop its count here (the
- * stale-entry assertion enforces the tightening).
+ * actual count past the allowed count and fails. When a site comes to
+ * journal, drop its count here (the stale-entry assertion enforces the
+ * tightening).
  *
- * Every current site is un-journaled: stewardship stage 1 (this module)
- * wires ONLY the import write path, which lands in a later phase with
- * its own journal composition. The hand-edit surfaces below close in
- * stage 2. Reviewers: adding to this list is a deliberate decision -
- * each entry must justify why the site does not (yet) journal.
+ * Every hand edit composes its journal row in the
+ * batch of its write, and no entry names it (pinned below). What remains
+ * is structural (a parent's child count, a subtree's cached root and
+ * depth, a derived grouping key), housekeeping (the export's marks),
+ * version moves that write no field of the rows they move, and the
+ * promote pipeline, which is to become a run. Reviewers: adding to
+ * this list is a deliberate decision - each entry must justify why the
+ * site does not journal.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 import { describe, it, expect } from "vitest";
 
@@ -103,6 +113,11 @@ const routeFiles = import.meta.glob(
 ) as Record<string, string>;
 const libFiles = import.meta.glob(
   "../../app/lib/**/*.{ts,tsx}",
+  { query: "?raw", import: "default", eager: true },
+) as Record<string, string>;
+// The command line writes the same tables, as SQL files it renders.
+const scriptFiles = import.meta.glob(
+  "../../scripts/**/*.ts",
   { query: "?raw", import: "default", eager: true },
 ) as Record<string, string>;
 
@@ -128,8 +143,28 @@ const RAW_TO_TABLE = new Map(
   JOURNALED_TABLES.map((t) => [t.raw, t.drizzle]),
 );
 
-/** The journal-composition marker (see the header - the OLD pattern does not count). */
-const JOURNAL_MARKER = "composeJournalEntry(";
+/**
+ * The journal-composition markers (see the header - the OLD pattern does
+ * not count): the plain composer, the composer that reads link rows from
+ * the stored junction row, the composer that writes under a guard, the
+ * composer that writes one row per record a condition matches; and, in
+ * the command line's scripts only (`SCRIPT_JOURNAL_MARKERS`), a
+ * changelog insert it renders into its SQL file.
+ */
+const JOURNAL_MARKERS = [
+  "composeJournalEntry(",
+  "composeStoredLinkJournal(",
+  "composeGuardedJournalEntry(",
+  "composeMatchedRecordJournal(",
+];
+
+/**
+ * In the command line's scripts only, a changelog insert rendered into
+ * the SQL file also counts. Not in the app, where a direct changelog
+ * insert writes another table's row (a vocabulary term's) and would
+ * pair with an entity write it does not record.
+ */
+const SCRIPT_JOURNAL_MARKERS = ["insert(changelog)", "INSERT INTO changelog"];
 
 interface AllowlistEntry {
   /** `file|verb|table` key. */
@@ -142,86 +177,31 @@ interface AllowlistEntry {
 
 // Path prefix every glob key shares; entries below omit it for brevity.
 const P = "../../app/";
+const S = "../../scripts/";
 
 /**
- * Seeded 2026-07-12 from the live mutation surface. Every entry is a
- * hand-edit or pipeline site that predates the stewardship journal;
- * all close in stage 2 (spec §5) unless marked structural. Counts were
- * generated by enumerating `(insert|update|delete)(<table>)` and the one
- * raw-SQL `UPDATE descriptions` across app/routes + app/lib.
+ * Seeded 2026-07-12 from the live mutation surface and tightened as
+ * each hand edit moved into its batch. Counts are the
+ * `(insert|update|delete)(<table>)` and raw-SQL sites the scan tallies
+ * across app/routes + app/lib.
  */
 const ALLOWLIST: ReadonlyArray<AllowlistEntry> = [
-  // --- Description editor: single-record CRUD + its junction editors.
-  //     Hand edits today call the legacy createChangelogEntry for field
-  //     updates; link/unlink + delete are traceless. All close in stage 2.
-  { key: `${P}routes/_auth.admin.descriptions.$id.tsx|update|descriptions`, count: 3, reason: "Description hand-edit save + republish/unpublish toggles; legacy createChangelogEntry, non-atomic. Stage 2." },
-  { key: `${P}routes/_auth.admin.descriptions.$id.tsx|delete|descriptions`, count: 1, reason: "Description hard delete; traceless today (survey §5). Stage 2 writes a delete pre-image row." },
-  { key: `${P}lib/link-roles.server.ts|insertRaw|descriptionEntities`, count: 1, reason: "Every new entity link of the description page and the entity page, written here to carry the role check in its INSERT; un-journaled today, as those sites were. Stage 2 writes a link row." },
-  { key: `${P}lib/link-roles.server.ts|insertRaw|descriptionPlaces`, count: 1, reason: "Every new place link of the description page and the place page, written here to carry the role check in its INSERT; un-journaled today, as those sites were. Stage 2 writes a link row." },
-  { key: `${P}lib/link-roles.server.ts|insert|descriptionEntities`, count: 1, reason: "A decision's evidence link to an entity, in the ruling's batch, which the insert fails when its role is not approved; un-journaled today, as linking is product-wide. Stage 2 writes a link row." },
-  { key: `${P}lib/link-roles.server.ts|insert|descriptionPlaces`, count: 1, reason: "A decision's evidence link to a place, in the ruling's batch, which the insert fails when its role is not approved; un-journaled today, as linking is product-wide. Stage 2 writes a link row." },
-  { key: `${P}routes/_auth.admin.descriptions.$id.tsx|update|descriptionEntities`, count: 2, reason: "Manual entity-link reorder (sequence); un-journaled today. Stage 2." },
-  { key: `${P}lib/relation-sides.server.ts|update|descriptionEntities`, count: 1, reason: "The manual link edit of the description and entity pages, which moved here to carry the relation condition in its UPDATE; un-journaled today, as those sites were. Stage 2." },
-  { key: `${P}lib/relation-sides.server.ts|delete|descriptionEntities`, count: 1, reason: "The manual unlink of the description and entity pages, which moved here to carry the relation condition in its DELETE; un-journaled today, as those sites were. Stage 2 writes an unlink row." },
-  { key: `${P}routes/_auth.admin.descriptions.$id.tsx|update|descriptionPlaces`, count: 1, reason: "Manual place-link edit; un-journaled today. Stage 2." },
-  { key: `${P}routes/_auth.admin.descriptions.$id.tsx|delete|descriptionPlaces`, count: 1, reason: "Manual place unlink; recorded nowhere today. Stage 2 writes an unlink row." },
-
-  // --- Accepting an authority proposal links the new heading to the
-  //     record that justified it. Linking is un-journaled everywhere in
-  //     the product today (see the manual link sites above), so these
-  //     close with the rest of linking in stage 2 rather than making
-  //     one accept path claim a completeness the ledger does not have.
-
-  // --- Description list/tree bulk operations (move, reorder, bulk
-  //     publish, bulk delete). Hierarchy + status mutations; structural
-  //     cache recompute is derived, not journaled content.
-  { key: `${P}routes/_auth.admin.descriptions.tsx|update|descriptions`, count: 6, reason: "Tree move/reorder/bulk-publish field + position updates. Stage 2 (bulk edits become runs, spec §5 stage 4)." },
-  { key: `${P}routes/_auth.admin.descriptions.tsx|delete|descriptions`, count: 1, reason: "Bulk/tree delete; traceless today. Stage 2." },
+  // --- The duplicate recheck's derived grouping key.
   { key: `${P}lib/duplicate-recheck.server.ts|updateRaw|entities`, count: 1, reason: "The recheck job's write of name_key, the normalised display name it groups records by - a derived index key, NOT journaled content." },
-  { key: `${P}routes/_auth.admin.descriptions.tsx|updateRaw|descriptions`, count: 1, reason: "Raw recursive-CTE UPDATE of root_description_id/depth on move - structural cache, deterministically derived, NOT journaled content (spec §3 updated_at/cache discipline)." },
 
-  // --- New-description create path.
-  { key: `${P}routes/_auth.admin.descriptions.new.tsx|insert|descriptions`, count: 1, reason: "Description create; no create row today. Stage 2 writes a create snapshot + created_by." },
-  { key: `${P}routes/_auth.admin.descriptions.new.tsx|update|descriptions`, count: 1, reason: "Post-insert structural fixup (parent childCount/path) on create. Stage 2." },
+  // --- The tree's writes: a reorder, a move, and the parents' counts a
+  //     create, a delete or a move changes. The moved and reordered
+  //     records are journalled in their scopes; the counts and the
+  //     subtree's caches are not.
+  { key: `${P}lib/description-tree.server.ts|update|descriptions`, count: 2, reason: "A parent's child count and version, moved by a create, a delete or a move; structural and derived." },
+  { key: `${P}lib/description-tree.server.ts|updateRaw|descriptions`, count: 1, reason: "Raw recursive-CTE UPDATE of root_description_id/depth on move - structural cache, deterministically derived, NOT journaled content." },
 
-  // --- Entity authority editor + create/merge/split. Merge/split
-  //     already write the authority_operations ledger (structural); the
-  //     field/link effects are the journal's stage-2 remit.
-  { key: `${P}routes/_auth.admin.entities.$id.tsx|update|entities`, count: 1, reason: "Entity hand-edit save; legacy createChangelogEntry, non-atomic. Stage 2." },
-  { key: `${P}routes/_auth.admin.entities.$id.tsx|delete|entities`, count: 1, reason: "Entity delete; authority_operations ledger records the structural event, journal delete row is stage 2." },
-  { key: `${P}routes/_auth.admin.entities.new.tsx|insert|entities`, count: 1, reason: "Entity create; no create row today (no created_by columns, survey §2). Stage 2." },
-  { key: `${P}routes/_auth.admin.entities.$id.merge.tsx|update|entities`, count: 2, reason: "Merge: winner update + loser tombstone. authority_operations ledger records it; junction moves are stage 2." },
-  { key: `${P}routes/_auth.admin.entities.$id.merge.tsx|update|descriptionEntities`, count: 1, reason: "Merge relinks junctions to the winner; captured in the ledger's movedLinks detail, not the journal. Stage 2." },
-  { key: `${P}routes/_auth.admin.entities.$id.merge.tsx|delete|descriptionEntities`, count: 1, reason: "Merge drops conflicting junctions; captured in the ledger's droppedLinks detail. Stage 2." },
-  { key: `${P}routes/_auth.admin.entities.$id.split.tsx|insert|entities`, count: 1, reason: "Split mints a new entity; authority_operations ledger records it. Stage 2 create row." },
-  { key: `${P}routes/_auth.admin.entities.$id.split.tsx|update|entities`, count: 1, reason: "Split updates the parent entity; ledger-recorded. Stage 2." },
-  { key: `${P}routes/_auth.admin.entities.$id.split.tsx|update|descriptionEntities`, count: 1, reason: "Split moves junctions to the new entity; ledger movedLinks. Stage 2." },
-  { key: `${P}lib/entity-functions.server.ts|update|entities`, count: 2, reason: "Moves an entity's updated_at with a replacement of its entity_functions rows, or with the return of a merge's moved rows (both out of the journal's scope), so the publish export sees the change; the saving route records the edit, and the merge's ledger row names the rows returned. Stage 2." },
+  // --- An entity's function rows are outside the journal; the version
+  //     moves that go with them write no entity field.
+  { key: `${P}lib/entity-functions.server.ts|update|entities`, count: 2, reason: "Moves an entity's updated_at with a replacement of its entity_functions rows, or with the return of a merge's moved rows (both out of the journal's scope), so the publish export sees the change; no entity field is written, the saving route journals the edit, and the merge's ledger row names the rows returned." },
 
-  // --- Place authority editor + create/merge/split (mirror of entities).
-  { key: `${P}routes/_auth.admin.places.$id.tsx|update|places`, count: 1, reason: "Place hand-edit save; legacy createChangelogEntry, non-atomic. Stage 2." },
-  { key: `${P}routes/_auth.admin.places.$id.tsx|delete|places`, count: 1, reason: "Place delete; authority_operations ledger records the structural event. Stage 2 delete row." },
-  { key: `${P}routes/_auth.admin.places.$id.tsx|update|descriptionPlaces`, count: 1, reason: "Edit a place link; un-journaled today. Stage 2." },
-  { key: `${P}routes/_auth.admin.places.$id.tsx|delete|descriptionPlaces`, count: 1, reason: "Unlink a description from this place; un-journaled today. Stage 2 unlink row." },
-  { key: `${P}routes/_auth.admin.places.new.tsx|insert|places`, count: 1, reason: "Place create; no create row today. Stage 2." },
-  { key: `${P}routes/_auth.admin.places.$id.merge.tsx|update|places`, count: 2, reason: "Merge: winner update + loser tombstone; ledger-recorded. Stage 2 junction rows." },
-  { key: `${P}routes/_auth.admin.places.$id.merge.tsx|update|descriptionPlaces`, count: 1, reason: "Merge relinks junctions to the winner; ledger movedLinks. Stage 2." },
-  { key: `${P}routes/_auth.admin.places.$id.merge.tsx|delete|descriptionPlaces`, count: 1, reason: "Merge drops conflicting junctions; ledger droppedLinks. Stage 2." },
-  { key: `${P}routes/_auth.admin.places.$id.split.tsx|insert|places`, count: 1, reason: "Split mints a new place; ledger-recorded. Stage 2 create row." },
-  { key: `${P}routes/_auth.admin.places.$id.split.tsx|update|places`, count: 1, reason: "Split updates the parent place; ledger-recorded. Stage 2." },
-  { key: `${P}routes/_auth.admin.places.$id.split.tsx|update|descriptionPlaces`, count: 1, reason: "Split moves junctions to the new place; ledger movedLinks. Stage 2." },
-
-  // --- Repository editor + create.
-  { key: `${P}routes/_auth.admin.repositories.$id.tsx|update|repositories`, count: 1, reason: "Repository hand-edit save; legacy createChangelogEntry, non-atomic. Stage 2." },
-  { key: `${P}routes/_auth.admin.repositories.$id.tsx|delete|repositories`, count: 1, reason: "Repository delete; traceless today. Stage 2 delete row." },
-  { key: `${P}routes/_auth.admin.repositories.new.tsx|insert|repositories`, count: 1, reason: "Repository create; no create row today. Stage 2." },
-
-  // --- Vocabulary review re-links entities to a merged term; the entity
-  //     row's function fields change as a side effect. The surface moved
-  //     under the unified decisions route, so the key follows the file;
-  //     the site and its justification are unchanged.
-  { key: `${P}routes/_auth.admin.decisions.vocabulary.tsx|update|entities`, count: 1, reason: "Vocab review remaps entity primary_function on term merge; ledger-adjacent. Stage 2." },
-  { key: `${P}routes/_auth.admin.vocabularies.functions.$id.tsx|update|entities`, count: 3, reason: "Function-vocabulary merge and split reassign entities' primary function, and a save that renames the term moves its entities' versions (no entity field is written); legacy createChangelogEntry. Stage 2." },
+  // --- A function term's rename moves its entities' versions.
+  { key: `${P}routes/_auth.admin.vocabularies.functions.$id.tsx|update|entities`, count: 1, reason: "A save that renames the term moves its entities' versions; no entity field is written, so there is no diff to journal." },
   { key: `${P}routes/_auth.admin.vocabularies.functions.tsx|update|entities`, count: 1, reason: "A rename from the term list moves the versions of the entities whose primary function is the term; no entity field is written, so there is no diff to journal." },
 
   // --- Promote pipeline: crowdsourced entry -> published description.
@@ -240,6 +220,25 @@ const ALLOWLIST: ReadonlyArray<AllowlistEntry> = [
   { key: `${P}lib/export/former-codes.server.ts|update|descriptions`, count: 1, reason: "Moves the updated_at of descriptions recording a reference code as a former one, in the batch that creates or deletes the description holding that code; no description field is written." },
   { key: `${P}routes/_auth.admin.repositories.$id.tsx|update|descriptions`, count: 1, reason: "Moves the updated_at of a repository's descriptions in the batch of a save that changes a field they publish; no description field is written." },
   { key: `${P}routes/_operator.tenants.$slug.tsx|update|descriptions`, count: 1, reason: "Moves the updated_at of a tenant's descriptions in the batch that changes its METS base URL; no description field is written." },
+
+  // --- The command line. These scripts journal through a local helper
+  //     that renders one changelog insert per write (`journal(…)`), so
+  //     the scope holds one marker and several writes; the pairing is by
+  //     call, which the scan cannot see.
+  { key: `${S}lib/authorities-cli/additions.ts|insert|entities`, count: 1, reason: "A new entity, journalled as its create row through the function's own journal helper." },
+  { key: `${S}lib/authorities-cli/additions.ts|insert|descriptionEntities`, count: 3, reason: "A new link, or the two sides of a new relation, each journalled as a link row through the function's own journal helper." },
+  { key: `${S}lib/authorities-cli/additions.ts|insert|descriptionPlaces`, count: 1, reason: "A new place link, journalled as a link row through the function's own journal helper." },
+  { key: `${S}lib/authorities-cli/additions.ts|updateRaw|descriptionEntities`, count: 1, reason: "The first side of a new relation named to the second, part of writing the relation its link rows record." },
+  { key: `${S}lib/authorities-cli/link-moves.ts|update|descriptionEntities`, count: 2, reason: "A link updated or moved, journalled as unlink and link rows through the function's own journal helper." },
+  { key: `${S}lib/authorities-cli/link-moves.ts|update|descriptionPlaces`, count: 1, reason: "A place link moved, journalled as unlink and link rows through the function's own journal helper." },
+  { key: `${S}lib/authorities-cli/link-moves.ts|delete|descriptionEntities`, count: 1, reason: "A link removed, journalled as an unlink row through the function's own journal helper." },
+  { key: `${S}lib/authorities-cli/link-moves.ts|delete|descriptionPlaces`, count: 1, reason: "A place link removed, journalled as an unlink row through the function's own journal helper." },
+  { key: `${S}lib/authorities-cli/link-moves.ts|deleteRaw|descriptionEntities`, count: 1, reason: "Both sides of a relation removed in one statement, journalled as an unlink row each through the function's own journal helper." },
+  { key: `${S}lib/authorities-cli/places.ts|insert|places`, count: 1, reason: "A new place, journalled as its create row through the function's own journal helper." },
+  { key: `${S}lib/authorities-cli/places.ts|update|places`, count: 2, reason: "A place updated, or a merge's survivor folded, each followed by its update row (the journal helper, or composeJournalEntry rendered)." },
+  { key: `${S}lib/merged-functions-carry.ts|updateRaw|entities`, count: 2, reason: "Moves the versions of survivors and donors whose entity_functions rows the carry moves (outside the journal's scope); no entity field is written." },
+  { key: `${S}claim-authorities.ts|updateRaw|entities`, count: 1, reason: "One-time ownership stamp from migration 0067 that sets tenant_id on the seeded records; printed for review, run once before the journal existed, with no actor." },
+  { key: `${S}claim-authorities.ts|updateRaw|places`, count: 1, reason: "One-time ownership stamp from migration 0067 that sets tenant_id on the seeded places; printed for review, run once before the journal existed, with no actor." },
 
   // --- OCR ingest: the batch that replaces a description's pages moves
   //     its version. Page text is outside the journal by design.
@@ -276,12 +275,12 @@ function scopeStartFor(lines: string[], siteIdx: number): number {
 }
 
 /**
- * Count `composeJournalEntry(` occurrences in the scope beginning at
+ * Count journal-composer occurrences (`JOURNAL_MARKERS`) in the scope beginning at
  * `scopeStart` (through the next function boundary or a bounded
  * window). Comment-stripped, so a commented-out composer call cannot
  * satisfy the pairing.
  */
-function countJournalCallsInScope(lines: string[], scopeStart: number): number {
+function countJournalCallsInScope(lines: string[], scopeStart: number, markers: readonly string[] = JOURNAL_MARKERS): number {
   const maxForward = 600;
   const hardEnd = Math.min(lines.length, scopeStart + maxForward);
   let count = 0;
@@ -289,10 +288,12 @@ function countJournalCallsInScope(lines: string[], scopeStart: number): number {
     if (i > scopeStart && FUNC_START.test(lines[i])) break;
     const visible = stripComment(lines[i]);
     if (!visible) continue;
-    let idx = visible.indexOf(JOURNAL_MARKER);
-    while (idx !== -1) {
-      count++;
-      idx = visible.indexOf(JOURNAL_MARKER, idx + JOURNAL_MARKER.length);
+    for (const marker of markers) {
+      let idx = visible.indexOf(marker);
+      while (idx !== -1) {
+        count++;
+        idx = visible.indexOf(marker, idx + marker.length);
+      }
     }
   }
   return count;
@@ -413,7 +414,8 @@ export function scanForJournalCoverage(
     }
 
     for (const [scopeStart, group] of scopeGroups) {
-      const journalCalls = countJournalCallsInScope(lines, scopeStart);
+      const markers = file.includes("/scripts/") ? [...JOURNAL_MARKERS, ...SCRIPT_JOURNAL_MARKERS] : JOURNAL_MARKERS;
+      const journalCalls = countJournalCallsInScope(lines, scopeStart, markers);
       if (journalCalls >= group.length) continue;
 
       const countsNote =
@@ -469,7 +471,7 @@ export function scanForJournalCoverage(
 }
 
 describe("journal coverage on mutations of journaled tables", () => {
-  const allFiles = { ...routeFiles, ...libFiles } as Record<string, string>;
+  const allFiles = { ...routeFiles, ...libFiles, ...scriptFiles } as Record<string, string>;
 
   it("every un-journaled mutation site is on the allowlist (no new silent sites)", () => {
     const { violations } = scanForJournalCoverage(allFiles, ALLOWLIST);
@@ -487,6 +489,10 @@ describe("journal coverage on mutations of journaled tables", () => {
         `with a one-line justification. A count-increased problem means an already-allowlisted key gained an ` +
         `occurrence - bump its count only if the new site is legitimately un-journaled.`,
     ).toEqual([]);
+  });
+
+  it("no allowlist entry is left for a hand edit", () => {
+    expect(ALLOWLIST.filter((e) => /hand edit/i.test(e.reason)).map((e) => e.key)).toEqual([]);
   });
 
   it("no stale allowlist entries (allowed count exceeds actual - tighten)", () => {
@@ -637,6 +643,33 @@ describe("scanner unit tests (synthetic fixtures)", () => {
     expect(violations).toEqual([]);
   });
 
+  it("composeStoredLinkJournal and composeGuardedJournalEntry count as journal calls", () => {
+    const { violations } = scanForJournalCoverage(
+      {
+        [`${P}lib/x.ts`]:
+          "export function f(db) {\n  db.delete(descriptionPlaces);\n  composeStoredLinkJournal(db, p);\n}\nexport function g(db) {\n  db.delete(descriptions);\n  composeGuardedJournalEntry(db, p, guard);\n}",
+      },
+      [],
+    );
+    expect(violations).toEqual([]);
+  });
+
+  it("composeMatchedRecordJournal counts as a journal call", () => {
+    const { violations } = scanForJournalCoverage(
+      { [`${P}lib/x.ts`]: "export function f(db) {\n  composeMatchedRecordJournal(db, p);\n  db.update(entities).set(s).where(w);\n}" },
+      [],
+    );
+    expect(violations).toEqual([]);
+  });
+
+  it("a script's changelog insert counts as a journal call, and a script write without one is a violation", () => {
+    const journalled = "export function f(db) {\n  sql.push(`INSERT INTO changelog (id) SELECT 1`);\n  sql.push(`UPDATE entities SET x = 1`);\n}";
+    const rendered = "export function g(db) {\n  render(db.insert(changelog).values(v));\n  render(db.update(places).set(s));\n}";
+    const bare = "export function h() {\n  sql.push(`UPDATE repositories SET name = 1`);\n}";
+    expect(scanForJournalCoverage({ [`${S}lib/a.ts`]: journalled, [`${S}lib/b.ts`]: rendered }, []).violations).toEqual([]);
+    expect(scanForJournalCoverage({ [`${S}lib/c.ts`]: bare }, []).violations).toHaveLength(1);
+  });
+
   it("non-journaled tables are ignored", () => {
     const fixture: Record<string, string> = {
       "synthetic/other.tsx": [
@@ -651,4 +684,4 @@ describe("scanner unit tests (synthetic fixtures)", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.10.0

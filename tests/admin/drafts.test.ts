@@ -11,9 +11,8 @@
  * able to hold independent drafts on the SAME (recordId, recordType)
  * without reading, clobbering, or deleting each other's (migration
  * 0050). The changelog side exercises `computeDiff` (structural JSON
- * diff collapsing unchanged keys) and `createChangelogEntry` (writes
- * the diff to `changelog` so the description detail page can render
- * an audit trail of substantive field-level edits).
+ * diff collapsing unchanged keys), the diff a save's journal row holds;
+ * the row itself is pinned in `save-journal.test.ts`.
  *
  * The two surfaces share this file because they run in sequence on
  * the save path: the editor autosaves into `drafts`, and on commit
@@ -21,7 +20,7 @@
  * clears the draft. The end-to-end ordering is implicit in the test
  * sequence here even though each describe block is independent.
  *
- * @version v0.4.2
+ * @version v0.10.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -44,7 +43,6 @@ import {
 } from "../../app/lib/drafts.server";
 import {
   computeDiff,
-  createChangelogEntry,
 } from "../../app/lib/changelog.server";
 
 describe("drafts and changelog", () => {
@@ -293,57 +291,6 @@ describe("drafts and changelog", () => {
       expect(diff).toEqual({
         genre: { old: ["a", "b"], new: ["a", "c"] },
       });
-    });
-  });
-
-  describe("createChangelogEntry", () => {
-    it("stores the diff with all required fields", async () => {
-      const db = drizzle(env.DB);
-      const user = await createTestUser({ isAdmin: true });
-
-      const diff = { title: { old: "A", new: "B" } };
-      await createChangelogEntry(
-        db,
-        "rec-6",
-        "description",
-        user.id,
-        diff,
-        "Fixed title"
-      );
-
-      const entries = await db
-        .select()
-        .from(schema.changelog)
-        .where(
-          and(
-            eq(schema.changelog.recordId, "rec-6"),
-            eq(schema.changelog.recordType, "description")
-          )
-        )
-        .all();
-
-      expect(entries).toHaveLength(1);
-      expect(entries[0].userId).toBe(user.id);
-      expect(entries[0].note).toBe("Fixed title");
-      expect(JSON.parse(entries[0].diff)).toEqual(diff);
-      expect(entries[0].createdAt).toBeGreaterThan(0);
-    });
-
-    it("stores null note when none provided", async () => {
-      const db = drizzle(env.DB);
-      const user = await createTestUser({ isAdmin: true });
-
-      const diff = { notes: { old: "X", new: "Y" } };
-      await createChangelogEntry(db, "rec-7", "entity", user.id, diff);
-
-      const entries = await db
-        .select()
-        .from(schema.changelog)
-        .where(eq(schema.changelog.recordId, "rec-7"))
-        .all();
-
-      expect(entries).toHaveLength(1);
-      expect(entries[0].note).toBeNull();
     });
   });
 });

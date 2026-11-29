@@ -74,7 +74,9 @@
  * stored (`PlaceRow.stored`); the planner reads a NULL `name_variants`
  * as `[]` and an empty-string id or precision as empty.
  *
- * @version v0.9.0
+ * Survivor and loser take the actor as `updated_by` (migration 0137).
+ *
+ * @version v0.10.0
  */
 
 import { and, eq } from "drizzle-orm";
@@ -689,7 +691,7 @@ export function buildStatements(
     if (Object.keys(set).length > 0) {
       const refs = g.pairs.map((p) => p.row.ref).join(", ");
       composed.push(
-        db.update(places).set({ ...set, updatedAt: opts.now }).where(and(scope, eq(places.id, s.id))),
+        db.update(places).set({ ...set, updatedBy: opts.userId, updatedAt: opts.now }).where(and(scope, eq(places.id, s.id))),
         composeJournalEntry(db, {
           recordId: s.id,
           recordType: "place",
@@ -790,4 +792,4 @@ export function buildStatements(
   };
 }
 
-// @version v0.9.0
+// @version v0.10.0

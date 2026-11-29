@@ -91,7 +91,9 @@
  * Markdown; `scripts/lib/institution-records-report.ts` renders the
  * Markdown.
  *
- * @version v0.9.0
+ * It journals and stamps each repository as `actorEmail` (`institution-records-journal.ts`).
+ *
+ * @version v0.10.0
  */
 
 import { createHash } from "node:crypto";
@@ -100,6 +102,7 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { SQLiteTable } from "drizzle-orm/sqlite-core";
 import { authoritySources, repositoryFunders, vocabularyValues } from "../../app/db/schema";
+import { fillNote, propertyOf, repositoryFillStatements, resolveFillActors } from "./institution-records-journal";
 import {
   ENTITY_ROLE_GROUPS,
   ENTITY_TYPES,
@@ -148,6 +151,7 @@ export interface FillProviders {
 export interface FillOptions {
   target: Target;
   federation: string;
+  actorEmail: string; // whom the changelog rows and `updated_by` name
   apply: boolean;
   withHeroes: boolean;
   outDir: string;
@@ -739,6 +743,8 @@ async function plan(options: FillOptions, providers: FillProviders, src: Institu
   const funderDeletes = funders.filter((f) => f.action === "delete");
   const funderChanges = [...funderInserts, ...funderDeletes];
   const guarded = repositories.filter((r) => written.includes(r) || funderChanges.some((f) => f.code === r.code));
+  const { actors, guards: actorGuardSql } = await resolveFillActors(rows, options.actorEmail, guarded.map((r) => r.tenant), (m) => new FillStop(m));
+  appendAll(sql, actorGuardSql);
   const valuesOf = (r: RepositoryPlan, after: boolean) => {
     const target = targets.find((t) => t.values.id === r.id)!;
     const read = target.values;
@@ -800,11 +806,8 @@ async function plan(options: FillOptions, providers: FillProviders, src: Institu
     const sets = r.fields.filter(isWrite);
     // A set is guarded on the column being empty, a replacement on its holding the exact previous text.
     const held = (f: FieldChange) => (f.action === "replace" ? `${f.column} = ${escapeSql(f.replaces!)}` : emptyCondition(f.column));
-    sql.push(
-      `UPDATE repositories SET ${sets.map((f) => `${f.column} = ${escapeSql(sqlValue(f.column, f.proposed))}`).join(", ")}, ${bumpUpdatedAt(now)} ` +
-        `WHERE id = ${escapeSql(r.id)} AND tenant_id = ${escapeSql(r.tenant)} AND code = ${escapeSql(r.code)} ` +
-        `AND ${sets.map(held).join(" AND ")};`,
-    );
+    const read = targets.find((t) => t.values.id === r.id)!.values, diff = Object.fromEntries(sets.map((f) => [propertyOf(f.column), { old: heldSqlValue(f.column, read[f.column]), new: sqlValue(f.column, f.proposed) }]));
+    appendAll(sql, repositoryFillStatements(r, { set: sets.map((f) => `${f.column} = ${escapeSql(sqlValue(f.column, f.proposed))}`).join(", "), held: sets.map(held).join(" AND "), bump: bumpUpdatedAt(now), diff, note: fillNote(options.federation) }, actors.get(r.tenant)!, providers.newId(), now));
   }
   for (const f of funderDeletes) {
     const read = funderRows.find((h) => String(h.id) === f.id)!;
@@ -993,4 +996,4 @@ export async function fillInstitutionRecords(
   return report;
 }
 
-// @version v0.9.0
+// @version v0.10.0

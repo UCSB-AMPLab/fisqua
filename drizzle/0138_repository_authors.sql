@@ -1,0 +1,22 @@
+-- Who made a repository, and who last changed it.
+--
+-- This migration adds `created_by` and `updated_by` to `repositories`,
+-- as `descriptions` has them and 0137 gave `entities` and `places`: each
+-- names a user, is nullable with no default, and is set to NULL when
+-- that user is deleted. The new-repository form stamps both; a save
+-- from the repository page stamps `updated_by`. The command line's
+-- one-time fill of institution records has no actor and leaves them as
+-- they are.
+--
+-- The migration writes no row. Adding a column updates no row, so the
+-- append-only triggers on `changelog` (0063) do not fire. Every existing
+-- repository reads NULL in both columns and keeps it: the stamps are not
+-- filled in after the fact.
+--
+-- Neither column is published: the repository export builds its record
+-- field by field.
+--
+-- Version: v0.10.0
+ALTER TABLE repositories ADD COLUMN created_by TEXT REFERENCES users(id) ON DELETE SET NULL;
+--> statement-breakpoint
+ALTER TABLE repositories ADD COLUMN updated_by TEXT REFERENCES users(id) ON DELETE SET NULL;

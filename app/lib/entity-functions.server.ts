@@ -80,9 +80,12 @@
  * as JSON parameters of at most `ENTITIES_PER_STATEMENT` entities each,
  * one statement per chunk, so no bound string reaches D1's size limit
  * however many entities move. `entitiesOnTermStillAsRead` evaluates the
- * same conditions, to tell such a failure from any other.
+ * same conditions, to tell such a failure from any other. The move
+ * itself is `composeEntityFunctionRemap`: an `update` row of the
+ * stewardship journal for each entity it writes
+ * (`composeMatchedRecordJournal`), then the UPDATE, under one condition.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 
 import { and, eq, exists, inArray, sql } from "drizzle-orm";
@@ -91,6 +94,8 @@ import type { BatchItem } from "drizzle-orm/batch";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import { authorityOperations, entities, entityFunctions } from "../db/schema";
 import { distinctFunctionLines, foldFunctionRows, type FillableFunctionField, type FunctionFill } from "./function-duplicates";
+import { nextVersionSql } from "./record-version.server";
+import { composeMatchedRecordJournal } from "./stewardship.server";
 
 export type EntityFunctionRow = typeof entityFunctions.$inferSelect;
 
@@ -828,4 +833,42 @@ export async function entitiesOnTermStillAsRead(
   return true;
 }
 
-// @version v0.9.0
+/**
+ * The remap of the entities within `scope` (and `only`, when given)
+ * whose primary function is `fromTermId` to `toTermId`, for the caller's
+ * batch: one `update` row of the journal for each entity it writes
+ * (`composeMatchedRecordJournal`), then the UPDATE, both under the same
+ * condition, so the rows are exactly the entities remapped. A merge or
+ * split of a function term passes its entities a chunk at a time as
+ * `only` (`entityIdsRead`).
+ */
+export function composeEntityFunctionRemap(
+  db: DrizzleD1Database<any>,
+  r: {
+    scope: SQL | undefined;
+    fromTermId: string;
+    toTermId: string;
+    only?: SQL;
+    journal: { userId: string; note?: string | null; now: number; taskId?: string | null; reviewedBy?: string | null };
+  },
+): [BatchItem<"sqlite">, BatchItem<"sqlite">] {
+  const where = and(r.scope, r.only, eq(entities.primaryFunctionId, r.fromTermId))!;
+  return [
+    composeMatchedRecordJournal(db, {
+      recordType: "entity",
+      where,
+      diff: { primaryFunctionId: { old: r.fromTermId, new: r.toTermId } },
+      userId: r.journal.userId,
+      note: r.journal.note ?? null,
+      now: r.journal.now,
+      taskId: r.journal.taskId ?? null,
+      reviewedBy: r.journal.reviewedBy ?? null,
+    }),
+    db
+      .update(entities)
+      .set({ primaryFunctionId: r.toTermId, updatedBy: r.journal.userId, updatedAt: nextVersionSql(entities.updatedAt, r.journal.now) })
+      .where(where),
+  ];
+}
+
+// @version v0.10.0

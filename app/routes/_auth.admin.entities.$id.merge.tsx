@@ -64,7 +64,22 @@
  * its cards list them, for the evidence panel, and shows a refusal for
  * the evidence as a sentence above the comparison.
  *
- * @version v0.9.0
+ * Every update this page makes for a person stamps `updatedBy` with that
+ * person (migration 0137); the stamp is attribution, not content, and is
+ * left out of the journal diff.
+ *
+ * The stewardship journal records the merge in its batch: each link
+ * moved is an `unlink` and a `link` row, each link dropped an `unlink`
+ * row (`composeLinkRepoint`, `composeLinkDrop`), read from the stored
+ * link and written only while the link is still the loser's; the
+ * loser's pointer and provenance line, and the survivor's folded names
+ * when they change, are `update` rows with the steward's note.
+ *
+ * The links the form selects are taken in dependency order (a link that
+ * names another before the link it names), so a drop never meets the
+ * foreign key on `related_to`, whatever order the form gives.
+ *
+ * @version v0.10.0
  */
 
 import { useTranslation } from "react-i18next";
@@ -219,6 +234,9 @@ export async function action({ params, request, context }: Route.ActionArgs) {
   } catch {
     linkIds = [];
   }
+  // Each link once: a posted list that names one twice moves it once and
+  // counts it once in the ledger.
+  linkIds = Array.isArray(linkIds) ? [...new Set(linkIds.filter((l): l is string => typeof l === "string"))] : [];
 
   const survivor = await db
     .select()
@@ -286,12 +304,43 @@ export async function action({ params, request, context }: Route.ActionArgs) {
   const linkStatements: any[] = [];
   const droppedLinks: unknown[] = [];
   const repointed: Array<{ droppedId: string; keptId: string }> = [];
-  // The entity each moved link holds once the batch is made: this
-  // surface journals no move, so a repoint's journal ends at that row.
+  // The entity each moved link holds once the batch is made, for the
+  // collision check below.
   const movedTo = new Map<string, string>();
+  // Each move and drop journals itself, read from the stored link at its
+  // point in the batch, and only while the link is still the loser's
+  // (`link-writes.server.ts`).
+  const { composeLinkDrop, composeLinkRepoint } = await import("~/lib/link-writes.server");
+  const linkJournal = { userId: user.id, now: Date.now() };
+  // The survivor's link each drop keeps in its place, as read.
+  const keptLinks: Array<import("~/lib/link-writes.server").KeptLink> = [];
+  // Each drop's guard, which the batch checks before any relation
+  // repoint: a repoint this merge plans can change a kept link.
+  const { composeKeptGuard } = await import("~/lib/link-writes.server");
+  const dropGuards: any[] = [];
   const readLinks: Array<typeof descriptionEntities.$inferSelect> = [];
   let movedLinks = 0;
-  for (const linkId of linkIds) {
+  // A link the form names may itself be named by another (a relation
+  // side's `related_to`); the foreign key refuses dropping it while that
+  // other still names it. So the links are taken in dependency order: a
+  // link that names another selected link before the link it names,
+  // whatever order the form gives.
+  const named = linkIds.length > 0
+    ? await db
+        .select({ id: descriptionEntities.id, relatedTo: descriptionEntities.relatedTo })
+        .from(descriptionEntities)
+        // One JSON parameter, however many links the form selects: a
+        // parameter per id would pass D1's limit on bound values.
+        .where(sql`${descriptionEntities.id} IN (SELECT value FROM json_each(${JSON.stringify(linkIds)}))`)
+        .all()
+    : [];
+  const namesOf = new Map(named.map((r) => [r.id, r.relatedTo]));
+  const { dependencyOrder, composeCycleDrops } = await import("~/lib/link-writes.server");
+  const order = dependencyOrder(linkIds.map((id) => ({ id, relatedTo: namesOf.get(id) ?? null })));
+  const ordered = order.ordered.map((l) => l.id);
+  // Drops of links that name each other in a cycle go together, last.
+  const cycleDrops: Array<import("~/lib/link-writes.server").KeptLink> = [];
+  for (const linkId of ordered) {
     const link = await db
       .select()
       .from(descriptionEntities)
@@ -324,20 +373,21 @@ export async function action({ params, request, context }: Route.ActionArgs) {
     if (conflict) {
       droppedLinks.push(link);
       repointed.push({ droppedId: linkId, keptId: conflict.id });
-      linkStatements.push(
-        db.delete(descriptionEntities).where(eq(descriptionEntities.id, linkId)),
-      );
+      const kept = { id: conflict.id, recordId: survivorId, descriptionId: link.descriptionId, role: link.role, relatedTo: link.relatedTo, donorId: linkId, donorRecordId: loserId };
+      keptLinks.push(kept);
+      dropGuards.push(composeKeptGuard(db, "entity", kept));
+      if (order.cyclic.has(linkId)) cycleDrops.push(kept);
+      else linkStatements.push(...composeLinkDrop(db, { junction: "entity", kept, withGuard: false }, linkJournal));
     } else {
       movedLinks += 1;
       movedTo.set(linkId, survivorId);
       linkStatements.push(
-        db
-          .update(descriptionEntities)
-          .set({ entityId: survivorId })
-          .where(eq(descriptionEntities.id, linkId)),
+        ...composeLinkRepoint(db, { junction: "entity", linkId, fromId: loserId, toId: survivorId }, linkJournal),
       );
     }
   }
+
+  linkStatements.push(...composeCycleDrops(db, cycleDrops, linkJournal));
 
   // The other side of each relation whose loser side was dropped names
   // the survivor's link instead, in the same batch (migration 0125).
@@ -348,7 +398,7 @@ export async function action({ params, request, context }: Route.ActionArgs) {
     const ids = repointed.map((r) => r.droppedId);
     const pointingRows = await linksNaming(db, ids, tenant.id);
     for (const p of pointingRows) pointing.set(p.relatedTo as string, [...(pointing.get(p.relatedTo as string) ?? []), p]);
-    const repoints = composeRepoints(db, repointed, pointing, new Set(ids), user.id, Date.now(), movedTo);
+    const repoints = composeRepoints(db, repointed, pointing, new Set(ids), user.id, linkJournal.now);
     // A repoint must not leave two links under one key of the unique
     // index; the batch would fail whole and say nothing of which links.
     // The links that could share a key with a moved or repointed link are
@@ -444,14 +494,20 @@ export async function action({ params, request, context }: Route.ActionArgs) {
   const now = formatIsoDateTime(timestamp, requestTimeZone(request)).slice(0, 10);
   const sourceNote = `Merged into ${survivor.displayName} (${survivor.entityCode}) on ${now}`;
 
+  const loserSources = loser.sources ? `${loser.sources}\n${sourceNote}` : sourceNote;
+  const { composeJournalEntry } = await import("~/lib/stewardship.server");
   const scope = authorityScope(entities, tenant.federationId, tenant.id);
   const { incomingReferencesAsReadGuard, incomingReferencesStillAsRead } = await import("~/lib/pair-merge.server");
+  const { deferForeignKeys } = await import("~/lib/link-writes.server");
   const batch: any[] = [
+    // A cycle of dropped links is deleted whole, its foreign keys checked at the commit.
+    ...(cycleDrops.length > 0 ? [deferForeignKeys(db)] : []),
     // The cited links are as read: one removed since fails the merge whole.
     evidenceStillLinkedGuard(db, tenant.id, evidence),
     entitiesAsReadGuard(db, asRead),
     // The links naming a link the batch drops are the ones read.
     ...(incoming ? [incomingReferencesAsReadGuard(db, incoming)] : []),
+    ...dropGuards,
     ...linkStatements,
     ...arrivingEntityFunctions(db, loserId, survivorId, functions, scope, timestamp),
     entityLeftWithoutFunctionsGuard(db, loserId),
@@ -459,10 +515,26 @@ export async function action({ params, request, context }: Route.ActionArgs) {
       .update(entities)
       .set({
         mergedInto: survivorId,
-        sources: loser.sources ? `${loser.sources}\n${sourceNote}` : sourceNote,
+        sources: loserSources,
+        updatedBy: user.id,
         updatedAt: loserVersion,
       })
       .where(and(authorityScope(entities, tenant.federationId, tenant.id), eq(entities.id, loserId))),
+    // The loser's row, shaped as the pair merge shapes it: the pointer
+    // and the provenance line. The guard above makes the values read the
+    // stored ones.
+    composeJournalEntry(db, {
+      recordId: loserId,
+      recordType: "entity",
+      userId: user.id,
+      kind: "update",
+      diff: {
+        mergedInto: { old: loser.mergedInto, new: survivorId },
+        sources: { old: loser.sources, new: loserSources },
+      },
+      note: reason,
+      now: timestamp,
+    }),
   ];
   // The survivor's version moves on every merge: it publishes the
   // loser's retired codes and current code as its own `former_codes`,
@@ -472,13 +544,28 @@ export async function action({ params, request, context }: Route.ActionArgs) {
       .update(entities)
       .set(
         addVariants
-          ? { nameVariants: survivorVariants, updatedAt: survivorVersion }
-          : { updatedAt: survivorVersion },
+          ? { nameVariants: survivorVariants, updatedBy: user.id, updatedAt: survivorVersion }
+          : { updatedBy: user.id, updatedAt: survivorVersion },
       )
       .where(
         and(authorityScope(entities, tenant.federationId, tenant.id), eq(entities.id, survivorId)),
       ),
   );
+  // The survivor's row only when its names changed; otherwise only its
+  // version moves, which is not journalled.
+  if (addVariants && survivorVariants !== survivor.nameVariants) {
+    batch.push(
+      composeJournalEntry(db, {
+        recordId: survivorId,
+        recordType: "entity",
+        userId: user.id,
+        kind: "update",
+        diff: { nameVariants: { old: survivor.nameVariants, new: survivorVariants } },
+        note: reason,
+        now: timestamp,
+      }),
+    );
+  }
   batch.push(
     logAuthorityOperation(db, {
       federationId: tenant.federationId,
@@ -497,11 +584,16 @@ export async function action({ params, request, context }: Route.ActionArgs) {
     if (!(await evidenceStillLinked(db, tenant.id, evidence))) {
       return { ok: false as const, error: "evidence_stale" as const };
     }
+    const { keptLinksHold } = await import("~/lib/link-writes.server");
+    const keptHold = await keptLinksHold(db, "entity", keptLinks);
     if (
+      keptHold &&
       (await entitiesStillAsRead(db, asRead)) &&
       (!incoming || (await incomingReferencesStillAsRead(db, incoming)))
     ) {
-      throw err;
+      // A guard refused the batch: answered as the conflict, never raw.
+      const { isGuardRefusal } = await import("~/lib/link-writes.server");
+      if (!isGuardRefusal(err)) throw err;
     }
     const current = await db
       .select({ updatedAt: entities.updatedAt })
@@ -634,4 +726,4 @@ export default function EntityMergeWorkbench({
   );
 }
 
-/* @version v0.9.0 */
+/* @version v0.10.0 */

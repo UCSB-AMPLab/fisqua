@@ -39,7 +39,7 @@
  *
  * Every value here is a test value.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -108,11 +108,17 @@ function interleaved(write: () => Promise<unknown>): D1Database {
 /** A D1 binding that runs `write` on the real database just before the first DELETE it is given. */
 const beforeDelete = (write: () => Promise<unknown>) => beforeFirst(/^\s*delete/i, write);
 
-/** A D1 binding that runs `write` on the real database just before the first statement whose SQL matches `pattern`. */
+/**
+ * A D1 binding that runs `write` on the real database just before the
+ * first statement whose SQL matches `pattern`, run on its own or as part
+ * of a batch (the link forms' writes run in one batch with their journal
+ * rows, so a batch holding the statement is run after `write`).
+ */
 function beforeFirst(pattern: RegExp, write: () => Promise<unknown>): D1Database {
   let done = false;
-  const wrap = (stmt: any, sqlText: string): any =>
-    new Proxy(stmt, {
+  const originals = new WeakMap<object, { stmt: any; sqlText: string }>();
+  const wrap = (stmt: any, sqlText: string): any => {
+    const proxy: any = new Proxy(stmt, {
       get(target, prop) {
         const value = target[prop];
         if (typeof value !== "function") return value;
@@ -129,9 +135,22 @@ function beforeFirst(pattern: RegExp, write: () => Promise<unknown>): D1Database
         return value.bind(target);
       },
     });
+    originals.set(proxy, { stmt, sqlText });
+    return proxy;
+  };
   return new Proxy(env.DB, {
     get(target, prop) {
       if (prop === "prepare") return (sqlText: string) => wrap(target.prepare(sqlText), sqlText);
+      if (prop === "batch") {
+        return async (statements: any[]) => {
+          const unwrapped = statements.map((st) => originals.get(st) ?? { stmt: st, sqlText: String(st?.statement ?? "") });
+          if (!done && unwrapped.some((u) => pattern.test(u.sqlText))) {
+            done = true;
+            await write();
+          }
+          return target.batch(unwrapped.map((u) => u.stmt));
+        };
+      }
       const value = (target as any)[prop];
       return typeof value === "function" ? value.bind(target) : value;
     },
@@ -529,7 +548,7 @@ describe("relation sides: the kept link removed before the merge's batch", () =>
   });
 
   /** Another session's removal of the kept link sd, through the pages' own delete: nothing names sd, so it goes. */
-  const removeKept = async () => expect(await deleteLinkOutsideRelations(db(), "sd", undefined)).toBe(true);
+  const removeKept = async () => expect(await deleteLinkOutsideRelations(db(), "sd", undefined, { userId: admin.id, now: Date.now() })).toBe(true);
 
   it("the pair merge aborts with nothing written", async () => {
     const status = await mergeWithEvidence(drizzle(interleaved(removeKept), { schema }), admin, makeTenantContext({ id: A }), "entity", survivor, loser, "same person").then(
@@ -869,4 +888,4 @@ describe("relation sides: the database refuses a related_to across descriptions"
   });
 });
 
-// @version v0.9.0
+// @version v0.10.0

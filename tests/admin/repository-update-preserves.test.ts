@@ -12,7 +12,7 @@
  * writes them past the stale lock; one that carries none is refused,
  * writes nothing and keeps the autosaved draft.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -102,10 +102,13 @@ describe("repository edit save", () => {
     expect(res).toMatchObject({ ok: true, message: "updated" });
 
     const after = await read(repo.id);
+    // The version and the editor's stamp (migration 0138) move with
+    // every save.
     for (const [col, value] of Object.entries(before)) {
-      if (col === "notes" || col === "updatedAt") continue;
+      if (col === "notes" || col === "updatedAt" || col === "updatedBy") continue;
       expect(after[col], col).toEqual(value);
     }
+    expect(after.updatedBy).toBe(admin.id);
     expect(after.notes).toBe("Nota cambiada");
     expect(after.enabled).toBe(true);
     expect(await changelogDiffs(repo.id)).toEqual([
@@ -187,4 +190,4 @@ describe("repository edit save", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.10.0

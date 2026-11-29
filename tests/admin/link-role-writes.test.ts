@@ -22,7 +22,7 @@
  *
  * Every value here is a test value.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -216,21 +216,37 @@ describe("link roles from the federation's list", () => {
   });
 
   it("checks the role inside the write statement", async () => {
-    const queries: string[] = [];
-    const logged = drizzle(env.DB, { schema, logger: { logQuery: (q) => queries.push(q) } });
-    const written = await insertEntityLink(logged, F, {
+    // The statements the insert sends, read off the D1 batch: the insert
+    // with its role check, then its journal row.
+    const batches: string[][] = [];
+    const DB = new Proxy(env.DB, {
+      get(target, prop) {
+        if (prop === "batch") {
+          return (statements: D1PreparedStatement[]) => {
+            batches.push(statements.map((st) => String((st as any).statement ?? "")));
+            return target.batch(statements);
+          };
+        }
+        const value = (target as any)[prop];
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const now = Date.now();
+    const written = await insertEntityLink(drizzle(DB, { schema }), F, {
       id: crypto.randomUUID(),
       descriptionId: world.desc,
       entityId: world.entity,
       role: "deponent",
-      createdAt: Date.now(),
-    });
+      createdAt: now,
+    }, { userId, now });
     expect(written).toBe(true);
-    expect(queries).toHaveLength(1);
-    expect(queries[0]).toMatch(/^INSERT INTO description_entities[\s\S]* WHERE exists \(select 1 from "vocabulary_values"/);
+    expect(batches).toHaveLength(1);
+    expect(batches[0]).toHaveLength(2);
+    expect(batches[0][0]).toMatch(/^insert into "description_entities"[\s\S]* where exists \(select 1 from "vocabulary_values"/i);
+    expect(batches[0][1]).toMatch(/^insert into "changelog"/i);
     const stored = await db().select().from(schema.descriptionEntities).where(eq(schema.descriptionEntities.role, "deponent" as any)).all();
     expect(stored).toHaveLength(1);
   });
 });
 
-// @version v0.9.0
+// @version v0.10.0
