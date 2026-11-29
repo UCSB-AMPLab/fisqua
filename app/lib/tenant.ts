@@ -42,7 +42,7 @@
  *     form throws a bare 404 so
  *     a disabled-capability surface looks identical to a missing
  *     route from the outside; v0.4 capabilities are operator-set
- *     and effectively immutable (multi-tenancy.md), so the "user
+ *     and effectively immutable, so the "user
  *     bookmarked the route yesterday and it 404s today" scenario is
  *     not reachable.
  *

@@ -23,7 +23,7 @@
  *      the keys are usable or none were stored, and never the sealed
  *      text.
  *
- * The impersonate-form-renders test (test 10 in the plan) is covered
+ * The impersonate-form-renders case is covered
  * structurally by the GET tests + the route component shape: we
  * check the loader's `canImpersonate` flag (the conditional render
  * pivot). Actual HTML rendering is not unit-tested here (the React

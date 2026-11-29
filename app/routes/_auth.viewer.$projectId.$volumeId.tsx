@@ -253,8 +253,8 @@ export async function loader({ params, context }: Route.LoaderArgs) {
 
   // open resegmentation flags keyed by entryId.
   // At most one open flag per entry is expected; when the query
-  // returns more (race condition), last-write-wins is fine -- Plan
-  // 05 renders a single ResegmentationCard per entry anyway.
+  // returns more (race condition), last-write-wins is fine -- the
+  // viewer renders a single ResegmentationCard per entry anyway.
   // enrich each flag with reporter display name so
   // ResegmentationCard can render "{reporterName} · {reportedAt}"
   // without a second round-trip. Mirrors the QC-flag enrichment above.
@@ -838,7 +838,7 @@ export default function ViewerRoute({ loaderData }: Route.ComponentProps) {
   // edit, delete, resolve handlers wired to
   // the new endpoints. All three use the same pattern as handlePinMove:
   // fetch with JSON body, log a console.warn on failure (toast wiring
-  // is a separate follow-up tracked in the plan), revalidate in finally
+  // is not done yet), revalidate in finally
   // so the outline reflects server truth on both success and failure.
   const handleCommentEdit = useCallback(
  async (commentId: string, newText: string) => {

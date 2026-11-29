@@ -29,7 +29,7 @@
  *   apply a 60 KiB ceiling to leave one symbolic byte of headroom
  *   and to make the boundary semantic deterministic for tests. The
  *   guard is strict less-than: at exactly `BEACON_MAX_BYTES`,
- *   `shouldSendBeacon` returns `false`. Plan-checker LOW-02.
+ *   `shouldSendBeacon` returns `false`.
  *
  * @version v0.10.0
  */

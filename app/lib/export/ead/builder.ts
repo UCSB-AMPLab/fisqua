@@ -580,7 +580,7 @@ function renderDid(
 }
 
 /**
- * Emit one `<c>` block for a descendant row. The plan's fixture has
+ * Emit one `<c>` block for a descendant row. The test fixture has
  * fonds → series → file → item (3 levels deep below fonds); we render
  * them as a flat sequence of sibling `<c>` blocks at one level of
  * `<dsc>` nesting, with the row's own `descriptionLevel` driving the
