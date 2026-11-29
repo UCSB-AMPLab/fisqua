@@ -25,7 +25,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - **Collaborative cataloguing off means off.** In a workspace with collaborative cataloguing turned off, a workspace admin could still read its projects and their members through the cataloguing pages' data. Fisqua now checks the switch on every cataloguing page, invitation and project membership.
 - **No loops in the tree.** Two people moving descriptions at the same time could place a description under one of its own descendants. Fisqua now checks for that as it makes the move.
-- **Merging places checks for changes.** Fisqua now refuses to merge a place that was saved after you opened the merge, as it already does for people.
+- **Fisqua checks places for changes before a merge.** If a place was saved after you opened the merge, Fisqua tells you, and merges only when you confirm, as it already does for people.
 - **EAD3 exports under ISAD(G) validate.** Administrative and biographical history was written where EAD3 doesn't allow it, so an ISAD(G) export with that field filled failed validation. It is now written as `<bioghist>` under every standard, and at component level too, where it used to be left out.
 
 ## [0.9.0] - 2026-11-27
