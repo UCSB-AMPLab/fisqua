@@ -32,7 +32,7 @@
  *     refused at plan with nothing written; an unchanged file of creates
  *     and updates run again writes nothing.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 import { describe, it, expect } from "vitest";
 import { DatabaseSync } from "node:sqlite";
@@ -69,7 +69,7 @@ ${descriptionsDdl()}
 CREATE TABLE drafts (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, record_id TEXT NOT NULL, record_type TEXT NOT NULL, user_id TEXT NOT NULL,
   snapshot TEXT NOT NULL, updated_at INTEGER NOT NULL);
 CREATE TABLE changelog (id TEXT PRIMARY KEY, record_id TEXT NOT NULL, record_type TEXT NOT NULL, user_id TEXT NOT NULL, note TEXT,
-  diff TEXT NOT NULL, run_id TEXT, kind TEXT NOT NULL DEFAULT 'update', created_at INTEGER NOT NULL, acted_as TEXT);
+  diff TEXT NOT NULL, run_id TEXT, kind TEXT NOT NULL DEFAULT 'update', created_at INTEGER NOT NULL, acted_as TEXT, decision_id TEXT, task_id TEXT, reviewed_by TEXT);
 CREATE VIRTUAL TABLE descriptions_fts USING fts5(reference_code, title, scope_content, notes, legacy_ids, tokenize='unicode61');
 CREATE TRIGGER descriptions_fts_ai AFTER INSERT ON descriptions BEGIN
   INSERT INTO descriptions_fts(rowid, reference_code, title, scope_content, notes, legacy_ids)
@@ -898,4 +898,4 @@ describe("the legajo 061 file", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.10.0

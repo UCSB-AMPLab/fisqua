@@ -26,8 +26,10 @@
  * record's version, the autosaved drafts left as they are on the
  * records written, for each field written a compact before and after
  * (the changed span with up to 40 characters either side), each record
- * created with its id, parent, position and local identifier, and each
- * child an `after` moves down with its old and new position.
+ * created with its id, parent, position and local identifier, each
+ * child an `after` moves down with its old and new position, how many
+ * rows cite each decision, and apart the rows citing a ruling that is
+ * not settled (`./decisions.ts`).
  *
  * Who acts: the user of `--actor-email`, who must be a user of
  * `--tenant`, a platform admin, or the workspace admin of the lead tenant
@@ -42,7 +44,7 @@
  * read still holds (`../cli/access-guards.ts`): the user, the tenant and
  * how the user acts there, the tenant not disabled, and the area flags.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 
 import { actedAsPhrase, changelogActedAsOf, reportActorOf, resolveActor, type ReportActor } from "../authority-links";
@@ -75,6 +77,7 @@ import {
 } from "./plan";
 import { buildDescriptionStatements, type BuildResult } from "./statements";
 import { maxOf } from "../arrays";
+import { decisionsMarkdown, type DecisionTally, type UnsettledRow } from "../cli/decision-citations";
 
 export { descriptionCreateId, descriptionCreateJournalId, descriptionJournalId } from "./plan";
 export { descriptionDeleteJournalId } from "./images";
@@ -138,6 +141,10 @@ export interface DescriptionsReport {
   bucket: string | null;
   versions: Array<{ code: string; id: string; from: number; to: number }>;
   drafts: Array<{ code: string; id: string; userId: string; updatedAt: number }>;
+  /** Per decision the file cites: how many rows cite it. */
+  decisions: DecisionTally[];
+  /** The rows citing a ruling that is not settled, for the operator. */
+  unsettled: UnsettledRow[];
 }
 
 const text = (v: unknown) => (v === null || v === undefined ? "" : String(v));
@@ -203,6 +210,8 @@ function reportOf(
     drafts: writtenIds.filter((id) => drafts.has(id)).map((id) => ({
       code: text(written.find((r) => text(r.description!.id) === id)!.description!.reference_code), id, ...drafts.get(id)!,
     })),
+    decisions: plan.citations.tally,
+    unsettled: plan.citations.unsettled,
   };
 }
 
@@ -276,6 +285,7 @@ function markdownOf(r: DescriptionsReport): string {
     ...(r.deletes.length === 0 ? ["None."] : r.deletes.map((x) =>
       `- ${x.code} (line ${x.line}), id ${x.id}: joined into ${x.mergedInto}; ${x.links.entities} entity and ${x.links.places} place links go with it`)),
     "",
+    ...decisionsMarkdown(r.decisions, r.unsettled, cell),
     "## Children moved down",
     "",
     ...(r.moves.length === 0 ? ["None."] : r.moves.map((m) => `- ${m.code}: position ${m.from} to ${m.to}`)),
@@ -411,4 +421,4 @@ export async function runDescriptions(
   return finish();
 }
 
-// @version v0.9.0
+// @version v0.10.0

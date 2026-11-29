@@ -1,14 +1,15 @@
 /**
- * Notification fan-out — who hears about a decision, and when.
+ * Notification fan-out — who hears about a decision, and when
  *
+ * This module deals with the writing half of decision notifications: it
+ * turns one event (a ruling, a comment, a human-filed proposal) into one
+ * `notification_outbox` row per person who should hear about it.
  * Nothing on the decisions surface sends mail inline. Ruling is a bulk
- * workflow: an admin clearing a three-hundred-row queue must produce
- * one email, not three hundred. So every notifiable event writes rows
- * instead of messages. This module is the writing half — it turns one
- * event (a ruling, a comment, a human-filed proposal) into one
- * `notification_outbox` row per person who should hear about it, and
- * the sweep that runs on the clock is what turns a pile of those rows
- * into a single digest.
+ * workflow: an admin clearing a three-hundred-row queue must produce one
+ * email, not three hundred. So every notifiable event writes rows
+ * instead of messages, and the sweep that runs on the clock
+ * (`notification-sweep.server.ts`) turns a pile of those rows into a
+ * single digest.
  *
  * WHO HEARS WHAT is settled per kind, and deliberately narrow. A
  * ruling reaches the person who filed the question, because they asked
@@ -41,7 +42,7 @@
  * between the two simply loses the notification — accepted, and the
  * reason the enqueue is not folded into the caller's batch.
  *
- * @version v0.8.0
+ * @version v0.10.0
  */
 
 import { and, eq, inArray, isNotNull, isNull, ne, or } from "drizzle-orm";
@@ -210,3 +211,5 @@ export async function enqueueDecisionNotifications(
     return 0;
   }
 }
+
+// @version v0.10.0

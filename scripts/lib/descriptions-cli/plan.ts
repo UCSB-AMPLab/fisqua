@@ -149,6 +149,15 @@
  * and a create, a delete or a former code of one row is seen by the
  * others.
  *
+ * ## decision
+ *
+ * A row may name, in `decision`, the cataloguing query whose ruling it
+ * carries out. No decision can be cited until cataloguing queries return
+ * as tasks: once every row is planned, `planDescriptionCitations`
+ * (`./decisions.ts`) refuses every row whose `decision` is not empty,
+ * and no decision is read. A file whose `decision` cells are all empty
+ * plans as before, and its changelog rows carry no decision.
+ *
  * ## The rerun contract
  *
  * A file is applied whole or not at all, so a run of the same file
@@ -189,7 +198,7 @@
  * up with the others, and the parents of the descriptions to delete are
  * read by id as well; `readOpsState` (`./images.ts`) reads the rest.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 
 import { getTableColumns } from "drizzle-orm";
@@ -205,6 +214,7 @@ import { chunks, idList, storedValue, typed } from "../authority-merges";
 import { MAX_PATH_CACHE_LENGTH } from "../../../app/lib/import/commit.server";
 import { manifestUrl } from "../../../app/lib/pipeline/manifest-inputs";
 import { escapeSql } from "../sql";
+import { isCalendarDate, startAfterEnd } from "../../../app/lib/date-bounds";
 import {
   CREATE_ONLY_COLUMNS,
   FIELDS,
@@ -231,6 +241,8 @@ import {
   type OpsState,
 } from "./images";
 import { appendAll, maxOf } from "../arrays";
+import { noCitedDecisions, type CitedDecision } from "../cli/decision-citations";
+import { planDescriptionCitations, type DescriptionCitations } from "./decisions";
 
 export { changedSince };
 
@@ -339,6 +351,10 @@ export interface DescriptionsState {
   repositories: Map<string, StoredDescription>;
   /** What set-images, add-former-code and delete-description rows need (`./images.ts`); null when the file has none. */
   ops: OpsState | null;
+  /** The decisions the rows cite, by id: those found (`../cli/decision-citations.ts`). */
+  decisions: Map<string, CitedDecision>;
+  /** The tenant's federation, as read, which a cited decision must belong to. */
+  federationId: string | null;
 }
 
 const text = (v: unknown) => (v === null || v === undefined ? "" : String(v));
@@ -380,7 +396,7 @@ export async function readDescriptionsState(
   options: { fetchManifest?: FetchManifest; bust?: string | null; stop?: (message: string) => Error } = {},
 ): Promise<DescriptionsState> {
   const T = escapeSql(scope.tenantId);
-  const [t] = await rows(`SELECT descriptive_standard FROM tenants WHERE id = ${T}`);
+  const [t] = await rows(`SELECT descriptive_standard, federation_id FROM tenants WHERE id = ${T}`);
   const updates = input.rows.filter(isUpdate);
   const creates = input.rows.filter(isCreate);
   // The codes to ids: the id alone, nothing else.
@@ -494,9 +510,12 @@ export async function readDescriptionsState(
     const d = stored(r, ["id", "tenant_id"]);
     repositories.set(text(d.id), d);
   }
+  // The decisions the rows cite: none is read, as none can be cited (`../cli/decision-citations.ts`).
+  const decisions = noCitedDecisions();
   return {
     tenantId: scope.tenantId, tenantSlug: scope.tenantSlug, standard: t && !blank(t.descriptive_standard) ? text(t.descriptive_standard) : null,
-    byId, byCode, unsettledCodes, journalIds, journalFound, drafts, children, createIds, idsTaken, repositories, ops,
+    byId, byCode, unsettledCodes, journalIds, journalFound, drafts, children, createIds, idsTaken, repositories, ops, decisions,
+    federationId: t && !blank(t.federation_id) ? text(t.federation_id) : null,
   };
 }
 
@@ -550,33 +569,9 @@ function shown(v: string | number | null, other: string | number | null, side: "
   return JSON.stringify(side === "before" ? span.before : span.after);
 }
 
-/** The first and last day a date bound (`YYYY`, `YYYY-MM` or `YYYY-MM-DD`) can name, as text that sorts as the days do. */
-const earliest = (v: string) => (v.length === 4 ? `${v}-01-01` : v.length === 7 ? `${v}-01` : v);
-const latest = (v: string) => (v.length === 4 ? `${v}-12-31` : v.length === 7 ? `${v}-31` : v);
-/** Whether a start bound is after an end bound: the start's first day after the end's last. */
-export const startAfterEnd = (start: string, end: string) => earliest(start) > latest(end);
-
-/**
- * Whether a date bound of the schema's shape names a month or a day of
- * the calendar: a month from 1 to 12, a day within its month, 29
- * February only in a leap year. Documents dated before the Gregorian
- * reform are dated in the Julian calendar, so before 1583 every year
- * divisible by 4 is a leap year; from 1583 the Gregorian rule holds
- * (divisible by 4, and not by 100 unless by 400).
- */
-export function isCalendarDate(v: string): boolean {
-  const m = /^(\d{4})(?:-(\d{2})(?:-(\d{2}))?)?$/.exec(v);
-  if (!m) return false;
-  const year = Number(m[1]);
-  if (m[2] === undefined) return true;
-  const month = Number(m[2]);
-  if (month < 1 || month > 12) return false;
-  if (m[3] === undefined) return true;
-  const day = Number(m[3]);
-  const leap = year < 1583 ? year % 4 === 0 : (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
-  const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
-  return day >= 1 && day <= days;
-}
+// The date checks (`isCalendarDate`, `startAfterEnd`) are shared with the
+// ruling of a cataloguing query about a date (`app/lib/date-bounds.ts`).
+export { isCalendarDate, startAfterEnd };
 
 // ---------------------------------------------------------------------------
 // The plan
@@ -661,6 +656,8 @@ export interface DescriptionsPlan {
   newChildren: Map<string, number>;
   /** The manifests, former codes and deletes of the file (`./images.ts`). */
   ops: OpsPlan;
+  /** The rulings the rows cite (`./decisions.ts`). */
+  citations: DescriptionCitations;
 }
 
 const ref = (r: DescriptionChangeRow) => `${r.file} line ${r.line}`;
@@ -890,6 +887,9 @@ export function planDescriptions(input: { file: string; rows: DescriptionChangeR
     }
   }
 
+  // The rulings the rows cite, once every row is planned.
+  const citations = planDescriptionCitations(plans, state, refuse);
+
   // The rerun contract: a file applies whole, so a run of it again finds every row done. A file with
   // some rows done and others to write was applied before and has changed since: it is refused whole.
   const byLine = [...plans].sort((a, b) => a.row.line - b.row.line);
@@ -904,7 +904,7 @@ export function planDescriptions(input: { file: string; rows: DescriptionChangeR
   }
 
   refusals.sort((a, b) => a.line - b.line);
-  return { rows: plans, refusals: refusals.map(({ ref: r, reason }) => ({ ref: r, reason })), creates, moves, newChildren, ops };
+  return { rows: plans, refusals: refusals.map(({ ref: r, reason }) => ({ ref: r, reason })), creates, moves, newChildren, ops, citations };
 }
 
 interface Sibling {
@@ -1131,4 +1131,4 @@ export function hasWrites(plan: DescriptionsPlan): boolean {
   return plan.rows.some((r) => WRITES.includes(r.status));
 }
 
-// @version v0.9.0
+// @version v0.10.0

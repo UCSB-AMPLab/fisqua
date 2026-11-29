@@ -41,7 +41,11 @@
  * refuses a row that fills another operation's.
  *
  * `changelog_note` is the note of the record's changelog row; `rule` and
- * `evidence` are for the reviewer, read and never written. The columns an
+ * `evidence` are for the reviewer, read and never written. `decision`
+ * names the cataloguing query whose ruling an `update-field` row carries
+ * out, kept apart from the reviewer's `evidence`; `./decisions.ts`
+ * checks the row against the ruling, and the record's changelog row
+ * carries it in `decision_id`. The columns an
  * operation needs (`REQUIRED_UPDATE_COLUMNS` and the other `REQUIRED_*`)
  * must be in the header when a row of that operation is in the file; a
  * column not named here refuses the file whole.
@@ -50,12 +54,13 @@
  * exactly as the file has them, spaces at either end included; every
  * other cell is trimmed, as the editor's forms trim what they store.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 
 import { getTableColumns } from "drizzle-orm";
 import { descriptions } from "../../../app/db/schema";
 import { parseCsv, CsvParseError } from "../../../app/lib/import/csv";
+import { DECISION_COLUMN } from "../cli/decision-citations";
 
 /** A problem that stops the whole run before anything is written. */
 export class DescriptionsStop extends Error {
@@ -82,10 +87,11 @@ export const opOf = (cells: Record<string, string>): string => cells.op || "upda
 const EDITOR_FIELD_KEYS = [
   "title", "localIdentifier", "repositoryId", "translatedTitle", "uniformTitle", "resourceType", "genre", "dateExpression",
   "dateStart", "dateEnd", "dateCertainty", "extent", "dimensions", "medium", "provenance", "scopeContent", "arrangement",
-  "accessConditions", "reproductionConditions", "language", "locationOfOriginals", "locationOfCopies", "findingAids", "notes",
-  "internalNotes", "imprint", "editionStatement", "seriesStatement", "volumeNumber", "issueNumber", "pages", "sectionTitle",
-  "publicationTitle", "adminBiogHistory", "acquisitionInfo", "preferredCitation", "systemOfArrangement",
-  "physicalCharacteristics", "creatorDisplay", "iiifManifestUrl",
+  "accessConditions", "reproductionConditions", "language", "locationOfOriginals", "locationOfCopies", "relatedMaterials",
+  "publicationNote", "findingAids", "notes", "internalNotes", "processingInfo", "imprint", "editionStatement",
+  "seriesStatement", "volumeNumber", "issueNumber", "pages", "sectionTitle", "publicationTitle", "adminBiogHistory",
+  "acquisitionInfo", "preferredCitation", "systemOfArrangement", "physicalCharacteristics", "creatorDisplay",
+  "iiifManifestUrl",
 ] as const;
 
 /**
@@ -149,7 +155,7 @@ export const REQUIRED_DELETE_COLUMNS = ["op", "reference_code", ...DELETE_COLUMN
 export const REVIEWER_COLUMNS = ["rule", "evidence"] as const;
 export const CHANGE_COLUMNS: readonly string[] = [
   "op", ...REQUIRED_UPDATE_COLUMNS, ...CREATE_ONLY_COLUMNS, ...IMAGES_COLUMNS, ...FORMER_CODE_COLUMNS, ...DELETE_COLUMNS,
-  "changelog_note", ...REVIEWER_COLUMNS,
+  "changelog_note", DECISION_COLUMN, ...REVIEWER_COLUMNS,
 ];
 /** The columns each operation fills besides `op`, `reference_code`, `changelog_note` and the reviewer's. */
 export const OP_COLUMNS: Record<Op, readonly string[]> = {
@@ -233,4 +239,4 @@ export function parseDescriptionChangeFile(text: string, file: string): Descript
   return rows;
 }
 
-// @version v0.9.0
+// @version v0.10.0

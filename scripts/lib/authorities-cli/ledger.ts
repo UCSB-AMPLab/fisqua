@@ -77,7 +77,10 @@
  * (`./statements.ts`, `./places.ts`); every ledger row takes the acting
  * user, and the run's clock (epoch ms) except a backfilled split's.
  *
- * @version v0.9.0
+ * The ledger row of moves that cite a decision (`./decisions.ts`)
+ * carries it in its detail, as `decision`.
+ *
+ * @version v0.10.0
  */
 
 import { authorityOperations } from "../../../app/db/schema";
@@ -342,10 +345,22 @@ export interface LedgerBuild {
 }
 
 /** The guards, writes and closing guards of the split and separate ledger rows. */
-export function buildLedgerStatements(plan: LedgerPlan, opts: { userId: string; now: number; federationId: string }): LedgerBuild {
+export function buildLedgerStatements(
+  plan: LedgerPlan,
+  opts: {
+    userId: string; now: number; federationId: string;
+    /** The decision a row cites (`./decisions.ts`): a ledger row of rows citing one carries it in its detail. */
+    decisionOf?: (row: ChangeRow) => string | null;
+  },
+): LedgerBuild {
   const db = composer();
   const out: LedgerBuild = { before: [], writes: [], after: [], splits: 0, separates: 0 };
   const F = escapeSql(opts.federationId);
+  // A ledger row of rows that cite a decision (one decision for all, `./decisions.ts`) records it.
+  const detailOf = (p: LedgerRowPlan) => {
+    const decision = opts.decisionOf?.(p.rows[0]) ?? null;
+    return decision ? { ...p.detail, decision } : p.detail;
+  };
   for (const part of chunks(plan.rows.map((p) => p.id), 200)) {
     out.before.push(guard(`NOT EXISTS (SELECT 1 FROM authority_operations WHERE id IN (${idList(part)}))`, "a ledger id the file writes is taken"));
   }
@@ -367,7 +382,7 @@ export function buildLedgerStatements(plan: LedgerPlan, opts: { userId: string; 
   for (const p of plan.rows) {
     out.writes.push(render(db.insert(authorityOperations).values({
       id: p.id, federationId: opts.federationId, recordType: p.kind, operation: p.operation, sourceId: p.sourceId, targetId: p.targetId,
-      userId: opts.userId, detail: JSON.stringify(p.detail), createdAt: p.targetCreatedAt?.ms ?? opts.now,
+      userId: opts.userId, detail: JSON.stringify(detailOf(p)), createdAt: p.targetCreatedAt?.ms ?? opts.now,
     })));
     if (p.operation === "split") out.splits++;
     else out.separates++;
@@ -380,4 +395,4 @@ export function buildLedgerStatements(plan: LedgerPlan, opts: { userId: string; 
 /** Whether a row records a split or a separate. */
 export const isLedgerRowOp = isLedgerOp;
 
-// @version v0.9.0
+// @version v0.10.0

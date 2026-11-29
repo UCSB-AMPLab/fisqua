@@ -30,7 +30,11 @@
  * (`RECORD_FIELDS`, as the originals file of a split has them) and
  * `gender` serve a field update; `changelog_note` is the note of the
  * row's changelog rows. `rule`, `evidence` and `flag` are for the
- * reviewer: they are read and never written.
+ * reviewer: they are read and never written. `decision` names the
+ * cataloguing query whose ruling the row carries out, kept apart from
+ * the free-text `evidence`; any operation may carry it, and
+ * `./decisions.ts` refuses the rows whose operation does not fit the
+ * ruling. The changelog rows the row writes carry it in `decision_id`.
  *
  * The additions read `new_key`, the new record's fields
  * (`display_name`, `sort_name`, `surname`, `given_name`, `entity_type`,
@@ -139,11 +143,12 @@
  * row's takes the run's clock. The link moves of a file write such rows themselves
  * (`./ledger.ts`).
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 
 import { parseCsv, CsvParseError } from "../../../app/lib/import/csv";
 import { RECORD_FIELDS } from "../entity-splits";
+import { DECISION_COLUMN } from "../cli/decision-citations";
 
 /** A problem that stops the whole run before anything is written. */
 export class AuthoritiesStop extends Error {
@@ -252,7 +257,7 @@ export const CHANGE_COLUMNS = [
   ...new Set([
     ...REQUIRED_COLUMNS, "function_id", "function", "new_function", "new_honorific", "target_codes", "label_to_keep", ...FIELD_UPDATE, ...CREATE_FIELDS,
     "description_code", "place", ...LINK_FIELDS, ...SIDE_FIELDS, ...PLACE_FIELDS, ...PLACE_CURRENT, "new_role", ...LINK_CURRENT, ...MERGE_EVIDENCE_COLUMNS, "changelog_note",
-    ...REVIEWER_COLUMNS,
+    DECISION_COLUMN, ...REVIEWER_COLUMNS,
   ]),
 ] as readonly string[];
 
@@ -320,4 +325,4 @@ export const spacedList = (value: string) => value.split(/\s+/).filter(Boolean);
 /** Variants separated by " | ". */
 export const variantList = (value: string) => value.split(" | ").map((v) => v.trim()).filter(Boolean);
 
-// @version v0.9.0
+// @version v0.10.0

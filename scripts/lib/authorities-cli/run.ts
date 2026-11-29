@@ -46,6 +46,9 @@
  *
  * The report and the console count the split and separate ledger rows
  * the file writes (`./ledger.ts`), and the backfill rows among them.
+ * The report counts, per decision the rows cite, the rows that cite it,
+ * and lists apart the rows citing a ruling that is not settled
+ * (`./decisions.ts`).
  *
  * A file is known by its name. The ids of the records and links an
  * addition makes are made from it, so a renamed file finds none of the
@@ -59,7 +62,7 @@
  * user acts there, the tenant not disabled, the area flags, the tenant's
  * federation, authorities on and the steward test.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 
 import { canWorkInArea } from "../../../app/lib/user-access.server";
@@ -96,6 +99,7 @@ import {
 import { buildAuthorityStatements, type BuildResult } from "./statements";
 import { entityIdentity } from "./additions";
 import { maxOf } from "../arrays";
+import { decisionsMarkdown, type DecisionTally, type UnsettledRow } from "../cli/decision-citations";
 
 export { functionRowId } from "./plan";
 export { AuthoritiesStop } from "./change-file";
@@ -205,6 +209,10 @@ export interface AuthoritiesReport {
    * made gives the code it holds; a refused row gives ''.
    */
   minted: Array<{ line: number; op: string; newKey: string; status: RowStatus; code: string }>;
+  /** Per decision the file cites: how many rows cite it. */
+  decisions: DecisionTally[];
+  /** The rows citing a ruling that is not settled, for the operator. */
+  unsettled: UnsettledRow[];
 }
 
 /** The code a dry run reports for a record still to make. */
@@ -292,6 +300,8 @@ function reportOf(
       changes: r.fields?.changes ?? plan.places.updates.find((u) => u.row === r.row)?.changes ?? {},
     })),
     minted: mintedOf(plan, state, false),
+    decisions: plan.citations.tally,
+    unsettled: plan.citations.unsettled,
   };
 }
 
@@ -377,6 +387,7 @@ function markdownOf(r: AuthoritiesReport): string {
       ...Object.entries(u.changes).map(([k, c]) => `  - ${k}: ${JSON.stringify(c.old)} → ${JSON.stringify(c.new)}`),
     ])),
     "",
+    ...decisionsMarkdown(r.decisions, r.unsettled, cell),
     "## Rows",
     "",
     "| Line | Op | Authority | Function row | Function | Targets | Status |",
@@ -522,4 +533,4 @@ export async function runAuthorities(
   return finish();
 }
 
-// @version v0.9.0
+// @version v0.10.0
