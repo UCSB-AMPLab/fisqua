@@ -14,7 +14,7 @@
 # secrets: CLOUDFLARE_WORKERS_TOKEN (API token with Workers Edit +
 # D1 Edit), CLOUDFLARE_ACCOUNT_ID.
 #
-# Version: v0.8.0
+# Version: v0.10.0
 
 name: Deploy
 
@@ -38,6 +38,9 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: npm run typecheck
+        env:
+          # The type check peaks above Node's default heap on the runner.
+          NODE_OPTIONS: --max-old-space-size=6144
 
   deploy:
     needs: test

@@ -15,10 +15,12 @@
 # Runner: Ubicloud (`ubicloud-standard-4`, 4 vCPU / 16 GB) — comfortable
 # headroom for the Workers vitest pool. Requires the Ubicloud GitHub
 # App installed on the account; without it, runs queue indefinitely.
-# Bump to `ubicloud-standard-8` if pool cold-starts begin pushing past
-# the timeout.
+# The job's limit is 60 minutes: a normal run of the three suites takes
+# about 20, and on a slow runner every file can take three to four times
+# as long, which a 25-minute limit cut off before the Workers suite ended.
+# Bump to `ubicloud-standard-8` if runs on this runner stay slow.
 #
-# @version v0.8.0
+# @version v0.10.0
 
 name: Tests
 
@@ -34,7 +36,7 @@ concurrency:
 jobs:
   test:
     runs-on: ubicloud-standard-4
-    timeout-minutes: 25
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -44,3 +46,6 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: npm run typecheck
+        env:
+          # The type check peaks above Node's default heap on the runner.
+          NODE_OPTIONS: --max-old-space-size=6144
