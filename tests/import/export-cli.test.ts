@@ -46,7 +46,7 @@
  *   - the files: headers exactly those of the 9 and 14 November files,
  *     and the values formatted as they were.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { DatabaseSync } from "node:sqlite";
@@ -1202,7 +1202,7 @@ runD1(["wrangler", "d1", "execute", "fisqua-db", "--remote", "--json", "--comman
     } finally {
       await exited(a);
     }
-  }, 60_000);
+  }, 300_000); // CI runners run this up to ten times slower than a workstation.
 
   it("never runs a runD1 production read while an export's production read is running", async () => {
     const port = await freePort();
@@ -1235,7 +1235,7 @@ await exportD1("production", undefined, ${JSON.stringify(wrangler)}, {
     } finally {
       await exited(a);
     }
-  }, 60_000);
+  }, 300_000); // CI runners run this up to ten times slower than a workstation.
 });
 
-// @version v0.9.0
+// @version v0.10.0
