@@ -16,7 +16,7 @@
  * 404 shape an unknown description would produce, so probe traffic
  * cannot enumerate cross-tenant ids.
  *
- * @version v0.8.0
+ * @version v0.10.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -25,6 +25,7 @@ import { and, eq } from "drizzle-orm";
 import { RouterContextProvider } from "react-router";
 import * as schema from "../../app/db/schema";
 import { DEFAULT_TEST_TENANT_ID, applyMigrations, cleanDatabase } from "../helpers/db";
+import { backfillProjectVolumes } from "../helpers/project-volumes";
 import { createTestUser } from "../helpers/auth";
 import { tenantContext, userContext, type User } from "../../app/context";
 import { makeTenantContext } from "../helpers/context";
@@ -154,6 +155,8 @@ async function seedFixture(db: Db) {
       updatedAt: now,
     },
   ]);
+  // Hold each volume in its project, as migration 0139's backfill does.
+  await backfillProjectVolumes();
 
   await db.insert(schema.volumePages).values([
     {
@@ -569,3 +572,4 @@ describe("/api/qc-flags GET ()", () => {
   });
 });
 
+// @version v0.10.0

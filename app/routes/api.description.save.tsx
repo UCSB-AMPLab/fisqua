@@ -18,7 +18,7 @@
  * over a cataloguer's draft, a cataloguer cannot approve their own
  * entry, etc.).
  *
- * @version v0.7.0
+ * @version v0.10.0
  */
 
 import { userContext, tenantContext } from "../context";
@@ -46,7 +46,7 @@ export async function action({ request, context }: Route.ActionArgs) {
 
   // Crowdsourcing endpoint: 404 where the tenant does not have the
   // module, matching the member routes that call it.
-  requireCapability(tenant, "crowdsourcing");
+  requireCapability(tenant, "work_system");
 
   let body: any;
   try {
@@ -63,9 +63,9 @@ export async function action({ request, context }: Route.ActionArgs) {
 
   try {
     // Check description access
-    const { memberships } = await requireDescriptionAccess(
+    const { memberships, volume } = await requireDescriptionAccess(
       db,
-      tenant.id,
+      tenant,
       entryId,
       user.id,
       user.isAdmin
@@ -85,7 +85,7 @@ export async function action({ request, context }: Route.ActionArgs) {
     }
 
     if (actionType === "approve") {
-      await approveDescription(db, entryId, user.id, role);
+      await approveDescription(db, entryId, user.id, role, volume.projectId);
       return Response.json({ ok: true });
     }
 
@@ -96,7 +96,7 @@ export async function action({ request, context }: Route.ActionArgs) {
           { status: 400 }
         );
       }
-      await sendBackDescription(db, entryId, user.id, role, comment);
+      await sendBackDescription(db, entryId, user.id, role, comment, volume.projectId);
       return Response.json({ ok: true });
     }
 
@@ -122,3 +122,5 @@ export async function action({ request, context }: Route.ActionArgs) {
     return Response.json({ error: "generic" }, { status: 500 });
   }
 }
+
+// @version v0.10.0

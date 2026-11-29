@@ -5,16 +5,19 @@
  * project. It lists every volume the project holds — each one
  * rendered as a `VolumeCard` with its status,
  * assignments, and open-QC-flag count denormalised at read time so the
- * page can render in a single round-trip. Leads can add new volumes
- * from a IIIF manifest URL here; per-volume deep management lives on
+ * page can render in a single round-trip. Leads can add volumes from
+ * a IIIF manifest URL here: a manifest is added through the description
+ * of the workspace with its reference code, and a volume another project
+ * already catalogues is shared rather than made again; per-volume deep management lives on
  * the `$volumeId/manage` page. A manifest URL is accepted from the
  * deployment's allowlist of manifest hosts and from the manifest host of
  * any federation's storage destination.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 
 import { useState } from "react";
+import { requireWorkSystem } from "../lib/tenant";
 import { Form, useActionData } from "react-router";
 import { useTranslation, Trans } from "react-i18next";
 import { userContext, tenantContext } from "../context";
@@ -28,6 +31,8 @@ type AddResult = {
   error?: string;
   volumeName?: string;
   pageCount?: number;
+  /** The volume was already catalogued in another project and is now in this one too. */
+  shared?: boolean;
 };
 
 export function meta(args: Route.MetaArgs) {
@@ -39,6 +44,8 @@ export function meta(args: Route.MetaArgs) {
 }
 
 export async function loader({ params, context }: Route.LoaderArgs) {
+  // Its own work-system gate: no gate rests on the layout above.
+  requireWorkSystem(context.get(tenantContext));
   const { drizzle } = await import("drizzle-orm/d1");
   const { requireProjectRole } = await import("../lib/permissions.server");
   const { getProjectVolumes } = await import("../lib/volumes.server");
@@ -57,21 +64,17 @@ export async function loader({ params, context }: Route.LoaderArgs) {
 
 export async function action({ request, params, context }: Route.ActionArgs) {
   const { drizzle } = await import("drizzle-orm/d1");
-  const { eq, and } = await import("drizzle-orm");
   const { requireProjectRole } = await import("../lib/permissions.server");
-  const { getProjectVolumes, createVolume, deleteVolume } = await import("../lib/volumes.server");
+  const { getProjectVolumes, addVolumeToProject, removeVolumeFromProject } = await import("../lib/volumes.server");
   const { validateManifestUrl, parseManifest, ManifestError } = await import("../lib/iiif.server");
   const { tenantManifestHosts } = await import("../lib/pipeline/tenant-destination.server");
   const { getInstance } = await import("~/middleware/i18next");
-  const { volumes: volumesTable } = await import("../db/schema");
 
   const user = context.get(userContext);
   const tenant = context.get(tenantContext);
-  // The parent layout checks crowdsourcing in its loader, which does
-  // not run for a POST to this route: check it here, before any read
-  // or write.
-  const { requireCapability } = await import("../lib/tenant");
-  requireCapability(tenant, "crowdsourcing");
+  // Each handler checks the work system itself: the layout's loader
+  // runs neither for a POST nor for this route asked for alone.
+  requireWorkSystem(tenant);
   const env = context.cloudflare.env;
   const db = drizzle(env.DB);
   const i18n = getInstance(context);
@@ -139,12 +142,29 @@ export async function action({ request, params, context }: Route.ActionArgs) {
         // Parse manifest
         try {
           const manifest = await parseManifest(url);
-          await createVolume(db, params.id, manifest);
+          const outcome = await addVolumeToProject(db, {
+            projectId: params.id,
+            manifest,
+            userId: user.id,
+            now: Date.now(),
+          });
+          if (!outcome.ok) {
+            const refusal = {
+              no_description: i18n.t("project:manifest.manifest_no_description", { code: manifest.referenceCode }),
+              other_manifest: i18n.t("project:manifest.manifest_other_volume", { code: manifest.referenceCode }),
+              already_in_project: i18n.t("project:manifest.already_in_project"),
+              // Other projects kept changing the volume while it was added.
+              changed: i18n.t("project:error.process_manifest_failed"),
+            }[outcome.reason];
+            results.push({ url, success: false, error: refusal });
+            continue;
+          }
           results.push({
             url,
             success: true,
             volumeName: manifest.name,
             pageCount: manifest.pageCount,
+            shared: outcome.shared,
           });
         } catch (err) {
           const message =
@@ -164,37 +184,27 @@ export async function action({ request, params, context }: Route.ActionArgs) {
         return { _action: "delete-volume" as const, error: i18n.t("project:error.volume_id_required") };
       }
 
-      // Being a lead of params.id authorises deleting volumes OF
-      // params.id. deleteVolume cascades pages, entries, comments,
-      // flags and activity rows, so an unlinked volume id here is a
-      // destructive cross-project write.
-      const [target] = await db
-        .select({ id: volumesTable.id })
-        .from(volumesTable)
-        .where(
-          and(
-            eq(volumesTable.id, volumeId),
-            eq(volumesTable.projectId, params.id)
-          )
-        )
-        .limit(1)
-        .all();
-
-      if (!target) {
-        throw new Response("Volume not found", { status: 404 });
-      }
-
+      // Being a lead of params.id authorises removing volumes OF
+      // params.id: a volume this project does not hold is not found. A
+      // volume another project also holds stays, with its work, for that
+      // project; one held by this project alone is deleted.
+      let removed: Awaited<ReturnType<typeof removeVolumeFromProject>>;
       try {
-        await deleteVolume(db, volumeId);
-        return { _action: "delete-volume" as const, deleted: true };
-      } catch (err) {
-        // deleteVolume throws 400 only for the not-unstarted guard;
-        // never surface the Response body.
-        if (err instanceof Response && err.status === 400) {
-          return { _action: "delete-volume" as const, error: i18n.t("project:error.delete_requires_unstarted") };
-        }
+        removed = await removeVolumeFromProject(db, { tenantId: tenant.id, projectId: params.id, volumeId });
+      } catch {
+        // Never surface server internals.
         return { _action: "delete-volume" as const, error: i18n.t("project:error.delete_failed") };
       }
+      if (!removed.ok && removed.reason === "not_in_project") {
+        throw new Response("Volume not found", { status: 404 });
+      }
+      if (!removed.ok) {
+        // `changed`: another project took or let go of the volume since it
+        // was read; nothing was written.
+        const key = removed.reason === "not_unstarted" ? "project:error.delete_requires_unstarted" : "project:error.delete_failed";
+        return { _action: "delete-volume" as const, error: i18n.t(key) };
+      }
+      return { _action: "delete-volume" as const, deleted: true };
     }
 
     default:
@@ -284,7 +294,9 @@ export default function ProjectVolumes({ loaderData }: Route.ComponentProps) {
                       : "bg-madder-tint text-madder-deep"
                   }`}
                 >
-                  {result.success ? (
+                  {result.success && result.shared ? (
+                    <span>{t("project:volumes.added_shared", { name: result.volumeName })}</span>
+                  ) : result.success ? (
                     <Trans
                       i18nKey="project:volumes.added"
                       values={{ name: result.volumeName, count: result.pageCount }}
@@ -326,4 +338,4 @@ export default function ProjectVolumes({ loaderData }: Route.ComponentProps) {
   );
 }
 
-// @version v0.9.0
+// @version v0.10.0

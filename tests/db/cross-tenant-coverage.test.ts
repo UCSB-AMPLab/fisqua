@@ -28,6 +28,10 @@
  *     crowdsourcing subtree, tenant-scoped since migration 0042; their
  *     loader predicates landed in federation step 4 alongside the writer
  *     plumbing, so the guard holds them against regression too.
+ *   - `projectVolumes` — which projects hold which volume (migration
+ *     0139), with a NOT NULL `tenant_id`, the project's workspace; its
+ *     helpers in `app/lib/project-volumes.server.ts` are scanned with the
+ *     crowdsourcing writer libs
  *   - `entities`, `places`, `vocabulary_terms` — federation-scoped
  *     (`federation_id`, migrations 0045-0048)
  *
@@ -175,7 +179,7 @@
  * tenant-scoped tables (users/repositories/descriptions). See the
  * TENANT_TABLES / FEDERATION_TABLES split below.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 import { describe, it, expect } from "vitest";
 
@@ -221,6 +225,7 @@ const crowdsourcingWriterFiles = import.meta.glob(
     "../../app/lib/qc-flags.server.ts",
     "../../app/lib/resegmentation.server.ts",
     "../../app/lib/workflow.server.ts",
+    "../../app/lib/project-volumes.server.ts",
   ],
   { query: "?raw", import: "default", eager: true },
 ) as Record<string, string>;
@@ -310,6 +315,8 @@ const TENANT_TABLES = [
   "resegmentationFlags",
   "activityLog",
   "drafts",
+  // Which projects hold which volume — migration 0139, NOT NULL tenant_id.
+  "projectVolumes",
   // Media pipeline (migrations 0082-0084). Every table carries a NOT
   // NULL tenant_id; a machine caller's tenant comes from the run row,
   // never from the host.
@@ -480,8 +487,8 @@ const STATEMENT_EXEMPTIONS: ReadonlyArray<StatementExemption> = [
   },
   {
     file: "../../app/lib/volumes.server.ts",
-    match: "eq(volumes.projectId, projectId)",
-    why: "getProjectVolumes keys on the projectId the calling route resolved through the project-role guard",
+    match: "volumeInProjectSql(projectId)",
+    why: "getProjectVolumes keys on the project_volumes rows of the projectId the calling route resolved through the project-role guard",
   },
   {
     file: "../../app/lib/volumes.server.ts",
@@ -572,49 +579,19 @@ const PARENT_FK_EXEMPTIONS: ReadonlyArray<ParentFkExemption> = [
     requires: "requireProjectRole(",
   },
   {
-    file: "../../app/routes/_auth.projects.$id.assignments.tsx",
-    why: "volume and entry reads/writes are linked to params.id in the same statement, behind the lead guard",
-    requires: "requireProjectRole(",
-  },
-  {
-    file: "../../app/routes/_auth.projects.$id.assignments.description.$volumeId.tsx",
-    why: "the volume read is linked to params.id in the same statement, behind the lead guard",
-    requires: "requireProjectRole(",
-  },
-  {
-    file: "../../app/routes/_auth.projects.$id.volumes.$volumeId.manage.tsx",
-    why: "volume reads/writes are linked to params.id behind the lead guard; the user lookups resolve ids taken from that volume's own rows",
-    requires: "requireProjectRole(",
-  },
-  {
-    file: "../../app/routes/_auth.projects.$id.overview.tsx",
-    why: "the entry->volume linkage read exists to prove the submitted entry belongs to params.id, which the guard already bound to the request tenant",
-    requires: "requireProjectRole(",
-  },
-  {
-    file: "../../app/routes/_auth.viewer.$projectId.$volumeId.tsx",
-    why: "volume, page and project reads key on params behind the project guard; the reporter lookups resolve ids taken from this volume's own flags",
-    requires: "requireProjectRole(",
-  },
-  {
-    file: "../../app/routes/api.workflow.tsx",
-    why: "the volume read is linked to the submitted projectId in the same statement, behind the project guard",
-    requires: "requireProjectRole(",
-  },
-  {
     file: "../../app/routes/api.comments.tsx",
     why: "the QC-flag and volume reads resolve the comment's anchor for the access guard that follows",
     requires: "requireEntryAccess",
   },
   {
     file: "../../app/routes/api.comments.$id.tsx",
-    why: "the comment and volume reads resolve the target back to its project, which the guard then checks against the request tenant",
-    requires: "requireProjectRole(",
+    why: "the comment read resolves the target's volume for requireVolumeRole, which checks it against the request tenant",
+    requires: "requireVolumeRole(",
   },
   {
     file: "../../app/routes/api.comments.$id.resolve.tsx",
-    why: "the comment and volume reads resolve the target back to its project, which the guard then checks against the request tenant",
-    requires: "requireProjectRole(",
+    why: "the comment read resolves the target's volume for requireVolumeRole, which checks it against the request tenant",
+    requires: "requireVolumeRole(",
   },
   {
     file: "../../app/routes/api.qc-flags.tsx",
@@ -623,13 +600,13 @@ const PARENT_FK_EXEMPTIONS: ReadonlyArray<ParentFkExemption> = [
   },
   {
     file: "../../app/routes/api.resegmentation.tsx",
-    why: "flag and volume reads resolve the flag's anchor for the project guard that follows",
-    requires: "requireProjectRole(",
+    why: "flag reads resolve the flag's anchor for the entry and volume guards that follow",
+    requires: "requireVolumeRole(",
   },
   {
     file: "../../app/routes/api.entries.save.tsx",
-    why: "the volume reads and the status bump key on a volumeId the entry guard already resolved inside the request tenant",
-    requires: "requireProjectRole(",
+    why: "the volume reads and the status bump key on a volumeId that requireVolumeRole resolved inside the request tenant",
+    requires: "requireVolumeRole(",
   },
   {
     file: "../../app/lib/description.server.ts",
@@ -1049,6 +1026,7 @@ describe("cross-tenant coverage", () => {
       "resegmentationFlags",
       "activityLog",
       "drafts",
+      "projectVolumes",
       "pipelineRecipeDeclarations",
       "pipelineVolumes",
       "pipelineVolumePages",
@@ -1092,6 +1070,7 @@ describe("cross-tenant coverage", () => {
       "resegmentationFlags",
       "activityLog",
       "drafts",
+      "projectVolumes",
       "pipelineRecipeDeclarations",
       "pipelineVolumes",
       "pipelineVolumePages",
@@ -1123,4 +1102,4 @@ describe("cross-tenant coverage", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.10.0

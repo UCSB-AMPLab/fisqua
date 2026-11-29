@@ -7,7 +7,7 @@
  * additionally enforces the lead-only resolver rule. GET lists open
  * flags for the requested volume or entry.
  *
- * @version v0.7.0
+ * @version v0.10.0
  */
 import { userContext, tenantContext } from "../context";
 import { requireCapability } from "../lib/tenant";
@@ -32,14 +32,15 @@ const ALLOWED_RESOLVE_STATUSES = ["resolved", "wontfix"] as const;
 export async function action({ request, context }: Route.ActionArgs) {
   const { drizzle } = await import("drizzle-orm/d1");
   const { eq } = await import("drizzle-orm");
-  const { requireProjectRole, requirePageAccess } = await import(
+  const { requirePageAccess } = await import(
  "../lib/permissions.server"
   );
   const { createQcFlag, resolveQcFlag } = await import(
  "../lib/qc-flags.server"
   );
   const { logActivity } = await import("../lib/workflow.server");
-  const { qcFlags, volumes, volumePages } = await import("../db/schema");
+  const { qcFlags, volumePages } = await import("../db/schema");
+  const { requireVolumeRole } = await import("../lib/project-volumes.server");
   const { z } = await import("zod");
 
   const user = context.get(userContext);
@@ -48,7 +49,7 @@ export async function action({ request, context }: Route.ActionArgs) {
 
   // Crowdsourcing endpoint: 404 where the tenant does not have the
   // module, matching the member routes that call it.
-  requireCapability(tenant, "crowdsourcing");
+  requireCapability(tenant, "work_system");
 
   if (request.method === "POST") {
  let body: any;
@@ -88,7 +89,7 @@ export async function action({ request, context }: Route.ActionArgs) {
  // Access guard — any project member can raise a flag.
  const { volume } = await requirePageAccess(
  db,
- tenant.id,
+ tenant,
  pageId,
  user.id,
  user.isAdmin
@@ -100,18 +101,9 @@ export async function action({ request, context }: Route.ActionArgs) {
  );
  }
 
- // Membership check for role-gated access (the project role is
- // also the place where non-members get a 403). `requirePageAccess`
- // already performed the membership read indirectly; this explicit
- // call mirrors other mutation sites for parity.
- await requireProjectRole(
- db,
- tenant.id,
- user.id,
- volume.projectId,
- [...PROJECT_ROLES],
- user.isAdmin
- );
+ // `requirePageAccess` has already checked the caller's role on the
+      // volume through its holding projects (non-members get a 403
+      // there), and `volume.projectId` is the project it found.
 
  const result = await createQcFlag(db, {
  volumeId,
@@ -201,27 +193,17 @@ export async function action({ request, context }: Route.ActionArgs) {
  return Response.json({ error: "Flag not found" }, { status: 404 });
  }
 
- const [volume] = await db
- .select({ id: volumes.id, projectId: volumes.projectId })
- .from(volumes)
- .where(eq(volumes.id, flag.volumeId))
- .limit(1)
- .all();
- if (!volume) {
- return Response.json(
- { error: "Volume not found" },
- { status: 404 }
- );
- }
-
- await requireProjectRole(
- db,
- tenant.id,
- user.id,
- volume.projectId,
- ["lead"],
- user.isAdmin
- );
+ // Lead of any project that holds the flag's volume; 404 when no
+      // project of the request tenant holds it.
+      const { projectId: volumeProjectId } = await requireVolumeRole(
+        db,
+        tenant,
+        user.id,
+        flag.volumeId,
+        ["lead"],
+        user.isAdmin
+      );
+      const volume = { id: flag.volumeId, projectId: volumeProjectId };
 
  await resolveQcFlag(
  db,
@@ -272,10 +254,8 @@ export async function loader({ request, context }: Route.LoaderArgs) {
   }
 
   const { drizzle } = await import("drizzle-orm/d1");
-  const { eq } = await import("drizzle-orm");
-  const { requireProjectRole } = await import("../lib/permissions.server");
+  const { requireVolumeRole } = await import("../lib/project-volumes.server");
   const { getQcFlagsForVolume } = await import("../lib/qc-flags.server");
-  const { volumes } = await import("../db/schema");
 
   const user = context.get(userContext);
   const tenant = context.get(tenantContext);
@@ -283,7 +263,7 @@ export async function loader({ request, context }: Route.LoaderArgs) {
 
   // Crowdsourcing endpoint: 404 where the tenant does not have the
   // module, matching the member routes that call it.
-  requireCapability(tenant, "crowdsourcing");
+  requireCapability(tenant, "work_system");
 
   const url = new URL(request.url);
   const volumeId = url.searchParams.get("volumeId");
@@ -310,25 +290,14 @@ export async function loader({ request, context }: Route.LoaderArgs) {
   }
 
   try {
- const [volume] = await db
- .select({ id: volumes.id, projectId: volumes.projectId })
- .from(volumes)
- .where(eq(volumes.id, volumeId))
- .limit(1)
- .all();
-
- if (!volume) {
- return Response.json({ error: "Volume not found" }, { status: 404 });
- }
-
- await requireProjectRole(
- db,
- tenant.id,
- user.id,
- volume.projectId,
- [...PROJECT_ROLES],
- user.isAdmin
- );
+ await requireVolumeRole(
+      db,
+      tenant,
+      user.id,
+      volumeId,
+      [...PROJECT_ROLES],
+      user.isAdmin
+    );
 
  const flags = await getQcFlagsForVolume(db, volumeId, { statuses });
  return Response.json({ flags });
@@ -342,3 +311,4 @@ export async function loader({ request, context }: Route.LoaderArgs) {
   }
 }
 
+// @version v0.10.0

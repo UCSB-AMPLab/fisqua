@@ -14,10 +14,11 @@
  * rejected by the project-role guard before the UI renders, so the page
  * can assume it is always running as a lead.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 
 import { useState } from "react";
+import { requireWorkSystem } from "../lib/tenant";
 import { Form, Link, useFetcher, useRevalidator } from "react-router";
 import { useTranslation } from "react-i18next";
 import { Loader2 } from "lucide-react";
@@ -48,10 +49,13 @@ export function meta(args: Route.MetaArgs) {
 }
 
 export async function loader({ params, context }: Route.LoaderArgs) {
+  // Its own work-system gate: no gate rests on the layout above.
+  requireWorkSystem(context.get(tenantContext));
   const { drizzle } = await import("drizzle-orm/d1");
   const { eq, sql, and, inArray } = await import("drizzle-orm");
   const { requireProjectRole } = await import("../lib/permissions.server");
   const { volumes, entries, users, projectMembers } = await import("../db/schema");
+  const { volumeInProjectSql } = await import("../lib/project-volumes.server");
   const { getValidTransitions } = await import("../lib/workflow");
   const { getQcFlagsForVolume } = await import("../lib/qc-flags.server");
 
@@ -65,11 +69,11 @@ export async function loader({ params, context }: Route.LoaderArgs) {
   const [volume] = await db
     .select()
     .from(volumes)
-    .where(eq(volumes.id, params.volumeId))
+    .where(and(eq(volumes.id, params.volumeId), eq(volumes.tenantId, tenant.id), volumeInProjectSql(params.id)))
     .limit(1)
     .all();
 
-  if (!volume || volume.projectId !== params.id) {
+  if (!volume) {
     throw new Response("Volume not found", { status: 404 });
   }
 
@@ -187,17 +191,16 @@ export async function action({ request, params, context }: Route.ActionArgs) {
   const { redirect } = await import("react-router");
   const { requireProjectRole } = await import("../lib/permissions.server");
   const { volumes, projectMembers } = await import("../db/schema");
-  const { deleteVolume, forceDeleteVolume } = await import("../lib/volumes.server");
+  const { volumeInProjectSql } = await import("../lib/project-volumes.server");
+  const { removeVolumeFromProject, forceDeleteVolume } = await import("../lib/volumes.server");
   const { transitionVolumeStatus } = await import("../lib/workflow.server");
   const { getInstance } = await import("~/middleware/i18next");
 
   const user = context.get(userContext);
   const tenant = context.get(tenantContext);
-  // The parent layout checks crowdsourcing in its loader, which does
-  // not run for a POST to this route: check it here, before any read
-  // or write.
-  const { requireCapability } = await import("../lib/tenant");
-  requireCapability(tenant, "crowdsourcing");
+  // Each handler checks the work system itself: the layout's loader
+  // runs neither for a POST nor for this route asked for alone.
+  requireWorkSystem(tenant);
   const env = context.cloudflare.env;
   const db = drizzle(env.DB);
   const i18n = getInstance(context);
@@ -212,7 +215,7 @@ export async function action({ request, params, context }: Route.ActionArgs) {
     .select({ id: volumes.id })
     .from(volumes)
     .where(
-      and(eq(volumes.id, params.volumeId), eq(volumes.projectId, params.id))
+      and(eq(volumes.id, params.volumeId), eq(volumes.tenantId, tenant.id), volumeInProjectSql(params.id))
     )
     .limit(1)
     .all();
@@ -315,6 +318,7 @@ export async function action({ request, params, context }: Route.ActionArgs) {
         targetStatus,
         user.id,
         workflowRoles,
+        params.id,
         comment || undefined
       );
       return {
@@ -341,7 +345,15 @@ export async function action({ request, params, context }: Route.ActionArgs) {
       if (intent === "forceDelete") {
         await forceDeleteVolume(db, params.volumeId);
       } else {
-        await deleteVolume(db, params.volumeId);
+        // Removes the volume from this project; deletes it only when no
+        // other project holds it.
+        const removed = await removeVolumeFromProject(db, { tenantId: tenant.id, projectId: params.id, volumeId: params.volumeId });
+        if (!removed.ok) {
+          return {
+            ok: false,
+            error: i18n.t(removed.reason === "not_unstarted" ? "project:error.delete_requires_unstarted" : "project:error.delete_failed"),
+          };
+        }
       }
       throw redirect(`/projects/${params.id}/volumes`);
     } catch (err) {
@@ -866,4 +878,4 @@ export default function VolumeManagePage({
   );
 }
 
-// @version v0.9.0
+// @version v0.10.0

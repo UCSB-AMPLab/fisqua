@@ -23,7 +23,7 @@
  * shift from "expect rejects" to "expect status unchanged" — the
  * `expectRollback` helper documents both branches.
  *
- * @version v0.4.1
+ * @version v0.10.0
  */
 
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
@@ -111,6 +111,7 @@ describe("transitionVolumeStatus atomicity", () => {
       "in_progress",
       user.id,
       "cataloguer",
+      projectId,
     );
 
     // (a) volumes row reflects the new status.
@@ -165,6 +166,7 @@ describe("transitionVolumeStatus atomicity", () => {
         "in_progress",
         badUserId,
         "cataloguer",
+        projectId,
       ),
     ).rejects.toThrow();
 
@@ -202,6 +204,7 @@ describe("transitionVolumeStatus atomicity", () => {
         "segmented",
         user.id,
         "cataloguer",
+        projectId,
       ),
     ).rejects.toBeInstanceOf(Response);
 
@@ -250,6 +253,7 @@ describe("transitionVolumeStatus atomicity", () => {
         "in_progress",
         user.id,
         "cataloguer",
+        projectId,
       );
     } finally {
       (env.DB as any).batch = originalBatch;
@@ -260,4 +264,4 @@ describe("transitionVolumeStatus atomicity", () => {
   });
 });
 
-// @version v0.4.1
+// @version v0.10.0

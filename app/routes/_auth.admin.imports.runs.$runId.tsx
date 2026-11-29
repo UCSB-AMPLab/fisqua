@@ -20,7 +20,7 @@
  * capability and read the run tenant-scoped through `getRun` (a
  * first-class `tenant_id` filter), so a cross-tenant run id 404s.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 
 import { useEffect, useState } from "react";
@@ -102,7 +102,12 @@ export async function loader({ context, params }: Route.LoaderArgs) {
     run.status === "complete" &&
     !run.revertedByRunId;
 
-  return { run, counts, canRevert };
+  // Descriptions the run created that are volumes in cataloguing: a revert
+  // would delete them, so it is refused, and the page says so first.
+  const { anchoredDescriptionsOfRun } = await import("~/lib/import/revert.server");
+  const anchoredCodes = canRevert ? await anchoredDescriptionsOfRun(db, tenant.id, run.id) : [];
+
+  return { run, counts, canRevert, anchoredCodes };
 }
 
 export async function action({ context, params, request }: Route.ActionArgs) {
@@ -148,7 +153,11 @@ export async function action({ context, params, request }: Route.ActionArgs) {
   const justificationRaw = String(formData.get("justification") ?? "").trim();
   const justification = justificationRaw === "" ? null : justificationRaw;
 
-  const { mintRevertRun } = await import("~/lib/import/revert.server");
+  const { mintRevertRun, anchoredDescriptionsOfRun } = await import("~/lib/import/revert.server");
+  const anchoredCodes = await anchoredDescriptionsOfRun(db, tenant.id, target.id);
+  if (anchoredCodes.length > 0) {
+    return { ok: false as const, error: "hasVolumes", codes: anchoredCodes };
+  }
   const minted = await mintRevertRun(db, {
     tenantId: tenant.id,
     userId: user.id,
@@ -165,12 +174,13 @@ export async function action({ context, params, request }: Route.ActionArgs) {
   const { runId: revertRunId } = minted;
 
   // Launch the Workflow after the mint has landed (the commit pattern). The
-  // instance id derives from the TARGET (a target is reverted at most once,
-  // so a duplicate create() collides at the Workflows layer too). A create
+  // instance id is the revert run's own: a target whose earlier revert was
+  // refused and let it go can be reverted again, and Cloudflare keeps the
+  // failed instance's id. The double-submit mutex is the mint. A create
   // failure tombstones the revert run AND releases the target lock, since
   // nothing was applied yet.
   context.cloudflare.ctx.waitUntil(
-    env.IMPORT_REVERT.create({ id: `revert-${target.id}`, params: { runId: revertRunId } })
+    env.IMPORT_REVERT.create({ id: `revert-${revertRunId}`, params: { runId: revertRunId } })
       .then(() => undefined)
       .catch(async (err: unknown) => {
         const { drizzle } = await import("drizzle-orm/d1");
@@ -199,7 +209,7 @@ function Stat({ value, label }: { value: number; label: string }) {
 export default function ImportRunDetailPage({ loaderData }: Route.ComponentProps) {
   const { t } = useTranslation("imports");
   const { formatIsoDateTime } = useFormatters();
-  const { run, counts, canRevert } = loaderData;
+  const { run, counts, canRevert, anchoredCodes } = loaderData;
   const actionData = useActionData<typeof action>();
   const revalidator = useRevalidator();
   const navigation = useNavigation();
@@ -475,9 +485,15 @@ export default function ImportRunDetailPage({ loaderData }: Route.ComponentProps
             {isRevert ? t("revert.helpRevertOfRevert") : t("revert.help")}
           </p>
 
-          {revertError && (
+          {anchoredCodes.length > 0 ? (
             <div role="alert" className="mt-3 rounded-md border border-madder bg-madder-tint px-4 py-3 text-sm text-madder-deep">
-              {t(`revert.errors.${revertError}`)}
+              {t("revert.errors.hasVolumes", { codes: anchoredCodes.join(", ") })}
+            </div>
+          ) : revertError && (
+            <div role="alert" className="mt-3 rounded-md border border-madder bg-madder-tint px-4 py-3 text-sm text-madder-deep">
+              {revertError === "hasVolumes" && actionData && "codes" in actionData
+                ? t("revert.errors.hasVolumes", { codes: (actionData.codes as string[]).join(", ") })
+                : t(`revert.errors.${revertError}`)}
             </div>
           )}
 
@@ -542,4 +558,4 @@ export default function ImportRunDetailPage({ loaderData }: Route.ComponentProps
   );
 }
 
-/* @version v0.9.0 */
+// @version v0.10.0

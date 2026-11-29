@@ -42,7 +42,7 @@
  * reference-code pattern, was removed with it; `REFERENCE_CODE_PATTERN`
  * here no longer has a copy to mirror.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 import { eq, and, isNull, inArray, sql, desc } from "drizzle-orm";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
@@ -240,7 +240,8 @@ export async function getPromotableEntries(
  *
  * Steps (mapping-then-persist ordering):
  * a. Validate inputs (type, status, volumeId, idempotency, ref code format & uniqueness)
- * b. Load parent context (description matching volume referenceCode)
+ * b. Load parent context (the volume's anchored description, or the one
+ *    matching its referenceCode when it has no anchor)
  * c. Load volume manifest and parse pages
  * d. Map entries to descriptions (pure)
  * e. Build IIIF manifests (pure)
@@ -405,23 +406,23 @@ export async function promoteEntries(
     throw new PromotionError("volume_not_found", { id: volumeId });
   }
 
-  // find description matching volume's referenceCode. Scope by
-  // tenantId so a volume reference code that happens to collide with
-  // a description in a different tenant cannot become the promotion
-  // parent. The mapper at line ~417 below assigns
-  // `parentDescriptionId: parentDescription.id` and writes the
-  // calling tenantId to the new row; without this filter, a tenant
-  // could silently graft new descriptions onto another tenant's
-  // parent. Today's global-unique index on referenceCode makes the
-  // collision rare, but this is defence-in-depth for the day that
-  // changes (a future multi-tenant ref-code uniqueness review).
+  // The parent is the volume's own description: the one it is anchored
+  // to (`volumes.description_id`) when it is set, and otherwise the
+  // description with the volume's reference code. A volume's code can be
+  // edited after it was anchored, so the anchor wins. Both reads are
+  // scoped by tenantId so that a description of another tenant can
+  // never become the promotion parent: the mapper below assigns
+  // `parentDescriptionId: parentDescription.id` and writes the calling
+  // tenantId to the new row.
   const parentDescription = await db
     .select()
     .from(descriptions)
     .where(
       and(
         eq(descriptions.tenantId, tenantId),
-        eq(descriptions.referenceCode, volume.referenceCode),
+        volume.descriptionId
+          ? eq(descriptions.id, volume.descriptionId)
+          : eq(descriptions.referenceCode, volume.referenceCode),
       ),
     )
     .get();
@@ -610,4 +611,4 @@ export async function promoteEntries(
   return { promoted, skipped, errors };
 }
 
-// @version v0.9.0
+// @version v0.10.0

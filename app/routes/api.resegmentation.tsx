@@ -22,7 +22,7 @@
  * reachable from the identifier the request supplies, not assumed
  * from the identifier the caller happens to have used elsewhere.
  *
- * @version v0.7.0
+ * @version v0.10.0
  */
 
 import { userContext, tenantContext } from "../context";
@@ -39,7 +39,7 @@ export async function action({ request, context }: Route.ActionArgs) {
     "../lib/resegmentation.server"
   );
   const { logActivity } = await import("../lib/workflow.server");
-  const { volumes, resegmentationFlags } = await import("../db/schema");
+  const { resegmentationFlags } = await import("../db/schema");
 
   const user = context.get(userContext);
   const tenant = context.get(tenantContext);
@@ -47,7 +47,7 @@ export async function action({ request, context }: Route.ActionArgs) {
 
   // Crowdsourcing endpoint: 404 where the tenant does not have the
   // module, matching the member routes that call it.
-  requireCapability(tenant, "crowdsourcing");
+  requireCapability(tenant, "work_system");
 
   if (request.method === "POST") {
     let body: any;
@@ -74,7 +74,7 @@ export async function action({ request, context }: Route.ActionArgs) {
       // Verify entry access
       const { volume } = await requireEntryAccess(
         db,
-        tenant.id,
+        tenant,
         entryId,
         user.id,
         user.isAdmin
@@ -148,7 +148,7 @@ export async function action({ request, context }: Route.ActionArgs) {
         throw new Response("Not Found", { status: 404 });
       }
 
-      await requireEntryAccess(db, tenant.id, flag.entryId, user.id, user.isAdmin);
+      await requireEntryAccess(db, tenant, flag.entryId, user.id, user.isAdmin);
 
       await resolveResegmentationFlag(db, flagId, user.id);
       return Response.json({ ok: true });
@@ -175,9 +175,8 @@ export async function loader({ request, context }: Route.LoaderArgs) {
 
   const { drizzle } = await import("drizzle-orm/d1");
   const { eq } = await import("drizzle-orm");
-  const { requireProjectRole } = await import("../lib/permissions.server");
+  const { requireVolumeRole } = await import("../lib/project-volumes.server");
   const { getOpenFlags } = await import("../lib/resegmentation.server");
-  const { volumes } = await import("../db/schema");
 
   const user = context.get(userContext);
   const tenant = context.get(tenantContext);
@@ -185,7 +184,7 @@ export async function loader({ request, context }: Route.LoaderArgs) {
 
   // Crowdsourcing endpoint: 404 where the tenant does not have the
   // module, matching the member routes that call it.
-  requireCapability(tenant, "crowdsourcing");
+  requireCapability(tenant, "work_system");
 
   const url = new URL(request.url);
   const volumeId = url.searchParams.get("volumeId");
@@ -199,22 +198,11 @@ export async function loader({ request, context }: Route.LoaderArgs) {
 
   try {
     // Verify volume access
-    const [volume] = await db
-      .select({ projectId: volumes.projectId })
-      .from(volumes)
-      .where(eq(volumes.id, volumeId))
-      .limit(1)
-      .all();
-
-    if (!volume) {
-      return Response.json({ error: "Volume not found" }, { status: 404 });
-    }
-
-    await requireProjectRole(
+    await requireVolumeRole(
       db,
-      tenant.id,
+      tenant,
       user.id,
-      volume.projectId,
+      volumeId,
       [...PROJECT_ROLES],
       user.isAdmin
     );
@@ -235,3 +223,5 @@ export async function loader({ request, context }: Route.LoaderArgs) {
     return Response.json({ error: "generic" }, { status: 500 });
   }
 }
+
+// @version v0.10.0

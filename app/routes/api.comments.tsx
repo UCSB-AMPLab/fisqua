@@ -7,7 +7,7 @@
  * project-role guard so a cataloguer never sees a thread on a project
  * they do not belong to.
  *
- * @version v0.7.0
+ * @version v0.10.0
  */
 import { userContext, tenantContext } from "../context";
 import { requireCapability } from "../lib/tenant";
@@ -19,11 +19,12 @@ import type { Route } from "./+types/api.comments";
 export async function action({ request, context }: Route.ActionArgs) {
   const { drizzle } = await import("drizzle-orm/d1");
   const { eq } = await import("drizzle-orm");
-  const { requireEntryAccess, requirePageAccess, requireProjectRole, highestProjectRole } =
- await import("../lib/permissions.server");
+  const { requireEntryAccess, requirePageAccess, highestProjectRole } =
+    await import("../lib/permissions.server");
+  const { requireVolumeRole } = await import("../lib/project-volumes.server");
   const { createComment } = await import("../lib/comments.server");
   const { logActivity } = await import("../lib/workflow.server");
-  const { qcFlags, volumes } = await import("../db/schema");
+  const { qcFlags } = await import("../db/schema");
   const { z } = await import("zod");
 
   const user = context.get(userContext);
@@ -32,7 +33,7 @@ export async function action({ request, context }: Route.ActionArgs) {
 
   // Crowdsourcing endpoint: 404 where the tenant does not have the
   // module, matching the member routes that call it.
-  requireCapability(tenant, "crowdsourcing");
+  requireCapability(tenant, "work_system");
 
   if (request.method === "POST") {
  let body: any;
@@ -97,7 +98,7 @@ export async function action({ request, context }: Route.ActionArgs) {
  if (entryId) {
  const { memberships, volume } = await requireEntryAccess(
  db,
- tenant.id,
+ tenant,
  entryId,
  user.id,
  user.isAdmin
@@ -113,7 +114,7 @@ export async function action({ request, context }: Route.ActionArgs) {
  } else if (pageId) {
  const { volume } = await requirePageAccess(
  db,
- tenant.id,
+ tenant,
  pageId,
  user.id,
  user.isAdmin
@@ -124,17 +125,17 @@ export async function action({ request, context }: Route.ActionArgs) {
  { status: 400 }
  );
  }
- // requirePageAccess does not return the member row; resolve the
- // caller's effective role on the project so comments carry the
- // correct provenance on page-targeted posts too.
- const memberships = await requireProjectRole(
- db,
- tenant.id,
- user.id,
- volume.projectId,
- [...PROJECT_ROLES],
- user.isAdmin
- );
+ // requirePageAccess does not return the member rows; resolve the
+      // caller's roles on the volume so comments carry the correct
+      // provenance on page-targeted posts too.
+      const { memberships } = await requireVolumeRole(
+        db,
+        tenant,
+        user.id,
+        volume.id,
+        [...PROJECT_ROLES],
+        user.isAdmin
+      );
  authorRole = highestProjectRole(memberships) ?? "cataloguer";
  projectId = volume.projectId;
  } else {
@@ -153,35 +154,25 @@ export async function action({ request, context }: Route.ActionArgs) {
  );
  }
 
- const [volume] = await db
- .select({ id: volumes.id, projectId: volumes.projectId })
- .from(volumes)
- .where(eq(volumes.id, flag.volumeId))
- .limit(1)
- .all();
- if (!volume) {
- return Response.json(
- { error: "Volume not found for flag" },
- { status: 404 }
- );
- }
- if (volume.id !== volumeId) {
- return Response.json(
- { error: "volumeId does not match flag's volume" },
- { status: 400 }
- );
- }
+ if (flag.volumeId !== volumeId) {
+        return Response.json(
+          { error: "volumeId does not match flag's volume" },
+          { status: 400 }
+        );
+      }
 
- const memberships = await requireProjectRole(
- db,
- tenant.id,
- user.id,
- volume.projectId,
- [...PROJECT_ROLES],
- user.isAdmin
- );
- authorRole = highestProjectRole(memberships) ?? "cataloguer";
- projectId = volume.projectId;
+      // 404 when the flag's volume is not in the request tenant or no
+      // project of it holds the volume.
+      const volumeRole = await requireVolumeRole(
+        db,
+        tenant,
+        user.id,
+        flag.volumeId,
+        [...PROJECT_ROLES],
+        user.isAdmin
+      );
+      authorRole = highestProjectRole(volumeRole.memberships) ?? "cataloguer";
+      projectId = volumeRole.projectId;
  }
 
  const result = await createComment(db, {
@@ -251,7 +242,7 @@ export async function loader({ request, context }: Route.LoaderArgs) {
 
   // Crowdsourcing endpoint: 404 where the tenant does not have the
   // module, matching the member routes that call it.
-  requireCapability(tenant, "crowdsourcing");
+  requireCapability(tenant, "work_system");
 
   const url = new URL(request.url);
   const entryId = url.searchParams.get("entryId");
@@ -269,12 +260,12 @@ export async function loader({ request, context }: Route.LoaderArgs) {
 
   try {
  if (entryId) {
- await requireEntryAccess(db, tenant.id, entryId, user.id, user.isAdmin);
+ await requireEntryAccess(db, tenant, entryId, user.id, user.isAdmin);
  const comments = await getCommentsForEntry(db, entryId);
  return Response.json({ comments });
  }
 
- await requirePageAccess(db, tenant.id, pageId!, user.id, user.isAdmin);
+ await requirePageAccess(db, tenant, pageId!, user.id, user.isAdmin);
  const comments = await getCommentsForPage(db, pageId!);
  return Response.json({ comments });
   } catch (err) {
@@ -287,3 +278,4 @@ export async function loader({ request, context }: Route.LoaderArgs) {
   }
 }
 
+// @version v0.10.0

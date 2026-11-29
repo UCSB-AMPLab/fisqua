@@ -21,12 +21,13 @@
  * per-user activity timeline reflect the change without a separate
  * write path.
  *
- * @version v0.7.0
+ * @version v0.10.0
  */
 
 import { userContext, tenantContext } from "../context";
 import { requireCapability } from "../lib/tenant";
 import { PROJECT_ROLES } from "../lib/validation/enums";
+import { highestProjectRole } from "../lib/workflow";
 import type { Route } from "./+types/api.entries.save";
 
 export async function action({ request, context }: Route.ActionArgs) {
@@ -36,10 +37,8 @@ export async function action({ request, context }: Route.ActionArgs) {
 
   const { drizzle } = await import("drizzle-orm/d1");
   const { eq, and, isNotNull } = await import("drizzle-orm");
-  const {
-    requireProjectRole,
-    requireVolumeAccess,
-  } = await import("../lib/permissions.server");
+    const { requireVolumeAccess } = await import("../lib/permissions.server");
+  const { requireVolumeRole } = await import("../lib/project-volumes.server");
   const { saveEntries } = await import("../lib/entries.server");
   const { logActivity } = await import("../lib/workflow.server");
   const { volumes, entries } = await import("../db/schema");
@@ -50,7 +49,7 @@ export async function action({ request, context }: Route.ActionArgs) {
 
   // Crowdsourcing endpoint: 404 where the tenant does not have the
   // module, matching the member routes that call it.
-  requireCapability(tenant, "crowdsourcing");
+  requireCapability(tenant, "work_system");
 
   const formData = await request.formData();
   const actionType = formData.get("_action") as string | null;
@@ -61,8 +60,8 @@ export async function action({ request, context }: Route.ActionArgs) {
     if (!volumeId) {
       return Response.json({ error: "volumeId is required" }, { status: 400 });
     }
-    return handleAcceptCorrections(db, tenant.id, user.id, user.isAdmin, volumeId, {
-      eq, and, isNotNull, requireProjectRole, requireVolumeAccess, logActivity, volumes, entries,
+        return handleAcceptCorrections(db, tenant, user.id, user.isAdmin, volumeId, {
+      eq, and, isNotNull, requireVolumeRole, requireVolumeAccess, logActivity, volumes, entries,
     });
   }
 
@@ -76,10 +75,9 @@ export async function action({ request, context }: Route.ActionArgs) {
     );
   }
 
-  // Look up volume to get projectId, status, and assignment info
-  const volume = await db
+  // Look up the volume's status and assignment info
+  const volumeRow = await db
     .select({
-      projectId: volumes.projectId,
       status: volumes.status,
       assignedTo: volumes.assignedTo,
       assignedReviewer: volumes.assignedReviewer,
@@ -88,21 +86,25 @@ export async function action({ request, context }: Route.ActionArgs) {
     .where(eq(volumes.id, volumeId))
     .get();
 
-  if (!volume) {
+    if (!volumeRow) {
     return Response.json({ error: "Volume not found" }, { status: 404 });
   }
 
-  // Extend access: lead, cataloguer, and reviewer can save (not just lead)
-  const memberships = await requireProjectRole(
+  // Extend access: lead, cataloguer, and reviewer can save (not just
+  // lead), through any project that holds the volume.
+  const { projectId, memberships } = await requireVolumeRole(
     db,
-    tenant.id,
+    tenant,
     user.id,
-    volume.projectId,
+    volumeId,
     [...PROJECT_ROLES],
     user.isAdmin
   );
+  const volume = { ...volumeRow, projectId };
 
-  const userRole = memberships[0]?.role ?? "cataloguer";
+  // The strongest role the user holds in any project that holds the
+  // volume; cataloguer is the floor for an admin.
+  const userRole = highestProjectRole(memberships) ?? "cataloguer";
 
   // Check volume-level access: only "edit" or "review" can save
   const accessLevel = requireVolumeAccess(
@@ -166,7 +168,7 @@ export async function action({ request, context }: Route.ActionArgs) {
  */
 async function handleAcceptCorrections(
   db: ReturnType<typeof import("drizzle-orm/d1").drizzle>,
-  tenantId: string,
+  tenant: { id: string; workSystemEnabled: boolean },
   userId: string,
   isAdmin: boolean,
   volumeId: string,
@@ -174,19 +176,18 @@ async function handleAcceptCorrections(
     eq: typeof import("drizzle-orm").eq;
     and: typeof import("drizzle-orm").and;
     isNotNull: typeof import("drizzle-orm").isNotNull;
-    requireProjectRole: typeof import("../lib/permissions.server").requireProjectRole;
+    requireVolumeRole: typeof import("../lib/project-volumes.server").requireVolumeRole;
     requireVolumeAccess: typeof import("../lib/permissions.server").requireVolumeAccess;
     logActivity: typeof import("../lib/workflow.server").logActivity;
     volumes: typeof import("../db/schema").volumes;
     entries: typeof import("../db/schema").entries;
   }
 ) {
-  const { eq, and, isNotNull, requireProjectRole, requireVolumeAccess, logActivity, volumes, entries } = deps;
+    const { eq, and, isNotNull, requireVolumeRole, requireVolumeAccess, logActivity, volumes, entries } = deps;
 
-  // Look up volume
-  const volume = await db
+    // Look up the volume's status and assignment info
+  const volumeRow = await db
     .select({
-      projectId: volumes.projectId,
       status: volumes.status,
       assignedTo: volumes.assignedTo,
       assignedReviewer: volumes.assignedReviewer,
@@ -195,21 +196,25 @@ async function handleAcceptCorrections(
     .where(eq(volumes.id, volumeId))
     .get();
 
-  if (!volume) {
+    if (!volumeRow) {
     return Response.json({ error: "Volume not found" }, { status: 404 });
   }
 
-  // Verify access: only the assigned cataloguer (or lead/admin) can accept corrections
-  const memberships = await requireProjectRole(
+  // Verify access: only the assigned cataloguer (or lead/admin) can
+  // accept corrections, through any project that holds the volume.
+  const { projectId, memberships } = await requireVolumeRole(
     db,
-    tenantId,
+    tenant,
     userId,
-    volume.projectId,
+    volumeId,
     ["lead", "cataloguer"],
     isAdmin
   );
+  const volume = { ...volumeRow, projectId };
 
-  const userRole = memberships[0]?.role ?? "cataloguer";
+  // The strongest role the user holds in any project that holds the
+  // volume; cataloguer is the floor for an admin.
+  const userRole = highestProjectRole(memberships) ?? "cataloguer";
   const accessLevel = requireVolumeAccess(userId, volume, userRole, isAdmin);
 
   if (accessLevel !== "edit") {
@@ -253,3 +258,5 @@ async function handleAcceptCorrections(
 
   return Response.json({ success: true });
 }
+
+// @version v0.10.0

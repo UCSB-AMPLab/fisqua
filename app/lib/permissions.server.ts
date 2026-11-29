@@ -30,8 +30,11 @@
  * `projects` row and refuse anything that does not belong to the
  * request tenant.
  *
- * `requireEntryAccess` and `requirePageAccess` are deliberately
- * symmetric. One resolves an entry back to its volume and project; the
+  * `requireEntryAccess` and `requirePageAccess` are deliberately
+ * symmetric, and both reach the volume's project through
+ * `requireVolumeRole`: a volume can be held by several projects, and a
+ * role in any of them applies on it. The `projectId` they return is the
+ * holding project the caller's role was found in. One resolves an entry back to its volume and project; the
  * other resolves a page. Both delegate the final cataloguer / reviewer
  * / lead membership check to `requireProjectRole` so the same role
  * semantics apply whichever resource kind is targeted.
@@ -57,7 +60,7 @@
  * home on the federation's lead workspace, and staff by a federation
  * steward or that same super admin.
  *
- * @version v0.8.0
+ * @version v0.10.0
  */
 
 // --- TEMPLATE INFRASTRUCTURE --- do not modify when extending
@@ -76,6 +79,7 @@ import {
 import type { DescriptionStatus } from "./description-workflow";
 import type { Tenant, User } from "../context";
 import { isFederationSteward } from "./federation.server";
+import { requireVolumeRole, type VolumeMembership } from "./project-volumes.server";
 
 /**
  * Throws a 403 Response if the user is not an admin.
@@ -200,7 +204,7 @@ export { WORKFLOW_ROLE_PRECEDENCE, highestProjectRole } from "./workflow";
 
 /**
  * The cataloguing pair. Granted by a workspace admin or a super admin,
- * and written only while the workspace has crowdsourcing on.
+ * and written only while the workspace has the work system on.
  */
 export const CATALOGUING_ROLE_FLAGS = ["isCollabAdmin", "isCataloguer"] as const;
 
@@ -476,14 +480,14 @@ export function requireVolumeAccess(
  */
 export async function requireEntryAccess(
   db: DrizzleD1Database<any>,
-  tenantId: string,
+  tenant: { id: string; workSystemEnabled: boolean },
   entryId: string,
   userId: string,
   isAdmin = false
 ): Promise<{
   entry: typeof entries.$inferSelect;
   volume: typeof volumes.$inferSelect;
-  memberships: (typeof projectMembers.$inferSelect)[];
+  memberships: VolumeMembership[];
 }> {
   const [entry] = await db
     .select()
@@ -507,16 +511,18 @@ export async function requireEntryAccess(
     throw new Response("Volume not found", { status: 404 });
   }
 
-  const memberships = await requireProjectRole(
+  // The volume's project is whichever holding project the caller has a
+  // role in (`requireVolumeRole`): a volume can be in several projects.
+  const { projectId, memberships } = await requireVolumeRole(
     db,
-    tenantId,
+    tenant,
     userId,
-    volume.projectId,
+    volume.id,
     [...PROJECT_ROLES],
     isAdmin
   );
 
-  return { entry, volume, memberships };
+  return { entry, volume: { ...volume, projectId }, memberships };
 }
 
 /**
@@ -526,18 +532,18 @@ export async function requireEntryAccess(
  */
 export async function requireDescriptionAccess(
   db: DrizzleD1Database<any>,
-  tenantId: string,
+  tenant: { id: string; workSystemEnabled: boolean },
   entryId: string,
   userId: string,
   isAdmin = false
 ): Promise<{
   entry: typeof entries.$inferSelect;
   volume: typeof volumes.$inferSelect;
-  memberships: (typeof projectMembers.$inferSelect)[];
+  memberships: VolumeMembership[];
 }> {
   const { entry, volume, memberships } = await requireEntryAccess(
     db,
-    tenantId,
+    tenant,
     entryId,
     userId,
     isAdmin
@@ -629,7 +635,7 @@ export function canReviewDescription(
  */
 export async function requirePageAccess(
   db: DrizzleD1Database<any>,
-  tenantId: string,
+  tenant: { id: string; workSystemEnabled: boolean },
   pageId: string,
   userId: string,
   isAdmin = false
@@ -652,27 +658,19 @@ export async function requirePageAccess(
     throw new Response("Page not found", { status: 404 });
   }
 
-  const [volume] = await db
-    .select({ id: volumes.id, projectId: volumes.projectId })
-    .from(volumes)
-    .where(eq(volumes.id, page.volumeId))
-    .limit(1)
-    .all();
-
-  if (!volume) {
-    throw new Response("Volume not found", { status: 404 });
-  }
-
-  await requireProjectRole(
+  // 404 when the volume is not in the request tenant or no project of
+  // it holds the volume; otherwise the first holding project in which
+  // the caller has a role.
+  const { projectId } = await requireVolumeRole(
     db,
-    tenantId,
+    tenant,
     userId,
-    volume.projectId,
+    page.volumeId,
     [...PROJECT_ROLES],
     isAdmin
   );
 
-  return { volume, page };
+  return { volume: { id: page.volumeId, projectId }, page };
 }
 
-// @version v0.8.0
+// @version v0.10.0

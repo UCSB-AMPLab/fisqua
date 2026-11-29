@@ -93,6 +93,32 @@
  * (`skippedForeignChildren`). The skip cascades: a kept child keeps its
  * ancestors.
  *
+ * ## Descriptions that are volumes in cataloguing
+ *
+ * A description a cataloguing volume is anchored to
+ * (`volumes.description_id`, RESTRICT) is not deleted by a revert: the
+ * volume has to leave its projects first, as the description page asks.
+ * `anchoredDescriptionsOfRun` lists the reference codes of the target's
+ * created descriptions that are such volumes; the run page shows them
+ * before the revert is asked for, the revert action refuses on them, and
+ * `loadRevertConfig` refuses on them before any write, for a revert
+ * minted another way, after it holds the target again (a restarted
+ * revert retakes it, or is refused when another revert holds it). That
+ * check, made before the first restore, stays true for every batch after
+ * it, because while the revert holds its target no volume can be anchored
+ * to those descriptions (`./revert-lock.server.ts`). So no restore commits
+ * while a delete would be refused. A Workflow restarted from a later step
+ * runs that step from its cached plan, without `loadRevertConfig`, so
+ * every mutating step opens with `resumeRevertStep` (the run holds its
+ * target and is marked running again, and the check for volumes is made
+ * again), and every batch a step writes opens with the guard that the run
+ * holds its target and is running (`composeRevertHoldsGuard`). The
+ * foreign key is the backstop. A
+ * revert refused before it has written anything lets its target go
+ * (`failRevertRun`), so that a later revert can run; one that fails after
+ * some writes keeps it, so that nothing acts on a half-reverted run until
+ * someone deals with it.
+ *
  * ## The journal is composed in the SAME db.batch as the mutation
  *
  * Every compensating mutation is paired with a `composeJournalEntry`
@@ -105,14 +131,15 @@
  * this compensating path (spec §4 — the ruled exception to the
  * imports-never-delete rule).
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import type { BatchItem } from "drizzle-orm/batch";
-import { changelog, descriptions, stewardshipRuns } from "../../db/schema";
+import { changelog, descriptions, stewardshipRuns, volumes } from "../../db/schema";
 import { nextVersion } from "../record-version.server";
+import { composeBatchGuard, isBatchGuardError } from "../batch-guard.server";
 import { descriptionsAsReadGuard, parentsVersionFollow, type DescriptionAsRead } from "../description-versions.server";
 import {
   assertRunMessage,
@@ -123,6 +150,54 @@ import {
 } from "../stewardship.server";
 import type { StagingStore } from "./staging.server";
 import { stagingKey } from "./staging.server";
+
+/** The guard code of a revert whose target another revert holds. */
+const TARGET_HELD = "revert_target_held";
+/** The guard code of a revert step whose run no longer holds its target, or is not running. */
+const REVERT_NOT_HELD = "revert_not_held";
+
+/** This revert holds its target and is running: every batch a revert step writes opens with it. */
+function composeRevertHoldsGuard(db: DrizzleD1Database<any>, config: { runId: string; targetRunId: string }): BatchItem<"sqlite"> {
+  return composeBatchGuard(
+    db,
+    sql`EXISTS (SELECT 1 FROM stewardship_runs t WHERE t.id = ${config.targetRunId} AND t.reverted_by_run_id = ${config.runId})
+      AND EXISTS (SELECT 1 FROM stewardship_runs r WHERE r.id = ${config.runId} AND r.status = 'running')`,
+    REVERT_NOT_HELD,
+  );
+}
+
+/**
+ * The opening of every mutating revert step, so that a step a restarted
+ * Workflow runs from its cached plan, without `loadRevertConfig`, is as
+ * fenced as the first: in one conditioned write, mark the run `running` again
+ * only while it still holds its target; then check again that no
+ * description it deletes is a volume in cataloguing. Refuses with
+ * `ImportRevertConfigError`, having written nothing.
+ */
+export async function resumeRevertStep(db: DrizzleD1Database<any>, config: RevertConfig): Promise<void> {
+  // One conditioned UPDATE: it changes the run only while the run is
+  // running or errored and still holds its target.
+  const resumed = await db
+    .update(stewardshipRuns)
+    .set({ status: "running", errorMessage: null, completedAt: null, lastHeartbeatAt: Date.now() })
+    .where(
+      and(
+        eq(stewardshipRuns.id, config.runId),
+        inArray(stewardshipRuns.status, ["running", "error"]),
+        sql`EXISTS (SELECT 1 FROM stewardship_runs t WHERE t.id = ${config.targetRunId} AND t.reverted_by_run_id = ${config.runId})`,
+      ),
+    )
+    .run();
+  if (Number((resumed as { meta?: { changes?: number } }).meta?.changes ?? 0) === 0) {
+    throw new ImportRevertConfigError(`revert run ${config.runId} no longer holds its target ${config.targetRunId}`);
+  }
+  const anchored = await anchoredDescriptionsOfRun(db, config.tenantId, config.targetRunId);
+  if (anchored.length > 0) {
+    throw new ImportRevertConfigError(
+      `descriptions ${anchored.join(", ")} are volumes in cataloguing; remove each volume from its projects before reverting this run`,
+    );
+  }
+}
 
 /**
  * Records per batch AND the chunk size for every IN()-list read in this
@@ -256,7 +331,10 @@ interface JournalRow {
 
 /**
  * Load the revert + target runs, read the target's journal, and build the
- * reverse-order plan (module header). Marks the revert run `running`.
+ * reverse-order plan (module header). Takes the target (or keeps it, on a
+ * restart) and marks the revert run `running` in one guarded batch,
+ * refusing when another revert holds the target, and only then checks
+ * for descriptions that are volumes in cataloguing.
  * Fatal problems throw `ImportRevertConfigError` (the Workflow turns that
  * into a run `error`).
  */
@@ -289,6 +367,38 @@ export async function loadRevertConfig(
   }
   if (target.status !== "complete") {
     throw new ImportRevertConfigError(`target run ${target.id} is not complete (cannot revert)`);
+  }
+
+  // Take the target, or keep it on a restart, and mark the run running,
+  // in one guarded batch: the target must be free or already this run's.
+  // From here the fence on the target's descriptions holds
+  // (`./revert-lock.server.ts`), so the check for volumes below stays true
+  // for every batch after it.
+  const targetFree = and(
+    eq(stewardshipRuns.id, target.id),
+    sql`(${stewardshipRuns.revertedByRunId} IS NULL OR ${stewardshipRuns.revertedByRunId} = ${run.id})`,
+  )!;
+  try {
+    await db.batch([
+      composeBatchGuard(db, sql`EXISTS (SELECT 1 FROM ${stewardshipRuns} WHERE ${targetFree})`, TARGET_HELD),
+      db.update(stewardshipRuns).set({ revertedByRunId: run.id }).where(targetFree),
+      db
+        .update(stewardshipRuns)
+        .set({ status: "running", startedAt: Date.now(), workflowInstanceId: params.workflowInstanceId ?? null, lastHeartbeatAt: Date.now() })
+        .where(eq(stewardshipRuns.id, run.id)),
+    ]);
+  } catch (err) {
+    if (isBatchGuardError(err, TARGET_HELD)) {
+      throw new ImportRevertConfigError(`target run ${target.id} is held by another revert`);
+    }
+    throw err;
+  }
+
+  const anchored = await anchoredDescriptionsOfRun(db, run.tenantId, target.id);
+  if (anchored.length > 0) {
+    throw new ImportRevertConfigError(
+      `descriptions ${anchored.join(", ")} are volumes in cataloguing; remove each volume from its projects before reverting this run`,
+    );
   }
 
   const rows = (await db
@@ -372,13 +482,7 @@ export async function loadRevertConfig(
 
   await db
     .update(stewardshipRuns)
-    .set({
-      status: "running",
-      startedAt: Date.now(),
-      workflowInstanceId: params.workflowInstanceId ?? null,
-      totalSteps,
-      lastHeartbeatAt: Date.now(),
-    })
+    .set({ totalSteps, lastHeartbeatAt: Date.now() })
     .where(eq(stewardshipRuns.id, params.runId));
 
   return {
@@ -407,6 +511,7 @@ export async function processRestoreBatch(
   batch: readonly RestorePlan[],
 ): Promise<{ restored: number; skippedEdited: number }> {
   if (batch.length === 0) return { restored: 0, skippedEdited: 0 };
+  await resumeRevertStep(db, config);
   const ids = batch.map((p) => p.recordId);
   const current = (await db
     .select()
@@ -488,7 +593,7 @@ export async function processRestoreBatch(
   // version read: a write in between fails the batch, and the step runs
   // again from a fresh read, which finds the row edited and keeps it.
   if (asRead.length > 0) statements.unshift(descriptionsAsReadGuard(db, config.tenantId, asRead));
-  if (statements.length > 0) await db.batch(statements as [any, ...any[]]);
+  if (statements.length > 0) await db.batch([composeRevertHoldsGuard(db, config), ...statements] as [any, ...any[]]);
   return { restored, skippedEdited };
 }
 
@@ -508,6 +613,7 @@ export async function processDeleteBatch(
   if (batch.length === 0) {
     return { deleted: 0, skippedEdited: 0, skippedForeignChildren: 0 };
   }
+  await resumeRevertStep(db, config);
   const ids = batch.map((p) => p.recordId);
   const current = (await db
     .select()
@@ -583,7 +689,7 @@ export async function processDeleteBatch(
 
   // As the restore: a row written between the read and the batch fails it.
   if (asRead.length > 0) statements.unshift(descriptionsAsReadGuard(db, config.tenantId, asRead));
-  if (statements.length > 0) await db.batch(statements as [any, ...any[]]);
+  if (statements.length > 0) await db.batch([composeRevertHoldsGuard(db, config), ...statements] as [any, ...any[]]);
   return { deleted, skippedEdited, skippedForeignChildren };
 }
 
@@ -601,6 +707,7 @@ export async function processReinsertBatch(
   batch: readonly ReinsertPlan[],
 ): Promise<{ reinserted: number; skippedConflict: number }> {
   if (batch.length === 0) return { reinserted: 0, skippedConflict: 0 };
+  await resumeRevertStep(db, config);
   const ids = batch.map((p) => p.recordId);
   const refCodes = batch
     .map((p) => (typeof p.row.referenceCode === "string" ? p.row.referenceCode : null))
@@ -683,7 +790,7 @@ export async function processReinsertBatch(
     reinserted++;
   }
 
-  if (statements.length > 0) await db.batch(statements as [any, ...any[]]);
+  if (statements.length > 0) await db.batch([composeRevertHoldsGuard(db, config), ...statements] as [any, ...any[]]);
   return { reinserted, skippedConflict };
 }
 
@@ -700,6 +807,7 @@ export async function reconcileContainers(
   config: RevertConfig,
 ): Promise<{ reconciled: number }> {
   if (config.affectedParentIds.length === 0) return { reconciled: 0 };
+  await resumeRevertStep(db, config);
 
   // Both reads are chunked at REVERT_BATCH_SIZE (≤99 ids + the tenant id
   // per statement) so a run touching hundreds of distinct containers never
@@ -782,6 +890,7 @@ export async function reconcileContainers(
   for (const slice of chunk(groups, REVERT_BATCH_SIZE)) {
     if (slice.length === 0) continue;
     await db.batch([
+      composeRevertHoldsGuard(db, config),
       descriptionsAsReadGuard(db, config.tenantId, slice.map((g) => g.read)),
       ...slice.flatMap((g) => g.statements),
     ] as [any, ...any[]]);
@@ -803,6 +912,9 @@ export async function finalizeRevertRun(
   config: RevertConfig,
   counts: RevertCounts,
 ): Promise<void> {
+  // As every step that writes: hold the target and run again, so that a
+  // Workflow restarted at this step after it errored can finish.
+  await resumeRevertStep(db, config);
   const reverted = counts.deleted + counts.restored + counts.reinserted;
   const kept = counts.skippedEdited + counts.skippedForeignChildren + counts.skippedConflict;
   const report = {
@@ -819,18 +931,41 @@ export async function finalizeRevertRun(
     contentType: "application/json; charset=utf-8",
   });
 
-  await db
-    .update(stewardshipRuns)
-    .set({
-      status: "complete",
-      completedAt: Date.now(),
-      recordCounts: JSON.stringify(counts),
-      reportArtifact: reportKey,
-      currentStep: "finalize",
-      currentStepCompletedAt: Date.now(),
-      lastHeartbeatAt: Date.now(),
-    })
-    .where(eq(stewardshipRuns.id, config.runId));
+  await db.batch([
+    composeRevertHoldsGuard(db, config),
+    db
+      .update(stewardshipRuns)
+      .set({
+        status: "complete",
+        completedAt: Date.now(),
+        recordCounts: JSON.stringify(counts),
+        reportArtifact: reportKey,
+        currentStep: "finalize",
+        currentStepCompletedAt: Date.now(),
+        lastHeartbeatAt: Date.now(),
+      })
+      .where(eq(stewardshipRuns.id, config.runId)),
+  ]);
+}
+
+/**
+ * The reference codes of the descriptions `targetRunId` created that a
+ * cataloguing volume is anchored to, which a revert of it would delete.
+ */
+export async function anchoredDescriptionsOfRun(
+  db: DrizzleD1Database<any>,
+  tenantId: string,
+  targetRunId: string,
+): Promise<string[]> {
+  const rows = await db
+    .selectDistinct({ code: descriptions.referenceCode })
+    .from(changelog)
+    .innerJoin(descriptions, and(eq(descriptions.id, changelog.recordId), eq(descriptions.tenantId, tenantId)))
+    .innerJoin(volumes, and(eq(volumes.descriptionId, descriptions.id), eq(volumes.tenantId, tenantId)))
+    .where(and(eq(changelog.runId, targetRunId), eq(changelog.recordType, "description"), eq(changelog.kind, "create")))
+    .orderBy(descriptions.referenceCode)
+    .all();
+  return rows.map((r) => r.code);
 }
 
 export interface MintRevertRunInput {
@@ -942,14 +1077,33 @@ export async function mintRevertRun(
 }
 
 /**
- * Release a target's revert lock — used ONLY when the Workflow could not
- * be created at all, so nothing was applied (the commit route's
- * create-failure recovery, mirrored). Clears the target's stamp only when
- * it still points at this failed revert run, so a concurrent revert is
- * never clobbered. Not called on a step-level failure: once compensating
- * writes may have landed, the target stays stamped and the errored run is
- * the auditable record.
+ * Release a target's revert lock: when the Workflow could not be created
+ * at all, and through `failRevertRun` when a revert is refused before it
+ * has written anything. Clears the target's stamp only when it still
+ * points at this failed revert run, so a concurrent revert is never
+ * clobbered. Not called once compensating writes may have landed: the
+ * target stays stamped and the errored run is the auditable record.
  */
+/**
+ * Mark the revert run `error` with `message`. When the run has written
+ * nothing (no journal row carries its id), let its target go, so that a
+ * later revert can run; a revert that wrote something keeps its target.
+ * The Workflow calls it on every refusal and error.
+ */
+export async function failRevertRun(db: DrizzleD1Database<any>, revertRunId: string, message: string): Promise<void> {
+  const row = await db
+    .select({ target: stewardshipRuns.revertsRunId })
+    .from(stewardshipRuns)
+    .where(eq(stewardshipRuns.id, revertRunId))
+    .get();
+  await db
+    .update(stewardshipRuns)
+    .set({ status: "error", errorMessage: message, completedAt: Date.now() })
+    .where(eq(stewardshipRuns.id, revertRunId));
+  const wrote = await db.select({ id: changelog.id }).from(changelog).where(eq(changelog.runId, revertRunId)).limit(1).get();
+  if (row?.target && !wrote) await releaseRevertLock(db, row.target, revertRunId);
+}
+
 export async function releaseRevertLock(
   db: DrizzleD1Database<any>,
   targetRunId: string,
@@ -966,4 +1120,4 @@ export async function releaseRevertLock(
     );
 }
 
-// @version v0.9.0
+// @version v0.10.0

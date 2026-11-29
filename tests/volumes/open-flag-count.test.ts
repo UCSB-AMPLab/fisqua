@@ -15,7 +15,7 @@
  * is computed by a SQL JOIN, and a missing project-scope predicate
  * would silently surface every other tenant's open work.
  *
- * @version v0.3.0
+ * @version v0.10.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -24,7 +24,8 @@ import { eq } from "drizzle-orm";
 import * as schema from "../../app/db/schema";
 import { applyMigrations, cleanDatabase, DEFAULT_TEST_TENANT_ID } from "../helpers/db";
 import { createTestUser } from "../helpers/auth";
-import { createVolume, getProjectVolumes } from "../../app/lib/volumes.server";
+import { getProjectVolumes } from "../../app/lib/volumes.server";
+import { addTestVolume as createVolume } from "../helpers/project-volumes";
 import { createQcFlag, resolveQcFlag } from "../../app/lib/qc-flags.server";
 import type { ParsedManifest } from "../../app/lib/iiif.server";
 
@@ -108,9 +109,9 @@ describe("getProjectVolumes openQcFlagCount", () => {
   it("returns per-volume counts: 2 open, 1 open (plus 1 resolved), 0", async () => {
     const db = drizzle(env.DB, { schema });
 
-    const v1 = await createVolume(db, projectId, buildManifest("V1", "ref-v1"));
-    const v2 = await createVolume(db, projectId, buildManifest("V2", "ref-v2"));
-    const v3 = await createVolume(db, projectId, buildManifest("V3", "ref-v3"));
+    const v1 = await createVolume(projectId, buildManifest("V1", "ref-v1"));
+    const v2 = await createVolume(projectId, buildManifest("V2", "ref-v2"));
+    const v3 = await createVolume(projectId, buildManifest("V3", "ref-v3"));
 
     const v1page = await firstPageId(db, v1.id);
     const v2page = await firstPageId(db, v2.id);
@@ -166,7 +167,7 @@ describe("getProjectVolumes openQcFlagCount", () => {
 
   it("drops the count when an open flag transitions to resolved", async () => {
     const db = drizzle(env.DB, { schema });
-    const v = await createVolume(db, projectId, buildManifest("V", "ref-v"));
+    const v = await createVolume(projectId, buildManifest("V", "ref-v"));
     const page = await firstPageId(db, v.id);
 
     const { id: fA } = await createQcFlag(db, {
@@ -203,9 +204,8 @@ describe("getProjectVolumes openQcFlagCount", () => {
   it("does not leak open flags from one project into another", async () => {
     const db = drizzle(env.DB, { schema });
 
-    const v = await createVolume(db, projectId, buildManifest("V", "ref-v"));
+    const v = await createVolume(projectId, buildManifest("V", "ref-v"));
     const otherV = await createVolume(
-      db,
       otherProjectId,
       buildManifest("OtherV", "ref-other")
     );
@@ -244,3 +244,4 @@ describe("getProjectVolumes openQcFlagCount", () => {
   });
 });
 
+// @version v0.10.0

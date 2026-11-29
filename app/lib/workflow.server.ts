@@ -52,7 +52,7 @@
  * that case is a separate operator-gated step outside this code
  * path.
  *
- * @version v0.4.2
+ * @version v0.10.0
  */
 
 import { eq } from "drizzle-orm";
@@ -105,6 +105,7 @@ export async function transitionVolumeStatus(
   targetStatus: VolumeStatus,
   userId: string,
   role: WorkflowRole | readonly WorkflowRole[],
+  projectId: string,
   comment?: string
 ): Promise<void> {
   const roles = Array.isArray(role) ? role : [role];
@@ -115,7 +116,6 @@ export async function transitionVolumeStatus(
   const [volume] = await db
     .select({
       status: volumes.status,
-      projectId: volumes.projectId,
       tenantId: volumes.tenantId,
     })
     .from(volumes)
@@ -162,7 +162,9 @@ export async function transitionVolumeStatus(
       tenantId: volume.tenantId,
       userId,
       event: "status_changed",
-      projectId: volume.projectId ?? null,
+      // The project the transition was made through; a volume can be
+      // held by several.
+      projectId,
       volumeId,
       detail: JSON.stringify({
         from: currentStatus,
@@ -232,4 +234,4 @@ export async function logActivity(
   });
 }
 
-// @version v0.4.2
+// @version v0.10.0

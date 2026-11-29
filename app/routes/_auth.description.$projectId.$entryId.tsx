@@ -15,7 +15,7 @@
  *
  * The route resolves `tenant.descriptiveStandard` from
  * `tenantContext` and passes it to `<DescriptionForm
- * standard={...}>`, so a non-ISAD(G) tenant with crowdsourcing on
+ * standard={...}>`, so a non-ISAD(G) tenant with the work system on
  * sees the right per-standard required marks and label overrides at
  * segmentation time. The section TOC and `sectionCompletion`
  * property accesses use the English column-name keys (`identity`,
@@ -109,7 +109,7 @@
  * the wire only (the failure mode behind the title-field incident).
  * Pinned by tests in `tests/description/autosave.test.ts`.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 
 import {
@@ -182,8 +182,8 @@ export async function loader({ params, context }: Route.LoaderArgs) {
   const user = context.get(userContext);
   const tenant = context.get(tenantContext);
   // Full-page route outside the `/projects/:id` layout, so it carries
-  // its own crowdsourcing gate.
-  requireCapability(tenant, "crowdsourcing");
+  // its own work-system gate.
+  requireCapability(tenant, "work_system");
   // `descriptive_standard` is NOT NULL for `kind = 'tenant'` per
   // the schema CHECK in drizzle/0034_tenants_table.sql. The
   // cataloguing form routes do not reach platform-tenant requests,
@@ -213,16 +213,29 @@ export async function loader({ params, context }: Route.LoaderArgs) {
     params.entryId
   );
 
-  // Verify the entry belongs to this project
-  if (volume.projectId !== params.projectId) {
+  // Verify the entry's volume is held by this project (a volume can be
+  // in several projects).
+  const { holdingProjects, requireVolumeRole } = await import("../lib/project-volumes.server");
+  const holders = await holdingProjects(db, tenant.id, volume.id);
+  if (!holders.some((h) => h.projectId === params.projectId)) {
     throw new Response("Entry does not belong to this project", {
       status: 404,
     });
   }
 
-  // Check description access. Admins can arrive with no membership
-  // rows (requireProjectRole bypass); cataloguer is the floor.
-  const userRole = highestProjectRole(memberships) ?? "cataloguer";
+  // Check description access with the strongest role the user holds in
+  // any project that holds the volume. Admins can arrive
+  // with no membership rows (requireProjectRole bypass); cataloguer is
+  // the floor.
+  const { memberships: volumeMemberships } = await requireVolumeRole(
+    db,
+    tenant,
+    user.id,
+    volume.id,
+    [...PROJECT_ROLES],
+    user.isAdmin
+  );
+  const userRole = highestProjectRole(volumeMemberships) ?? "cataloguer";
 
   const isLead = userRole === "lead";
   const isAssignedDescriber = entry.assignedDescriber === user.id;
@@ -1273,4 +1286,4 @@ function ResegmentationDialogStub({
   );
 }
 
-// @version v0.9.0
+// @version v0.10.0

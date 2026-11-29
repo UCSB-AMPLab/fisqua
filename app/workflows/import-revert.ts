@@ -9,14 +9,15 @@
  * journal every compensating write under the revert run in the same
  * `db.batch`, and drive the owning `stewardship_runs` row through the
  * export_runs-shaped lifecycle. The target's `reverted_by_run_id` is
- * stamped atomically at mint (the mutex), not here. Whole-run only; no
+ * stamped atomically at mint (the mutex), not here; a refused or failed
+ * revert lets it go (`failRevertRun`). Whole-run only; no
  * merge; revert-of-revert re-applies the original.
  *
  * The class is bound in wrangler.jsonc as IMPORT_REVERT
  * (class_name: ImportRevertWorkflow) and re-exported from
  * workers/app.ts so the Workflows runtime can resolve it.
  *
- * @version v0.6.0
+ * @version v0.10.0
  */
 
 import {
@@ -26,10 +27,11 @@ import {
 } from "cloudflare:workers";
 import { drizzle } from "drizzle-orm/d1";
 import { getStagingStore } from "../lib/import/staging.server";
-import { failRun, recordRunStepEnd, recordRunStepStart } from "../lib/import/commit.server";
+import { recordRunStepEnd, recordRunStepStart } from "../lib/import/commit.server";
 import {
   REVERT_BATCH_SIZE,
   ImportRevertConfigError,
+  failRevertRun,
   finalizeRevertRun,
   loadRevertConfig,
   processDeleteBatch,
@@ -153,7 +155,9 @@ export class ImportRevertWorkflow extends WorkflowEntrypoint<
           : err instanceof Error
             ? err.message
             : "Unknown import-revert error";
-      await failRun(db, runId, message);
+      // Mark the run errored and let its target go, so that a later
+      // revert can run.
+      await failRevertRun(db, runId, message);
       // Re-throw so the Workflows dashboard shows the run as errored too.
       throw err;
     }
