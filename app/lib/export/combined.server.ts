@@ -31,7 +31,7 @@
  * every published fonds builds the index without reading the stored
  * one.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 
 import type { ExportStorage } from "./r2-client.server";
@@ -48,7 +48,7 @@ import type { ExportTenant } from "./types";
  *  1. wrangler dev local deadlocks on large `bucket.put(key, ReadableStream)`
  *     calls. Both a naive "read-as-text" implementation and a byte-level
  *     streaming scanner hung indefinitely at the `descriptions:combined`
- *     step during Task 4 verification. The worker idled at 0% CPU with no
+ *     step in testing. The worker idled at 0% CPU with no
  *     R2 output, suggesting miniflare/workerd's R2 binding does not
  *     properly drain large streaming puts in local dev.
  *  2. Even if the streaming path worked, the largest fonds (co-ahr-gob) is
@@ -234,4 +234,4 @@ export async function writeDescriptionsIndex(
   return { totalRecordCount, fondsCount: entries.length };
 }
 
-// @version v0.9.0
+// @version v0.10.0

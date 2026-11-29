@@ -115,7 +115,7 @@
  * cannot be read or leaves out a published fonds whose file is in
  * storage, unless the run selected every published fonds.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 
 import {
@@ -443,7 +443,7 @@ export class PublishExportWorkflow extends WorkflowEntrypoint<
           case "index":
             // One step to write descriptions-index.json. The single combined
             // descriptions.json file was deliberately NOT produced by the worker
-            // after Task 4 verification showed that R2 streaming put in
+            // after testing showed that R2 streaming put in
             // wrangler dev local deadlocks on large bodies AND production-scale
             // fonds exceed single-Worker memory even with a byte-level scanner.
             // zasqua reads the per-fonds files + this index at build
@@ -686,4 +686,4 @@ export class PublishExportWorkflow extends WorkflowEntrypoint<
   }
 }
 
-// @version v0.9.0
+// @version v0.10.0

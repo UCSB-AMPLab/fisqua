@@ -17,7 +17,7 @@
  * null; `known_only_from_relation` is the stored flag; `qualified_name`
  * the stored text, or null.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 
 import type { ExportEntity } from "./types";
@@ -29,7 +29,7 @@ import { modifiedAtDate } from "./constants";
  * - entityCode -> entity_code
  * - dateStart -> date_start AND date_earliest (legacy frontend alias)
  * - dateEnd -> date_end AND date_latest (legacy frontend alias)
- * - particle is always null (no D1 column — research assumption A4)
+ * - particle is always null (the entities table has no column for it)
  *
  * `legal_status` was dropped from the entities table (0% populated in
  * production). Preserved as `null` in the export shape for snapshot
@@ -163,4 +163,4 @@ export function filterLinkedEntities<T extends { id: string }>(
   return entities.filter((e) => linkedEntityIds.has(e.id));
 }
 
-// @version v0.9.0
+// @version v0.10.0

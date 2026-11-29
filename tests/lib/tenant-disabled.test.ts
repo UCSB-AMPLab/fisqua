@@ -17,11 +17,9 @@
  *   - non-disabled tenant resolves normally regardless of pathname.
  *
  * The test inlines the disabled-tenant INSERT inside `beforeEach`
- * because Task 4 is what lands `seedDisabledTenant` in
- * `tests/helpers/db.ts`; for Task 3 the test owns the SQL so the
- * helper edits and these assertions can land independently.
+ * rather than calling `seedDisabledTenant`, so it owns its SQL.
  *
- * @version v0.4.0
+ * @version v0.10.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";

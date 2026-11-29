@@ -17,7 +17,7 @@
  * that breaks the codec breaks every shared comment URL across
  * the workspace.
  *
- * @version v0.3.0
+ * @version v0.10.0
  */
 import { describe, it, expect } from "vitest";
 import {
@@ -48,7 +48,7 @@ describe("parseCommentsParam ()", () => {
     });
   });
 
-  it('parses "comment:c-88" as a plain-comment selection keyed by commentId (Task 14.C)', () => {
+  it('parses "comment:c-88" as a plain-comment selection keyed by commentId', () => {
     expect(parseCommentsParam("comment:c-88")).toEqual({
       kind: "comment",
       commentId: "c-88",

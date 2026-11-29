@@ -25,7 +25,7 @@
  * descripción para que el catalogador vea el mismo diálogo en los
  * dos editores. Forma tú (sin voseo).
  *
- * @version v0.7.0
+ * @version v0.10.0
  */
 export default {
   toolbar: {
@@ -105,7 +105,7 @@ export default {
     has_comments: "Tiene comentarios",
     reviewer_comment_label: "Comentario del revisor:",
     accepting: "Aceptando...",
-    // Task 14 (CONTEXT rev 4): etiquetas de las tarjetas de comentario
+    // Etiquetas de las tarjetas de comentario
     // en el esquema y copia de advertencia al eliminar una entrada.
     comment_kind_annotation: "Anotación",
     comment_kind_comment: "Comentario",
@@ -150,4 +150,4 @@ export default {
   },
 } as const;
 
-/* @version v0.7.0 */
+/* @version v0.10.0 */

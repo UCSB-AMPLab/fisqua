@@ -63,7 +63,7 @@
  * source. `--dump-dir` is the integrator's Django dump verification
  * directory (no default — supplied per run). No `--remote`, ever.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 
 import * as fs from "node:fs";
@@ -237,7 +237,7 @@ function enrich(
     }
   };
 
-  // --- Task 2: disambiguate content-ambiguous entities. ---------------
+  // --- Disambiguate content-ambiguous entities. ---------------
   const stillAmbiguous: string[] = [];
   for (const a of contentJoin.ambiguous) {
     const ent = byId.get(a.pipeline_entity_id);
@@ -265,7 +265,7 @@ function enrich(
     }
   }
 
-  // --- Task 1: resolve content-unmatched entities. ---------------------
+  // --- Resolve content-unmatched entities. ---------------------
   const manualCandidates: ManualCandidate[] = [];
   for (const u of contentJoin.unmatched) {
     const ent = byId.get(u.pipeline_entity_id);
@@ -949,4 +949,4 @@ if (isMain) {
   });
 }
 
-// @version v0.9.0
+// @version v0.10.0

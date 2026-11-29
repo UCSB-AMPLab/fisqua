@@ -7,7 +7,7 @@
  * and self-evidently template-shaped placeholders — never invented
  * archival records.
  *
- * @version v0.6.0
+ * @version v0.10.0
  */
 
 /** The AtoM ISAD(G) CSV template headers, in file order, verbatim. */
@@ -120,7 +120,7 @@ export const SAMPLE_ATOM_ROWS: HeaderRow[] = [
  * A Fonds + a File row over the AtoM headers, for the AtoM STARTER dry-run.
  * Synthetic ("Example …"), never invented records. legacyId/parentId are
  * ARBITRARY migration keys deliberately DIFFERENT from `identifier` — the
- * realistic AtoM export shape (research §1: parentId references legacyId,
+ * realistic AtoM export shape (in AtoM, parentId references legacyId,
  * not the reference code). The starter leaves parentId unbound, so both
  * rows import FLAT: the fixture pins that no row rejects and no parent
  * linkage is inferred. The Fonds row is fully populated so it passes the
@@ -382,9 +382,8 @@ export const SBMAL_DACS_BINDINGS = [
 ];
 
 // ---------------------------------------------------------------------------
-// Starter-profile fixtures — VERBATIM template headers from the research docs
-// (research/2026-07-11-imports-formats-research.md §4 for FUID;
-//  research/2026-07-12-eap-meap-templates.md §1.2 for EAP and §2.1 for MEAP).
+// Starter-profile fixtures — VERBATIM template headers from the AGN FUID,
+// the EAP "2. Description" worksheet and the MEAP `Template` tab.
 // Every data row below is SYNTHETIC and self-evidently template-shaped
 // ("Example …") — never an invented archival record. They exist only to
 // prove each starter's header binding resolves cleanly and produces sane
