@@ -13,7 +13,7 @@
  * `project_members` carries no tenant column, so the membership list
  * and the remove action both reach the tenant through the owning
  * `projects` row and ignore memberships in other tenants' projects.
- * The action checks the crowdsourcing capability itself: the layout's
+ * The action checks the work-system capability itself: the layout's
  * check runs in its loader, which does not guard a POST to this route.
  *
  * This page was fully silent on save: the action has always returned
@@ -27,14 +27,14 @@
  * one result region and one announcement, which is what the user
  * wants — these are sequential, one-at-a-time actions.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 
 import { useState } from "react";
 import { useFetcher, type FetcherWithComponents } from "react-router";
 import { useTranslation } from "react-i18next";
 import { tenantContext, userContext } from "../context";
-import { requireCapability } from "../lib/tenant";
+import { requireWorkSystem } from "../lib/tenant";
 import { PROJECT_ROLES } from "../lib/validation/enums";
 import {
   SaveButton,
@@ -73,6 +73,8 @@ export function meta(args: Route.MetaArgs) {
 }
 
 export async function loader({ context }: Route.LoaderArgs) {
+  // Its own work-system gate: no gate rests on the layout above.
+  requireWorkSystem(context.get(tenantContext));
   const { drizzle } = await import("drizzle-orm/d1");
   const { eq, and, inArray, isNull, sql } = await import("drizzle-orm");
   const { requireCollabAdmin } = await import("../lib/permissions.server");
@@ -229,10 +231,9 @@ export async function action({ request, context }: Route.ActionArgs) {
   const user = context.get(userContext);
   requireCollabAdmin(user);
   const tenant = context.get(tenantContext);
-  // The layout's crowdsourcing gate runs in its loader only, and a
-  // loader does not guard an action: check the capability here too,
-  // before anything reads or writes.
-  requireCapability(tenant, "crowdsourcing");
+  // Each handler checks the work system itself: the layout's loader
+  // runs neither for a POST nor for this route asked for alone.
+  requireWorkSystem(tenant);
 
   const env = context.cloudflare.env;
   const db = drizzle(env.DB);
@@ -602,4 +603,4 @@ export default function AdminCataloguingTeam({
   );
 }
 
-// @version v0.9.0
+// @version v0.10.0

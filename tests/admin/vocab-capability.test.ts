@@ -18,7 +18,7 @@
  * function) are also pinned to 404 with the hub off, loaders and
  * actions alike, since a data request for one child skips the layout.
  *
- * @version v0.8.0
+ * @version v0.10.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -49,7 +49,7 @@ function buildContext(args: {
       vocabularyHubEnabled: args.vocabularyHubEnabled,
       // Other capabilities stay ON so the vocabulary_hub gate is
       // exercised in isolation.
-      crowdsourcingEnabled: true,
+      workSystemEnabled: true,
       publishPipelineEnabled: true,
       multiRepositoryEnabled: true,
     }),

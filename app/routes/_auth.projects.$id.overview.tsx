@@ -8,10 +8,11 @@
  * describer assignment on the kanban card; every other mutation lives
  * on the dedicated sub-pages.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 
 import { useState, useCallback } from "react";
+import { requireWorkSystem } from "../lib/tenant";
 import { useSearchParams } from "react-router";
 import { useTranslation } from "react-i18next";
 import { userContext, tenantContext } from "../context";
@@ -31,6 +32,8 @@ export function meta(args: Route.MetaArgs) {
 }
 
 export async function loader({ params, context }: Route.LoaderArgs) {
+  // Its own work-system gate: no gate rests on the layout above.
+  requireWorkSystem(context.get(tenantContext));
   const { drizzle } = await import("drizzle-orm/d1");
   const { requireProjectRole } = await import("../lib/permissions.server");
   const { getPipelineData, getTeamMembers } = await import(
@@ -68,14 +71,13 @@ export async function action({ request, params, context }: Route.ActionArgs) {
     "../lib/pipeline/pipeline.server"
   );
   const { entries, volumes, projectMembers } = await import("../db/schema");
+  const { volumeInProjectSql } = await import("../lib/project-volumes.server");
 
   const user = context.get(userContext);
   const tenant = context.get(tenantContext);
-  // The parent layout checks crowdsourcing in its loader, which does
-  // not run for a POST to this route: check it here, before any read
-  // or write.
-  const { requireCapability } = await import("../lib/tenant");
-  requireCapability(tenant, "crowdsourcing");
+  // Each handler checks the work system itself: the layout's loader
+  // runs neither for a POST nor for this route asked for alone.
+  requireWorkSystem(tenant);
   const env = context.cloudflare.env;
   const db = drizzle(env.DB);
 
@@ -115,14 +117,14 @@ export async function action({ request, params, context }: Route.ActionArgs) {
     // anything that does not land in the project we authorised against
     // — 404, not 403, so a foreign entry id is not confirmed to exist.
     const [linked] = await db
-      .select({ projectId: volumes.projectId })
+      .select({ id: entries.id })
       .from(entries)
       .innerJoin(volumes, eq(entries.volumeId, volumes.id))
-      .where(eq(entries.id, parsed.data.entryId))
+      .where(and(eq(entries.id, parsed.data.entryId), eq(entries.tenantId, tenant.id), volumeInProjectSql(params.id)))
       .limit(1)
       .all();
 
-    if (!linked || linked.projectId !== params.id) {
+    if (!linked) {
       throw new Response("Not Found", { status: 404 });
     }
 
@@ -279,4 +281,4 @@ export default function ProjectOverview({
   );
 }
 
-// @version v0.9.0
+// @version v0.10.0

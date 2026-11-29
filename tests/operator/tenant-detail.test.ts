@@ -31,7 +31,7 @@
  * component renders ARE exercised by the React Router type-checker
  * during build.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -233,7 +233,7 @@ describe("/operator/tenants/:slug — detail loader", () => {
     // means false). Keep the others on.
     const request = buildPostRequest("neogranadina", {
       intent: "set_capability",
-      crowdsourcingEnabled: "true",
+      workSystemEnabled: "true",
       // vocabularyHubEnabled deliberately omitted (unchecked)
       publishPipelineEnabled: "true",
       multiRepositoryEnabled: "true",
@@ -254,7 +254,7 @@ describe("/operator/tenants/:slug — detail loader", () => {
       .where(eq(schema.tenants.id, DEFAULT_TEST_TENANT_ID))
       .get();
     expect(tenantRow!.vocabularyHubEnabled as unknown as boolean).toBe(false);
-    expect(tenantRow!.crowdsourcingEnabled as unknown as boolean).toBe(true);
+    expect(tenantRow!.workSystemEnabled as unknown as boolean).toBe(true);
 
     const auditRow = await env.DB.prepare(
       "SELECT action, target_tenant_id, details FROM audit_log " +
@@ -279,7 +279,7 @@ describe("/operator/tenants/:slug — detail loader", () => {
     // exact same state.
     const request = buildPostRequest("neogranadina", {
       intent: "set_capability",
-      crowdsourcingEnabled: "true",
+      workSystemEnabled: "true",
       vocabularyHubEnabled: "true",
       publishPipelineEnabled: "true",
       multiRepositoryEnabled: "true",
@@ -304,4 +304,4 @@ describe("/operator/tenants/:slug — detail loader", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.10.0

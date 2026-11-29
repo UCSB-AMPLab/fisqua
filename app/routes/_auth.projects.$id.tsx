@@ -7,18 +7,20 @@
  * record once and passes it to children through the React Router
  * outlet context.
  *
- * The crowdsourcing capability gate lives here rather than on each
- * child: every `/projects/:id/*` page renders through this layout, so
- * one `requireCapability` call closes the whole subtree, and a child
- * added later inherits the gate instead of having to remember it.
+ * The layout's loader checks the work system (`requireWorkSystem`), and
+ * so does every loader and action of every child: a client can ask
+ * for a child's loader alone (single fetch, `.data?_routes=`), and then
+ * this loader does not run, so no child's gate may rest on it.
+ * `tests/lib/work-system-capability.test.ts` fails when a child route
+ * is added without its own gate.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 
 import { Outlet, NavLink, Link } from "react-router";
 import { useTranslation } from "react-i18next";
 import { userContext, tenantContext } from "../context";
-import { requireCapability } from "../lib/tenant";
+import { requireWorkSystem } from "../lib/tenant";
 import { PROJECT_ROLES } from "../lib/validation/enums";
 import type { Route } from "./+types/_auth.projects.$id";
 import { pageMeta } from "../lib/page-title";
@@ -43,7 +45,7 @@ export async function loader({ params, context }: Route.LoaderArgs) {
   const env = context.cloudflare.env;
   const db = drizzle(env.DB);
 
-  requireCapability(tenant, "crowdsourcing");
+  requireWorkSystem(tenant);
 
   const project = await getProject(db, tenant.id, params.id);
   if (!project) {

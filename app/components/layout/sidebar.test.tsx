@@ -47,7 +47,7 @@
  * The cases near the end pin the gate, the roles, the order, the
  * icons and the five sidebar keys in both locales.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 
 import { describe, it, expect } from "vitest";
@@ -116,7 +116,7 @@ function makeUser(overrides: Partial<SidebarUser> = {}): SidebarUser {
  */
 function makeTenant(overrides: Partial<SidebarTenant> = {}): SidebarTenant {
   return {
-    crowdsourcingEnabled: true,
+    workSystemEnabled: true,
     vocabularyHubEnabled: true,
     publishPipelineEnabled: true,
     multiRepositoryEnabled: true,
@@ -286,10 +286,10 @@ describe("getSidebarSections", () => {
   // collateral-damage another.
   // ---------------------------------------------------------------------
 
-  it("hides Collaborative Cataloguing section when crowdsourcing is off", () => {
+  it("hides Collaborative Cataloguing section when the work system is off", () => {
     const sections = getSidebarSections(
       makeUser({ isSuperAdmin: true, isCataloguer: true }),
-      makeTenant({ crowdsourcingEnabled: false }),
+      makeTenant({ workSystemEnabled: false }),
     );
     // The whole cataloguing branch is hidden. Records management still
     // renders because vocabulary_hub / publish_pipeline / multi_repository
@@ -351,11 +351,11 @@ describe("getSidebarSections", () => {
     ]);
   });
 
-  it("hides Promote when crowdsourcing is off, whatever the publish pipeline", () => {
+  it("hides Promote when the work system is off, whatever the publish pipeline", () => {
     for (const publishPipelineEnabled of [true, false]) {
       const sections = getSidebarSections(
         makeUser({ isSuperAdmin: true }),
-        makeTenant({ crowdsourcingEnabled: false, publishPipelineEnabled }),
+        makeTenant({ workSystemEnabled: false, publishPipelineEnabled }),
       );
       expect(allPaths(sections)).not.toContain("/admin/cataloguing/promote");
     }
@@ -468,7 +468,7 @@ describe("getSidebarSections", () => {
     const sections = getSidebarSections(
       makeUser(),
       makeTenant({
-        crowdsourcingEnabled: false,
+        workSystemEnabled: false,
         vocabularyHubEnabled: false,
         publishPipelineEnabled: false,
         multiRepositoryEnabled: false,
@@ -597,7 +597,7 @@ describe("getSidebarSections", () => {
     const sections = getSidebarSections(
       makeUser(),
       makeTenant({
-        crowdsourcingEnabled: false,
+        workSystemEnabled: false,
         vocabularyHubEnabled: false,
         publishPipelineEnabled: false,
         multiRepositoryEnabled: false,
@@ -1034,4 +1034,4 @@ describe("Sidebar: folding sections", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.10.0

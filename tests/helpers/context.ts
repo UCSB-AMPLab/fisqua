@@ -28,7 +28,7 @@
  * round-trip should use the integration scaffolding in
  * `tests/middleware/auth.test.ts` instead.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 import type { User, Tenant } from "../../app/context";
 import { DEFAULT_TEST_TENANT_ID } from "./db";
@@ -66,7 +66,7 @@ export function makeUserContext(overrides: Partial<User> = {}): User {
  * default (kind="tenant", all four capabilities ON, isadg
  * descriptive standard, active status). Override any field via the
  * `overrides` argument; common test patterns include flipping
- * `crowdsourcingEnabled` to false (capability-off route 404 cases)
+ * `workSystemEnabled` to false (capability-off route 404 cases)
  * and switching `kind` to `"platform"` (operator carve-out cases).
  */
 export function makeTenantContext(overrides: Partial<Tenant> = {}): Tenant {
@@ -78,7 +78,8 @@ export function makeTenantContext(overrides: Partial<Tenant> = {}): Tenant {
     kind: overrides.kind ?? "tenant",
     descriptiveStandard: overrides.descriptiveStandard ?? "isadg",
     status: overrides.status ?? "active",
-    crowdsourcingEnabled: overrides.crowdsourcingEnabled ?? true,
+    workSystemEnabled: overrides.workSystemEnabled ?? true,
+    volunteersEnabled: overrides.volunteersEnabled ?? false,
     vocabularyHubEnabled: overrides.vocabularyHubEnabled ?? true,
     publishPipelineEnabled: overrides.publishPipelineEnabled ?? true,
     multiRepositoryEnabled: overrides.multiRepositoryEnabled ?? true,
@@ -115,4 +116,4 @@ export function makeTenantContext(overrides: Partial<Tenant> = {}): Tenant {
   };
 }
 
-// @version v0.9.0
+// @version v0.10.0

@@ -21,10 +21,10 @@
  * home confers nothing on the host being served, and the target user
  * is resolved inside the request tenant — a user id from another
  * tenant is a 404 here, not a profile. The only entry point is the
- * lead dashboard's team table, so the page carries the crowdsourcing
+ * lead dashboard's team table, so the page carries the work-system
  * capability gate the rest of that surface carries.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 
 import { useState } from "react";
@@ -73,7 +73,7 @@ export async function loader({ params, context }: Route.LoaderArgs) {
   const db = drizzle(context.cloudflare.env.DB);
   const targetUserId = params.userId;
 
-  requireCapability(tenant, "crowdsourcing");
+  requireCapability(tenant, "work_system");
 
   // --- Visibility check ---
   const isSelf = currentUser.id === targetUserId;

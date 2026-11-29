@@ -28,7 +28,7 @@
  * function directly with a hand-built RouterContextProvider; the
  * middleware behaviour is covered by `operator-layout.test.ts`.
  *
- * @version v0.8.0
+ * @version v0.10.0
  */
 import { describe, it, expect, beforeAll, beforeEach, vi } from "vitest";
 import { env } from "cloudflare:test";
@@ -67,7 +67,7 @@ function buildContext(): any {
       name: "Platform",
       kind: "platform",
       descriptiveStandard: null,
-      crowdsourcingEnabled: false,
+      workSystemEnabled: false,
       vocabularyHubEnabled: false,
       publishPipelineEnabled: false,
       multiRepositoryEnabled: false,
@@ -106,7 +106,7 @@ describe("/operator/tenants/new — create tenant + bootstrap superadmin", () =>
       slug: "ahrb",
       name: "Archivo Histórico Regional de Boyacá",
       descriptiveStandard: "isadg",
-      crowdsourcingEnabled: "true",
+      workSystemEnabled: "true",
       vocabularyHubEnabled: "true",
       publishPipelineEnabled: "true",
       multiRepositoryEnabled: "false",
@@ -136,7 +136,7 @@ describe("/operator/tenants/new — create tenant + bootstrap superadmin", () =>
     expect(tenantRow).toBeDefined();
     expect(tenantRow!.kind).toBe("tenant");
     expect(tenantRow!.descriptiveStandard).toBe("isadg");
-    expect(tenantRow!.crowdsourcingEnabled).toBe(true);
+    expect(tenantRow!.workSystemEnabled).toBe(true);
     expect(tenantRow!.multiRepositoryEnabled).toBe(false);
     expect(tenantRow!.disabledAt).toBeNull();
 
@@ -175,7 +175,8 @@ describe("/operator/tenants/new — create tenant + bootstrap superadmin", () =>
     expect(details.slug).toBe("ahrb");
     expect(details.bootstrap_email).toBe("bootstrap@example.test");
     expect(details.capabilities).toEqual({
-      crowdsourcing: true,
+      work_system: true,
+      volunteers: false,
       vocabulary_hub: true,
       publish_pipeline: true,
       multi_repository: false,
@@ -390,4 +391,4 @@ describe("/operator/tenants/new — create tenant + bootstrap superadmin", () =>
   });
 });
 
-// @version v0.8.0
+// @version v0.10.0

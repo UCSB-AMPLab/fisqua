@@ -26,11 +26,11 @@
  * destination is not set up is refused (`tenant_destination_unset`)
  * before anything is written.
  *
- * The action checks the crowdsourcing capability itself, after the
+ * The action checks the work-system capability itself, after the
  * super-admin check: the layout's check runs in its loader, which
  * does not guard a POST to this route.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 
 import { useState, useRef, useCallback, useMemo } from "react";
@@ -38,7 +38,7 @@ import { useTranslation } from "react-i18next";
 import { useNavigate, useSearchParams } from "react-router";
 import { z } from "zod";
 import { tenantContext, userContext } from "../context";
-import { requireCapability } from "../lib/tenant";
+import { requireWorkSystem } from "../lib/tenant";
 import { VolumeSelector } from "../components/promote/volume-selector";
 import { PromotionTable } from "../components/promote/promotion-table";
 import { RefCodePattern } from "../components/promote/ref-code-pattern";
@@ -58,6 +58,8 @@ export function meta(args: Route.MetaArgs) {
 }
 
 export async function loader({ context, request }: Route.LoaderArgs) {
+  // Its own work-system gate: no gate rests on the layout above.
+  requireWorkSystem(context.get(tenantContext));
   const { drizzle } = await import("drizzle-orm/d1");
   const {
     getVolumesWithPromotableEntries,
@@ -136,10 +138,9 @@ export async function action({ context, request }: Route.ActionArgs) {
     return { error: "Unauthorized" };
   }
   const tenant = context.get(tenantContext);
-  // The layout's crowdsourcing gate runs in its loader only, and a
-  // loader does not guard an action: check the capability here too,
-  // before anything reads or writes.
-  requireCapability(tenant, "crowdsourcing");
+  // Each handler checks the work system itself: the layout's loader
+  // runs neither for a POST nor for this route asked for alone.
+  requireWorkSystem(tenant);
 
   // Drizzle infers `tenant.descriptiveStandard` as nullable because
   // the column is NOT NULL only when `kind = 'tenant'`. The schema
@@ -573,4 +574,4 @@ export default function PromotePage({
   );
 }
 
-// @version v0.9.0
+// @version v0.10.0

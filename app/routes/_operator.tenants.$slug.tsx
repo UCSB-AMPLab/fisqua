@@ -72,7 +72,7 @@
  * The role-picker form's POST target is
  * `/operator/tenants/:slug/login-as`.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 
 import { Form, useLoaderData, useActionData } from "react-router";
@@ -87,6 +87,7 @@ import {
   SetCapabilitySchema,
   SoftDisableSchema,
   diffCapabilities,
+  normalizeCapabilities,
 } from "../lib/operator-actions.server";
 import {
   readManifestFields,
@@ -187,12 +188,15 @@ export async function action({ request, params, context }: Route.ActionArgs) {
 
   switch (intent) {
     case "set_capability": {
-      const parsed = SetCapabilitySchema.safeParse(
+      const parsedForm = SetCapabilitySchema.safeParse(
         Object.fromEntries(formData),
       );
-      if (!parsed.success) {
-        return { fieldErrors: parsed.error.flatten().fieldErrors };
+      if (!parsedForm.success) {
+        return { fieldErrors: parsedForm.error.flatten().fieldErrors };
       }
+      // Volunteers need the work system: turning the work system off
+      // turns volunteers off with it, in the row and in the audit.
+      const parsed = { data: normalizeCapabilities(parsedForm.data) };
       // The pipeline writes to the federation's storage, under the
       // tenant's slug, so it cannot be turned on before that storage is
       // set up.
@@ -205,7 +209,8 @@ export async function action({ request, params, context }: Route.ActionArgs) {
       }
       const changes = diffCapabilities(
         {
-          crowdsourcingEnabled: tenant.crowdsourcingEnabled as unknown as boolean,
+          workSystemEnabled: tenant.workSystemEnabled as unknown as boolean,
+          volunteersEnabled: tenant.volunteersEnabled as unknown as boolean,
           vocabularyHubEnabled: tenant.vocabularyHubEnabled as unknown as boolean,
           publishPipelineEnabled: tenant.publishPipelineEnabled as unknown as boolean,
           multiRepositoryEnabled: tenant.multiRepositoryEnabled as unknown as boolean,
@@ -215,7 +220,8 @@ export async function action({ request, params, context }: Route.ActionArgs) {
           digitizationEnabled: tenant.digitizationEnabled as unknown as boolean,
         },
         {
-          crowdsourcingEnabled: parsed.data.crowdsourcingEnabled,
+          workSystemEnabled: parsed.data.workSystemEnabled,
+          volunteersEnabled: parsed.data.volunteersEnabled,
           vocabularyHubEnabled: parsed.data.vocabularyHubEnabled,
           publishPipelineEnabled: parsed.data.publishPipelineEnabled,
           multiRepositoryEnabled: parsed.data.multiRepositoryEnabled,
@@ -251,7 +257,8 @@ export async function action({ request, params, context }: Route.ActionArgs) {
           const update = txDb
             .update(tenants)
             .set({
-              crowdsourcingEnabled: parsed.data.crowdsourcingEnabled,
+              workSystemEnabled: parsed.data.workSystemEnabled,
+              volunteersEnabled: parsed.data.volunteersEnabled,
               vocabularyHubEnabled: parsed.data.vocabularyHubEnabled,
               publishPipelineEnabled: parsed.data.publishPipelineEnabled,
               multiRepositoryEnabled: parsed.data.multiRepositoryEnabled,
@@ -553,13 +560,24 @@ export default function TenantDetailPage() {
               <label className="flex items-center gap-2">
                 <input
                   type="checkbox"
-                  name="crowdsourcingEnabled"
+                  name="workSystemEnabled"
                   value="true"
                   defaultChecked={
-                    tenant.crowdsourcingEnabled as unknown as boolean
+                    tenant.workSystemEnabled as unknown as boolean
                   }
                 />
-                <span>{t("tenants_list.capabilities.crowdsourcing")}</span>
+                <span>{t("tenants_list.capabilities.work_system")}</span>
+              </label>
+              <label className="flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  name="volunteersEnabled"
+                  value="true"
+                  defaultChecked={
+                    tenant.volunteersEnabled as unknown as boolean
+                  }
+                />
+                <span>{t("tenants_list.capabilities.volunteers")}</span>
               </label>
               <label className="flex items-center gap-2">
                 <input
@@ -860,4 +878,4 @@ export default function TenantDetailPage() {
   );
 }
 
-// @version v0.9.0
+// @version v0.10.0

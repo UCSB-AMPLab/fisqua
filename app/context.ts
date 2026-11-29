@@ -78,7 +78,7 @@
  * `serviceBusyMiddleware` can answer that request's 500 with a 503 and
  * name the reads in its log line.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 
 // --- TEMPLATE INFRASTRUCTURE --- do not modify when extending
@@ -114,7 +114,7 @@ export type User = {
 /**
  * The Drizzle-inferred row shape for a single `tenants` table row,
  * including the boolean capability flags
- * (`crowdsourcingEnabled`, `vocabularyHubEnabled`,
+ * (`workSystemEnabled`, `vocabularyHubEnabled`,
  * `publishPipelineEnabled`, `multiRepositoryEnabled`,
  * `authoritiesEnabled`, `importsEnabled`, `mediaPipelineEnabled`,
  * `digitizationEnabled`), the
@@ -196,4 +196,4 @@ export type GrantState = {
 
 export const grantContext = createContext<GrantState | null>();
 
-// @version v0.9.0
+// @version v0.10.0

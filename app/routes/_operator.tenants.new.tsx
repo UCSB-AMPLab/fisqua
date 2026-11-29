@@ -69,7 +69,7 @@
  * refused with a field error saying the storage destination is not set
  * up; the operator turns it on from the tenant's page once it is.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 
 import { Form, redirect } from "react-router";
@@ -84,7 +84,7 @@ import {
 } from "../db/schema";
 import { PLATFORM_TENANT_ID } from "../lib/tenant";
 import { withAuditLog } from "../lib/audit.server";
-import { CreateTenantSchema } from "../lib/operator-actions.server";
+import { CreateTenantSchema, normalizeCapabilities } from "../lib/operator-actions.server";
 import { userContext } from "../context";
 import { generateMagicLink } from "../lib/auth.server";
 import { requestLanguage } from "../lib/email-locale.server";
@@ -111,12 +111,14 @@ export async function action({ request, context }: Route.ActionArgs) {
   const user = context.get(userContext);
 
   const formData = await request.formData();
-  const parsed = CreateTenantSchema.safeParse(
+  const parsedForm = CreateTenantSchema.safeParse(
     Object.fromEntries(formData),
   );
-  if (!parsed.success) {
-    return { fieldErrors: parsed.error.flatten().fieldErrors };
+  if (!parsedForm.success) {
+    return { fieldErrors: parsedForm.error.flatten().fieldErrors };
   }
+  // Volunteers need the work system: without it, volunteers are off.
+  const parsed = { data: normalizeCapabilities(parsedForm.data) };
   // A new tenant has no storage destination yet.
   if (parsed.data.mediaPipelineEnabled) {
     return { fieldErrors: { mediaPipelineEnabled: ["destination_unset"] } };
@@ -165,7 +167,8 @@ export async function action({ request, context }: Route.ActionArgs) {
         name: parsed.data.name,
         descriptive_standard: parsed.data.descriptiveStandard,
         capabilities: {
-          crowdsourcing: parsed.data.crowdsourcingEnabled,
+          work_system: parsed.data.workSystemEnabled,
+          volunteers: parsed.data.volunteersEnabled,
           vocabulary_hub: parsed.data.vocabularyHubEnabled,
           publish_pipeline: parsed.data.publishPipelineEnabled,
           multi_repository: parsed.data.multiRepositoryEnabled,
@@ -196,7 +199,8 @@ export async function action({ request, context }: Route.ActionArgs) {
         kind: "tenant",
         descriptiveStandard: parsed.data.descriptiveStandard,
         status: "active",
-        crowdsourcingEnabled: parsed.data.crowdsourcingEnabled,
+        workSystemEnabled: parsed.data.workSystemEnabled,
+        volunteersEnabled: parsed.data.volunteersEnabled,
         vocabularyHubEnabled: parsed.data.vocabularyHubEnabled,
         publishPipelineEnabled: parsed.data.publishPipelineEnabled,
         multiRepositoryEnabled: parsed.data.multiRepositoryEnabled,
@@ -428,10 +432,18 @@ export default function CreateTenantPage({
             <label className="flex items-center gap-2">
               <input
                 type="checkbox"
-                name="crowdsourcingEnabled"
+                name="workSystemEnabled"
                 value="true"
               />
-              <span>{t("tenants_list.capabilities.crowdsourcing")}</span>
+              <span>{t("tenants_list.capabilities.work_system")}</span>
+            </label>
+            <label className="flex items-center gap-2">
+              <input
+                type="checkbox"
+                name="volunteersEnabled"
+                value="true"
+              />
+              <span>{t("tenants_list.capabilities.volunteers")}</span>
             </label>
             <label className="flex items-center gap-2">
               <input
@@ -554,4 +566,4 @@ export default function CreateTenantPage({
   );
 }
 
-// @version v0.9.0
+// @version v0.10.0

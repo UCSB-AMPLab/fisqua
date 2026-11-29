@@ -12,7 +12,7 @@
  * reach the cataloguing surface (the route 404s); the flag stays in
  * the DB unchanged because nothing auto-clears it. The flag becomes
  * a no-op precisely because every route that consumes it is gated by
- * `requireCapability(tenant, "crowdsourcing")`.
+ * `requireCapability(tenant, "work_system")`.
  *
  * Test mechanics: each case constructs a `RouterContextProvider`
  * pre-populated with `userContext`, `tenantContext`, and
@@ -26,7 +26,7 @@
  * Threat model coverage: direct-URL access to a capability-off
  * route; dormant-flag backstop.
  *
- * @version v0.4.0
+ * @version v0.10.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -45,7 +45,7 @@ import { makeTenantContext, makeUserContext } from "../helpers/context";
 
 function buildContext(args: {
   user: User;
-  crowdsourcingEnabled: boolean;
+  workSystemEnabled: boolean;
 }): any {
   const ctx = new RouterContextProvider();
   ctx.set(userContext, args.user);
@@ -57,7 +57,7 @@ function buildContext(args: {
         args.user.tenantId === SECOND_TEST_TENANT_ID
           ? "second-tenant"
           : "neogranadina",
-      crowdsourcingEnabled: args.crowdsourcingEnabled,
+      workSystemEnabled: args.workSystemEnabled,
       // Other capabilities stay ON so the crowdsourcing gate is
       // exercised in isolation.
       vocabularyHubEnabled: true,
@@ -113,7 +113,7 @@ describe("admin cataloguing layout capability gate", () => {
     });
     const ctx = buildContext({
       user: collabAdmin,
-      crowdsourcingEnabled: false,
+      workSystemEnabled: false,
     });
 
     const { loader } = await import(
@@ -142,7 +142,7 @@ describe("admin cataloguing layout capability gate", () => {
     });
     const ctx = buildContext({
       user: collabAdmin,
-      crowdsourcingEnabled: true,
+      workSystemEnabled: true,
     });
 
     const { loader } = await import(
@@ -183,7 +183,7 @@ describe("admin cataloguing layout capability gate", () => {
     });
     const ctx = buildContext({
       user: dormantUser,
-      crowdsourcingEnabled: false,
+      workSystemEnabled: false,
     });
 
     const { loader } = await import(

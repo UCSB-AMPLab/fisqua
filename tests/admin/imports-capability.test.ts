@@ -14,7 +14,7 @@
  * Harness mirrors tests/admin/authorities-capability.test.ts and
  * tests/operator/tenant-detail.test.ts.
  *
- * @version v0.8.0
+ * @version v0.10.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -176,7 +176,7 @@ describe("imports capability — operator toggle persists", () => {
     // imports — the only diff is imports false → true.
     const request = buildPostRequest("neogranadina", {
       intent: "set_capability",
-      crowdsourcingEnabled: "true",
+      workSystemEnabled: "true",
       vocabularyHubEnabled: "true",
       publishPipelineEnabled: "true",
       multiRepositoryEnabled: "true",

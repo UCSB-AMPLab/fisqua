@@ -18,7 +18,7 @@
  * counts of the areas they administer, so workspace and super admins
  * see both. Both are cheap COUNT queries, not row fetches, and they are
  * workspace administration, not crowdsourcing-module content, so they
- * don't wait on `caps.crowdsourcing`. The card renders nothing at all
+ * don't wait on `caps.workSystem`. The card renders nothing at all
  * when both counts are zero, and links to the vocabulary tab when only
  * vocabulary proposals wait.
  *
@@ -27,7 +27,7 @@
  * page's own box. It holds no state and shows no results — it is a
  * door, and the search page behind it gates its tabs by area.
  *
- * The empty state on a tenant without crowdsourcing links to
+ * The empty state on a tenant without the work system links to
  * Descriptions for the records area and to Imports for the imports
  * area. The area rule (`canWorkInArea`, `user-access.server.ts`)
  * is restated in the component as local booleans read from `user`,
@@ -38,10 +38,10 @@
  * users link both go to /admin/users and show under that page's gate,
  * `canManageTenantUsers` (super admin, user manager or tenant admin).
  * The loader computes it as `canManageUsers`, since the rule lives in
- * server code. The Admin button does not depend on crowdsourcing; New
+ * server code. The Admin button does not depend on the work system; New
  * project does.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 
 import { useState } from "react";
@@ -147,7 +147,7 @@ export async function loader({ context }: Route.LoaderArgs) {
 
   // Pending-decision counts (authority + vocabulary proposals) are
   // workspace administration, not crowdsourcing-module content — they
-  // are computed on every tenant, crowdsourcing on or off, for those
+  // are computed on every tenant, the work system on or off, for those
   // who pass the authorities or records area, and each count only for
   // its own area. The count helpers live in the server lib: this file
   // also exports components, so a module-scope value import of server
@@ -167,18 +167,18 @@ export async function loader({ context }: Route.LoaderArgs) {
       : null;
 
   // The dashboard's project/volume/queue content is crowdsourcing-module
-  // data. On a crowdsourcing-off tenant there is nothing of it to show —
+  // data. On a tenant with the work system off there is nothing of it to show —
   // and, critically, none of it may leak in from the user's OTHER
   // tenants (a grant-holding steward's user row carries home-tenant
   // memberships; the first grant session, 2026-08-11, rendered the
   // home tenant's projects on a member-tenant host). Capability gate
   // first, tenant-scoped queries after.
   const caps = {
-    crowdsourcing: tenant.crowdsourcingEnabled,
+    workSystem: tenant.workSystemEnabled,
     imports: tenant.importsEnabled,
   };
 
-  if (!tenant.crowdsourcingEnabled) {
+  if (!tenant.workSystemEnabled) {
     return { user, caps, primaryRole: "none" as const, data: null, pendingDecisions, canManageUsers, lang };
   }
 
@@ -1222,7 +1222,7 @@ export default function Dashboard({ loaderData }: Route.ComponentProps) {
               ? t("heading.my_reviews")
               : t("heading.dashboard")}
         </h1>
-        {(canManageUsers || (user.isAdmin && caps.crowdsourcing)) && (
+        {(canManageUsers || (user.isAdmin && caps.workSystem)) && (
           <div className="flex items-center gap-3">
             {canManageUsers && (
               <Link
@@ -1232,7 +1232,7 @@ export default function Dashboard({ loaderData }: Route.ComponentProps) {
                 {t("nav.admin")}
               </Link>
             )}
-            {user.isAdmin && caps.crowdsourcing && (
+            {user.isAdmin && caps.workSystem && (
               <Link
                 to="/projects/new"
                 className="rounded-md bg-indigo px-3 py-2 text-sm font-medium text-parchment hover:bg-indigo-deep"
@@ -1280,7 +1280,7 @@ export default function Dashboard({ loaderData }: Route.ComponentProps) {
                   <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
                 </svg>
               </div>
-              {!caps.crowdsourcing ? (
+              {!caps.workSystem ? (
                 <>
                   <h3 className="mt-4 font-serif text-lg font-semibold text-indigo">{t("empty.records_title")}</h3>
                   <p className="mt-2 font-serif text-15 text-stone-500 max-w-measure mx-auto">
@@ -1386,4 +1386,4 @@ export default function Dashboard({ loaderData }: Route.ComponentProps) {
   );
 }
 
-// @version v0.9.0
+// @version v0.10.0

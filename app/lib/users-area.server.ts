@@ -85,7 +85,7 @@
  * Federation, a project change with Cataloguing. An invitation with no
  * role names none, and every viewer sees it.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
@@ -150,7 +150,7 @@ export interface BadgeFacts {
 
 type AreaCapabilities = Pick<
   Tenant,
-  "crowdsourcingEnabled" | "authoritiesEnabled" | "digitizationEnabled" | "importsEnabled"
+  "workSystemEnabled" | "authoritiesEnabled" | "digitizationEnabled" | "importsEnabled"
 >;
 
 /** The areas this workspace has, in page order. */
@@ -160,7 +160,7 @@ export function workspaceAreas(tenant: AreaCapabilities): UsersArea[] {
       case "authorities":
         return tenant.authoritiesEnabled;
       case "cataloguing":
-        return tenant.crowdsourcingEnabled;
+        return tenant.workSystemEnabled;
       case "digitization":
         return tenant.digitizationEnabled;
       case "imports":
@@ -370,7 +370,12 @@ export async function loadUsersList(
     .orderBy(asc(users.name), asc(users.email))
     .all();
 
-  const projectCounts = await projectCountsIn(db, tenant.id);
+  // Without the work system there is no Cataloguing area: memberships
+  // are no access, so they are not read, as reviewer assignments are not
+  // without Digitization.
+  const projectCounts = areas.includes("cataloguing")
+    ? await projectCountsIn(db, tenant.id)
+    : new Map<string, number>();
   // Without the Digitization area, reviewer assignments are no access:
   // they are not read, so no one is shown reviewing anything.
   const reviewCounts = areas.includes("digitization")
@@ -830,4 +835,4 @@ export async function loadAccessHistory(
   return out.sort((a, b) => b.at - a.at);
 }
 
-/* @version v0.9.0 */
+/* @version v0.10.0 */

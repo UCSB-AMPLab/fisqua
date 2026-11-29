@@ -5,13 +5,17 @@
  * project overview so the sidebar never surfaces a blank panel when a
  * project is selected.
  *
- * @version v0.3.0
+ * @version v0.10.0
  */
 
 import { redirect } from "react-router";
+import { tenantContext } from "../context";
+import { requireWorkSystem } from "../lib/tenant";
 import type { Route } from "./+types/_auth.projects.$id._index";
 
-export function loader({ params }: Route.LoaderArgs) {
+export function loader({ params, context }: Route.LoaderArgs) {
+  // Its own work-system gate: no gate rests on the layout above.
+  requireWorkSystem(context.get(tenantContext));
   // Redirect to overview kanban by default
   throw redirect(`/projects/${params.id}/overview`);
 }

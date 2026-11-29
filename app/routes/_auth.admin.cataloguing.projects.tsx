@@ -17,10 +17,10 @@
  *
  * Both the loader and the action pass `requireCollabAdmin` (collab
  * admin, tenant admin or super admin). The action also checks the
- * crowdsourcing capability itself: the layout's check runs in its
+ * work-system capability itself: the layout's check runs in its
  * loader, which does not guard a POST to this route.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 
 import { useState } from "react";
@@ -33,7 +33,7 @@ import {
 import { useTranslation } from "react-i18next";
 import { ExternalLink } from "lucide-react";
 import { tenantContext, userContext } from "../context";
-import { requireCapability } from "../lib/tenant";
+import { requireWorkSystem } from "../lib/tenant";
 import { useFormatters } from "~/lib/use-formatters";
 import {
   SaveButton,
@@ -87,10 +87,13 @@ export function meta(args: Route.MetaArgs) {
 }
 
 export async function loader({ request, context }: Route.LoaderArgs) {
+  // Its own work-system gate: no gate rests on the layout above.
+  requireWorkSystem(context.get(tenantContext));
   const { drizzle } = await import("drizzle-orm/d1");
   const { eq, and, desc, isNull, isNotNull, sql } = await import("drizzle-orm");
   const { requireCollabAdmin } = await import("../lib/permissions.server");
   const { projects, projectMembers, users, volumes } = await import("../db/schema");
+  const { volumeInProjectSql } = await import("../lib/project-volumes.server");
 
   const user = context.get(userContext);
   requireCollabAdmin(user);
@@ -156,7 +159,7 @@ export async function loader({ request, context }: Route.LoaderArgs) {
         .select({ status: volumes.status, count: sql<number>`count(*)` })
         .from(volumes)
         .where(
-          and(eq(volumes.tenantId, tenant.id), eq(volumes.projectId, project.id)),
+          and(eq(volumes.tenantId, tenant.id), volumeInProjectSql(project.id)),
         )
         .groupBy(volumes.status)
         .all();
@@ -192,10 +195,9 @@ export async function action({ request, context }: Route.ActionArgs) {
   const user = context.get(userContext);
   requireCollabAdmin(user);
   const tenant = context.get(tenantContext);
-  // The layout's crowdsourcing gate runs in its loader only, and a
-  // loader does not guard an action: check the capability here too,
-  // before anything reads or writes.
-  requireCapability(tenant, "crowdsourcing");
+  // Each handler checks the work system itself: the layout's loader
+  // runs neither for a POST nor for this route asked for alone.
+  requireWorkSystem(tenant);
 
   const env = context.cloudflare.env;
   const db = drizzle(env.DB);
@@ -494,4 +496,4 @@ export default function AdminCataloguingProjects({
   );
 }
 
-// @version v0.9.0
+// @version v0.10.0

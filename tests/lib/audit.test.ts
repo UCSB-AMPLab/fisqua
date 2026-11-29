@@ -25,7 +25,7 @@
  * is exercised on every test; the FK actor_user_id is set on the
  * happy path to confirm the FK reference resolves.
  *
- * @version v0.4.0
+ * @version v0.10.0
  */
 
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
@@ -85,7 +85,7 @@ describe("withAuditLog", () => {
             kind: "tenant",
             descriptiveStandard: "isadg",
             status: "active",
-            crowdsourcingEnabled: false,
+            workSystemEnabled: false,
             vocabularyHubEnabled: true,
             publishPipelineEnabled: true,
             multiRepositoryEnabled: false,
@@ -171,7 +171,7 @@ describe("withAuditLog", () => {
             kind: "tenant",
             descriptiveStandard: "isadg",
             status: "active",
-            crowdsourcingEnabled: false,
+            workSystemEnabled: false,
             vocabularyHubEnabled: true,
             publishPipelineEnabled: true,
             multiRepositoryEnabled: false,
@@ -228,7 +228,7 @@ describe("withAuditLog", () => {
             kind: "tenant",
             descriptiveStandard: "isadg",
             status: "active",
-            crowdsourcingEnabled: false,
+            workSystemEnabled: false,
             vocabularyHubEnabled: true,
             publishPipelineEnabled: true,
             multiRepositoryEnabled: false,
@@ -268,7 +268,7 @@ describe("withAuditLog", () => {
         actorTenantId: PLATFORM_TENANT_ID,
         targetTenantId: NEOGRANADINA_TENANT_ID,
         targetObjectKind: "capability",
-        targetObjectId: "crowdsourcing",
+        targetObjectId: "work_system",
         details: null,
       },
       async (txDb) => {
@@ -288,7 +288,7 @@ describe("withAuditLog", () => {
     );
 
     const row = await env.DB.prepare(
-      "SELECT details FROM audit_log WHERE target_object_id = 'crowdsourcing' AND target_tenant_id = ?",
+      "SELECT details FROM audit_log WHERE target_object_id = 'work_system' AND target_tenant_id = ?",
     )
       .bind(NEOGRANADINA_TENANT_ID)
       .first<{ details: string | null }>();
@@ -362,4 +362,4 @@ describe("withAuditLog", () => {
   });
 });
 
-// @version v0.4.0
+// @version v0.10.0

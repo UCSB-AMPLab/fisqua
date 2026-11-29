@@ -113,7 +113,7 @@
  * carried by the in-flight submission, so clicking "Save profile" does
  * not grey out "Save roles".
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 
 import { useState } from "react";
@@ -428,6 +428,13 @@ export async function action({ request, params, context }: Route.ActionArgs) {
       return { ok: false, error: i18n.t(`user_admin:error_${result.error}`) };
     }
     return { ok: true, message: i18n.t("user_admin:success_roles_updated") };
+  }
+
+  // Project memberships belong to the work system. The loader only
+  // hides their section when it is off; the intents check it here.
+  if (intent === "assignToProject" || intent === "changeRole" || intent === "removeFromProject") {
+    const { requireWorkSystem } = await import("../lib/tenant");
+    requireWorkSystem(tenant);
   }
 
   const { setProjectMembership } = await import("../lib/access-changes.server");
@@ -1197,4 +1204,4 @@ export default function UserDetailPage({
   );
 }
 
-// @version v0.9.0
+// @version v0.10.0

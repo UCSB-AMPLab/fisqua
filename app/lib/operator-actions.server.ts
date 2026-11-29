@@ -32,7 +32,9 @@
  *
  * The capability boolean fields default to the locked matrix:
  *
- *   - `crowdsourcing`        → off  (institutions opt in)
+ *   - `work_system`          → off  (institutions opt in)
+ *   - `volunteers`           → off  (needs the work system; see
+ *                                    `normalizeCapabilities`)
  *   - `vocabulary_hub`       → on   (every tenant gets the controlled
  *                                    vocabulary surface by default)
  *   - `publish_pipeline`     → on   (every tenant gets export by default)
@@ -51,16 +53,16 @@
  *
  * ## diffCapabilities
  *
- * Pure function. Compares the five boolean columns from the current
+ * Pure function. Compares the capability boolean columns from the current
  * tenant row against the submitted values and returns an array of
  * `{ capability, from, to }` entries — one per changed flag. Empty
  * array means no-op (the action handler then skips the `withAuditLog`
  * call to avoid logging a no-op write). The capability label uses the
- * `Capability` string literals (`crowdsourcing`, `vocabulary_hub`,
+ * `Capability` string literals (`work_system`, `volunteers`, `vocabulary_hub`,
  * `publish_pipeline`, `multi_repository`, `authorities`, `imports`) so
  * the audit details JSON is reviewable as-shipped.
  *
- * @version v0.8.0
+ * @version v0.10.0
  */
 
 import { z } from "zod";
@@ -104,7 +106,7 @@ const checkboxSchema = z
  *
  * `quotaStorageBytes` is optional and nullable — the form's number
  * input may be empty (treated as `null` after `z.coerce.number()`'s
- * empty-string branch and `.nullable()`). `crowdsourcingEnabled`,
+ * empty-string branch and `.nullable()`). `workSystemEnabled`,
  * `vocabularyHubEnabled`, etc. are coerced from form-field strings
  * (`"on"` / `"off"` / `"true"` / `"false"`) to booleans; a missing
  * field falls back to the C-07 default.
@@ -115,7 +117,8 @@ export const CreateTenantSchema = z.object({
   // render boundary's `fieldError()`.
   name: z.string().min(1, { message: "name_required" }).max(120),
   descriptiveStandard: z.enum(DESCRIPTIVE_STANDARDS),
-  crowdsourcingEnabled: checkboxSchema.default(false),
+  workSystemEnabled: checkboxSchema.default(false),
+  volunteersEnabled: checkboxSchema.default(false),
   vocabularyHubEnabled: checkboxSchema.default(true),
   publishPipelineEnabled: checkboxSchema.default(true),
   multiRepositoryEnabled: checkboxSchema.default(false),
@@ -149,7 +152,8 @@ export type CreateTenantPayload = z.infer<typeof CreateTenantSchema>;
  */
 export const SetCapabilitySchema = z.object({
   intent: z.literal("set_capability"),
-  crowdsourcingEnabled: checkboxSchema.default(false),
+  workSystemEnabled: checkboxSchema.default(false),
+  volunteersEnabled: checkboxSchema.default(false),
   vocabularyHubEnabled: checkboxSchema.default(false),
   publishPipelineEnabled: checkboxSchema.default(false),
   multiRepositoryEnabled: checkboxSchema.default(false),
@@ -187,7 +191,8 @@ export const ReEnableSchema = z.object({
  * the diff helper does not have to import the type.
  */
 export type CapabilityName =
-  | "crowdsourcing"
+  | "work_system"
+  | "volunteers"
   | "vocabulary_hub"
   | "publish_pipeline"
   | "multi_repository"
@@ -197,7 +202,8 @@ export type CapabilityName =
   | "digitization";
 
 interface CapabilityRow {
-  crowdsourcingEnabled: boolean;
+  workSystemEnabled: boolean;
+  volunteersEnabled: boolean;
   vocabularyHubEnabled: boolean;
   publishPipelineEnabled: boolean;
   multiRepositoryEnabled: boolean;
@@ -220,7 +226,7 @@ interface CapabilityDiffEntry {
  * logging an idempotent submission.
  *
  * Ordering: the entries follow the C-07 capability matrix order
- * (crowdsourcing → vocabulary_hub → publish_pipeline → multi_repository
+ * (work_system → volunteers → vocabulary_hub → publish_pipeline → multi_repository
  * → authorities → imports → media_pipeline → digitization) so
  * audit-UI rendering is
  * stable across
@@ -231,11 +237,18 @@ export function diffCapabilities(
   submitted: CapabilityRow,
 ): CapabilityDiffEntry[] {
   const changes: CapabilityDiffEntry[] = [];
-  if (current.crowdsourcingEnabled !== submitted.crowdsourcingEnabled) {
+  if (current.workSystemEnabled !== submitted.workSystemEnabled) {
     changes.push({
-      capability: "crowdsourcing",
-      from: current.crowdsourcingEnabled,
-      to: submitted.crowdsourcingEnabled,
+      capability: "work_system",
+      from: current.workSystemEnabled,
+      to: submitted.workSystemEnabled,
+    });
+  }
+  if (current.volunteersEnabled !== submitted.volunteersEnabled) {
+    changes.push({
+      capability: "volunteers",
+      from: current.volunteersEnabled,
+      to: submitted.volunteersEnabled,
     });
   }
   if (current.vocabularyHubEnabled !== submitted.vocabularyHubEnabled) {
@@ -290,4 +303,14 @@ export function diffCapabilities(
   return changes;
 }
 
-// @version v0.8.0
+/**
+ * Volunteers need the work system: a submission with the work system
+ * off has volunteers off too. Both operator actions call this before
+ * the diff and the write, so the stored row meets migration 0140's
+ * CHECK and the audit row shows what was stored.
+ */
+export function normalizeCapabilities<T extends { workSystemEnabled: boolean; volunteersEnabled: boolean }>(submitted: T): T {
+  return submitted.workSystemEnabled ? submitted : { ...submitted, volunteersEnabled: false };
+}
+
+// @version v0.10.0

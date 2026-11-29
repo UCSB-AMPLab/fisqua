@@ -28,7 +28,7 @@
  * its tab's capability: authorities for proposals, the vocabulary hub
  * for vocabulary.
  *
- * @version v0.8.0
+ * @version v0.10.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -189,7 +189,7 @@ describe("area admins at the route boundary", () => {
       ctx.set(userContext, user);
       ctx.set(
         tenantContext,
-        makeTenantContext({ id: user.tenantId, crowdsourcingEnabled: false, ...caps }),
+        makeTenantContext({ id: user.tenantId, workSystemEnabled: false, ...caps }),
       );
       (ctx as any).cloudflare = { env };
       const data = (await dashboardLoader({

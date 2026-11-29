@@ -92,7 +92,7 @@
  * repository), and its `childCount` is replaced by the count of
  * published children.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 
 import { redirect } from "react-router";
@@ -108,11 +108,11 @@ import {
   federationMemberships,
   captureQcReviewers,
   places,
-  projectMembers,
   projects,
   repositories,
 } from "../db/schema";
 import { officeSql } from "./link-attributes.server";
+import { activeProjectMemberships } from "./projects.server";
 import { relationSideSql } from "./relation-sides.server";
 import {
   grantContext,
@@ -208,7 +208,7 @@ export function memberAccessFrom(
  */
 export async function memberAccess(
   db: DrizzleD1Database<any>,
-  tenant: { id: string; federationId: string; digitizationEnabled: boolean },
+  tenant: { id: string; federationId: string; digitizationEnabled: boolean; workSystemEnabled: boolean },
   user: User,
   held: { hasGrant: boolean; isImpersonating: boolean },
   site: Omit<D1Site, "read"> = {},
@@ -223,15 +223,7 @@ export async function memberAccess(
   const read = <T>(name: string, run: () => Promise<T>): Promise<T> =>
     retryD1Read(run, undefined, undefined, { ...site, read: name });
   const [membership, review, federation] = await Promise.all([
-    read("member_project_membership", () =>
-      db
-        .select({ id: projectMembers.id })
-        .from(projectMembers)
-        .innerJoin(projects, eq(projectMembers.projectId, projects.id))
-        .where(and(eq(projectMembers.userId, user.id), eq(projects.tenantId, tenant.id)))
-        .limit(1)
-        .all(),
-    ),
+    read("member_project_membership", () => activeProjectMemberships(db, tenant, user.id, 1)),
     tenant.digitizationEnabled
       ? read("member_capture_review", () =>
           db
@@ -628,4 +620,4 @@ export function readerHiddenColumns(): string[] {
   return [...NEVER_RENDERED].filter((column) => column !== "repositoryId");
 }
 
-// @version v0.9.0
+// @version v0.10.0

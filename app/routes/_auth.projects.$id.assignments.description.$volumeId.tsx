@@ -17,10 +17,11 @@
  * outline is being reshaped would only churn the workflow, so the
  * banner prompts the lead to resolve the request first.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 
 import { Link } from "react-router";
+import { requireWorkSystem } from "../lib/tenant";
 import { useTranslation } from "react-i18next";
 import { AlertTriangle } from "lucide-react";
 import { userContext, tenantContext } from "../context";
@@ -64,6 +65,8 @@ export function meta(args: Route.MetaArgs) {
 }
 
 export async function loader({ params, context }: Route.LoaderArgs) {
+  // Its own work-system gate: no gate rests on the layout above.
+  requireWorkSystem(context.get(tenantContext));
   const { drizzle } = await import("drizzle-orm/d1");
   const { eq, and } = await import("drizzle-orm");
   const { requireProjectRole } = await import("../lib/permissions.server");
@@ -74,6 +77,7 @@ export async function loader({ params, context }: Route.LoaderArgs) {
   } = await import("../lib/description.server");
   const { getOpenFlags } = await import("../lib/resegmentation.server");
   const { volumes, projectMembers, users } = await import("../db/schema");
+  const { volumeInProjectSql } = await import("../lib/project-volumes.server");
 
   const user = context.get(userContext);
   const tenant = context.get(tenantContext);
@@ -86,11 +90,10 @@ export async function loader({ params, context }: Route.LoaderArgs) {
     .select({
       id: volumes.id,
       name: volumes.name,
-      projectId: volumes.projectId,
     })
     .from(volumes)
     .where(
-      and(eq(volumes.id, params.volumeId), eq(volumes.projectId, params.id))
+      and(eq(volumes.id, params.volumeId), eq(volumes.tenantId, tenant.id), volumeInProjectSql(params.id))
     )
     .limit(1)
     .all();
@@ -156,11 +159,9 @@ export async function action({ request, params, context }: Route.ActionArgs) {
 
   const user = context.get(userContext);
   const tenant = context.get(tenantContext);
-  // The parent layout checks crowdsourcing in its loader, which does
-  // not run for a POST to this route: check it here, before any read
-  // or write.
-  const { requireCapability } = await import("../lib/tenant");
-  requireCapability(tenant, "crowdsourcing");
+  // Each handler checks the work system itself: the layout's loader
+  // runs neither for a POST nor for this route asked for alone.
+  requireWorkSystem(tenant);
   const db = drizzle(context.cloudflare.env.DB);
 
   await requireProjectRole(db, tenant.id, user.id, params.id, ["lead"], user.isAdmin);
@@ -176,12 +177,16 @@ export async function action({ request, params, context }: Route.ActionArgs) {
   async function assertEntryInScope(entryId: string) {
     const { volume } = await requireEntryAccess(
       db,
-      tenant.id,
+      tenant,
       entryId,
       user.id,
       user.isAdmin
     );
-    if (volume.id !== params.volumeId || volume.projectId !== params.id) {
+    // The project the guard found the role in may be another holder of
+    // the volume: ask whether params.id holds it.
+    const { holdingProjects } = await import("../lib/project-volumes.server");
+    const holders = await holdingProjects(db, tenant.id, volume.id);
+    if (volume.id !== params.volumeId || !holders.some((h) => h.projectId === params.id)) {
       throw new Response("Entry not found", { status: 404 });
     }
   }
@@ -201,7 +206,7 @@ export async function action({ request, params, context }: Route.ActionArgs) {
     await assertEntryInScope(entryId);
 
     if (describerId) {
-      await assignDescriber(db, entryId, describerId);
+      await assignDescriber(db, entryId, describerId, params.id);
     }
     if (reviewerId) {
       await assignDescriptionReviewer(db, entryId, reviewerId);
@@ -229,7 +234,7 @@ export async function action({ request, params, context }: Route.ActionArgs) {
     for (const eid of entryIds) {
       await assertEntryInScope(eid);
       if (describerId) {
-        await assignDescriber(db, eid, describerId);
+        await assignDescriber(db, eid, describerId, params.id);
       }
       if (reviewerId) {
         await assignDescriptionReviewer(db, eid, reviewerId);
@@ -343,4 +348,4 @@ export default function DescriptionVolumeAssignmentRoute({
   );
 }
 
-// @version v0.9.0
+// @version v0.10.0

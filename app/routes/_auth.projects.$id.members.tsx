@@ -8,10 +8,11 @@
  * member. Cross-references the cataloguing admin team page so the
  * project lead can work without an admin round-trip.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 
 import { Form, useActionData, useFetcher } from "react-router";
+import { requireWorkSystem } from "../lib/tenant";
 import { useTranslation } from "react-i18next";
 import { userContext, tenantContext } from "../context";
 import { PROJECT_ROLES, type ProjectRole } from "../lib/validation/enums";
@@ -35,6 +36,8 @@ export function meta(args: Route.MetaArgs) {
 }
 
 export async function loader({ params, context }: Route.LoaderArgs) {
+  // Its own work-system gate: no gate rests on the layout above.
+  requireWorkSystem(context.get(tenantContext));
   const { drizzle } = await import("drizzle-orm/d1");
   const { eq, and } = await import("drizzle-orm");
   const { requireProjectRole } = await import("../lib/permissions.server");
@@ -94,11 +97,9 @@ export async function action({ request, params, context }: Route.ActionArgs) {
 
   const user = context.get(userContext);
   const tenant = context.get(tenantContext);
-  // The parent layout checks crowdsourcing in its loader, which does
-  // not run for a POST to this route: check it here, before any read
-  // or write.
-  const { requireCapability } = await import("../lib/tenant");
-  requireCapability(tenant, "crowdsourcing");
+  // Each handler checks the work system itself: the layout's loader
+  // runs neither for a POST nor for this route asked for alone.
+  requireWorkSystem(tenant);
   const env = context.cloudflare.env;
   const db = drizzle(env.DB);
   const i18n = getInstance(context);
@@ -415,4 +416,4 @@ function AddMemberForm({
   );
 }
 
-// @version v0.9.0
+// @version v0.10.0

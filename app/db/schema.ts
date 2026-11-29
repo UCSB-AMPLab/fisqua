@@ -62,6 +62,31 @@
  * to keep the OAuth narrative pure and the role-based impersonation
  * columns clean.
  *
+ * Sixth, the preservation registry (migrations 0130 and 0133), federation-scoped:
+ * `preservationUnits` (the units a collection's bags are built around),
+ * `preservationBags` (one row per BagIt bag), `preservationCopies` (one
+ * row per copy of a bag at a location) and `preservationEvents`, the
+ * append-only ledger of what happened to them, fixity checks among them.
+ * The capability, destination and policy are columns on `federations`.
+ *
+ * Seventh, `changelog.decisionId` (migration 0131), for the ruling a
+ * change file carries out. 0131 also stored cataloguing queries in
+ * `pendingDecisions`, with `decisionAssignments` for handing one to
+ * someone to answer; 0135 removed both, and the queries' kinds and
+ * rulings are kept for the task system that replaces them.
+ *
+ * Eighth, authorship on authority records (migration 0137):
+ * `entities.createdBy`/`updatedBy` and `places.createdBy`/`updatedBy`,
+ * as `descriptions` has them.
+ *
+ * Ninth, the task envelope (migration 0140): `tasks` (one row per piece
+ * of work in any module, its state the same for every kind),
+ * `taskRecords` (the records a task covers and the access it gives) and
+ * `taskEvents` (the append-only log of its transitions), with
+ * `changelog.taskId` and `changelog.reviewedBy` for the task a journal
+ * row records and the person who approved it, and
+ * `tenants.volunteersEnabled`.
+ *
  * Per-standard mandatoriness on `descriptions` runs in app-layer Zod
  * validators (`app/lib/validation/descriptions/`) and is invoked at
  * every write boundary: form submit handlers, `/api/description.save`
@@ -84,7 +109,7 @@
  * left in the database for migration purity and should be treated as
  * legacy for any future schema work.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 
 import { sql } from "drizzle-orm";
@@ -156,6 +181,14 @@ import {
 // (migration 0037) remains the structural source of truth; this
 // runtime hint just gives Drizzle TypeScript narrowing.
 import { AUDIT_LOG_ACTIONS } from "../lib/audit-actions";
+import {
+  TASK_EVENTS,
+  TASK_ORIGIN_KINDS,
+  TASK_RECORD_ACCESS,
+  TASK_REVIEW_OUTCOMES,
+  TASK_REVIEWER_POOLS,
+  TASK_STATES,
+} from "../lib/tasks/types";
 
 // The nine crowdsourcing-subtree tables declare `tenant_id` NOT NULL
 // with NO Drizzle `.default(...)`: `tenantId` is therefore REQUIRED in
@@ -185,7 +218,7 @@ export const tenants = sqliteTable(
     kind: text("kind", { enum: ["tenant", "platform"] }).notNull().default("tenant"),
     descriptiveStandard: text("descriptive_standard", { enum: [...DESCRIPTIVE_STANDARDS] }),
     status: text("status", { enum: ["active", "suspended"] }).notNull().default("active"),
-    crowdsourcingEnabled: integer("crowdsourcing_enabled", { mode: "boolean" }).notNull().default(false),
+    workSystemEnabled: integer("crowdsourcing_enabled", { mode: "boolean" }).notNull().default(false),
     vocabularyHubEnabled: integer("vocabulary_hub_enabled", { mode: "boolean" }).notNull().default(true),
     publishPipelineEnabled: integer("publish_pipeline_enabled", { mode: "boolean" }).notNull().default(true),
     multiRepositoryEnabled: integer("multi_repository_enabled", { mode: "boolean" }).notNull().default(false),
@@ -263,6 +296,10 @@ export const tenants = sqliteTable(
     // (`app/middleware/i18next.ts`). NULL means no default: the
     // browser's language decides.
     defaultLocale: text("default_locale", { enum: ["en", "es"] }),
+    // Volunteers capability (migration 0140): people who reach only the
+    // records their tasks cover. On only with the work system, which the
+    // migration's CHECK holds against `crowdsourcing_enabled`.
+    volunteersEnabled: integer("volunteers_enabled", { mode: "boolean" }).notNull().default(false),
   },
   (table) => [
     uniqueIndex("tenants_slug_idx").on(table.slug),
@@ -386,6 +423,27 @@ export const federations = sqliteTable(
     // without one gets a line without it.
     hostingStatementEs: text("hosting_statement_es"),
     hostingStatementEn: text("hosting_statement_en"),
+    // Preservation (migration 0130). The capability is federation-scoped
+    // and operator-set, off by default; `hasCapability(tenant,
+    // "preservation")` reads it through `withFederationCapabilities` in
+    // `app/lib/tenant.ts`. The destination is names and addresses only,
+    // never keys: the canonical bucket and its S3 endpoint, the
+    // second-copy location type and its root folder, and the prefix of
+    // the runner secrets holding the keys for both. Written by the
+    // operator's `set-federation-preservation` command. The policy is a
+    // JSON object read by `app/lib/preservation/policy.ts`; NULL means
+    // the defaults.
+    preservationEnabled: integer("preservation_enabled", { mode: "boolean" })
+      .notNull()
+      .default(false),
+    preservationBucket: text("preservation_bucket"),
+    preservationEndpoint: text("preservation_endpoint"),
+    preservationSecondCopyType: text("preservation_second_copy_type", {
+      enum: ["dropbox", "b2", "nas", "other"],
+    }),
+    preservationSecondCopyRoot: text("preservation_second_copy_root"),
+    preservationSecretPrefix: text("preservation_secret_prefix"),
+    preservationPolicy: text("preservation_policy"),
   },
   (table) => [
     uniqueIndex("federations_slug_idx").on(table.slug),
@@ -726,10 +784,46 @@ export const volumes = sqliteTable(
     reviewComment: text("review_comment"),
     createdAt: integer("created_at").notNull(),
     updatedAt: integer("updated_at").notNull(),
+    // The description this volume catalogues (migration 0139). A volume's
+    // identity is its description, as for `pipelineVolumes` and
+    // `preservationUnits`; RESTRICT keeps the description while the
+    // volume exists. NULL for a volume whose code matched no description,
+    // or a second volume with one code, when 0139 ran.
+    descriptionId: text("description_id").references(() => descriptions.id, { onDelete: "restrict" }),
   },
   (table) => [
     index("vol_project_idx").on(table.projectId),
     index("vol_status_idx").on(table.projectId, table.status),
+    uniqueIndex("volumes_description_idx")
+      .on(table.tenantId, table.descriptionId)
+      .where(sql`description_id IS NOT NULL`),
+  ]
+);
+
+// Which projects hold which volume (migration 0139). A volume description
+// is stored once, with its pages, and can be in several projects of its
+// workspace. `volumes.projectId` remains the first holding project until
+// a later release drops it.
+export const projectVolumes = sqliteTable(
+  "project_volumes",
+  {
+    id: text("id").primaryKey(),
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "restrict" }),
+    projectId: text("project_id")
+      .notNull()
+      .references(() => projects.id),
+    volumeId: text("volume_id")
+      .notNull()
+      .references(() => volumes.id, { onDelete: "cascade" }),
+    addedBy: text("added_by").references(() => users.id, { onDelete: "set null" }),
+    addedAt: integer("added_at").notNull(),
+  },
+  (table) => [
+    uniqueIndex("project_volumes_project_volume_idx").on(table.projectId, table.volumeId),
+    index("project_volumes_volume_idx").on(table.volumeId),
+    index("project_volumes_tenant_project_idx").on(table.tenantId, table.projectId),
   ]
 );
 
@@ -1086,6 +1180,11 @@ export const repositories = sqliteTable(
     // written, between the place and the licence. Nullable.
     creditStatementEs: text("credit_statement_es"),
     creditStatementEn: text("credit_statement_en"),
+    // Who made the repository and who last changed it (migration 0138),
+    // as on descriptions, entities and places. NULL on every repository
+    // made before 0138, and set to NULL when the user is deleted.
+    createdBy: text("created_by").references(() => users.id, { onDelete: "set null" }),
+    updatedBy: text("updated_by").references(() => users.id, { onDelete: "set null" }),
   },
   (table) => [
     // Per-tenant unique (migration 0043): repository codes are unique
@@ -1185,13 +1284,22 @@ export const descriptions = sqliteTable(
     // Allied materials (ISAD 3.5)
     locationOfOriginals: text("location_of_originals"),
     locationOfCopies: text("location_of_copies"),
-    // related_materials DROPPED in migration 0036 — 0% populated in audit.
+    // Dropped in 0036 as empty and restored in 0136: related archival
+    // units described in text (ISAD 3.5.3, DACS 6.3).
+    relatedMaterials: text("related_materials"),
+    // Citations of published works about or based on the material
+    // (ISAD 3.5.4, DACS 6.4).
+    publicationNote: text("publication_note"),
     findingAids: text("finding_aids"),
     // Bibliographic continued
     sectionTitle: text("section_title"),
     // Notes (ISAD 3.6)
     notes: text("notes"),
     internalNotes: text("internal_notes"),
+    // Processing information (ISAD 3.7.1 Archivist's note, DACS 7.1.8):
+    // who arranged and described the material, when, and what they did
+    // to it. Published, unlike internal notes.
+    processingInfo: text("processing_info"),
     // Denormalised for display/search
     creatorDisplay: text("creator_display"),
     placeDisplay: text("place_display"),
@@ -1325,6 +1433,12 @@ export const entities = sqliteTable(
     // The normalised name the duplicate-candidate job groups records by
     // (migration 0129). Empty until the job fills it.
     nameKey: text("name_key"),
+    // Who made the record and who last changed it (migration 0137), as on
+    // descriptions. Every write made for a person stamps them; a machine
+    // write, or a version move caused by a write to another record,
+    // leaves `updatedBy` as it is. Neither is published.
+    createdBy: text("created_by").references(() => users.id, { onDelete: "set null" }),
+    updatedBy: text("updated_by").references(() => users.id, { onDelete: "set null" }),
   },
   (table) => [
     // Codes are unique per FEDERATION (invariant I5), not global —
@@ -1397,6 +1511,10 @@ export const places = sqliteTable(
     internalNotes: text("internal_notes"),
     createdAt: integer("created_at").notNull(),
     updatedAt: integer("updated_at").notNull(),
+    // Who made the place and who last changed it (migration 0137), on
+    // the rule of `entities.createdBy` and `entities.updatedBy`.
+    createdBy: text("created_by").references(() => users.id, { onDelete: "set null" }),
+    updatedBy: text("updated_by").references(() => users.id, { onDelete: "set null" }),
   },
   (table) => [
     // Codes are unique per FEDERATION (invariant I5) — migration 0048
@@ -1534,10 +1652,23 @@ export const changelog = sqliteTable(
     // `lead-admin` for a command line run on a workspace they are not a
     // user of; NULL for a user of the workspace and every app write.
     actedAs: text("acted_as", { enum: CHANGELOG_ACTED_AS }),
+    // The ruling a change file cited (migration 0131); no FK, as run_id.
+    // No ruling can be cited since 0135, so every row reads NULL.
+    decisionId: text("decision_id"),
+    // The task whose work the row records (migration 0140); no FK, as
+    // run_id. On such a row `userId` is the doer and `reviewedBy` the
+    // person who approved the work, NULL when review was waived. Both are
+    // NULL on every write that is not a task's. `reviewedBy` has a FK
+    // with no ON DELETE action, as `userId` has: a SET NULL would UPDATE
+    // this append-only table.
+    taskId: text("task_id"),
+    reviewedBy: text("reviewed_by").references(() => users.id),
   },
   (table) => [
     index("changelog_record_idx").on(table.recordId, table.recordType, table.createdAt),
     index("changelog_run_idx").on(table.runId),
+    index("changelog_decision_idx").on(table.decisionId),
+    index("changelog_task_idx").on(table.taskId),
   ]
 );
 
@@ -1949,6 +2080,39 @@ export const authorityOperations = sqliteTable(
     index("authority_operations_target_idx").on(table.targetId),
   ]
 );
+
+// ---------------------------------------------------------------------------
+// Cataloguing queries: three kinds of doubt about the catalogue's text,
+// each filed with its evidence: 'reading' (one passage or field still
+// uncertain on the image), 'name-form' (one name written different ways
+// across records) and 'authority-structure' (one person's record to
+// split, or two to join). Their payloads and rulings are validated by
+// the Zod schemas in app/lib/decisions/queries/, which the task system
+// is to reuse. Migration 0131 stored them in the decisions queue and
+// 0135 took that storage out again: no table holds a query now, and
+// `pendingDecisions` keeps its own kinds, rulings and statuses only.
+// ---------------------------------------------------------------------------
+
+export const QUERY_KINDS = ["reading", "name-form", "authority-structure"] as const;
+export type QueryKind = (typeof QUERY_KINDS)[number];
+
+// keep-uncertain / omit / read-as / not-settled rule readings;
+// name-form rules a name form; split / join / keep rule an authority's
+// structure.
+export const QUERY_RULINGS = [
+  "keep-uncertain",
+  "omit",
+  "read-as",
+  "not-settled",
+  "name-form",
+  "split",
+  "join",
+  "keep",
+] as const;
+export type QueryRuling = (typeof QUERY_RULINGS)[number];
+
+/** The label a query or comment filed by an assistant carries; the plain "Fisqua" is the pipeline's. */
+export const BOT_LABEL = "Fisqua (bot)";
 
 // ---------------------------------------------------------------------------
 // Pending decisions (migration 0069; pairs reshaped by 0072): the
@@ -3576,4 +3740,274 @@ export const duplicateCandidates = sqliteTable(
   ],
 );
 
-// @version v0.9.0
+// ---------------------------------------------------------------------------
+// Preservation registry (migration 0130), federation-scoped. The `enum:`
+// hints mirror the SQL CHECKs in the migration, which Drizzle does not
+// model; nor does it model the append-only triggers on
+// `preservation_events`. Timestamps are epoch milliseconds.
+// ---------------------------------------------------------------------------
+
+export const PRESERVATION_STAGES = ["captures", "publications", "document", "issues", "ocr"] as const;
+export const PRESERVATION_PAYLOAD_LAYOUTS = ["captures", "captures-by-pass", "base-corrections"] as const;
+export const PRESERVATION_BAG_STATES = ["current", "superseded"] as const;
+export const PRESERVATION_LOCATION_TYPES = [
+  "b2",
+  "dropbox",
+  "nas",
+  "glacier",
+  "ucsb-storage",
+  "physical-media",
+  "other",
+] as const;
+export const PRESERVATION_COPY_ROLES = ["canonical", "offsite", "local", "offline"] as const;
+export const PRESERVATION_OBJECT_LOCKS = ["none", "compliance"] as const;
+export const PRESERVATION_COPY_STATES = ["present", "missing", "decommissioned"] as const;
+export const PRESERVATION_EVENT_KINDS = [
+  "registered",
+  "bag-created",
+  "copy-added",
+  "fixity-check",
+  "transfer",
+  "superseded",
+  "decommissioned",
+] as const;
+export const PRESERVATION_EVENT_RESULTS = ["pass", "fail", "partial"] as const;
+export const PRESERVATION_EVENT_METHODS = [
+  "bagit-full",
+  "manifest-compare",
+  "payload-oxum",
+  "rclone-check",
+  "md5-crosscheck",
+] as const;
+export const PRESERVATION_EVENT_ORIGINS = ["run", "imported"] as const;
+export const PRESERVATION_SECOND_COPY_TYPES = ["dropbox", "b2", "nas", "other"] as const;
+
+// One row per unit a collection's bags are built around. `unitKind` is
+// free text (box, volume, fonds-volume, year, issue-range, issue,
+// signature-range, tomo, ...). `referenceCode` is the unit's Fisqua
+// reference code, unique within its workspace of the federation
+// (migration 0133), so a code may recur in another workspace; `descriptionId` links the
+// catalogued description and is cleared when that description is
+// deleted. `tenantId` attributes the unit to a workspace.
+export const preservationUnits = sqliteTable(
+  "preservation_units",
+  {
+    id: text("id").primaryKey(),
+    federationId: text("federation_id")
+      .notNull()
+      .references(() => federations.id, { onDelete: "restrict" }),
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "restrict" }),
+    referenceCode: text("reference_code").notNull(),
+    unitKind: text("unit_kind").notNull(),
+    descriptionId: text("description_id").references(() => descriptions.id, { onDelete: "set null" }),
+    title: text("title"),
+    dates: text("dates"),
+    preservationScope: integer("preservation_scope", { mode: "boolean" }).notNull().default(true),
+    publicationScope: integer("publication_scope", { mode: "boolean" }).notNull().default(false),
+    createdAt: integer("created_at").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (table) => [
+    uniqueIndex("preservation_units_reference_idx").on(table.federationId, table.tenantId, table.referenceCode),
+    index("preservation_units_tenant_idx").on(table.tenantId),
+    index("preservation_units_description_idx").on(table.descriptionId),
+  ],
+);
+
+// One row per BagIt bag. `unitId` is null for a collection-level bag.
+// A unit may hold more than one current captures bag (an earlier capture
+// generation, named in `generation`, beside the main one). A corrected
+// bag names the bag it replaces in `supersedesBagId`; the self-reference
+// omits `.references()` as the other tree columns do, and the FK lives
+// in the migration. `bagInfo` is the whole `bag-info.txt` as a JSON
+// object.
+export const preservationBags = sqliteTable(
+  "preservation_bags",
+  {
+    id: text("id").primaryKey(),
+    federationId: text("federation_id")
+      .notNull()
+      .references(() => federations.id, { onDelete: "restrict" }),
+    unitId: text("unit_id").references(() => preservationUnits.id, { onDelete: "restrict" }),
+    bagIdentifier: text("bag_identifier").notNull(),
+    stage: text("stage", { enum: PRESERVATION_STAGES }).notNull(),
+    payloadLayout: text("payload_layout", { enum: PRESERVATION_PAYLOAD_LAYOUTS }).notNull(),
+    generation: text("generation"),
+    payloadOxum: text("payload_oxum"),
+    manifestSha256: text("manifest_sha256"),
+    tagmanifestSha256: text("tagmanifest_sha256"),
+    bagInfo: text("bag_info"),
+    baggingDate: text("bagging_date"),
+    supersedesBagId: text("supersedes_bag_id"),
+    state: text("state", { enum: PRESERVATION_BAG_STATES }).notNull().default("current"),
+    createdAt: integer("created_at").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (table) => [
+    uniqueIndex("preservation_bags_identifier_idx").on(table.federationId, table.bagIdentifier),
+    index("preservation_bags_unit_idx").on(table.unitId),
+    index("preservation_bags_supersedes_idx").on(table.supersedesBagId),
+  ],
+);
+
+// One row per copy of a bag at a location: a bucket and key prefix, a
+// Dropbox path, a NAS path or a media label in `locator`.
+export const preservationCopies = sqliteTable(
+  "preservation_copies",
+  {
+    id: text("id").primaryKey(),
+    bagId: text("bag_id")
+      .notNull()
+      .references(() => preservationBags.id, { onDelete: "restrict" }),
+    locationType: text("location_type", { enum: PRESERVATION_LOCATION_TYPES }).notNull(),
+    locator: text("locator").notNull(),
+    role: text("role", { enum: PRESERVATION_COPY_ROLES }).notNull(),
+    objectLock: text("object_lock", { enum: PRESERVATION_OBJECT_LOCKS }).notNull().default("none"),
+    retainUntil: integer("retain_until"),
+    state: text("state", { enum: PRESERVATION_COPY_STATES }).notNull().default("present"),
+    createdAt: integer("created_at").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (table) => [uniqueIndex("preservation_copies_location_idx").on(table.bagId, table.locationType, table.locator)],
+);
+
+// The append-only ledger (BEFORE UPDATE / BEFORE DELETE triggers RAISE
+// ABORT, and a BEFORE INSERT trigger refuses an id already present). The
+// table is WITHOUT ROWID in the migration, which Drizzle does not model;
+// queries are unaffected. `bagId` and `copyId` carry no FK, so an event outlives the bag
+// or copy it names. `origin` is `run` for an event Fisqua ran and
+// `imported` for one taken from records, whose document or file is named
+// in `source`. `occurredAt` is when it happened, `recordedAt` when the
+// row was written.
+export const preservationEvents = sqliteTable(
+  "preservation_events",
+  {
+    id: text("id").primaryKey(),
+    federationId: text("federation_id")
+      .notNull()
+      .references(() => federations.id, { onDelete: "restrict" }),
+    bagId: text("bag_id").notNull(),
+    copyId: text("copy_id"),
+    kind: text("kind", { enum: PRESERVATION_EVENT_KINDS }).notNull(),
+    result: text("result", { enum: PRESERVATION_EVENT_RESULTS }),
+    method: text("method", { enum: PRESERVATION_EVENT_METHODS }),
+    origin: text("origin", { enum: PRESERVATION_EVENT_ORIGINS }).notNull(),
+    source: text("source"),
+    detail: text("detail"),
+    actor: text("actor"),
+    occurredAt: integer("occurred_at").notNull(),
+    recordedAt: integer("recorded_at").notNull(),
+  },
+  (table) => [
+    index("preservation_events_bag_idx").on(table.bagId, table.occurredAt),
+    index("preservation_events_copy_idx").on(table.copyId, table.occurredAt),
+    index("preservation_events_federation_idx").on(table.federationId),
+  ],
+);
+
+// ---------------------------------------------------------------------------
+// The task envelope (migration 0140). One `tasks` row per piece of work
+// in any module: who does it, who reviews it, whether review applies,
+// the outcome and the credit. The kind (`<module>.<name>`) and the
+// subject are open text, validated by the registry in
+// `app/lib/tasks/registry.server.ts`; the subject keeps its own state in
+// its own table. `task_records` lists the records a task covers, written
+// once at filing; `task_events` logs every transition. None of the three
+// can be deleted, a closed task cannot change, and a task keeps its
+// kind, subject and origin (the migration's triggers). Task ids share
+// the id space of `pending_decisions` (`app/lib/tasks/types.ts`).
+// ---------------------------------------------------------------------------
+
+export const tasks = sqliteTable(
+  "tasks",
+  {
+    id: text("id").primaryKey(),
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "restrict" }),
+    projectId: text("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "restrict" }),
+    kind: text("kind").notNull(),
+    subjectType: text("subject_type").notNull(),
+    subjectId: text("subject_id").notNull(),
+    volumeDescriptionId: text("volume_description_id").references(() => descriptions.id, { onDelete: "restrict" }),
+    originKind: text("origin_kind", { enum: TASK_ORIGIN_KINDS }).notNull(),
+    originUserId: text("origin_user_id").references(() => users.id, { onDelete: "restrict" }),
+    originLabel: text("origin_label"),
+    originRef: text("origin_ref"),
+    assigneeId: text("assignee_id").references(() => users.id, { onDelete: "restrict" }),
+    assignedBy: text("assigned_by").references(() => users.id, { onDelete: "restrict" }),
+    assignedAt: integer("assigned_at"),
+    reviewerId: text("reviewer_id").references(() => users.id, { onDelete: "restrict" }),
+    reviewerPool: text("reviewer_pool", { enum: TASK_REVIEWER_POOLS }),
+    reviewRequired: integer("review_required", { mode: "boolean" }),
+    reviewOutcome: text("review_outcome", { enum: TASK_REVIEW_OUTCOMES }),
+    // Only a federation steward may review (migration 0140); set at
+    // submission and kept when a steward takes the task from the pool.
+    stewardRequired: integer("steward_required", { mode: "boolean" }).notNull().default(false),
+    state: text("state", { enum: TASK_STATES }).notNull().default("backlog"),
+    result: text("result"), // JSON, the kind's shape
+    writeId: text("write_id").notNull(),
+    createdAt: integer("created_at").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+    closedAt: integer("closed_at"),
+  },
+  (table) => [
+    index("tasks_board_idx").on(table.tenantId, table.state, table.kind),
+    index("tasks_assignee_idx").on(table.assigneeId, table.state),
+    index("tasks_reviewer_idx").on(table.reviewerId, table.state),
+    index("tasks_pool_idx")
+      .on(table.tenantId, table.reviewerPool, table.state)
+      .where(sql`reviewer_pool IS NOT NULL`),
+    index("tasks_project_idx").on(table.projectId, table.state),
+    index("tasks_subject_idx").on(table.subjectType, table.subjectId),
+    index("tasks_volume_idx")
+      .on(table.volumeDescriptionId)
+      .where(sql`volume_description_id IS NOT NULL`),
+  ],
+);
+
+export type TaskRow = typeof tasks.$inferSelect;
+
+export const taskRecords = sqliteTable(
+  "task_records",
+  {
+    taskId: text("task_id")
+      .notNull()
+      .references(() => tasks.id, { onDelete: "restrict" }),
+    recordType: text("record_type").notNull(),
+    recordId: text("record_id").notNull(),
+    access: text("access", { enum: TASK_RECORD_ACCESS }).notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.taskId, table.recordType, table.recordId] }),
+    index("task_records_record_idx").on(table.recordType, table.recordId),
+  ],
+);
+
+export const taskEvents = sqliteTable(
+  "task_events",
+  {
+    id: text("id").primaryKey(),
+    taskId: text("task_id")
+      .notNull()
+      .references(() => tasks.id, { onDelete: "restrict" }),
+    event: text("event", { enum: TASK_EVENTS }).notNull(),
+    actorUserId: text("actor_user_id").references(() => users.id, { onDelete: "restrict" }),
+    actorLabel: text("actor_label"),
+    // The person an `assigned` or `reviewer_set` event names.
+    namedUserId: text("named_user_id").references(() => users.id, { onDelete: "restrict" }),
+    fromState: text("from_state", { enum: TASK_STATES }),
+    toState: text("to_state", { enum: TASK_STATES }).notNull(),
+    note: text("note"),
+    // The doer's result on `submitted`, the reviewer's on `edited`.
+    result: text("result"),
+    createdAt: integer("created_at").notNull(),
+  },
+  (table) => [index("task_events_task_idx").on(table.taskId, table.createdAt)],
+);
+
+// @version v0.10.0

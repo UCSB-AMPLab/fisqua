@@ -38,7 +38,7 @@
  *
  * Every value here is a test value: no real tenant, volume or person.
  *
- * @version v0.8.0
+ * @version v0.10.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -87,7 +87,7 @@ const T0 = 1_800_000_000_000;
 /** Every area on: the workspace has all seven. */
 const allOn = (overrides: Partial<Tenant> = {}) =>
   makeTenantContext({
-    crowdsourcingEnabled: true,
+    workSystemEnabled: true,
     authoritiesEnabled: true,
     digitizationEnabled: true,
     importsEnabled: true,
@@ -312,7 +312,7 @@ describe("badge mapping", () => {
 
   it("badges no area the workspace does not have", () => {
     const off = workspaceAreas(
-      allOn({ crowdsourcingEnabled: false, digitizationEnabled: false, importsEnabled: false, authoritiesEnabled: false }),
+      allOn({ workSystemEnabled: false, digitizationEnabled: false, importsEnabled: false, authoritiesEnabled: false }),
     );
     expect(off).toEqual(["platform", "federation", "records"]);
     const badges = accessBadges(
@@ -483,7 +483,7 @@ describe("users list", () => {
       name: "Second Test Tenant",
       federationId: SECOND_TEST_FEDERATION_ID,
       // As seeded: crowdsourcing off.
-      crowdsourcingEnabled: false,
+      workSystemEnabled: false,
     });
     const data = await list(makeUserContext({ id: ids.foreignLocal, isAdmin: true, tenantId: SECOND_TEST_TENANT_ID }), second);
     expect(new Set(data.people.map((p) => p.id))).toEqual(new Set([ids.foreignLocal, ids.fedStaff, ids.otherFed]));
@@ -619,7 +619,7 @@ describe("user detail sections", () => {
   it("leaves out the sections of areas the workspace does not have", async () => {
     const data = await detail(
       makeUserContext({ isSuperAdmin: true }),
-      allOn({ crowdsourcingEnabled: false, digitizationEnabled: false }),
+      allOn({ workSystemEnabled: false, digitizationEnabled: false }),
       targetId,
     );
     expect(data.sections).not.toContain("cataloguing");
@@ -868,4 +868,4 @@ describe("users area pages as rendered", () => {
   });
 });
 
-// @version v0.8.0
+// @version v0.10.0

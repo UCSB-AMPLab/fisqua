@@ -41,7 +41,7 @@
  * each flag, the federation roles and the audit rows are in
  * `users-granting.test.ts`.
  *
- * @version v0.8.0
+ * @version v0.10.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -94,7 +94,7 @@ async function runI18nMiddleware(
 async function buildContext(args: {
   user: User;
   tenantId: string;
-  crowdsourcingEnabled?: boolean;
+  workSystemEnabled?: boolean;
   request: Request;
 }): Promise<any> {
   const ctx = new RouterContextProvider();
@@ -107,7 +107,7 @@ async function buildContext(args: {
         args.tenantId === SECOND_TEST_TENANT_ID
           ? "second-tenant"
           : "neogranadina",
-      crowdsourcingEnabled: args.crowdsourcingEnabled ?? true,
+      workSystemEnabled: args.workSystemEnabled ?? true,
     }),
   );
   ctx.set(impersonationContext, null);

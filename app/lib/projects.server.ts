@@ -19,7 +19,13 @@
  * `projectMembers` so a caller never sees a project they do not have
  * a role on, regardless of how the loader assembles the request.
  *
- * @version v0.7.0
+ * `activeProjectMemberships` is the one read through which a project
+ * membership grants access or status outside the project screens: the
+ * signed-in layout's sidebar and the member-access rule. Memberships
+ * belong to the work system, so it reads none when the workspace has
+ * the work system off, and only the workspace's own projects otherwise.
+ *
+ * @version v0.10.0
  */
 
 // --- EXTENSION POINT --- add your domain-specific project logic here
@@ -30,6 +36,25 @@ import {
   projects,
   projectMembers,
 } from "../db/schema";
+
+/**
+ * The person's memberships on projects of this workspace, at most
+ * `limit` of them; none when the workspace has the work system off.
+ */
+export async function activeProjectMemberships(
+  db: DrizzleD1Database<any>,
+  tenant: { id: string; workSystemEnabled: boolean },
+  userId: string,
+  limit?: number,
+): Promise<{ id: string; projectId: string; role: string }[]> {
+  if (!tenant.workSystemEnabled) return [];
+  const query = db
+    .select({ id: projectMembers.id, projectId: projectMembers.projectId, role: projectMembers.role })
+    .from(projectMembers)
+    .innerJoin(projects, eq(projectMembers.projectId, projects.id))
+    .where(and(eq(projectMembers.userId, userId), eq(projects.tenantId, tenant.id)));
+  return limit === undefined ? query.all() : query.limit(limit).all();
+}
 
 // 8-char alphanumeric project IDs (URL-friendly; replaces the legacy UUID format).
 // Alphabet: 62 chars → 62^8 ≈ 2.2e14 possibilities, ample for the archive's scale.

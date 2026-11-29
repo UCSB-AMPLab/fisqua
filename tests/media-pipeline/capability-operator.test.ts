@@ -15,7 +15,7 @@
  *
  * Harness mirrors tests/admin/imports-capability.test.ts.
  *
- * @version v0.8.0
+ * @version v0.10.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -78,7 +78,7 @@ function buildPostRequest(
 // The seeded Neogranadina row has the five long-standing flags on and
 // imports off; these are resubmitted unchanged.
 const UNCHANGED_FLAGS = {
-  crowdsourcingEnabled: "true",
+  workSystemEnabled: "true",
   vocabularyHubEnabled: "true",
   publishPipelineEnabled: "true",
   multiRepositoryEnabled: "true",

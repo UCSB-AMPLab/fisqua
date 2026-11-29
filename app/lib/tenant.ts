@@ -36,14 +36,24 @@
  *
  *   - `hasCapability(tenant, cap)` / `requireCapability(tenant, cap)`
  *     -- the route-loader gates for the capability flags
- *     (`crowdsourcing`, `vocabulary_hub`, `publish_pipeline`,
+ *     (`work_system`, `volunteers`, `vocabulary_hub`, `publish_pipeline`,
  *     `multi_repository`, `authorities`, `imports`,
- *     `media_pipeline`, `digitization`). The `require` form throws a bare 404 so
+ *     `media_pipeline`, `digitization`, `preservation`). The `require`
+ *     form throws a bare 404 so
  *     a disabled-capability surface looks identical to a missing
  *     route from the outside; v0.4 capabilities are operator-set
  *     and effectively immutable (multi-tenancy.md), so the "user
  *     bookmarked the route yesterday and it 404s today" scenario is
  *     not reachable.
+ *
+ *     `preservation` is the one federation capability: its flag is
+ *     `federations.preservation_enabled`, which the tenant row the
+ *     request resolves does not carry. `withFederationCapabilities(db,
+ *     tenant)` reads it in one query and returns the tenant with
+ *     `federationPreservationEnabled` set; only the preservation
+ *     surfaces call it, so no other request pays for the read. On a
+ *     tenant without the field `hasCapability(tenant, "preservation")`
+ *     is false.
  *
  *   - `isOperator(tenant)` / `assertOperator(tenant)` -- property
  *     check on `tenant.kind === "platform"`. The seeded `platform`
@@ -88,13 +98,13 @@
  *     for operator actions touching tenant data; URL hits on
  *     disabled capabilities are not operator actions.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 
 import { eq } from "drizzle-orm";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import { z } from "zod";
-import { tenants } from "../db/schema";
+import { federations, tenants } from "../db/schema";
 import type { RouterContextProvider } from "react-router";
 import { requestTenantContext, type User, type Tenant } from "../context";
 import { retryD1Read, type D1Site } from "./d1-overload";
@@ -345,25 +355,42 @@ export function assertNonPlatformOrAllowlisted(
  * the intended fail-loud signal.
  */
 export type Capability =
-  | "crowdsourcing"
+  | "work_system"
+  | "volunteers"
   | "vocabulary_hub"
   | "publish_pipeline"
   | "multi_repository"
   | "authorities"
   | "imports"
   | "media_pipeline"
-  | "digitization";
+  | "digitization"
+  | "preservation";
+
+/**
+ * The federation flags a tenant carries once
+ * `withFederationCapabilities` has read them. Absent on the tenant row
+ * as the request resolves it.
+ */
+export type FederationCapabilities = {
+  federationPreservationEnabled?: boolean;
+};
 
 /**
  * Returns the boolean value of the matching `*Enabled` field on
- * the tenant. Pure function; no DB. The exhaustive switch (no
- * `default`) is a compile-time guarantee that adding a new
- * `Capability` member without extending the switch is a type error.
+ * the tenant, or for `preservation` the federation flag that
+ * `withFederationCapabilities` adds (false when it is absent). Pure
+ * function; no DB. The exhaustive switch (no `default`) is a
+ * compile-time guarantee that adding a new `Capability` member without
+ * extending the switch is a type error.
  */
-export function hasCapability(tenant: Tenant, cap: Capability): boolean {
+export function hasCapability(tenant: Tenant & FederationCapabilities, cap: Capability): boolean {
   switch (cap) {
-    case "crowdsourcing":
-      return tenant.crowdsourcingEnabled;
+    case "work_system":
+      return tenant.workSystemEnabled;
+    case "volunteers":
+      // Volunteers need the work system (migration 0140's CHECK holds
+      // the stored row to it; this holds the reading to it too).
+      return tenant.volunteersEnabled && tenant.workSystemEnabled;
     case "vocabulary_hub":
       return tenant.vocabularyHubEnabled;
     case "publish_pipeline":
@@ -378,7 +405,26 @@ export function hasCapability(tenant: Tenant, cap: Capability): boolean {
       return tenant.mediaPipelineEnabled;
     case "digitization":
       return tenant.digitizationEnabled;
+    case "preservation":
+      return tenant.federationPreservationEnabled === true;
   }
+}
+
+/**
+ * The tenant with its federation's capability flags, read in one query
+ * on `federations` by the tenant's `federationId`. A federation that is
+ * not found leaves every flag off.
+ */
+export async function withFederationCapabilities<T extends Tenant>(
+  db: DrizzleD1Database<any>,
+  tenant: T,
+): Promise<T & Required<FederationCapabilities>> {
+  const row = await db
+    .select({ preservationEnabled: federations.preservationEnabled })
+    .from(federations)
+    .where(eq(federations.id, tenant.federationId))
+    .get();
+  return { ...tenant, federationPreservationEnabled: row?.preservationEnabled === true };
 }
 
 /**
@@ -386,10 +432,21 @@ export function hasCapability(tenant: Tenant, cap: Capability): boolean {
  * capability is off. Drop into a route loader as the first
  * statement after `requireAdmin` / tenant-context read.
  */
-export function requireCapability(tenant: Tenant, cap: Capability): void {
+export function requireCapability(tenant: Tenant & FederationCapabilities, cap: Capability): void {
   if (!hasCapability(tenant, cap)) {
     throw new Response(null, { status: 404 });
   }
+}
+
+/**
+ * The work-system gate. Every loader and action of a work-system
+ * surface calls it itself, layouts and their children alike: a layout's
+ * loader does not run for an action, nor when a client asks for a child
+ * route's loader alone (React Router's single fetch, `.data?_routes=`),
+ * so no gate may rest on a parent.
+ */
+export function requireWorkSystem(tenant: Tenant & FederationCapabilities): void {
+  requireCapability(tenant, "work_system");
 }
 
 /**
@@ -708,4 +765,4 @@ export function buildTenantOriginUrl(
   return null;
 }
 
-// @version v0.9.0
+// @version v0.10.0

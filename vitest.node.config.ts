@@ -1,9 +1,9 @@
 /**
  * Vitest Configuration — Node Pool for Tests Incompatible with the Workers Pool
  *
- * Some tests can't run under the Workers pool because they depend on
- * Node-only APIs that the miniflare sandbox doesn't expose. This config
- * routes those tests to the standard Node pool. These suites currently
+ * This config routes to Vitest's standard Node pool the tests that
+ * cannot run under the Workers pool, because they depend on Node-only
+ * APIs that the miniflare sandbox doesn't expose. These suites currently
  * live here:
  *
  *   - `tests/schema/migrations.test.ts` — replays every migration file
@@ -23,11 +23,14 @@
  *     Schema engine compiles validators with `new Function`, which the
  *     Workers runtime forbids.
  *
+ *   - `tests/lib/task-policy.test.ts` — the task envelope's pure rules,
+ *     which read no database and so need no Workers runtime.
+ *
  * Tests not matching these globs belong with the main `vitest.config.ts`
  * (Workers pool). The corresponding entries in `vitest.config.ts`'s
  * `exclude` list keep the Workers pool from also picking these up.
  *
- * @version v0.8.0
+ * @version v0.10.0
  */
 
 import { defineConfig } from "vitest/config";
@@ -49,6 +52,8 @@ export default defineConfig({
       // compiles validators with `new Function` and cannot run in the
       // Workers pool.
       "tests/media-pipeline-node/**/*.test.ts",
+      // The task envelope's pure rules: no database.
+      "tests/lib/task-policy.test.ts",
     ],
   },
 });

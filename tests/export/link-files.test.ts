@@ -37,7 +37,7 @@
  * of scope, and resolved when the two sides are read on different pages;
  * and the three relation fields on entities.json.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
@@ -402,7 +402,7 @@ async function seedAhrMember(db: Db) {
     kind: "tenant",
     descriptiveStandard: "isadg",
     status: "active",
-    crowdsourcingEnabled: false,
+    workSystemEnabled: false,
     vocabularyHubEnabled: true,
     publishPipelineEnabled: true,
     multiRepositoryEnabled: false,
@@ -1175,4 +1175,4 @@ describe("relations in entity_links.json", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.10.0

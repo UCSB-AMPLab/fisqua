@@ -17,10 +17,11 @@
  * and the per-member stats — so the table never waterfalls when the
  * lead opens it.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 
 import { useState } from "react";
+import { requireWorkSystem } from "../lib/tenant";
 import { useTranslation } from "react-i18next";
 import { userContext, tenantContext } from "../context";
 import { StackedProgressBar } from "../components/dashboard/progress-bar";
@@ -49,6 +50,8 @@ export function meta(args: Route.MetaArgs) {
 }
 
 export async function loader({ params, context }: Route.LoaderArgs) {
+  // Its own work-system gate: no gate rests on the layout above.
+  requireWorkSystem(context.get(tenantContext));
   const { drizzle } = await import("drizzle-orm/d1");
   const { eq, and, sql, inArray, isNull, isNotNull } = await import("drizzle-orm");
   const { requireProjectRole } = await import("../lib/permissions.server");
@@ -56,6 +59,7 @@ export async function loader({ params, context }: Route.LoaderArgs) {
   const { promoteVolumeToDescription, getVolumeDescriptionProgress } = await import("../lib/description.server");
   const { hasOpenFlags } = await import("../lib/resegmentation.server");
   const { volumes, projectMembers, users, entries } = await import("../db/schema");
+  const { volumeInProjectSql } = await import("../lib/project-volumes.server");
 
   const user = context.get(userContext);
   const tenant = context.get(tenantContext);
@@ -75,7 +79,7 @@ export async function loader({ params, context }: Route.LoaderArgs) {
       assignedReviewer: volumes.assignedReviewer,
     })
     .from(volumes)
-    .where(eq(volumes.projectId, params.id))
+    .where(and(eq(volumes.tenantId, tenant.id), volumeInProjectSql(params.id)))
     .orderBy(volumes.name)
     .all();
 
@@ -363,14 +367,13 @@ export async function action({ request, params, context }: Route.ActionArgs) {
   const { logActivity } = await import("../lib/workflow.server");
   const { promoteVolumeToDescription } = await import("../lib/description.server");
   const { volumes } = await import("../db/schema");
+  const { volumeInProjectSql } = await import("../lib/project-volumes.server");
 
   const user = context.get(userContext);
   const tenant = context.get(tenantContext);
-  // The parent layout checks crowdsourcing in its loader, which does
-  // not run for a POST to this route: check it here, before any read
-  // or write.
-  const { requireCapability } = await import("../lib/tenant");
-  requireCapability(tenant, "crowdsourcing");
+  // Each handler checks the work system itself: the layout's loader
+  // runs neither for a POST nor for this route asked for alone.
+  requireWorkSystem(tenant);
   const db = drizzle(context.cloudflare.env.DB);
 
   // Lead-only access
@@ -392,7 +395,7 @@ export async function action({ request, params, context }: Route.ActionArgs) {
     const [target] = await db
       .select({ id: volumes.id })
       .from(volumes)
-      .where(and(eq(volumes.id, volumeId), eq(volumes.projectId, params.id)))
+      .where(and(eq(volumes.id, volumeId), eq(volumes.tenantId, tenant.id), volumeInProjectSql(params.id)))
       .limit(1)
       .all();
 
@@ -430,7 +433,7 @@ export async function action({ request, params, context }: Route.ActionArgs) {
     }
 
     await db.update(volumes).set(updateData).where(
-      and(eq(volumes.id, volumeId), eq(volumes.projectId, params.id))
+      and(eq(volumes.id, volumeId), eq(volumes.tenantId, tenant.id), volumeInProjectSql(params.id))
     );
 
     await logActivity(db, user.id, "assignment_changed", {
@@ -479,7 +482,7 @@ export async function action({ request, params, context }: Route.ActionArgs) {
       const chunk = volumeIds.slice(i, i + CHUNK_SIZE);
       const stmts: any[] = chunk.map((vid) =>
         db.update(volumes).set(updateData).where(
-          and(eq(volumes.id, vid), eq(volumes.projectId, params.id))
+          and(eq(volumes.id, vid), eq(volumes.tenantId, tenant.id), volumeInProjectSql(params.id))
         )
       );
       await db.batch(stmts as any);
@@ -605,4 +608,4 @@ export default function AssignmentsRoute({ loaderData }: Route.ComponentProps) {
   );
 }
 
-// @version v0.9.0
+// @version v0.10.0
