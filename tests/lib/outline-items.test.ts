@@ -15,7 +15,7 @@
  * each keystroke. The cases pin the deterministic shape and the
  * navigation index contract.
  *
- * @version v0.3.0
+ * @version v0.10.0
  */
 import { describe, expect, it } from "vitest";
 import {
@@ -199,7 +199,7 @@ describe("outlineItemKey", () => {
   });
 });
 
-describe("buildOutlineItems — draft insertion (Task 14 follow-up)", () => {
+describe("buildOutlineItems — draft insertion", () => {
   it("appends a draft-comment row under the target entry when no comments exist", () => {
     const flat = [makeFlatNode({ id: "e1", position: 0 })];
     const items = buildOutlineItems(flat, {}, { entryId: "e1", region: null });

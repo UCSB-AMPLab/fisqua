@@ -27,7 +27,7 @@
  * `applyMigrations()` + `cleanDatabase()` (which also re-seeds the
  * three tenant rows). Pure-function tests skip the D1 setup.
  *
- * @version v0.8.0
+ * @version v0.10.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -241,11 +241,11 @@ describe("getTenantFromRequest", () => {
 });
 
 describe("hasCapability", () => {
-  it("returns crowdsourcingEnabled flag", () => {
-    const tOn = makeTenantContext({ crowdsourcingEnabled: true });
-    const tOff = makeTenantContext({ crowdsourcingEnabled: false });
-    expect(hasCapability(tOn, "crowdsourcing")).toBe(true);
-    expect(hasCapability(tOff, "crowdsourcing")).toBe(false);
+  it("returns workSystemEnabled flag", () => {
+    const tOn = makeTenantContext({ workSystemEnabled: true });
+    const tOff = makeTenantContext({ workSystemEnabled: false });
+    expect(hasCapability(tOn, "work_system")).toBe(true);
+    expect(hasCapability(tOff, "work_system")).toBe(false);
   });
 
   it("returns vocabularyHubEnabled flag", () => {
@@ -272,14 +272,14 @@ describe("hasCapability", () => {
 
 describe("requireCapability", () => {
   it("returns void when capability is on", () => {
-    const tenant = makeTenantContext({ crowdsourcingEnabled: true });
-    expect(() => requireCapability(tenant, "crowdsourcing")).not.toThrow();
+    const tenant = makeTenantContext({ workSystemEnabled: true });
+    expect(() => requireCapability(tenant, "work_system")).not.toThrow();
   });
 
   it("throws 404 when capability is off", () => {
-    const tenant = makeTenantContext({ crowdsourcingEnabled: false });
+    const tenant = makeTenantContext({ workSystemEnabled: false });
     try {
-      requireCapability(tenant, "crowdsourcing");
+      requireCapability(tenant, "work_system");
       expect.fail("Should have thrown");
     } catch (e) {
       expect(e).toBeInstanceOf(Response);
@@ -537,4 +537,4 @@ describe("buildTenantOriginUrl", () => {
   });
 });
 
-// @version v0.8.0
+// @version v0.10.0

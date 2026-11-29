@@ -17,7 +17,7 @@
  * non-superadmin branch (which returns `authorized: false`) to avoid
  * exercising the superadmin branch's D1 reads.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -34,7 +34,7 @@ import { makeTenantContext, makeUserContext } from "../helpers/context";
 function buildContext(args: {
   user: User;
   publishPipelineEnabled: boolean;
-  crowdsourcingEnabled?: boolean;
+  workSystemEnabled?: boolean;
 }): any {
   const ctx = new RouterContextProvider();
   ctx.set(userContext, args.user);
@@ -49,7 +49,7 @@ function buildContext(args: {
       publishPipelineEnabled: args.publishPipelineEnabled,
       // Other capabilities stay ON so the publish_pipeline gate is
       // exercised in isolation.
-      crowdsourcingEnabled: args.crowdsourcingEnabled ?? true,
+      workSystemEnabled: args.workSystemEnabled ?? true,
       vocabularyHubEnabled: true,
       multiRepositoryEnabled: true,
     }),
@@ -157,7 +157,7 @@ describe("admin promote legacy redirect capability gate", () => {
     const ctx = buildContext({
       user: admin,
       publishPipelineEnabled: true,
-      crowdsourcingEnabled: false,
+      workSystemEnabled: false,
     });
 
     const { loader } = await import("../../app/routes/_auth.admin.promote");
@@ -210,4 +210,4 @@ describe("admin promote legacy redirect capability gate", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.10.0

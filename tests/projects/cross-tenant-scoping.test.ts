@@ -23,7 +23,7 @@
  *    that lives only in the loader protects nothing, since loaders and
  *    actions are separately reachable.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -38,6 +38,7 @@ import {
   cleanDatabase,
 } from "../helpers/db";
 import { createTestUser } from "../helpers/auth";
+import { backfillProjectVolumes } from "../helpers/project-volumes";
 import { makeTenantContext, makeUserContext } from "../helpers/context";
 import { tenantContext, userContext, type User } from "../../app/context";
 import { requireProjectRole } from "../../app/lib/permissions.server";
@@ -249,6 +250,8 @@ async function seedTwoTenants() {
       updatedAt: now,
     },
   ]);
+  // Hold each volume in its project, as migration 0139's backfill does.
+  await backfillProjectVolumes();
 
   await db.insert(schema.entries).values([
     {
@@ -799,7 +802,7 @@ describe("cross-tenant scoping — crowdsourcing surface", () => {
             tenantId: SECOND_TEST_TENANT_ID,
           }),
           DEFAULT_TEST_TENANT_ID,
-          { crowdsourcingEnabled: false },
+          { workSystemEnabled: false },
         ),
       );
       expect(status).toBe(404);
@@ -868,7 +871,7 @@ describe("cross-tenant scoping — crowdsourcing surface", () => {
           makeUserContext({ id: fx.leadA.id }),
           fx.leadA.id,
           DEFAULT_TEST_TENANT_ID,
-          { crowdsourcingEnabled: false },
+          { workSystemEnabled: false },
         ),
       );
       expect(status).toBe(404);
@@ -904,7 +907,7 @@ describe("cross-tenant scoping — crowdsourcing surface", () => {
   });
 
   describe("crowdsourcing capability gate on the member tree", () => {
-    const OFF = { crowdsourcingEnabled: false };
+    const OFF = { workSystemEnabled: false };
 
     it("404s the /projects/:id layout", async () => {
       const { loader } = await import("../../app/routes/_auth.projects.$id");
@@ -1014,4 +1017,4 @@ describe("cross-tenant scoping — crowdsourcing surface", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.10.0

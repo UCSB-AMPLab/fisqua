@@ -41,23 +41,28 @@
  * structurally. Per-standard label override on `title` for RAD
  * displays "Title proper" via the i18n resolver wrapper.
  *
- * Schema-coverage note: an earlier design proposed
- * `descriptionsArchivists`, `revisionHistory`,
- * `languageOfDescription`, and `dbeId` (on descriptions) for the RAD
- * `description_control` and `standard_number` sections. None of those
- * exist on `descriptions` in `app/db/schema.ts` — `dbeId` exists on
- * `entities`, not descriptions. For v0.4 the RAD config uses only
- * existing schema columns; the description_control section ships
- * with `fields: []` for the same reason as `class_specific`, and
+ * Schema-coverage note: `descriptionsArchivists`, `revisionHistory`,
+ * `languageOfDescription` and a descriptions-level `dbeId` do not
+ * exist on `descriptions` in `app/db/schema.ts` (`dbeId` is on
+ * `entities`), so the config uses only existing schema columns, and
  * standard_number falls back to `publicationTitle` (the closest
  * existing analogue).
+ *
+ * Two fields carry no RAD element. RAD (revised 2008) has no rule for
+ * a publication note or for an archivist's note on who described the
+ * material: `publicationNote` sits in the notes area after the general
+ * note, and `processingInfo` in the description control area, so a
+ * RAD workspace holds and edits the same statements ISAD(G) (3.5.4,
+ * 3.7.1) and DACS (6.4, 7.1.8) define. Neither declares a `guidance`
+ * citation, because there is no RAD rule to cite. `relatedMaterials`
+ * is RAD's 1.8B20, related groups of records outside the unit.
  *
  * [CITED: https://www.accesstomemory.org/en/docs/2.5/user-manual/data-templates/rad-template/]
  *   AtoM's RAD data template; mirrors official CCA RAD field set.
  * [CITED: https://archivescanada.ca/wp-content/uploads/2022/08/RADComplete_July2008.pdf]
  *   Canadian Council of Archives — RAD complete 2008 (canonical PDF).
  *
- * @version v0.4.0
+ * @version v0.10.0
  */
 
 import type { DescriptionLevel, StandardConfig } from "./types";
@@ -336,11 +341,25 @@ export const RAD_CONFIG: StandardConfig = {
       id: "notes",
       fields: [
         {
+          column: "relatedMaterials",
+          primitive: "textarea",
+          requiredAt: [],
+          hints: { rows: 4 },
+          guidance: "1.8B20",
+        },
+        {
           column: "notes",
           primitive: "textarea",
           requiredAt: [],
           hints: { rows: 4 },
           guidance: "1.8",
+        },
+        // No RAD element (see header).
+        {
+          column: "publicationNote",
+          primitive: "textarea",
+          requiredAt: [],
+          hints: { rows: 4 },
         },
         {
           column: "internalNotes",
@@ -368,13 +387,17 @@ export const RAD_CONFIG: StandardConfig = {
       fields: [],
     },
     {
-      // RAD — Description control area.
-      // Schema-coverage deviation (see header): the proposed
-      // descriptionsArchivists / revisionHistory / languageOfDescription
-      // columns do not exist on descriptions. Section ships empty for
-      // v0.4; revisit if a RAD tenant requires them.
+      // RAD — Description control area. Holds the archivist's note,
+      // which has no RAD element (see header).
       id: "description_control",
-      fields: [],
+      fields: [
+        {
+          column: "processingInfo",
+          primitive: "textarea",
+          requiredAt: [],
+          hints: { rows: 3 },
+        },
+      ],
     },
     {
       // Project addition: ISAAR(CPF) entity linker — RAD's "Name access
@@ -403,4 +426,4 @@ export const RAD_CONFIG: StandardConfig = {
   requiredFieldsForLevel: (level) => RAD_REQUIRED_BY_LEVEL[level] ?? [],
 };
 
-/* @version v0.4.0 */
+/* @version v0.10.0 */

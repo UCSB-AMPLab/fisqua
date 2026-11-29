@@ -14,7 +14,7 @@
  * covers the pre-approval review queue, where the proposer name is still
  * surfaced for attribution.
  *
- * @version v0.4.2
+ * @version v0.10.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -51,7 +51,7 @@ function buildContext(user: User): any {
         ? SECOND_TEST_FEDERATION_ID
         : DEFAULT_TEST_FEDERATION_ID,
       vocabularyHubEnabled: true,
-      crowdsourcingEnabled: true,
+      workSystemEnabled: true,
       publishPipelineEnabled: true,
       multiRepositoryEnabled: true,
     }),

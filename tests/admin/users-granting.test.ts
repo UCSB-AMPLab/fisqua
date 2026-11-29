@@ -43,7 +43,7 @@
  *
  * Every value here is a test value: no real tenant or person.
  *
- * @version v0.8.0
+ * @version v0.10.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -87,7 +87,7 @@ const T0 = 1_800_000_000_000;
 /** Every optional area on. */
 const allOn = (overrides: Partial<Tenant> = {}) =>
   makeTenantContext({
-    crowdsourcingEnabled: true,
+    workSystemEnabled: true,
     authoritiesEnabled: true,
     digitizationEnabled: true,
     importsEnabled: true,
@@ -912,4 +912,4 @@ describe("a federation steward with no workspace flag", () => {
   });
 });
 
-// @version v0.8.0
+// @version v0.10.0

@@ -22,7 +22,7 @@
  * `app/lib/export/ead/profiles/registry.ts` resolves a tenant's
  * `descriptiveStandard` to the right profile.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 
 import type { Standard, DescriptionLevel } from "../standards/types";
@@ -86,6 +86,8 @@ export interface ExportDescription {
   related_materials: string | null;
   finding_aids: string | null;
   notes: string | null;
+  /** Processing information (ISAD(G) 3.7.1); omitted when empty, never null. */
+  archivist_note?: string;
   publication_title: string | null;
   imprint: string | null;
   edition_statement: string | null;
@@ -201,20 +203,16 @@ export interface ExportProgress {
  * of truth. Only EAD-specific wrapping and placement decisions live
  * here on top of the form-side config.
  *
- * Element ordering inside `<archdesc>` is universal (RNG-enforced by EAD3
- * v1.1.1); profiles toggle inclusion only, not order.
+ * Element ordering inside `<archdesc>` is fixed by the builder (the EAD3
+ * v1.1.1 RNG requires only that `<did>` comes first); profiles toggle
+ * inclusion only, not order. Administrative/biographical history is
+ * `<bioghist>` under every profile, so a profile has no placement to
+ * choose for it.
  */
 export type EadProfile = {
   standard: Standard;
   /** Reference into the form-side single-source-of-truth — do NOT duplicate. */
   requiredFieldsForLevel: (level: DescriptionLevel) => ReadonlyArray<string>;
-  /**
-   * Where biographical/admin history goes in the EAD3 tree.
-   *  - "context" — emitted as `<bioghist>` directly under `<archdesc>` (DACS § 2.7, RAD).
-   *  - "notes"   — emitted under `<notestmt><note>` (ISAD(G) 3.4.1 places admin/biog under "Notes").
-   *  - "omit"    — never emitted (reserved for future profiles).
-   */
-  bioghistPlacement: "context" | "notes" | "omit";
   /** Whether unitdate emission ranges (1810-1850) or stays single (1820-03-12). */
   unitdateWrapping: "single" | "ranged";
   /** Optional sections inside `<archdesc>` that this profile emits when columns are populated. */
@@ -262,6 +260,11 @@ export type EadInput = {
   acquisitionInfo?: string | null;
   systemOfArrangement?: string | null;
   physicalCharacteristics?: string | null;
+  // Restored by migration 0136; written at every level as
+  // <relatedmaterial>, <bibliography> and <processinfo>.
+  relatedMaterials?: string | null;
+  publicationNote?: string | null;
+  processingInfo?: string | null;
 };
 
 /**
@@ -276,4 +279,4 @@ export type EadRepository = {
   attribution: Bilingual;
 };
 
-// @version v0.9.0
+// @version v0.10.0

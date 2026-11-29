@@ -2,7 +2,7 @@
  * Tests — admin user-edit capability filter
  *
  * This suite pins the capability-aware shape of the user-edit form:
- * when the request tenant has `crowdsourcingEnabled === false`, the
+ * when the request tenant has `workSystemEnabled === false`, the
  * form omits the `isCollabAdmin` and `isCataloguer`
  * checkboxes from the role-flag fieldset, and the matching action
  * handler skips writing those fields on update so dormant DB values
@@ -49,7 +49,7 @@
  * runs (the middleware is bypassed and we set `tenantContext` on the
  * context directly).
  *
- * @version v0.8.0
+ * @version v0.10.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -74,7 +74,7 @@ import { makeTenantContext, makeUserContext } from "../helpers/context";
 
 type Db = ReturnType<typeof drizzle>;
 
-function buildContext(args: { user: User; crowdsourcingEnabled: boolean }): any {
+function buildContext(args: { user: User; workSystemEnabled: boolean }): any {
   const ctx = new RouterContextProvider();
   ctx.set(userContext, args.user);
   ctx.set(
@@ -85,7 +85,7 @@ function buildContext(args: { user: User; crowdsourcingEnabled: boolean }): any 
         args.user.tenantId === SECOND_TEST_TENANT_ID
           ? "second-tenant"
           : "neogranadina",
-      crowdsourcingEnabled: args.crowdsourcingEnabled,
+      workSystemEnabled: args.workSystemEnabled,
       // The other three capabilities stay ON so we exercise the
       // crowdsourcing gate in isolation.
       vocabularyHubEnabled: true,
@@ -185,7 +185,7 @@ describe("admin user-edit capability filter", () => {
     await cleanDatabase();
   });
 
-  it("loader returns crowdsourcingEnabled=false on a crowdsourcing-off tenant", async () => {
+  it("loader returns workSystemEnabled=false on a crowdsourcing-off tenant", async () => {
     const db = drizzle(env.DB);
     const targetId = await seedUser(db, {
       tenantId: SECOND_TEST_TENANT_ID,
@@ -197,7 +197,7 @@ describe("admin user-edit capability filter", () => {
       tenantId: SECOND_TEST_TENANT_ID,
       isSuperAdmin: true,
     });
-    const ctx = buildContext({ user: superAdmin, crowdsourcingEnabled: false });
+    const ctx = buildContext({ user: superAdmin, workSystemEnabled: false });
 
     const { loader } = await import(
       "../../app/routes/_auth.admin.users.$id"
@@ -214,7 +214,7 @@ describe("admin user-edit capability filter", () => {
     expect(res.roles.cataloguing).toBeUndefined();
   });
 
-  it("loader returns crowdsourcingEnabled=true on a crowdsourcing-on tenant", async () => {
+  it("loader returns workSystemEnabled=true on a crowdsourcing-on tenant", async () => {
     const db = drizzle(env.DB);
     const targetId = await seedUser(db, {
       tenantId: DEFAULT_TEST_TENANT_ID,
@@ -226,7 +226,7 @@ describe("admin user-edit capability filter", () => {
       tenantId: DEFAULT_TEST_TENANT_ID,
       isSuperAdmin: true,
     });
-    const ctx = buildContext({ user: superAdmin, crowdsourcingEnabled: true });
+    const ctx = buildContext({ user: superAdmin, workSystemEnabled: true });
 
     const { loader } = await import(
       "../../app/routes/_auth.admin.users.$id"
@@ -284,14 +284,14 @@ describe("admin user-edit capability filter", () => {
 
     const result = await applyAsSuperAdmin(db, {
       tenantId: SECOND_TEST_TENANT_ID,
-      capabilities: { crowdsourcingEnabled: false },
+      capabilities: { workSystemEnabled: false },
       targetUserId: targetId,
       formData,
     });
     expect(result).toEqual({ ok: true });
 
     // The dormant flags are still set; the helper skipped them
-    // because crowdsourcingEnabled was false.
+    // because workSystemEnabled was false.
     const after = await db
       .select()
       .from(schema.users)
@@ -325,7 +325,7 @@ describe("admin user-edit capability filter", () => {
 
     const result = await applyAsSuperAdmin(db, {
       tenantId: DEFAULT_TEST_TENANT_ID,
-      capabilities: { crowdsourcingEnabled: true },
+      capabilities: { workSystemEnabled: true },
       targetUserId: targetId,
       formData,
     });
@@ -382,4 +382,4 @@ describe("admin user-edit capability filter", () => {
   });
 });
 
-// @version v0.8.0
+// @version v0.10.0

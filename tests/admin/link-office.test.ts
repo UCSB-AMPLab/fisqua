@@ -17,7 +17,7 @@
  *
  * Every value here is a test value.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -38,6 +38,7 @@ import { DEFAULT_TEST_FEDERATION_ID as ROLES_FEDERATION_A, SECOND_TEST_FEDERATIO
 import { createTestRepository } from "../helpers/repositories";
 import { createTestDescription } from "../helpers/descriptions";
 import { createTestEntity } from "../helpers/entities";
+import { createTestUser } from "../helpers/auth";
 import { tenantContext, userContext } from "../../app/context";
 import { makeTenantContext, makeUserContext } from "../helpers/context";
 import { action as descriptionAction } from "../../app/routes/_auth.admin.descriptions.$id";
@@ -84,6 +85,8 @@ describe("a link's office in its attributes", () => {
     // The link forms write only the roles the federation's list approves.
     await seedRoleLists(ROLES_FEDERATION_A, roleSetRows(NEOGRANADINA_ROLES));
     await seedRoleLists(ROLES_FEDERATION_B, roleSetRows(NEOGRANADINA_ROLES));
+    // The context's user, whom the link writes journal as their author.
+    await createTestUser({ id: "test-user-id", tenantId: A, isAdmin: true });
     const entity = await createTestEntity({ entityCode: "ne-office-1" });
     const other = await createTestEntity({ entityCode: "ne-office-2" });
     const repo = await createTestRepository({ tenantId: A, code: "repo-office" });
@@ -176,4 +179,4 @@ describe("a link's office in its attributes", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.10.0

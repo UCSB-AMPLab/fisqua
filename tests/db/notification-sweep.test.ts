@@ -23,7 +23,7 @@
  * can be checked to link through the lead's host while its recipient's
  * account link stays on the member's.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -684,4 +684,4 @@ describe("notification sweep", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.10.0

@@ -1,8 +1,9 @@
 /**
- * Pending decisions — server core.
+ * Pending decisions — server core
  *
- * The queue where a workspace's open questions wait for a ruling.
- * This module owns the two kinds backed by the pending_decisions table:
+ * This module deals with the queue where a workspace's open questions
+ * wait for a ruling. It owns the two kinds backed by the
+ * `pending_decisions` table:
  *
  *   authority-proposal   filed by imports and bulk loads; ruled
  *                        accept / amend / reject. Accepting a mint
@@ -49,7 +50,11 @@
  * running it, for a ruling whose batch must file the row only if it lands
  * (the pair merge).
  *
- * @version v0.9.0
+ * A minted record is written through `composeEntityCreate` or
+ * `composePlaceCreate`, with the ruler as its author and the provenance
+ * line as the note of its `create` row.
+ *
+ * @version v0.10.0
  */
 
 import { and, count, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
@@ -77,7 +82,7 @@ import { enqueueDecisionNotifications } from "./notifications.server";
 import { evidenceReference } from "./evidence-reference";
 import { roleCode } from "./role-options";
 import { entityLinkInsertOrFail, placeLinkInsertOrFail } from "./link-roles.server";
-import { composeJournalEntry, createSnapshotDiff } from "./stewardship.server";
+import type { LinkJournal } from "./stewardship.server";
 import type { AuthorityRecordType } from "./authority-ownership.server";
 import type { CommentAuthorRole } from "./validation/enums";
 import type { Tenant, User } from "../context";
@@ -567,7 +572,13 @@ export async function ruleAuthorityProposal(
   let linkedRef: string | null = null;
   if (resultId !== null && recordType !== null) {
     if (evidenceTarget && linkRole) {
-      writes.push(evidenceLinkInsert(db, tenant.federationId, recordType, resultId, evidenceTarget, linkRole, now));
+      writes.push(
+        ...evidenceLinkInsert(db, tenant.federationId, recordType, resultId, evidenceTarget, linkRole, {
+          userId: user.id,
+          now,
+          decisionId: row.id,
+        }),
+      );
       linkedRef = evidenceTarget.referenceCode;
     }
     if (confirmedCandidate) {
@@ -741,7 +752,8 @@ async function findEvidenceDescription(
  * every link write (`link-roles.server.ts`) and fails the batch when the
  * role is not approved at the moment of the write; a duplicate of an
  * existing (description, record, role) link is ignored, and that link
- * holds the reference.
+ * holds the reference. The link's journal row, which cites the decision,
+ * comes with it; an ignored duplicate writes none.
  */
 function evidenceLinkInsert(
   db: DrizzleD1Database<any>,
@@ -750,12 +762,12 @@ function evidenceLinkInsert(
   recordId: string,
   target: { id: string; referenceCode: string },
   role: string,
-  now: number,
-): BatchItem<"sqlite"> {
-  const base = { id: crypto.randomUUID(), descriptionId: target.id, role, roleNote: null, roleRaw: null, createdAt: now };
+  journal: LinkJournal & { decisionId: string },
+): BatchItem<"sqlite">[] {
+  const base = { id: crypto.randomUUID(), descriptionId: target.id, role, roleNote: null, roleRaw: null, createdAt: journal.now };
   return recordType === "place"
-    ? placeLinkInsertOrFail(db, federationId, { ...base, placeId: recordId })
-    : entityLinkInsertOrFail(db, federationId, { ...base, entityId: recordId });
+    ? placeLinkInsertOrFail(db, federationId, { ...base, placeId: recordId }, journal)
+    : entityLinkInsertOrFail(db, federationId, { ...base, entityId: recordId }, journal);
 }
 
 /** Validate a link proposal's target inside the tenant's visible scope. */
@@ -812,6 +824,9 @@ async function prepareMint(
   const { resolveAuthorityCodePrefix, generateUniqueCode } = await import(
     "./codes.server"
   );
+  const { composeEntityCreate, composePlaceCreate } = await import(
+    "./authority-create.server"
+  );
 
   const ownerTenantId = await requireAuthorityMint(db, user, tenant);
   const now = Date.now();
@@ -851,18 +866,7 @@ async function prepareMint(
     };
     return {
       id,
-      statements: [
-        db.insert(places).values(values),
-        composeJournalEntry(db, {
-          recordId: id,
-          recordType: "place",
-          userId: user.id,
-          kind: "create",
-          diff: createSnapshotDiff(values as Record<string, unknown>),
-          note: provenance,
-          now,
-        }),
-      ],
+      statements: composePlaceCreate(db, values, { userId: user.id, note: provenance, now }),
     };
   }
 
@@ -897,18 +901,7 @@ async function prepareMint(
   };
   return {
     id,
-    statements: [
-      db.insert(entities).values(values),
-      composeJournalEntry(db, {
-        recordId: id,
-        recordType: "entity",
-        userId: user.id,
-        kind: "create",
-        diff: createSnapshotDiff(values as Record<string, unknown>),
-        note: provenance,
-        now,
-      }),
-    ],
+    statements: composeEntityCreate(db, values, { userId: user.id, note: provenance, now }),
   };
 }
 
@@ -1350,4 +1343,4 @@ export async function ruledPairKeys(
   return keys;
 }
 
-// @version v0.9.0
+// @version v0.10.0

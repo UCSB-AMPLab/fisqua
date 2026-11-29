@@ -6,8 +6,7 @@
  * (ISAD(G), DACS, or RAD) is selected by the caller from
  * `tenant.descriptiveStandard` via `getEadProfile()` from
  * `./profiles/registry`. The profile decides which optional
- * `<archdesc>` children appear and where biographical /
- * administrative history sits; the builder owns the universal element
+ * `<archdesc>` children appear; the builder owns the universal element
  * ordering EAD3's RNG enforces.
  *
  * Template literals plus the shared `escapeXml`/`el` helpers from
@@ -26,10 +25,25 @@
  * identifier and ignore the typed legacy IDs unless they
  * specifically harvest them.
  *
- * `<archdesc>` element ordering (universal, RNG-enforced):
- * did → bioghist → scopecontent → arrangement → accessrestrict →
- * userestrict → prefercite → acqinfo → phystech → relatedmaterial →
- * notestmt → dsc. Profiles toggle inclusion only, never order.
+ * `<archdesc>` element ordering: did first, which the RNG requires;
+ * after it the RNG accepts the description elements in any order, and
+ * the builder fixes one: bioghist → scopecontent → arrangement →
+ * accessrestrict → prefercite → acqinfo → phystech → relatedmaterial →
+ * bibliography → processinfo → dsc. Profiles toggle inclusion only,
+ * never order.
+ *
+ * Administrative/biographical history is a context-area element in all
+ * three standards (ISAD(G) 3.2.2, DACS 2.7, RAD 1.7B), so every profile
+ * writes it as `<bioghist>`, at `<archdesc>` and in every `<c>`, where
+ * it precedes `<scopecontent>`.
+ *
+ * Three notes are written at every level, `<archdesc>` and `<c>`
+ * alike, and under every profile, since ISAD(G), DACS and RAD all
+ * carry them: related units of description as `<relatedmaterial>`
+ * (ISAD(G) 3.5.3, DACS 6.3, RAD 1.8B20), the publication note as
+ * `<bibliography>` (ISAD(G) 3.5.4, DACS 6.4) and the archivist's note
+ * as `<processinfo>` (ISAD(G) 3.7.1, DACS 7.1.8). In a `<c>` they
+ * follow `<scopecontent>`, the one other note a component carries.
  *
  * Pure function: no D1, no R2, no fetch. The pipeline wires the data
  * fetch + R2 PUT around this; the builder takes already-fetched
@@ -61,7 +75,7 @@
  * `level="collection"` would assert an archival relationship between
  * fonds that does not exist.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 
 import { escapeXml, el, sanitiseRefForKey } from "../xml/escape";
@@ -346,9 +360,10 @@ function renderControl(
 }
 
 /**
- * The optional `<archdesc>` children, in EAD3's universal element
- * order: bioghist → scopecontent → arrangement → accessrestrict →
- * prefercite → acqinfo → phystech → notestmt. Profiles toggle inclusion
+ * The optional `<archdesc>` children, in the builder's fixed order:
+ * bioghist → scopecontent → arrangement → accessrestrict →
+ * prefercite → acqinfo → phystech → relatedmaterial → bibliography →
+ * processinfo. Profiles toggle inclusion
  * only, never order — which is why the order lives in one function and
  * the profile only answers yes or no about each block.
  *
@@ -358,13 +373,8 @@ function renderControl(
 function renderArchdescChildren(row: EadInput, profile: EadProfile): string {
   let xml = "";
 
-  // 1. <bioghist> (DACS / RAD context placement; ISAD(G) routes to <notestmt>
-  //    later in the order — see step 8).
-  if (profile.bioghistPlacement === "context" && row.adminBiogHistory) {
-    xml += `    <bioghist>\n`;
-    xml += `      <p>${escapeXml(row.adminBiogHistory)}</p>\n`;
-    xml += `    </bioghist>\n`;
-  }
+  // 1. <bioghist> — every profile (ISAD(G) 3.2.2, DACS 2.7, RAD 1.7B).
+  xml += renderBioghist(row, "    ");
 
   // 2. <scopecontent>
   if (row.scopeContent) {
@@ -410,17 +420,45 @@ function renderArchdescChildren(row: EadInput, profile: EadProfile): string {
     xml += `    </phystech>\n`;
   }
 
-  // 8. <notestmt> — ISAD(G) 3.4.1 places admin/biog under "Notes". The
-  //    profile gates this branch so DACS and RAD (which use context
-  //    placement) don't double-emit through the <bioghist> branch above.
-  if (profile.bioghistPlacement === "notes" && row.adminBiogHistory) {
-    xml += `    <notestmt>\n`;
-    xml += `      <note>\n`;
-    xml += `        <p>${escapeXml(row.adminBiogHistory)}</p>\n`;
-    xml += `      </note>\n`;
-    xml += `    </notestmt>\n`;
-  }
+  // 8. <relatedmaterial>, <bibliography>, <processinfo> — ungated: all
+  //    three standards carry them.
+  xml += renderDescriptionNotes(row, "    ");
 
+  return xml;
+}
+
+/**
+ * Administrative/biographical history as `<bioghist>`, one `<p>` like
+ * every other note, or nothing when the field is empty. `indent` is
+ * the leading whitespace of the element's own tags.
+ */
+function renderBioghist(row: EadInput, indent: string): string {
+  if (!row.adminBiogHistory) return "";
+  let xml = `${indent}<bioghist>\n`;
+  xml += `${indent}  <p>${escapeXml(row.adminBiogHistory)}</p>\n`;
+  xml += `${indent}</bioghist>\n`;
+  return xml;
+}
+
+/**
+ * The three notes every level carries — related units of description,
+ * the publication note and the archivist's note — each as one `<p>`,
+ * like every other note, and left out when the field is empty.
+ * `indent` is the leading whitespace of the element's own tags.
+ */
+function renderDescriptionNotes(row: EadInput, indent: string): string {
+  const notes: Array<[string, string | null | undefined]> = [
+    ["relatedmaterial", row.relatedMaterials],
+    ["bibliography", row.publicationNote],
+    ["processinfo", row.processingInfo],
+  ];
+  let xml = "";
+  for (const [element, text] of notes) {
+    if (!text) continue;
+    xml += `${indent}<${element}>\n`;
+    xml += `${indent}  <p>${escapeXml(text)}</p>\n`;
+    xml += `${indent}</${element}>\n`;
+  }
   return xml;
 }
 
@@ -458,11 +496,13 @@ function renderNestedC(
   const inner = indent + "  ";
   let c = `${indent}<c level="${escapeXml(row.descriptionLevel)}">\n`;
   c += renderDid(row, repos.get(row.repositoryId), inner);
+  c += renderBioghist(row, inner);
   if (row.scopeContent) {
     c += `${inner}<scopecontent>\n`;
     c += `${inner}  <p>${escapeXml(row.scopeContent)}</p>\n`;
     c += `${inner}</scopecontent>\n`;
   }
+  c += renderDescriptionNotes(row, inner);
   for (const child of childrenOf.get(row.referenceCode) ?? []) {
     c += renderNestedC(child, childrenOf, repos, inner);
   }
@@ -540,7 +580,7 @@ function renderDid(
 }
 
 /**
- * Emit one `<c>` block for a descendant row. The plan's fixture has
+ * Emit one `<c>` block for a descendant row. The test fixture has
  * fonds → series → file → item (3 levels deep below fonds); we render
  * them as a flat sequence of sibling `<c>` blocks at one level of
  * `<dsc>` nesting, with the row's own `descriptionLevel` driving the
@@ -552,11 +592,13 @@ function renderDid(
 function renderC(row: EadInput, repo: EadRepository | undefined): string {
   let c = `      <c level="${escapeXml(row.descriptionLevel)}">\n`;
   c += renderDid(row, repo, "        ");
+  c += renderBioghist(row, "        ");
   if (row.scopeContent) {
     c += `        <scopecontent>\n`;
     c += `          <p>${escapeXml(row.scopeContent)}</p>\n`;
     c += `        </scopecontent>\n`;
   }
+  c += renderDescriptionNotes(row, "        ");
   c += `      </c>\n`;
   return c;
 }
@@ -568,4 +610,4 @@ function renderC(row: EadInput, repo: EadRepository | undefined): string {
 // hand without re-import churn.
 void el;
 
-/* @version v0.9.0 */
+/* @version v0.10.0 */

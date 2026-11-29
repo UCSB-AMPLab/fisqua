@@ -15,7 +15,7 @@
  * user is a no-op), and the cascade to dependent rows (assignment
  * triggers an `activity_log` event consumed by the dashboard feed).
  *
- * @version v0.3.0
+ * @version v0.10.0
  */
 import {
   describe,
@@ -40,6 +40,7 @@ describe("Description assignment (DESC-02)", () => {
   let db: ReturnType<typeof drizzle>;
   let userId: string;
   let volumeId: string;
+  let projectId: string;
   let entryIds: string[];
 
   beforeAll(async () => {
@@ -54,7 +55,7 @@ describe("Description assignment (DESC-02)", () => {
     userId = user.id;
     const now = Date.now();
 
-    const projectId = crypto.randomUUID();
+    projectId = crypto.randomUUID();
     volumeId = crypto.randomUUID();
     entryIds = [crypto.randomUUID(), crypto.randomUUID(), crypto.randomUUID()];
 
@@ -105,7 +106,7 @@ describe("Description assignment (DESC-02)", () => {
   });
 
   test("assignDescriber sets assignedDescriber and transitions to assigned", async () => {
-    await assignDescriber(db, entryIds[0], userId);
+    await assignDescriber(db, entryIds[0], userId, projectId);
 
     const [entry] = await db
       .select()
@@ -154,7 +155,7 @@ describe("Description assignment (DESC-02)", () => {
 
   test("bulk assignment assigns multiple entries at once", async () => {
     for (const id of entryIds) {
-      await assignDescriber(db, id, userId);
+      await assignDescriber(db, id, userId, projectId);
     }
 
     for (const id of entryIds) {
@@ -169,3 +170,5 @@ describe("Description assignment (DESC-02)", () => {
     }
   });
 });
+
+// @version v0.10.0

@@ -20,7 +20,10 @@
  * (`chooseEmailLocale`). A newly created account has no saved
  * language, so its invitation goes straight to the workspace default.
  *
- * @version v0.9.0
+ * `acceptInvite` refuses an invitation to a project of a workspace
+ * whose work system is off, as it refuses a used one.
+ *
+ * @version v0.10.0
  */
 
 import { eq, and, isNull } from "drizzle-orm";
@@ -30,6 +33,7 @@ import {
   projects,
   projectMembers,
   projectInvites,
+  tenants,
   DEFAULT_DIGEST_FREQUENCY,
 } from "../db/schema";
 import {
@@ -203,6 +207,17 @@ export async function createInvite(
   return { status: "invited" };
 }
 
+/** Whether the workspace that owns the project has the work system on. */
+async function ownerHasWorkSystem(db: DrizzleD1Database<any>, projectId: string): Promise<boolean> {
+  const owner = await db
+    .select({ workSystemEnabled: tenants.workSystemEnabled })
+    .from(projects)
+    .innerJoin(tenants, eq(tenants.id, projects.tenantId))
+    .where(eq(projects.id, projectId))
+    .get();
+  return owner?.workSystemEnabled === true;
+}
+
 type AcceptResult =
   | { success: true; userId: string; projectId: string }
   | { success: false; error: string };
@@ -233,6 +248,14 @@ export async function acceptInvite(
   // Check expiry
   if (invite.expiresAt < Date.now()) {
     return { success: false, error: "This invite link has expired." };
+  }
+
+  // Project memberships belong to the work system. An invitation issued
+  // while it was on is not accepted once the workspace that owns the
+  // project has turned it off: it stays unconsumed, and no membership
+  // is written.
+  if (!(await ownerHasWorkSystem(db, invite.projectId))) {
+    return { success: false, error: "Invalid or already-used invite link." };
   }
 
   // Find the user by email
@@ -289,4 +312,4 @@ export async function acceptInvite(
   };
 }
 
-// @version v0.9.0
+// @version v0.10.0

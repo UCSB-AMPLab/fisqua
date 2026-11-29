@@ -17,7 +17,7 @@
  * `tenant_id` before anything reaches the page. `_auth.dashboard.tsx`
  * is the reference for the shape.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 
 import { Link } from "react-router";
@@ -60,7 +60,7 @@ export async function loader({ context }: Route.LoaderArgs) {
   // Crowdsourcing surface: 404 where the tenant does not have the
   // module, rather than rendering the visitor's other tenants' work
   // under this tenant's name.
-  requireCapability(tenant, "crowdsourcing");
+  requireCapability(tenant, "work_system");
 
   // 1. User's project memberships — in THIS tenant. `project_members`
   //    has no tenant_id of its own, so the scope comes from the
@@ -680,4 +680,4 @@ function ProjectManagementCard({
   );
 }
 
-/* @version v0.9.0 */
+/* @version v0.10.0 */

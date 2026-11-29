@@ -82,7 +82,7 @@
  *   - the reader passes only SELECTs; production needs
  *     `--confirm-production`.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 import { describe, it, expect } from "vitest";
 import { DatabaseSync } from "node:sqlite";
@@ -136,6 +136,9 @@ CREATE TABLE authority_sources (id TEXT PRIMARY KEY, federation_id TEXT NOT NULL
 CREATE UNIQUE INDEX authority_sources_federation_key_idx ON authority_sources (federation_id, key);
 `;
 
+/** The user the fill acts as: a platform admin, whose own workspace is outside the federation. */
+const ACTOR = "admin@example.test";
+
 function ddl(with0119: boolean, with0120: boolean, with0121: boolean, with0122: boolean): string {
   return `
 CREATE TABLE federations (id TEXT PRIMARY KEY, slug TEXT NOT NULL, name TEXT NOT NULL, publisher_name TEXT,
@@ -146,7 +149,7 @@ CREATE TABLE repositories (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, code TE
   short_name TEXT, country_code TEXT, country TEXT, city TEXT, address TEXT, website TEXT, rights_text TEXT, display_title TEXT, subtitle TEXT, hero_image_url TEXT,
   attribution_en TEXT, attribution_es TEXT, ${with0119 ? REPO_0119 : ""} ${with0120 ? "home_order INTEGER," : ""}
   ${with0121 ? "credit_statement_es TEXT, credit_statement_en TEXT," : ""}
-  updated_at INTEGER NOT NULL);
+  created_by TEXT, updated_by TEXT, updated_at INTEGER NOT NULL);
 CREATE TABLE entities (id TEXT PRIMARY KEY, federation_id TEXT NOT NULL, entity_type TEXT NOT NULL);
 CREATE TABLE places (id TEXT PRIMARY KEY, federation_id TEXT NOT NULL, place_type TEXT);
 CREATE TABLE descriptions (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL);
@@ -164,6 +167,17 @@ INSERT INTO places VALUES ('p1', 'fed-n', 'river'), ('p2', 'fed-a', NULL);
 INSERT INTO descriptions VALUES ('d1', 't-n');
 INSERT INTO description_entities VALUES ('de1', 'd1', 'creator');
 INSERT INTO description_places VALUES ('dp1', 'd1', 'venue');
+ALTER TABLE tenants ADD COLUMN kind TEXT DEFAULT 'tenant';
+ALTER TABLE tenants ADD COLUMN status TEXT DEFAULT 'active';
+ALTER TABLE tenants ADD COLUMN disabled_at INTEGER;
+ALTER TABLE federations ADD COLUMN status TEXT DEFAULT 'active';
+ALTER TABLE federations ADD COLUMN lead_tenant_id TEXT;
+CREATE TABLE users (id TEXT PRIMARY KEY, email TEXT NOT NULL, name TEXT, tenant_id TEXT NOT NULL, is_admin INTEGER DEFAULT 0,
+  is_super_admin INTEGER DEFAULT 0, is_records_admin INTEGER DEFAULT 0, is_authorities_admin INTEGER DEFAULT 0,
+  is_imports_admin INTEGER DEFAULT 0, is_digitization_admin INTEGER DEFAULT 0, is_platform_admin INTEGER DEFAULT 0);
+INSERT INTO users (id, email, name, tenant_id, is_admin, is_platform_admin) VALUES ('u-admin', '${ACTOR}', 'Platform admin', 't-s', 1, 1);
+CREATE TABLE changelog (id TEXT PRIMARY KEY, record_id TEXT NOT NULL, record_type TEXT NOT NULL, user_id TEXT NOT NULL, note TEXT,
+  diff TEXT NOT NULL, run_id TEXT, kind TEXT NOT NULL DEFAULT 'update', created_at INTEGER NOT NULL, acted_as TEXT, decision_id TEXT);
 `;
 }
 
@@ -237,7 +251,7 @@ function providers(
 
 async function command(
   db: DatabaseSync,
-  over: { apply?: boolean; withHeroes?: boolean; target?: "local" | "staging" | "production" } = {},
+  over: { apply?: boolean; withHeroes?: boolean; target?: "local" | "staging" | "production"; actorEmail?: string } = {},
   opts: { before?: () => void; objects?: Record<string, Uint8Array | null>; source?: InstitutionSource; skipApply?: boolean } = {},
 ) {
   const run: Run = { files: new Map(), applied: [] };
@@ -246,6 +260,7 @@ async function command(
     {
       target: over.target ?? "local",
       federation: "neogranadina",
+      actorEmail: over.actorEmail ?? ACTOR,
       apply: over.apply ?? false,
       withHeroes: over.withHeroes ?? false,
       outDir: "out",
@@ -400,6 +415,44 @@ describe("--apply", () => {
     const { report } = await command(db, { apply: true });
     expect(report.verified).toBe(true);
     expect(one(db, "SELECT home_order, typeof(home_order) AS t FROM repositories WHERE id = 'r-ahjci'")).toEqual({ home_order: 2, t: "integer" });
+  });
+
+  it("journals each repository it fills with an update row as the acting user, and stamps updated_by", async () => {
+    const db = twin();
+    await command(db, { apply: true });
+    const rows = db.prepare("SELECT * FROM changelog WHERE record_type = 'repository' ORDER BY record_id").all() as Array<Record<string, unknown>>;
+    expect(rows.map((r) => r.record_id)).toEqual(["r-ahjci", "r-ahr", "r-cobos"].filter((id) => rows.some((r) => r.record_id === id)));
+    expect(rows.length).toBeGreaterThan(0);
+    for (const r of rows) {
+      expect(r).toMatchObject({
+        user_id: "u-admin", kind: "update", acted_as: "platform-admin", run_id: null, created_at: NOW,
+        note: "Institution records data file scripts/data/institution-records/neogranadina.ts, federation neogranadina",
+      });
+      expect(one(db, `SELECT updated_by FROM repositories WHERE id = '${r.record_id}'`).updated_by).toBe("u-admin");
+    }
+    const ahjci = JSON.parse(String(rows.find((r) => r.record_id === "r-ahjci")!.diff));
+    expect(ahjci.displayTitle).toEqual({ old: null, new: "Archivo Histórico del Juzgado del Circuito de Istmina" });
+    expect(ahjci.homeOrder).toEqual({ old: null, new: 2 });
+    expect(Object.keys(ahjci)).not.toContain("updatedBy");
+    expect(one(db, "SELECT updated_by FROM repositories WHERE id = 'r-sbmal'").updated_by).toBeNull();
+    const before = count(db, "SELECT count(*) AS n FROM changelog");
+    await command(db, { apply: true });
+    expect(count(db, "SELECT count(*) AS n FROM changelog")).toBe(before);
+  });
+
+  it("stops a rerun that writes only funders when the acting user is no user", async () => {
+    const db = twin();
+    await command(db, { apply: true });
+    db.exec("DELETE FROM repository_funders WHERE name = 'University of Michigan'");
+    await expect(command(db, { apply: true, actorEmail: "nobody@example.test" })).rejects.toThrow(/nobody@example.test/);
+    expect(count(db, "SELECT count(*) AS n FROM repository_funders WHERE name = 'University of Michigan'")).toBe(0);
+  });
+
+  it("stops before anything is written when the acting user is no user", async () => {
+    const db = twin();
+    await expect(command(db, { apply: true, actorEmail: "nobody@example.test" })).rejects.toThrow(/nobody@example.test/);
+    expect(count(db, "SELECT count(*) AS n FROM changelog")).toBe(0);
+    expect(one(db, "SELECT display_title FROM repositories WHERE id = 'r-ahjci'").display_title).toBeNull();
   });
 
   it("writes the values, the funder and one seed per federation; a second run writes nothing", async () => {
@@ -1780,12 +1833,17 @@ describe("the report module", () => {
 });
 
 describe("arguments", () => {
+  const as = ["--actor-email", ACTOR];
   it("needs --confirm-production to apply against production", () => {
-    expect(() => parseArgs(["--target", "production", "--federation", "neogranadina", "--apply"])).toThrow(/confirm-production/);
-    expect(parseArgs(["--target", "production", "--federation", "neogranadina"])).toMatchObject({ apply: false, withHeroes: false });
-    expect(parseArgs(["--target", "local", "--federation", "neogranadina", "--apply", "--with-heroes", "--out", "x"]))
-      .toMatchObject({ apply: true, withHeroes: true, outDir: "x" });
+    expect(() => parseArgs(["--target", "production", "--federation", "neogranadina", "--apply", ...as])).toThrow(/confirm-production/);
+    expect(parseArgs(["--target", "production", "--federation", "neogranadina", ...as])).toMatchObject({ apply: false, withHeroes: false });
+    expect(parseArgs(["--target", "local", "--federation", "neogranadina", "--apply", "--with-heroes", "--out", "x", ...as]))
+      .toMatchObject({ apply: true, withHeroes: true, outDir: "x", actorEmail: ACTOR });
+  });
+
+  it("needs --actor-email", () => {
+    expect(() => parseArgs(["--target", "local", "--federation", "neogranadina"])).toThrow(/--actor-email/);
   });
 });
 
-// @version v0.9.0
+// @version v0.10.0

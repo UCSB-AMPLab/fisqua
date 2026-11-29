@@ -73,7 +73,7 @@
  *   recountStatement  the editor's recount of a vocabulary term's entity
  *                   count, over the entities the tenant can see.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 
 import { drizzle as proxyDrizzle } from "drizzle-orm/sqlite-proxy";
@@ -465,4 +465,4 @@ export function recountStatement(termId: string, federationId: string, tenantId:
   );
 }
 
-// @version v0.9.0
+// @version v0.10.0

@@ -71,7 +71,18 @@
  * that record the freed code as a former reference code
  * (`formerCodeHoldersFollow`).
  *
- * @version v0.9.0
+ * A description is deleted through `deleteDescription`
+ * (`description-delete.server.ts`), which keeps the record and each of
+ * its links in the journal, in the batch of the delete.
+ *
+ * A reorder and a move go through `swapDescriptionPositions` and
+ * `moveDescription` (`description-tree.server.ts`): each is one batch
+ * with the `update` rows of the journal for the records it moves, under
+ * the write's own condition, so a reorder or move that lost a race to
+ * another write changes nothing, leaves no row and answers with the
+ * generic refusal.
+ *
+ * @version v0.10.0
  */
 
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
@@ -425,7 +436,7 @@ export async function action({ request, context }: Route.ActionArgs) {
       // Fetch siblings ordered by position
       const siblings = desc.parentId
         ? await db
-            .select({ id: descriptions.id, position: descriptions.position })
+            .select({ id: descriptions.id, position: descriptions.position, parentId: descriptions.parentId, updatedAt: descriptions.updatedAt })
             .from(descriptions)
             .where(
               and(
@@ -436,7 +447,7 @@ export async function action({ request, context }: Route.ActionArgs) {
             .orderBy(asc(descriptions.position))
             .all()
         : await db
-            .select({ id: descriptions.id, position: descriptions.position })
+            .select({ id: descriptions.id, position: descriptions.position, parentId: descriptions.parentId, updatedAt: descriptions.updatedAt })
             .from(descriptions)
             .where(
               and(
@@ -458,27 +469,13 @@ export async function action({ request, context }: Route.ActionArgs) {
       const current = siblings[currentIdx];
       const target = siblings[targetIdx];
 
-      // Swap position values. A position orders the parent's published
-      // children file, so each row's version moves with its position.
-      const { nextVersionSql } = await import("~/lib/record-version.server");
-      await db
-        .update(descriptions)
-        .set({ position: target.position, updatedAt: nextVersionSql(descriptions.updatedAt) })
-        .where(
-          and(
-            eq(descriptions.tenantId, tenant.id),
-            eq(descriptions.id, current.id)
-          )
-        );
-      await db
-        .update(descriptions)
-        .set({ position: current.position, updatedAt: nextVersionSql(descriptions.updatedAt) })
-        .where(
-          and(
-            eq(descriptions.tenantId, tenant.id),
-            eq(descriptions.id, target.id)
-          )
-        );
+      // Swap position values, in one batch with an `update` row of each
+      // one's position, only while both hold the positions read. A
+      // position orders the parent's published children file, so each
+      // row's version moves with its position.
+      const { swapDescriptionPositions } = await import("~/lib/description-tree.server");
+      const swapped = await swapDescriptionPositions(db, tenant.id, current, target, { userId: user.id, now: Date.now() });
+      if (!swapped) return Response.json({ ok: false, error: "generic" });
 
       return Response.json({ ok: true });
     }
@@ -553,104 +550,14 @@ export async function action({ request, context }: Route.ActionArgs) {
         return Response.json({ ok: false, error: "invalid_level" });
       }
 
-      const oldParentId = desc.parentId;
-      const newDepth = newParent.depth + 1;
-      const depthShift = newDepth - desc.depth;
-      const newRootId = newParent.rootDescriptionId || newParent.id;
-
-      // Count new parent's current children to get position
-      const newSiblings = await db
-        .select({ id: descriptions.id })
-        .from(descriptions)
-        .where(
-          and(
-            eq(descriptions.tenantId, tenant.id),
-            eq(descriptions.parentId, newParentId)
-          )
-        )
-        .all();
-      const newPosition = newSiblings.length;
-
-      const { nextVersionSql } = await import("~/lib/record-version.server");
-
-      // Update the moved description
-      await db
-        .update(descriptions)
-        .set({
-          parentId: newParentId,
-          rootDescriptionId: newRootId,
-          depth: newDepth,
-          position: newPosition,
-          pathCache: newParent.pathCache
-            ? `${newParent.pathCache}/${desc.id}`
-            : desc.id,
-          updatedAt: nextVersionSql(descriptions.updatedAt),
-        })
-        .where(
-          and(
-            eq(descriptions.tenantId, tenant.id),
-            eq(descriptions.id, descriptionId)
-          )
-        );
-
-      // Update descendants: rootDescriptionId and depth via recursive CTE
-      if (desc.childCount > 0) {
-        await db.run(sql`
-          WITH RECURSIVE subtree AS (
-            SELECT id, depth FROM descriptions WHERE parent_id = ${descriptionId}
-            UNION ALL
-            SELECT d.id, d.depth FROM descriptions d JOIN subtree s ON d.parent_id = s.id
-          )
-          UPDATE descriptions SET
-            root_description_id = ${newRootId},
-            depth = depth + ${depthShift}
-          WHERE id IN (SELECT id FROM subtree)
-        `);
-      }
-
-      // Decrement old parent's childCount
-      if (oldParentId) {
-        const oldParent = await db
-          .select({ childCount: descriptions.childCount })
-          .from(descriptions)
-          .where(
-            and(
-              eq(descriptions.tenantId, tenant.id),
-              eq(descriptions.id, oldParentId)
-            )
-          )
-          .get();
-        if (oldParent) {
-          // Each parent's count is part of its published record, so its
-          // version moves with the count, past the version it holds.
-          await db
-            .update(descriptions)
-            .set({
-              childCount: Math.max(0, oldParent.childCount - 1),
-              updatedAt: nextVersionSql(descriptions.updatedAt),
-            })
-            .where(
-              and(
-                eq(descriptions.tenantId, tenant.id),
-                eq(descriptions.id, oldParentId)
-              )
-            );
-        }
-      }
-
-      // Increment new parent's childCount
-      await db
-        .update(descriptions)
-        .set({
-          childCount: newParent.childCount + 1,
-          updatedAt: nextVersionSql(descriptions.updatedAt),
-        })
-        .where(
-          and(
-            eq(descriptions.tenantId, tenant.id),
-            eq(descriptions.id, newParentId)
-          )
-        );
+      // The move, the subtree's root and depth and both parents' counts
+      // go in one batch with the moved description's journal row, only
+      // while the description and the new parent hold the versions read
+      // and the new parent is not under the description
+      // (`description-tree.server.ts`).
+      const { moveDescription } = await import("~/lib/description-tree.server");
+      const outcome = await moveDescription(db, { tenantId: tenant.id, desc, newParent, userId: user.id, now: Date.now() });
+      if (!outcome.ok) return Response.json({ ok: false, error: "generic" });
 
       return Response.json({ ok: true });
     }
@@ -666,80 +573,19 @@ export async function action({ request, context }: Route.ActionArgs) {
         return Response.json({ ok: false, error: "missing_fields" });
       }
 
-      const desc = await db
-        .select({
-          childCount: descriptions.childCount,
-          parentId: descriptions.parentId,
-          referenceCode: descriptions.referenceCode,
-        })
-        .from(descriptions)
-        .where(
-          and(
-            eq(descriptions.tenantId, tenant.id),
-            eq(descriptions.id, descriptionId)
-          )
-        )
-        .get();
-
-      if (!desc) {
-        return Response.json({ ok: false, error: "not_found" });
-      }
-
-      if (desc.childCount > 0) {
-        return Response.json({
-          ok: false,
-          error: "delete_blocked",
-          count: desc.childCount,
-        });
-      }
-
-      // Delete (entity/place links cascade per schema). The descriptions
-      // that record its code as a former one publish it again once the
-      // code is free, so their versions move in the same batch
-      // (`formerCodeHoldersFollow`).
-      const { formerCodeHoldersFollow } = await import("~/lib/export/former-codes.server");
-      const holders = formerCodeHoldersFollow(db, tenant.id, [desc.referenceCode]);
-      await db.batch([
-        db
-          .delete(descriptions)
-          .where(
-            and(
-              eq(descriptions.tenantId, tenant.id),
-              eq(descriptions.id, descriptionId)
-            )
-          ),
-        ...(holders ? [holders] : []),
-      ] as any);
-
-      // Decrement parent's childCount
-      if (desc.parentId) {
-        const parent = await db
-          .select({ childCount: descriptions.childCount })
-          .from(descriptions)
-          .where(
-            and(
-              eq(descriptions.tenantId, tenant.id),
-              eq(descriptions.id, desc.parentId)
-            )
-          )
-          .get();
-        if (parent) {
-          // The count is part of the parent's published record: its
-          // version moves with it, past the version it holds.
-          const { nextVersionSql } = await import("~/lib/record-version.server");
-          await db
-            .update(descriptions)
-            .set({
-              childCount: Math.max(0, parent.childCount - 1),
-              updatedAt: nextVersionSql(descriptions.updatedAt),
-            })
-            .where(
-              and(
-                eq(descriptions.tenantId, tenant.id),
-                eq(descriptions.id, desc.parentId)
-              )
-            );
+      // The record, its links (by the schema's cascade), the former-code
+      // holders' versions and the parent's count go in one batch with
+      // the journal rows that keep the record and its links
+      // (`description-delete.server.ts`).
+      const { deleteDescription } = await import("~/lib/description-delete.server");
+      const outcome = await deleteDescription(db, { tenantId: tenant.id, descriptionId, userId: user.id, now: Date.now() });
+      if (!outcome.ok) {
+        if (outcome.reason === "not_found") return Response.json({ ok: false, error: "not_found" });
+        if (outcome.reason === "has_children") {
+          return Response.json({ ok: false, error: "delete_blocked", count: outcome.count });
         }
+        if (outcome.reason === "has_volume") return Response.json({ ok: false, error: "delete_has_volume" });
+        return Response.json({ ok: false, error: "generic" });
       }
 
       return Response.json({ ok: true });
@@ -1171,4 +1017,4 @@ function ColumnView({ loaderData }: { loaderData: any }) {
   );
 }
 
-// @version v0.9.0
+// @version v0.10.0

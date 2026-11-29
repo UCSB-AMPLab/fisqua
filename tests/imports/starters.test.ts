@@ -1,12 +1,12 @@
 /**
- * Tests — starter profiles + the generated canonical template
+ * Tests — starter profiles and the generated canonical template
  *
- * Two concerns, both pure (no D1): the four external-format starters
- * (AtoM ISAD(G) CSV, AGN FUID, EAP, MEAP) and the generated canonical
- * Fisqua template.
+ * This suite pins the four external-format starters (AtoM ISAD(G) CSV,
+ * AGN FUID, EAP, MEAP) and the generated canonical Fisqua template. Both
+ * concerns are pure (no D1).
  *
- * Per starter: a dry-run over its OWN template fixture (verbatim headers
- * from the research docs, synthetic rows) proves header binding resolves
+ * Per starter: a dry-run over its OWN template fixture (the template's
+ * verbatim headers, synthetic rows) proves header binding resolves
  * cleanly — every binding source is present (no unbound bindings), every
  * bound header is read (not flagged unrecognised), the intentionally
  * unmapped columns ARE flagged (documenting the evidence-traced gaps), and
@@ -18,7 +18,7 @@
  * direct-copy projection, and a fully symmetric dry-run (zero unbound, zero
  * unrecognised).
  *
- * @version v0.8.0
+ * @version v0.10.0
  */
 import { describe, it, expect } from "vitest";
 import { parseCsv } from "../../app/lib/import/csv";
@@ -263,7 +263,7 @@ describe("canonical template - generated projection of the union schema", () => 
         ...CANONICAL_HEADER_SNAPSHOT[standard],
       ]);
     }
-    expect(CANONICAL_TEMPLATE_VERSION).toBe(3);
+    expect(CANONICAL_TEMPLATE_VERSION).toBe(4);
   });
 
   it("projects every header to a direct-copy binding (source === target)", () => {

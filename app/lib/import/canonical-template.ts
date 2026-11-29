@@ -30,7 +30,7 @@
  * The export work reuses `generateCanonicalHeaders` / the direct-copy
  * projection here rather than re-deriving a second column contract.
  *
- * @version v0.6.0
+ * @version v0.10.0
  */
 
 import type { Standard } from "../standards/types";
@@ -38,7 +38,7 @@ import type { ProfileBinding } from "./profile-schema";
 import { allowedTargetFields } from "./target-fields";
 
 /** Bumped only when a generated header set below changes (drift test guards). */
-export const CANONICAL_TEMPLATE_VERSION = 3;
+export const CANONICAL_TEMPLATE_VERSION = 4;
 
 /** The starter_key stamped on a minted canonical-template profile. */
 export const CANONICAL_STARTER_KEY = "fisqua-canonical";
@@ -86,10 +86,10 @@ export const CANONICAL_HEADER_SNAPSHOT: Readonly<Record<Standard, readonly strin
     "dateStart", "dateEnd", "dateCertainty", "extent", "dimensions", "medium",
     "repositoryId", "provenance", "creatorDisplay", "scopeContent", "arrangement",
     "ocrText", "accessConditions", "reproductionConditions", "language",
-    "locationOfOriginals", "locationOfCopies", "findingAids", "notes", "internalNotes",
-    "imprint", "editionStatement", "seriesStatement", "volumeNumber", "issueNumber",
-    "pages", "publicationTitle", "sectionTitle", "iiifManifestUrl", "hasDigital",
-    "parent",
+    "locationOfOriginals", "locationOfCopies", "relatedMaterials", "publicationNote",
+    "findingAids", "notes", "internalNotes", "processingInfo", "imprint",
+    "editionStatement", "seriesStatement", "volumeNumber", "issueNumber", "pages",
+    "publicationTitle", "sectionTitle", "iiifManifestUrl", "hasDigital", "parent",
   ],
   dacs: [
     "referenceCode", "localIdentifier", "legacyIds", "title", "translatedTitle",
@@ -97,8 +97,9 @@ export const CANONICAL_HEADER_SNAPSHOT: Readonly<Record<Standard, readonly strin
     "repositoryId", "creatorDisplay", "adminBiogHistory", "provenance", "scopeContent",
     "systemOfArrangement", "arrangement", "physicalCharacteristics", "accessConditions",
     "reproductionConditions", "language", "acquisitionInfo", "locationOfOriginals",
-    "locationOfCopies", "findingAids", "notes", "internalNotes", "preferredCitation",
-    "iiifManifestUrl", "hasDigital", "parent", "dateCertainty",
+    "locationOfCopies", "relatedMaterials", "publicationNote", "findingAids", "notes",
+    "internalNotes", "preferredCitation", "processingInfo", "iiifManifestUrl", "hasDigital",
+    "parent", "dateCertainty",
   ],
   rad: [
     "title", "translatedTitle", "descriptionLevel", "referenceCode", "localIdentifier",
@@ -106,7 +107,7 @@ export const CANONICAL_HEADER_SNAPSHOT: Readonly<Record<Standard, readonly strin
     "dateEnd", "dateCertainty", "extent", "dimensions", "medium",
     "physicalCharacteristics", "imprint", "seriesStatement", "publicationTitle",
     "creatorDisplay", "provenance", "scopeContent", "adminBiogHistory",
-    "systemOfArrangement", "notes", "internalNotes", "iiifManifestUrl", "hasDigital",
-    "parent",
+    "systemOfArrangement", "relatedMaterials", "notes", "publicationNote", "internalNotes",
+    "processingInfo", "iiifManifestUrl", "hasDigital", "parent",
   ],
 } as const;

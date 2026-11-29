@@ -24,7 +24,7 @@
  *
  * Every value here is a test value.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -49,6 +49,7 @@ import { createTestEntity } from "../helpers/entities";
 import { createTestPlace } from "../helpers/places";
 import { tenantContext, userContext } from "../../app/context";
 import { makeTenantContext, makeUserContext } from "../helpers/context";
+import { createTestUser } from "../helpers/auth";
 import { action as descriptionAction } from "../../app/routes/_auth.admin.descriptions.$id";
 import { action as entityAction, loader as entityLoader } from "../../app/routes/_auth.admin.entities.$id";
 import { action as placeAction, loader as placeLoader } from "../../app/routes/_auth.admin.places.$id";
@@ -158,6 +159,8 @@ describe("description links and the request tenant", () => {
     // The link forms write only the roles the federation's list approves.
     await seedRoleLists(ROLES_FEDERATION_A, roleSetRows(NEOGRANADINA_ROLES));
     await seedRoleLists(ROLES_FEDERATION_B, roleSetRows(NEOGRANADINA_ROLES));
+    // The context's user, whom the link writes journal as their author.
+    await createTestUser({ id: "test-user-id", tenantId: A, isAdmin: true });
     await seed();
   });
 
@@ -309,4 +312,4 @@ describe("description links and the request tenant", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.10.0

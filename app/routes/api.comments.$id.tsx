@@ -7,7 +7,7 @@
  * they are the project lead. GET fetches the thread with denormalised
  * author display names.
  *
- * @version v0.7.0
+ * @version v0.10.0
  */
 import { userContext, tenantContext } from "../context";
 import { requireCapability } from "../lib/tenant";
@@ -25,14 +25,15 @@ export async function action({ request, context, params }: Route.ActionArgs) {
   }
 
   const { drizzle } = await import("drizzle-orm/d1");
-  const { requireEntryAccess, requirePageAccess, requireProjectRole } =
+  const { requireEntryAccess, requirePageAccess } =
  await import("../lib/permissions.server");
   const { updateCommentRegion, updateCommentBody, softDeleteComment } =
  await import("../lib/comments.server");
   const { logActivity } = await import("../lib/workflow.server");
   const { z } = await import("zod");
   const { eq } = await import("drizzle-orm");
-  const { comments, volumes } = await import("../db/schema");
+  const { comments } = await import("../db/schema");
+  const { requireVolumeRole } = await import("../lib/project-volumes.server");
 
   const user = context.get(userContext);
   const tenant = context.get(tenantContext);
@@ -40,13 +41,13 @@ export async function action({ request, context, params }: Route.ActionArgs) {
 
   // Crowdsourcing endpoint: 404 where the tenant does not have the
   // module, matching the member routes that call it.
-  requireCapability(tenant, "crowdsourcing");
+  requireCapability(tenant, "work_system");
 
   if (request.method === "DELETE") {
  // Resolve the comment's anchor + project so we can check lead role
  // BEFORE calling softDeleteComment (the helper takes `isLead` as a
  // boolean -- the route is the single place that talks to
- // requireProjectRole).
+ // requireVolumeRole).
  const [row] = await db
  .select({
  volumeId: comments.volumeId,
@@ -70,26 +71,18 @@ export async function action({ request, context, params }: Route.ActionArgs) {
  return Response.json({ error: "Comment not found" }, { status: 404 });
  }
 
- const [volume] = await db
- .select({ projectId: volumes.projectId })
- .from(volumes)
- .where(eq(volumes.id, row.volumeId))
- .limit(1)
- .all();
-
- if (!volume) {
- return Response.json({ error: "Volume not found" }, { status: 404 });
- }
-
  try {
- const memberships = await requireProjectRole(
- db,
- tenant.id,
- user.id,
- volume.projectId,
- ["lead", "reviewer", "cataloguer"],
- user.isAdmin,
- );
+    // A role in any project that holds the volume applies; 404 when no
+    // project of the request tenant holds it.
+    const { projectId: volumeProjectId, memberships } = await requireVolumeRole(
+      db,
+      tenant,
+      user.id,
+      row.volumeId,
+      ["lead", "reviewer", "cataloguer"],
+      user.isAdmin,
+    );
+    const volume = { projectId: volumeProjectId };
  const isLead =
  memberships.some((m) => m.role === "lead") || user.isAdmin;
 
@@ -97,9 +90,9 @@ export async function action({ request, context, params }: Route.ActionArgs) {
  // the PATCH path. A revoked-but-not-yet-expired membership hits
  // this guard with 403 before softDeleteComment touches the row.
  if (row.pageId) {
- await requirePageAccess(db, tenant.id, row.pageId, user.id, user.isAdmin);
+ await requirePageAccess(db, tenant, row.pageId, user.id, user.isAdmin);
  } else if (row.entryId) {
- await requireEntryAccess(db, tenant.id, row.entryId, user.id, user.isAdmin);
+ await requireEntryAccess(db, tenant, row.entryId, user.id, user.isAdmin);
  }
 
  const result = await softDeleteComment(db, commentId, user.id, isLead);
@@ -190,7 +183,7 @@ export async function action({ request, context, params }: Route.ActionArgs) {
  if (pageId) {
  const { volume } = await requirePageAccess(
  db,
- tenant.id,
+ tenant,
  pageId,
  user.id,
  user.isAdmin,
@@ -199,7 +192,7 @@ export async function action({ request, context, params }: Route.ActionArgs) {
  } else if (entryId) {
  const { volume } = await requireEntryAccess(
  db,
- tenant.id,
+ tenant,
  entryId,
  user.id,
  user.isAdmin,
@@ -244,7 +237,7 @@ export async function action({ request, context, params }: Route.ActionArgs) {
  if (pageId) {
  const { volume } = await requirePageAccess(
  db,
- tenant.id,
+ tenant,
  pageId,
  user.id,
  user.isAdmin,
@@ -253,7 +246,7 @@ export async function action({ request, context, params }: Route.ActionArgs) {
  } else if (entryId) {
  const { volume } = await requireEntryAccess(
  db,
- tenant.id,
+ tenant,
  entryId,
  user.id,
  user.isAdmin,
@@ -291,3 +284,4 @@ export async function action({ request, context, params }: Route.ActionArgs) {
   }
 }
 
+// @version v0.10.0

@@ -16,7 +16,7 @@
  * a DOM. Same Workers-pool pattern as the rest of
  * `tests/components/*.test.tsx`.
  *
- * @version v0.3.0
+ * @version v0.10.0
  */
 import { describe, it, expect } from "vitest";
 import {
@@ -158,7 +158,7 @@ describe("shouldHideTitle (post-Wave-2 header rule)", () => {
   });
 });
 
-describe("buildDeleteWarningLines (Task 14.G /)", () => {
+describe("buildDeleteWarningLines", () => {
   it("returns an empty list when both counts are zero (no warning fires)", () => {
     expect(buildDeleteWarningLines(0, 0)).toEqual([]);
   });

@@ -6,7 +6,7 @@
  * capability-flag defaults, quota nullability, and the seeded
  * platform + neogranadina rows.
  *
- * @version v0.4.0
+ * @version v0.10.0
  */
 
 import { describe, it, beforeAll, beforeEach, expect } from "vitest";
@@ -124,7 +124,7 @@ describe("tenants table", () => {
       kind: "platform",
       descriptiveStandard: null,
       status: "active",
-      crowdsourcingEnabled: false,
+      workSystemEnabled: false,
       vocabularyHubEnabled: false,
       publishPipelineEnabled: false,
       multiRepositoryEnabled: false,
@@ -146,7 +146,7 @@ describe("tenants table", () => {
       kind: "tenant",
       descriptiveStandard: "isadg",
       status: "active",
-      crowdsourcingEnabled: true,
+      workSystemEnabled: true,
       vocabularyHubEnabled: true,
       publishPipelineEnabled: true,
       multiRepositoryEnabled: true,
@@ -271,7 +271,7 @@ describe("tenants table", () => {
       .from(schema.tenants)
       .where(eq(schema.tenants.id, id));
 
-    expect(row.crowdsourcingEnabled).toBe(false);
+    expect(row.workSystemEnabled).toBe(false);
     expect(row.vocabularyHubEnabled).toBe(true);
     expect(row.publishPipelineEnabled).toBe(true);
     expect(row.multiRepositoryEnabled).toBe(false);

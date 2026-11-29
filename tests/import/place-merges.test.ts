@@ -36,7 +36,7 @@
  *     apply under D1's expression depth limit of 100, which every
  *     database here enforces.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 import { describe, it, expect } from "vitest";
 import { DatabaseSync } from "node:sqlite";
@@ -145,11 +145,11 @@ const DDL = `
 CREATE TABLE places (id TEXT PRIMARY KEY, federation_id TEXT NOT NULL, tenant_id TEXT, place_code TEXT, label TEXT NOT NULL,
   display_name TEXT NOT NULL, name_variants TEXT DEFAULT '[]', merged_into TEXT, tgn_id TEXT, hgis_id TEXT, whg_id TEXT,
   latitude REAL, longitude REAL, coordinate_precision TEXT, legacy_ids TEXT NOT NULL DEFAULT '[]', created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL);
+  updated_at INTEGER NOT NULL, created_by TEXT, updated_by TEXT);
 CREATE TABLE description_places (id TEXT PRIMARY KEY, description_id TEXT NOT NULL, place_id TEXT NOT NULL, role TEXT NOT NULL,
   role_note TEXT, role_raw TEXT, created_at INTEGER NOT NULL, UNIQUE (description_id, place_id, role));
 CREATE TABLE changelog (id TEXT PRIMARY KEY, record_id TEXT NOT NULL, record_type TEXT NOT NULL, user_id TEXT NOT NULL,
-  note TEXT, diff TEXT NOT NULL, run_id TEXT, kind TEXT NOT NULL DEFAULT 'update', created_at INTEGER NOT NULL, acted_as TEXT);
+  note TEXT, diff TEXT NOT NULL, run_id TEXT, kind TEXT NOT NULL DEFAULT 'update', created_at INTEGER NOT NULL, acted_as TEXT, decision_id TEXT, task_id TEXT, reviewed_by TEXT);
 CREATE TABLE authority_operations (id TEXT PRIMARY KEY, federation_id TEXT NOT NULL, record_type TEXT NOT NULL,
   operation TEXT NOT NULL, source_id TEXT NOT NULL, target_id TEXT, user_id TEXT NOT NULL, detail TEXT, created_at INTEGER NOT NULL);
 CREATE TABLE descriptions (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL);
@@ -364,6 +364,9 @@ describe("the SQL", () => {
     );
     expect(rows[huachipa.code].merged_into).toBe(guachipa.id);
     expect(rows[cuchilla.code].merged_into).toBe(cuchillas.id);
+    // Survivors and losers take the actor as their last editor.
+    const by = Object.fromEntries((db.prepare("SELECT place_code, updated_by FROM places").all() as any[]).map((r) => [r.place_code, r.updated_by]));
+    for (const p of [guachipa, huachipa, cuchillas, cuchilla, laCuchilla]) expect(by[p.code]).toBe(opts.userId);
     expect(rows[laCuchilla.code].merged_into).toBe(cuchillas.id);
     expect(rows[guachipa.code]).toMatchObject({ label: "Huachipa", display_name: "Huachipa", tgn_id: "1024512", latitude: -12.018079 });
     expect(JSON.parse(rows[guachipa.code].name_variants)).toEqual(["Guachipas", "Huachipas", "Guachipa"]);
@@ -685,4 +688,4 @@ describe("who merges, on a member workspace", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.10.0

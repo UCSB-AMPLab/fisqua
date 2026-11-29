@@ -79,7 +79,7 @@
  *     value, GitHub variables created or updated and secrets passed to
  *     `gh` on stdin, and the tenant's pending-work statement.
  *
- * @version v0.8.0
+ * @version v0.10.0
  */
 import { describe, it, expect } from "vitest";
 import { createHash } from "node:crypto";
@@ -1042,7 +1042,7 @@ describe("a working bucket that is another role's bucket", () => {
     Object.assign(w.world.d1.federations[0], { pipeline_review_tiles_bucket: "acme-review-tiles" });
     w.world.b2.buckets.set("acme-review-tiles", { bucketId: "bucket-review", bucketName: "acme-review-tiles", bucketType: "allPrivate", corsRules: [] });
     tagBuckets(w.world, "production");
-    // A B2 bucket of the manifest bucket's name, as Codex's repro had.
+    // A B2 bucket with the manifest bucket's name.
     w.world.b2.buckets.set("acme-manifests", { bucketId: "bucket-b2-manifests", bucketName: "acme-manifests", bucketType: "allPrivate", corsRules: [] });
     return w;
   }
@@ -1293,4 +1293,4 @@ describe("a review delete key from before it could read the bucket", () => {
   });
 });
 
-// @version v0.8.0
+// @version v0.10.0

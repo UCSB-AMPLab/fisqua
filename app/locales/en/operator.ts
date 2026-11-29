@@ -10,7 +10,7 @@
  * (`tests/i18n-coverage.test.ts`) runs equally over the parallel
  * ES file.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 export default {
   brand: "Fisqua Operator",
@@ -36,7 +36,8 @@ export default {
       disabled: "Disabled",
     },
     capabilities: {
-      crowdsourcing: "Crowdsourcing",
+      work_system: "Collaborative cataloguing",
+      volunteers: "Volunteers",
       vocabulary_hub: "Vocabulary hub",
       publish_pipeline: "Publish pipeline",
       multi_repository: "Multi-repository",
@@ -158,4 +159,4 @@ export default {
   },
 } as const;
 
-// @version v0.9.0
+// @version v0.10.0

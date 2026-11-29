@@ -12,12 +12,14 @@
  * Coverage is deliberately partial: only the template-baseline auth
  * and cataloguing membership tables (`users`, `magicLinks`,
  * `projects`, `projectMembers`, `projectInvites`, `volumes`,
- * `entries`, `activityLog`) are wired through this graph. The
+ * `projectVolumes`, `entries`, `activityLog`) are wired through this
+ * graph. `projectVolumes` (migration 0139) is the join of projects and
+ * the volumes they hold: a volume can be in several projects. The
  * archival data layer (`descriptions`, `entities`, `places`, and
  * their join tables) is queried through hand-written joins instead,
  * so adding it here would be wiring without a downstream consumer.
  *
- * @version v0.3.0
+ * @version v0.10.0
  */
 import { relations } from "drizzle-orm";
 import {
@@ -27,6 +29,7 @@ import {
   projectMembers,
   projectInvites,
   volumes,
+  projectVolumes,
   entries,
   activityLog,
 } from "./schema";
@@ -46,6 +49,7 @@ export const projectsRelations = relations(projects, ({ one, many }) => ({
   creator: one(users, { fields: [projects.createdBy], references: [users.id] }),
   members: many(projectMembers),
   invites: many(projectInvites),
+  heldVolumes: many(projectVolumes),
 }));
 
 export const projectMembersRelations = relations(projectMembers, ({ one }) => ({
@@ -60,6 +64,12 @@ export const projectInvitesRelations = relations(projectInvites, ({ one }) => ({
 
 export const volumesRelations = relations(volumes, ({ many }) => ({
   entries: many(entries),
+  holdingProjects: many(projectVolumes),
+}));
+
+export const projectVolumesRelations = relations(projectVolumes, ({ one }) => ({
+  project: one(projects, { fields: [projectVolumes.projectId], references: [projects.id] }),
+  volume: one(volumes, { fields: [projectVolumes.volumeId], references: [volumes.id] }),
 }));
 
 export const entriesRelations = relations(entries, ({ one, many }) => ({
@@ -83,3 +93,5 @@ export const activityLogRelations = relations(activityLog, ({ one }) => ({
     references: [volumes.id],
   }),
 }));
+
+// @version v0.10.0

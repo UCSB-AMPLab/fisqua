@@ -41,7 +41,7 @@
  * `serviceBusyMiddleware` answers 503 with the busy page in place of the
  * router's 500.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 
 import { useState, useEffect } from "react";
@@ -75,7 +75,6 @@ export const middleware = [
 export async function loader({ request, context }: Route.LoaderArgs) {
   const { getAppConfig } = await import("../lib/config.server");
   const { drizzle } = await import("drizzle-orm/d1");
-  const { and, eq } = await import("drizzle-orm");
   const { projectMembers, projects } = await import("../db/schema");
 
   const user = context.get(userContext);
@@ -99,20 +98,9 @@ export async function loader({ request, context }: Route.LoaderArgs) {
   const site = { request, context };
   const read = <T,>(name: string, run: () => Promise<T>): Promise<T> =>
     retryD1Read(run, undefined, undefined, { ...site, read: name });
-  const membershipRows = await read("layout_project_membership", () =>
-    db
-      .select({ id: projectMembers.id })
-      .from(projectMembers)
-      .innerJoin(projects, eq(projectMembers.projectId, projects.id))
-      .where(
-        and(
-          eq(projectMembers.userId, user.id),
-          eq(projects.tenantId, tenant.id),
-        ),
-      )
-      .limit(1)
-      .all(),
-  );
+  // Memberships count only where the work system is on.
+  const { activeProjectMemberships } = await import("../lib/projects.server");
+  const membershipRows = await read("layout_project_membership", () => activeProjectMemberships(db, tenant, user.id, 1));
   const hasAnyProjectMembership = membershipRows.length > 0;
 
   // What kind of member this is, for the sidebar: a Reader with no
@@ -137,7 +125,7 @@ export async function loader({ request, context }: Route.LoaderArgs) {
   // flags that future surfaces gate on but the layout itself does
   // not consume.
   const tenantCaps = {
-    crowdsourcingEnabled: tenant.crowdsourcingEnabled,
+    workSystemEnabled: tenant.workSystemEnabled,
     vocabularyHubEnabled: tenant.vocabularyHubEnabled,
     publishPipelineEnabled: tenant.publishPipelineEnabled,
     multiRepositoryEnabled: tenant.multiRepositoryEnabled,
@@ -472,4 +460,4 @@ export default function CatalogacionLayout({ loaderData }: Route.ComponentProps)
   );
 }
 
-// @version v0.9.0
+// @version v0.10.0

@@ -35,7 +35,7 @@
  *
  * Every value here is a test value.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 import { describe, it, expect } from "vitest";
 import { DatabaseSync } from "node:sqlite";
@@ -174,7 +174,8 @@ describe("delete-entity", () => {
     });
     const { snapshot: snap } = JSON.parse(ledger[0].detail);
     expect(snap).toMatchObject({ id: DD.id, entityCode: DD.code, displayName: DD.name, federationId: FED, tenantId: null, knownOnlyFromRelation: false, updatedAt: 5 });
-    expect(Object.keys(snap)).toHaveLength(32);
+    // The whole row, with the two author columns of migration 0137.
+    expect(Object.keys(snap)).toHaveLength(34);
     expect(all(db, "SELECT * FROM changelog")).toEqual([]);
   });
 
@@ -461,4 +462,4 @@ describe("minted codes in the report", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.10.0

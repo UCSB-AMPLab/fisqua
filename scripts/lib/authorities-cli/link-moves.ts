@@ -106,7 +106,10 @@
  * the values planned, each dropped link and relation side is gone, and
  * every changelog row is there.
  *
- * @version v0.9.0
+ * The changelog rows of a row that cites a decision carry it in
+ * `decision_id` (`opts.decisionOf`, `./decisions.ts`).
+ *
+ * @version v0.10.0
  */
 
 import { and, eq } from "drizzle-orm";
@@ -118,6 +121,7 @@ import { LINK_COLUMNS, junctionRowOf } from "../entity-merges";
 import { blank, sameNfc, text } from "../entity-splits";
 import { descriptionEntitySchema } from "../../../app/lib/validation/junctions";
 import { escapeSql } from "../sql";
+import { citing } from "../cli/decision-citations";
 import { LINK_MOVE_OPS, LINK_UPDATE_FIELDS, targetCodes, type ChangeRow } from "./change-file";
 import { PLACE_LINK_COLUMNS, changedSince, placeVocabularyOf, tenantLinkGuards, type PlaceResolver, type PlacesState, type Stored } from "./places";
 import { appendAll } from "../arrays";
@@ -644,7 +648,11 @@ export interface LinkMovesBuild {
 export function buildLinkMoveStatements(
   plan: LinkMovesPlan,
   state: LinkMovesState,
-  opts: { userId: string; now: number; tenantId: string; actedAs?: ChangelogActedAs | null },
+  opts: {
+    userId: string; now: number; tenantId: string; actedAs?: ChangelogActedAs | null;
+    /** The decision a row cites, which the changelog rows it writes carry (`./decisions.ts`). */
+    decisionOf?: (row: ChangeRow) => string | null;
+  },
 ): LinkMovesBuild {
   const db = composer();
   const out: LinkMovesBuild = { before: [], writes: [], after: [], moved: 0, dropped: 0, updated: 0, relationsDropped: 0 };
@@ -700,8 +708,11 @@ export function buildLinkMoveStatements(
   }
 
   // Writes, in file order.
-  const journal = (id: string, descriptionId: string, kind: "link" | "unlink", diff: unknown, note: string) =>
-    render(db.insert(changelog).values({ id, recordId: descriptionId, recordType: "description", userId: opts.userId, note, diff: JSON.stringify(diff), runId: null, kind, createdAt: opts.now, actedAs: opts.actedAs ?? null }));
+  const journal = (id: string, descriptionId: string, kind: "link" | "unlink", diff: unknown, note: string, row: ChangeRow) =>
+    render(db.insert(changelog).values({
+      id, recordId: descriptionId, recordType: "description", userId: opts.userId, note, diff: JSON.stringify(diff), runId: null, kind,
+      createdAt: opts.now, actedAs: opts.actedAs ?? null, ...citing(opts.decisionOf?.(row)),
+    }));
   const moved: unknown[][] = [];
   const dropped: Array<[string, Kind]> = [];
   const updated: unknown[][] = [];
@@ -713,8 +724,8 @@ export function buildLinkMoveStatements(
       out.writes.push(render(db.update(descriptionEntities).set(p.set as never)
         .where(and(eq(descriptionEntities.id, id), eq(descriptionEntities.entityId, p.sourceId), eq(descriptionEntities.role, String(p.link.role) as never)))));
       const after = { ...p.link, ...p.set };
-      out.writes.push(journal(p.journalIds[0], descriptionId, "unlink", unlinkDiff(p.link), p.note));
-      out.writes.push(journal(p.journalIds[1], descriptionId, "link", linkDiff(after), p.note));
+      out.writes.push(journal(p.journalIds[0], descriptionId, "unlink", unlinkDiff(p.link), p.note, p.row));
+      out.writes.push(journal(p.journalIds[1], descriptionId, "link", linkDiff(after), p.note, p.row));
       updated.push([id, p.sourceId, after.role, after.roleNote, after.roleRaw, after.honorific, after.nameAsRecorded, after.sequence]);
       out.updated++;
       continue;
@@ -726,8 +737,8 @@ export function buildLinkMoveStatements(
         `DELETE FROM description_entities WHERE (id = ${escapeSql(id)} AND entity_id = ${escapeSql(p.sourceId)}) ` +
           `OR (id = ${escapeSql(String(pair.id))} AND entity_id = ${escapeSql(p.targetId!)});`,
       );
-      out.writes.push(journal(p.journalIds[0], descriptionId, "unlink", unlinkDiff(p.link), p.note));
-      out.writes.push(journal(p.journalIds[1], descriptionId, "unlink", unlinkDiff(pair), p.note));
+      out.writes.push(journal(p.journalIds[0], descriptionId, "unlink", unlinkDiff(p.link), p.note, p.row));
+      out.writes.push(journal(p.journalIds[1], descriptionId, "unlink", unlinkDiff(pair), p.note, p.row));
       dropped.push([id, "entity"], [String(pair.id), "entity"]);
       out.relationsDropped++;
       continue;
@@ -740,8 +751,8 @@ export function buildLinkMoveStatements(
         out.writes.push(render(db.update(descriptionEntities).set({ entityId: p.targetId! })
           .where(and(eq(descriptionEntities.id, id), eq(descriptionEntities.entityId, p.sourceId)))));
       }
-      out.writes.push(journal(p.journalIds[0], descriptionId, "unlink", unlinkDiff(p.link), p.note));
-      out.writes.push(journal(p.journalIds[1], descriptionId, "link", linkDiff({ ...p.link, [p.kind === "place" ? "placeId" : "entityId"]: p.targetId }), p.note));
+      out.writes.push(journal(p.journalIds[0], descriptionId, "unlink", unlinkDiff(p.link), p.note, p.row));
+      out.writes.push(journal(p.journalIds[1], descriptionId, "link", linkDiff({ ...p.link, [p.kind === "place" ? "placeId" : "entityId"]: p.targetId }), p.note, p.row));
       moved.push([id, p.targetId, p.kind]);
       out.moved++;
     } else {
@@ -750,7 +761,7 @@ export function buildLinkMoveStatements(
       } else {
         out.writes.push(render(db.delete(descriptionEntities).where(and(eq(descriptionEntities.id, id), eq(descriptionEntities.entityId, p.sourceId)))));
       }
-      out.writes.push(journal(p.journalIds[0], descriptionId, "unlink", unlinkDiff(p.link), p.note));
+      out.writes.push(journal(p.journalIds[0], descriptionId, "unlink", unlinkDiff(p.link), p.note, p.row));
       dropped.push([id, p.kind]);
       out.dropped++;
     }
@@ -777,4 +788,4 @@ export function buildLinkMoveStatements(
 /** Whether a row is a link move or drop. */
 export const isLinkMoveOp = (op: string) => (LINK_MOVE_OPS as readonly string[]).includes(op);
 
-// @version v0.9.0
+// @version v0.10.0

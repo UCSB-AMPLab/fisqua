@@ -14,15 +14,53 @@
  * caller does its reads first, computes the diff payload, then
  * submits `db.batch([...mutationStatements, journalRow])` so the
  * effect and its journal row commit together or not at all. This is
- * the ledger discipline, NOT the older `createChangelogEntry`
- * non-atomic pattern (a separate awaited insert) — that pattern is
- * fine for a forensic trail but not for a journal a revert depends
- * on (spec §3).
+ * the ledger discipline: a journal row written by a separate awaited
+ * insert could survive a write that failed, or be lost after one that
+ * landed, which a revert that depends on the journal cannot allow.
  *
  * `composeJournalEntry` writes `acted_as` (migration 0127) only when it
  * is given one: a command line run on a workspace its actor is not a
  * user of passes `platform-admin` or `lead-admin`; every app write
  * passes none and writes NULL.
+ *
+ * ## Rows read from the stored row, and rows written under a guard
+ *
+ * Some writes are conditional: a link insert carries its role check, a
+ * link update or delete carries the relation as read, a description
+ * delete carries the version read. Whether such a write lands is
+ * decided by the database inside the batch, so a journal row composed
+ * from values read beforehand could disagree with it. Two composers
+ * close that gap:
+ *
+ *   - `composeStoredLinkJournal` writes a `link` or `unlink` row for
+ *     each junction row that matches a condition, as an
+ *     `INSERT INTO changelog SELECT … FROM <junction> WHERE …`. The diff
+ *     is the stored row, keyed by Drizzle property name, which is what
+ *     `linkDiff` gives for a `select()` row; `attributes` is the stored
+ *     JSON text, so a revert re-inserts the same bytes. Placed before a
+ *     DELETE with the DELETE's own condition, it journals exactly the
+ *     rows the DELETE removes; placed after an INSERT or UPDATE, keyed
+ *     on the link's id, it journals the row as written. With
+ *     `onlyIfJournal` it writes only when an earlier row of the same
+ *     batch exists, which pairs the `link` half of an edit with its
+ *     `unlink` half. `UUID_V4_SQL` gives each row its own id in SQL.
+ *   - `composeGuardedJournalEntry` writes the row `composeJournalEntry`
+ *     would, as `INSERT … SELECT … WHERE <guard>`, so it lands only when
+ *     the guard holds at that point of the batch.
+ *   - `composeMatchedRecordJournal` writes one `update` row for each
+ *     description, entity, place or repository a condition matches, as
+ *     an `INSERT INTO changelog SELECT … FROM <record table> WHERE …`,
+ *     each row under its own id (`UUID_V4_SQL`) and all with the same
+ *     diff. It is for a set-based UPDATE whose diff is the same for every
+ *     record it writes (a function term's entities remapped to another
+ *     term): placed immediately before the UPDATE with the UPDATE's own
+ *     condition, it journals exactly the records the UPDATE writes.
+ *
+ * `storedRowOf` gives the whole row an insert of some values stores:
+ * each column's given value, else its plain default, else the value of
+ * its default function, else NULL. A `create` row built from it is the
+ * stored row, so the two cannot differ. A default made in SQL cannot be
+ * known before the insert, so a table with one is refused.
  *
  * ## Per-kind diff contract (spec §3 — constraints, not history)
  *
@@ -50,6 +88,14 @@
  * so there is no per-field envelope). Both are JSON-serialised onto the
  * TEXT column verbatim.
  *
+ * A row a task causes (migration 0140) carries `task_id`, the task
+ * whose work it records. `user_id` on such a row is the doer and
+ * `reviewed_by` the person who approved the work, NULL when review was
+ * waived; both are NULL for every write that is not a task's. Every
+ * composer takes them, and `journalFor` gives them from the task, so a
+ * hook spreads one object into any composer. `task_id` sits beside
+ * `decision_id`, which the move of the decisions queue to tasks retires.
+ *
  * ## Helper owns the id and the clock
  *
  * `id` is a fresh `crypto.randomUUID()`; `createdAt` defaults to
@@ -67,12 +113,25 @@
  * lifecycle/linkage columns are ever mutated (by the Workflow and the
  * revert stamp), and only through dedicated update paths — never here.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import type { BatchItem } from "drizzle-orm/batch";
-import { changelog, stewardshipRuns, type ChangelogActedAs } from "../db/schema";
+import { getTableColumns, is, sql, SQL, type AnyColumn } from "drizzle-orm";
+import type { SQLiteTable } from "drizzle-orm/sqlite-core";
+import {
+  changelog,
+  descriptionEntities,
+  descriptionPlaces,
+  descriptions,
+  entities,
+  places,
+  repositories,
+  stewardshipRuns,
+  type ChangelogActedAs,
+} from "../db/schema";
+import type { TaskJournal } from "./tasks/types";
 
 // Re-export the update-diff computer so callers have a single import
 // surface for journal composition. The implementation stays in
@@ -117,6 +176,10 @@ export interface JournalEntryParams {
    * every app write.
    */
   actedAs?: ChangelogActedAs | null;
+  /** The task whose work the row records (migration 0140); NULL/undefined for every other write. */
+  taskId?: string | null;
+  /** Who approved the task's work; NULL/undefined when review was waived or there is no task. */
+  reviewedBy?: string | null;
 }
 
 /**
@@ -141,7 +204,204 @@ export function composeJournalEntry(
     kind: params.kind,
     createdAt: params.now ?? Date.now(),
     actedAs: params.actedAs ?? null,
+    taskId: params.taskId ?? null,
+    reviewedBy: params.reviewedBy ?? null,
   });
+}
+
+/**
+ * A version-4 UUID made in SQL, one per row an `INSERT … SELECT`
+ * writes, in the form `crypto.randomUUID()` gives.
+ */
+export const UUID_V4_SQL: SQL = sql.raw(
+  "lower(hex(randomblob(4))) || '-' || lower(hex(randomblob(2))) || '-4' || substr(lower(hex(randomblob(2))), 2) || '-' || substr('89ab', 1 + (abs(random()) % 4), 1) || substr(lower(hex(randomblob(2))), 2) || '-' || lower(hex(randomblob(6)))",
+);
+
+type ChangelogColumn = keyof typeof changelog.$inferSelect;
+
+/**
+ * `SELECT <value of each changelog column>`, in the table's column
+ * order, which is the order Drizzle's `insert().select()` names them.
+ * Throws if a column has no value, so a column added to `changelog`
+ * cannot be filled silently by position.
+ */
+function changelogSelectList(values: Record<ChangelogColumn, SQL>): SQL {
+  const keys = Object.keys(getTableColumns(changelog)) as ChangelogColumn[];
+  const parts = keys.map((key) => {
+    const v = values[key];
+    if (!v) throw new Error(`No value for changelog.${key}`);
+    return v;
+  });
+  return sql.join(parts, sql`, `);
+}
+
+/** The two description junctions a link journal row can be read from. */
+export type LinkJunction = "entity" | "place";
+
+/** Who journals a link, and when. Hand edits carry no run. */
+export interface LinkJournal {
+  userId: string;
+  note?: string | null;
+  now: number;
+  /** The ruling the link was made under, if any (migration 0131). */
+  decisionId?: string | null;
+  /** The task whose work the link records, and who approved it (migration 0140). */
+  taskId?: string | null;
+  reviewedBy?: string | null;
+  /** How a command line actor acted (migration 0127); NULL for every app write. */
+  actedAs?: ChangelogActedAs | null;
+}
+
+export interface StoredLinkJournalParams extends LinkJournal {
+  junction: LinkJunction;
+  /** The junction rows to journal: the write's own condition, or the link's id. */
+  where: SQL;
+  kind: "link" | "unlink";
+  /** The row's id, for a single-link use; otherwise each row gets `UUID_V4_SQL`. */
+  id?: string;
+  /** Write only if the changelog row of this id exists (an edit's `unlink` half). */
+  onlyIfJournal?: string;
+  /** How a command line actor acted (migration 0127); NULL for every app write. */
+  actedAs?: ChangelogActedAs | null;
+}
+
+/**
+ * Build the journal insert of one `link` or `unlink` row per junction
+ * row matching `p.where`, its diff the stored row (module header).
+ * Matches nothing, writes nothing.
+ */
+export function composeStoredLinkJournal(
+  db: DrizzleD1Database<any>,
+  p: StoredLinkJournalParams,
+): BatchItem<"sqlite"> {
+  const table = p.junction === "entity" ? descriptionEntities : descriptionPlaces;
+  const columns: Record<string, AnyColumn> = getTableColumns(table);
+  const pairs = Object.entries(columns).map(([key, column]) => sql`${key}, ${column}`);
+  const diff = sql`json_object(${sql.join(pairs, sql`, `)})`;
+  const select = changelogSelectList({
+    id: p.id === undefined ? UUID_V4_SQL : sql`${p.id}`,
+    recordId: sql`${table.descriptionId}`,
+    recordType: sql`'description'`,
+    userId: sql`${p.userId}`,
+    note: sql`${p.note ?? null}`,
+    diff,
+    runId: sql`NULL`,
+    kind: sql`${p.kind}`,
+    createdAt: sql`${p.now}`,
+    actedAs: sql`${p.actedAs ?? null}`,
+    decisionId: sql`${p.decisionId ?? null}`,
+    taskId: sql`${p.taskId ?? null}`,
+    reviewedBy: sql`${p.reviewedBy ?? null}`,
+  });
+  const guard =
+    p.onlyIfJournal === undefined
+      ? p.where
+      : sql`(${p.where}) AND EXISTS (SELECT 1 FROM ${changelog} WHERE ${changelog.id} = ${p.onlyIfJournal})`;
+  return db.insert(changelog).select(sql`SELECT ${select} FROM ${table} WHERE ${guard}`);
+}
+
+/**
+ * Build the row `composeJournalEntry` would write, as an
+ * `INSERT … SELECT … WHERE <guard>`: it lands only when `guard` holds
+ * at its point in the batch (module header).
+ */
+export function composeGuardedJournalEntry(
+  db: DrizzleD1Database<any>,
+  params: JournalEntryParams & { id?: string },
+  guard: SQL,
+): BatchItem<"sqlite"> {
+  const select = changelogSelectList({
+    id: sql`${params.id ?? crypto.randomUUID()}`,
+    recordId: sql`${params.recordId}`,
+    recordType: sql`${params.recordType}`,
+    userId: sql`${params.userId}`,
+    note: sql`${params.note ?? null}`,
+    diff: sql`${JSON.stringify(params.diff)}`,
+    runId: sql`${params.runId ?? null}`,
+    kind: sql`${params.kind}`,
+    createdAt: sql`${params.now ?? Date.now()}`,
+    actedAs: sql`${params.actedAs ?? null}`,
+    decisionId: sql`NULL`,
+    taskId: sql`${params.taskId ?? null}`,
+    reviewedBy: sql`${params.reviewedBy ?? null}`,
+  });
+  return db.insert(changelog).select(sql`SELECT ${select} WHERE ${guard}`);
+}
+
+/** The record types a set-based journal row can be read from. */
+export type JournalRecordType = "description" | "entity" | "place" | "repository";
+
+const RECORD_TABLES = { description: descriptions, entity: entities, place: places, repository: repositories } as const;
+
+export interface MatchedRecordJournalParams {
+  recordType: JournalRecordType;
+  /** The records to journal: the UPDATE's own condition. */
+  where: SQL;
+  /** The one diff every matched record gets (per-kind contract: `update`). */
+  diff: JournalDiff;
+  userId: string;
+  note?: string | null;
+  now: number;
+  /** How a command line actor acted (migration 0127); NULL for every app write. */
+  actedAs?: ChangelogActedAs | null;
+  /** The task whose work the rows record, and who approved it (migration 0140). */
+  taskId?: string | null;
+  reviewedBy?: string | null;
+}
+
+/**
+ * Build the journal insert of one `update` row per record of
+ * `p.recordType` matching `p.where`, each under its own id, all with
+ * `p.diff` (module header). Matches nothing, writes nothing.
+ */
+export function composeMatchedRecordJournal(
+  db: DrizzleD1Database<any>,
+  p: MatchedRecordJournalParams,
+): BatchItem<"sqlite"> {
+  const table = RECORD_TABLES[p.recordType];
+  const select = changelogSelectList({
+    id: UUID_V4_SQL,
+    recordId: sql`${table.id}`,
+    recordType: sql`${p.recordType}`,
+    userId: sql`${p.userId}`,
+    note: sql`${p.note ?? null}`,
+    diff: sql`${JSON.stringify(p.diff)}`,
+    runId: sql`NULL`,
+    kind: sql`'update'`,
+    createdAt: sql`${p.now}`,
+    actedAs: sql`${p.actedAs ?? null}`,
+    decisionId: sql`NULL`,
+    taskId: sql`${p.taskId ?? null}`,
+    reviewedBy: sql`${p.reviewedBy ?? null}`,
+  });
+  return db.insert(changelog).select(sql`SELECT ${select} FROM ${table} WHERE ${p.where}`);
+}
+
+/**
+ * The whole row an insert of `values` into `table` stores: each column's
+ * given value, or its plain default, or its default function's value, or
+ * NULL (module header). Throws on a default made in SQL.
+ */
+export function storedRowOf(table: SQLiteTable, values: Record<string, unknown>): Record<string, unknown> {
+  const row: Record<string, unknown> = {};
+  for (const [key, column] of Object.entries(getTableColumns(table))) {
+    if (values[key] !== undefined) row[key] = values[key];
+    else if (column.default !== undefined) {
+      if (is(column.default, SQL)) throw new Error(`${key} has a default made in SQL`);
+      row[key] = column.default;
+    } else if (column.defaultFn) row[key] = column.defaultFn();
+    else row[key] = null;
+  }
+  return row;
+}
+
+/**
+ * The fields a task's hook spreads into any journal composer: the doer
+ * as `userId`, the task, its approver (NULL when review was waived) and
+ * the clock. A kind names neither `taskId` nor `reviewedBy` by hand.
+ */
+export function journalFor(task: TaskJournal): Pick<JournalEntryParams, "userId" | "taskId" | "reviewedBy" | "now"> & LinkJournal {
+  return { userId: task.userId, taskId: task.taskId, reviewedBy: task.reviewedBy, now: task.now };
 }
 
 /**
@@ -298,3 +558,5 @@ export function composeRunInsert(
 
   return { id, statement };
 }
+
+// @version v0.10.0

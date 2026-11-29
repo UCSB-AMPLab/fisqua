@@ -2,13 +2,14 @@
  * Tests — volume CRUD operations
  *
  * This suite pins the three repository functions that drive the volume
- * lifecycle: `createVolume` (mints a volume row plus all its page rows
- * in one transaction), `getProjectVolumes` (returns volumes for a
+ * lifecycle: `addVolumeToProject` (mints a volume row plus all its page
+ * rows in one batch, here through the `addTestVolume` helper, which
+ * first writes the manifest's description), `getProjectVolumes` (returns volumes for a
  * project with the first-page thumbnail attached), and `deleteVolume`
  * (only allowed when status is `unstarted`, since deleting in-progress
  * work would drop QC history).
  *
- * The chunked-insert test on `createVolume` is load-bearing — D1
+ * The chunked-insert test on `addVolumeToProject` is load-bearing — D1
  * caps a single SQL statement at a fixed number of bound parameters,
  * so a 50-page volume has to split its page inserts into chunks. The
  * test pins the chunking behaviour by asserting all 50 page rows
@@ -18,7 +19,7 @@
  * be removed; once cataloguing has begun, deletion requires a
  * separate workflow path.
  *
- * @version v0.3.0
+ * @version v0.10.0
  */
 import {
   describe,
@@ -35,8 +36,8 @@ import { applyMigrations, cleanDatabase, DEFAULT_TEST_TENANT_ID } from "../helpe
 import { createTestUser } from "../helpers/auth";
 import { sampleManifest, sampleManifestUrl } from "../helpers/manifests";
 import type { ParsedManifest } from "../../app/lib/iiif.server";
+import { addTestVolume as createVolume } from "../helpers/project-volumes";
 import {
-  createVolume,
   getProjectVolumes,
   deleteVolume,
 } from "../../app/lib/volumes.server";
@@ -129,12 +130,12 @@ describe("volume CRUD operations", () => {
     });
   });
 
-  describe("createVolume", () => {
+  describe("addVolumeToProject", () => {
     it("creates a volume row with correct fields", async () => {
       const db = drizzle(env.DB, { schema });
       const manifest = buildParsedManifest();
 
-      const volume = await createVolume(db, projectId, manifest);
+      const volume = await createVolume(projectId, manifest);
 
       expect(volume.id).toBeTruthy();
       expect(volume.projectId).toBe(projectId);
@@ -149,7 +150,7 @@ describe("volume CRUD operations", () => {
       const db = drizzle(env.DB, { schema });
       const manifest = buildParsedManifest();
 
-      const volume = await createVolume(db, projectId, manifest);
+      const volume = await createVolume(projectId, manifest);
 
       const pages = await db
         .select()
@@ -174,7 +175,7 @@ describe("volume CRUD operations", () => {
       const db = drizzle(env.DB, { schema });
       const manifest = buildLargeManifest(50);
 
-      const volume = await createVolume(db, projectId, manifest);
+      const volume = await createVolume(projectId, manifest);
 
       const pages = await db
         .select()
@@ -210,8 +211,8 @@ describe("volume CRUD operations", () => {
         pageCount: 1,
       });
 
-      await createVolume(db, projectId, manifest1);
-      await createVolume(db, projectId, manifest2);
+      await createVolume(projectId, manifest1);
+      await createVolume(projectId, manifest2);
 
       const volumes = await getProjectVolumes(db, projectId);
 
@@ -238,7 +239,7 @@ describe("volume CRUD operations", () => {
       const db = drizzle(env.DB, { schema });
       const manifest = buildParsedManifest();
 
-      const volume = await createVolume(db, projectId, manifest);
+      const volume = await createVolume(projectId, manifest);
       await deleteVolume(db, volume.id);
 
       // Volume should be gone
@@ -262,7 +263,7 @@ describe("volume CRUD operations", () => {
       const db = drizzle(env.DB, { schema });
       const manifest = buildParsedManifest();
 
-      const volume = await createVolume(db, projectId, manifest);
+      const volume = await createVolume(projectId, manifest);
 
       // Manually update status to in_progress
       await db
@@ -274,3 +275,5 @@ describe("volume CRUD operations", () => {
     });
   });
 });
+
+// @version v0.10.0

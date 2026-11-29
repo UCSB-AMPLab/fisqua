@@ -47,11 +47,20 @@
  * the link wherever it is: such a link makes the write refuse, with the
  * generic refusal, since the relation as read cannot name it.
  *
- * @version v0.9.0
+ * An edit and a removal are journalled in their own batch. The `unlink`
+ * row is read from the stored link under the write's own condition,
+ * before the write, so it holds the content before and exists only when
+ * the write matches; an edit's `link` row is read after the UPDATE, by
+ * the link's id, and is written only when the `unlink` row of the same
+ * batch was (`composeStoredLinkJournal` with `onlyIfJournal`). A refused
+ * write leaves no row.
+ *
+ * @version v0.10.0
  */
 import { and, eq, sql, type SQL } from "drizzle-orm";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import { descriptionEntities } from "../db/schema";
+import { composeStoredLinkJournal, type LinkJournal } from "./stewardship.server";
 import { OUTSIDE_RELATIONS, isRelationSide, namedByList, sameRelation, type RelationAsRead, type RelationRefusal } from "./relation-as-read";
 
 /**
@@ -104,17 +113,24 @@ export async function deleteLinkAsRead(
   linkId: string,
   scope: SQL | undefined,
   asRead: RelationAsRead,
+  journal: LinkJournal,
 ): Promise<boolean> {
-  const deleted = await db
-    .delete(descriptionEntities)
-    .where(and(eq(descriptionEntities.id, linkId), scope, relationIs(linkId, asRead)))
-    .returning({ id: descriptionEntities.id });
+  const condition = and(eq(descriptionEntities.id, linkId), scope, relationIs(linkId, asRead))!;
+  const [, deleted] = await db.batch([
+    composeStoredLinkJournal(db, { ...journal, junction: "entity", where: condition, kind: "unlink", id: crypto.randomUUID() }),
+    db.delete(descriptionEntities).where(condition).returning({ id: descriptionEntities.id }),
+  ]);
   return deleted.length === 1;
 }
 
 /** `deleteLinkAsRead` for a link outside every relation. */
-export function deleteLinkOutsideRelations(db: DrizzleD1Database<any>, linkId: string, scope: SQL | undefined): Promise<boolean> {
-  return deleteLinkAsRead(db, linkId, scope, OUTSIDE_RELATIONS);
+export function deleteLinkOutsideRelations(
+  db: DrizzleD1Database<any>,
+  linkId: string,
+  scope: SQL | undefined,
+  journal: LinkJournal,
+): Promise<boolean> {
+  return deleteLinkAsRead(db, linkId, scope, OUTSIDE_RELATIONS, journal);
 }
 
 /**
@@ -138,12 +154,26 @@ export async function updateLinkAsRead(
   scope: SQL | undefined,
   asRead: RelationAsRead,
   set: Partial<typeof descriptionEntities.$inferInsert> | Record<string, unknown>,
+  journal: LinkJournal,
 ): Promise<boolean> {
-  const updated = await db
-    .update(descriptionEntities)
-    .set(set as Partial<typeof descriptionEntities.$inferInsert>)
-    .where(and(eq(descriptionEntities.id, linkId), scope, relationIs(linkId, asRead)))
-    .returning({ id: descriptionEntities.id });
+  const condition = and(eq(descriptionEntities.id, linkId), scope, relationIs(linkId, asRead))!;
+  const before = crypto.randomUUID();
+  const [, updated] = await db.batch([
+    composeStoredLinkJournal(db, { ...journal, junction: "entity", where: condition, kind: "unlink", id: before }),
+    db
+      .update(descriptionEntities)
+      .set(set as Partial<typeof descriptionEntities.$inferInsert>)
+      .where(condition)
+      .returning({ id: descriptionEntities.id }),
+    composeStoredLinkJournal(db, {
+      ...journal,
+      junction: "entity",
+      where: eq(descriptionEntities.id, linkId),
+      kind: "link",
+      id: crypto.randomUUID(),
+      onlyIfJournal: before,
+    }),
+  ]);
   return updated.length === 1;
 }
 
@@ -153,8 +183,9 @@ export function updateLinkOutsideRelations(
   linkId: string,
   scope: SQL | undefined,
   set: Partial<typeof descriptionEntities.$inferInsert> | Record<string, unknown>,
+  journal: LinkJournal,
 ): Promise<boolean> {
-  return updateLinkAsRead(db, linkId, scope, OUTSIDE_RELATIONS, set);
+  return updateLinkAsRead(db, linkId, scope, OUTSIDE_RELATIONS, set, journal);
 }
 
 /**
@@ -241,4 +272,4 @@ export async function relationRefusal(
   return "generic";
 }
 
-// @version v0.9.0
+// @version v0.10.0

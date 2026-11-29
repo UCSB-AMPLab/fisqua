@@ -20,7 +20,7 @@
  *
  * Every value here is a test value.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -56,7 +56,7 @@ import { action as detailAction, loader as detailLoader } from "../../app/routes
 
 type Db = ReturnType<typeof drizzle>;
 const T0 = 1_800_000_000_000;
-const tenant = makeTenantContext({ crowdsourcingEnabled: true, authoritiesEnabled: true });
+const tenant = makeTenantContext({ workSystemEnabled: true, authoritiesEnabled: true });
 
 async function seedUser(db: Db, name: string, flags: Record<string, unknown> = {}, tenantId = DEFAULT_TEST_TENANT_ID) {
   const id = crypto.randomUUID();
@@ -256,4 +256,4 @@ describe("platform admins on the users screens", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.10.0

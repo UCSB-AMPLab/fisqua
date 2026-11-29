@@ -20,7 +20,8 @@
  * capability booleans (rendered as an 8-letter mask CVPMAIDG where each
  * letter is present iff the corresponding capability is enabled; D is
  * the media pipeline, since M is already multi-repository, and G is
- * digitization, since D is taken),
+ * digitization, since D is taken; C is the work system, and the
+ * volunteers switch, which depends on it, has no letter),
  * the disabled flag, and a per-row "View" link that points to
  * `/operator/tenants/:slug`.
  *
@@ -33,7 +34,7 @@
  * The [New tenant] button in the header points at
  * `/operator/tenants/new`.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 
 import { Link, useLoaderData } from "react-router";
@@ -119,7 +120,7 @@ export default function TenantsList() {
             <tbody>
               {rows.map((tenant) => {
                 const caps = [
-                  tenant.crowdsourcingEnabled ? "C" : "",
+                  tenant.workSystemEnabled ? "C" : "",
                   tenant.vocabularyHubEnabled ? "V" : "",
                   tenant.publishPipelineEnabled ? "P" : "",
                   tenant.multiRepositoryEnabled ? "M" : "",
@@ -187,4 +188,4 @@ export default function TenantsList() {
   );
 }
 
-// @version v0.9.0
+// @version v0.10.0

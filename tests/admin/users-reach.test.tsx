@@ -40,7 +40,7 @@
  * middleware for the actions that read `getInstance`, as
  * `tests/admin/users-role-scope.test.ts` does.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -122,7 +122,7 @@ async function runI18nMiddleware(
 
 async function buildContext(args: {
   user: User;
-  crowdsourcingEnabled?: boolean;
+  workSystemEnabled?: boolean;
   request?: Request;
 }): Promise<any> {
   const ctx = new RouterContextProvider();
@@ -131,7 +131,7 @@ async function buildContext(args: {
     tenantContext,
     makeTenantContext({
       id: DEFAULT_TEST_TENANT_ID,
-      crowdsourcingEnabled: args.crowdsourcingEnabled ?? true,
+      workSystemEnabled: args.workSystemEnabled ?? true,
     }),
   );
   ctx.set(impersonationContext, null);
@@ -218,7 +218,7 @@ function sidebarUser(overrides: Partial<SidebarUser> = {}): SidebarUser {
 }
 
 const sidebarTenant: SidebarTenant = {
-  crowdsourcingEnabled: true,
+  workSystemEnabled: true,
   vocabularyHubEnabled: true,
   publishPipelineEnabled: true,
   multiRepositoryEnabled: true,
@@ -278,9 +278,9 @@ describe("dashboard loader - canManageUsers", () => {
     await cleanDatabase();
   });
 
-  async function loadFor(user: User, crowdsourcingEnabled = true) {
+  async function loadFor(user: User, workSystemEnabled = true) {
     const { loader } = await import("../../app/routes/_auth.dashboard");
-    const ctx = await buildContext({ user, crowdsourcingEnabled });
+    const ctx = await buildContext({ user, workSystemEnabled });
     return (await loader({
       request: new Request("http://localhost/"),
       context: ctx,
@@ -313,11 +313,11 @@ describe("dashboard loader - canManageUsers", () => {
 function renderDashboard(args: {
   user: Partial<User>;
   canManageUsers: boolean;
-  crowdsourcing: boolean;
+  workSystem: boolean;
 }) {
   const loaderData = {
     user: makeUserContext(args.user),
-    caps: { crowdsourcing: args.crowdsourcing, imports: false },
+    caps: { workSystem: args.workSystem, imports: false },
     primaryRole: "none",
     data: null,
     pendingDecisions: null,
@@ -338,7 +338,7 @@ describe("dashboard links to /admin/users", () => {
     const html = await renderDashboard({
       user: { isAdmin: true },
       canManageUsers: true,
-      crowdsourcing: true,
+      workSystem: true,
     });
     expect(html.match(/href="\/admin\/users"/g)).toHaveLength(2);
     expect(html).not.toContain("/admin/cataloguing/users");
@@ -349,7 +349,7 @@ describe("dashboard links to /admin/users", () => {
     const html = await renderDashboard({
       user: { isUserManager: true },
       canManageUsers: true,
-      crowdsourcing: false,
+      workSystem: false,
     });
     expect(html).toContain('href="/admin/users"');
     expect(html).not.toContain('href="/projects/new"');
@@ -359,7 +359,7 @@ describe("dashboard links to /admin/users", () => {
     const html = await renderDashboard({
       user: {},
       canManageUsers: false,
-      crowdsourcing: true,
+      workSystem: true,
     });
     expect(html).not.toContain('href="/admin/users"');
     expect(html).not.toContain("/admin/cataloguing/users");
@@ -552,7 +552,7 @@ describe("cataloguing admin actions on a crowdsourcing-off tenant", () => {
   async function offContext(user: User) {
     return buildContext({
       user,
-      crowdsourcingEnabled: false,
+      workSystemEnabled: false,
       request: new Request("http://localhost/"),
     });
   }
@@ -729,7 +729,7 @@ describe("project actions on a crowdsourcing-off tenant", () => {
 
       const ctx = await buildContext({
         user: admin,
-        crowdsourcingEnabled: false,
+        workSystemEnabled: false,
         request: new Request("http://localhost/"),
       });
       let thrown: unknown;
@@ -911,4 +911,4 @@ describe("/admin/cataloguing/users", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.10.0

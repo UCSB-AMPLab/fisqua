@@ -20,19 +20,16 @@
  * BINDING DISCIPLINE (every binding traces to a verified header source;
  * nothing is guessed). Sources cited per starter below:
  *
- *   - AtoM ISAD(G) CSV — `research/2026-07-11-imports-formats-research.md`
- *     §1 (verbatim ISAD(G) template header row; legacyId/parentId
- *     hierarchy; pipe-delimited multi-values).
- *   - AGN FUID — same doc §4 "Colombia — AGN's Formato Único de
- *     Inventario Documental" (verbatim row-level column table; Acuerdo
- *     042/2002).
- *   - EAP — `research/2026-07-12-eap-meap-templates.md` §1 (the "2.
- *     Description" worksheet, 51 columns verbatim; §1.7 ISAD 3.x mapping
- *     table is the binding authority; §1.3 Level vocabulary; §1.4 date
- *     conventions; §1.6 delimiter split).
- *   - MEAP — same doc §2 (the `Template` tab, 36 columns verbatim; §2.7
- *     Fisqua-union mapping; §2.5 Resource Type vocabulary; §2.6 pipe
- *     delimiter).
+ *   - AtoM ISAD(G) CSV — AtoM's ISAD(G) CSV import template (its
+ *     header row verbatim; legacyId/parentId hierarchy; pipe-delimited
+ *     multi-values).
+ *   - AGN FUID — the AGN's Formato Único de Inventario Documental
+ *     (its row-level column table verbatim; Acuerdo 042/2002).
+ *   - EAP — the EAP template's "2. Description" worksheet (51
+ *     columns verbatim; its ISAD 3.x mapping is the binding authority,
+ *     with its Level vocabulary, date conventions and delimiter split).
+ *   - MEAP — the MEAP template's `Template` tab (36 columns
+ *     verbatim; its Resource Type vocabulary and pipe delimiter).
  *
  * Where the research documents a controlled value set, a `vocabulary`
  * transform remaps it; otherwise a column is direct-copied to its mapped
@@ -46,7 +43,7 @@
  * requires every binding target to be valid for the tenant's standard
  * (`isValidTarget`). A starter is offered only when both hold.
  *
- * @version v0.8.0
+ * @version v0.10.0
  */
 
 import type { Standard } from "../standards/types";
@@ -124,11 +121,11 @@ const MEAP_LEVEL_MAP: Record<string, string> = Object.fromEntries(
 );
 
 // ---------------------------------------------------------------------------
-// 1. AtoM ISAD(G) CSV  (formats-research §1)  → isadg
+// 1. AtoM ISAD(G) CSV  → isadg
 // ---------------------------------------------------------------------------
 // Hierarchy — NAMED LIMITATION, AtoM imports FLAT in v1: `identifier` is
 // the real archival reference code, but `parentId` references `legacyId`
-// (research §1: "values are arbitrary keys you invent"), NOT the reference
+// (AtoM: "values are arbitrary keys you invent"), NOT the reference
 // code. Fisqua resolves parents strictly by referenceCode, and
 // parent-by-legacyId resolution does not exist in v1 — so a `parentId` →
 // `parent` binding would reject every child row in any export where
@@ -140,9 +137,9 @@ const MEAP_LEVEL_MAP: Record<string, string> = Object.fromEntries(
 // UNBOUND AtoM headers (no documented isadg target; named, not guessed):
 //   parentId, qubitParentSlug, accessionNumber, repository, archivalHistory,
 //   acquisition, appraisal, accruals, script, languageNote,
-//   physicalCharacteristics, relatedUnitsOfDescription, publicationNote,
-//   digitalObjectPath, digitalObjectURI, subjectAccessPoints,
-//   placeAccessPoints, nameAccessPoints, descriptionIdentifier,
+//   physicalCharacteristics, digitalObjectPath, digitalObjectURI,
+//   subjectAccessPoints, placeAccessPoints, nameAccessPoints,
+//   descriptionIdentifier,
 //   institutionIdentifier, rules, descriptionStatus, levelOfDetail,
 //   revisionHistory, languageOfDescription, scriptOfDescription, sources,
 //   publicationStatus, physicalObjectName, physicalObjectLocation,
@@ -153,7 +150,7 @@ const MEAP_LEVEL_MAP: Record<string, string> = Object.fromEntries(
 //  range expression; eventStartDates carries the date.)
 const ATOM_ISADG: StarterDefinition = {
   key: "atom-isadg-csv",
-  version: 1,
+  version: 2,
   standards: ["isadg"],
   defaultName: "AtoM ISAD(G) CSV",
   nameKey: "starters.atomIsadg.name",
@@ -188,8 +185,13 @@ const ATOM_ISADG: StarterDefinition = {
     { source: "findingAids", target: "findingAids" },
     { source: "locationOfOriginals", target: "locationOfOriginals" },
     { source: "locationOfCopies", target: "locationOfCopies" },
+    // AtoM names these three columns after ISAD(G) 3.5.3, 3.5.4 and
+    // 3.7.1, the elements the target columns hold. The archivist's note
+    // is a published element, so it does not go to internal notes.
+    { source: "relatedUnitsOfDescription", target: "relatedMaterials" },
+    { source: "publicationNote", target: "publicationNote" },
     { source: "generalNote", target: "notes" },
-    { source: "archivistNote", target: "internalNotes" },
+    { source: "archivistNote", target: "processingInfo" },
     {
       source: "genreAccessPoints",
       target: "genre",
@@ -209,10 +211,10 @@ const ATOM_ISADG: StarterDefinition = {
 };
 
 // ---------------------------------------------------------------------------
-// 2. AGN FUID  (formats-research §4)  → isadg
+// 2. AGN FUID  → isadg
 // ---------------------------------------------------------------------------
 // FUID is an inventory-control instrument, NOT a full ISAD(G) description
-// (research §4 judgement): no scope-and-content, no access conditions, no
+// — no scope-and-content, no access conditions, no
 // creator, no explicit hierarchy column. `CÓDIGO` is the closest identifier/
 // hierarchy key; `NÚMERO DE ORDEN` is the sequential entry number (a source
 // id → legacyIds). Extent is assembled from folios + conservation unit

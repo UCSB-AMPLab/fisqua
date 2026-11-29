@@ -27,7 +27,7 @@
  * (notably `svix`, which dangles workerd isolates trying to resolve a
  * missing `mockttp` import).
  *
- * @version v0.8.0
+ * @version v0.10.0
  */
 
 import { defineWorkersConfig } from "@cloudflare/vitest-pool-workers/config";
@@ -65,6 +65,8 @@ export default defineWorkersConfig({
       // engine that compiles validators with `new Function`, which the
       // Workers runtime forbids. They run under `vitest.node.config.ts`.
       "tests/media-pipeline-node/**",
+      // The task envelope's pure rules run under `vitest.node.config.ts`.
+      "tests/lib/task-policy.test.ts",
     ],
     testTimeout: 60000,
     hookTimeout: 60000,

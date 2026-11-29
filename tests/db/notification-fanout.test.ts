@@ -19,7 +19,7 @@
  * suite does it, so a plain tenant admin can rule a pair of
  * tenant-owned records without a steward fixture in every test.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -700,3 +700,5 @@ describe("notification fan-out", () => {
     expect(await outboxRows()).toHaveLength(0);
   });
 });
+
+// @version v0.10.0

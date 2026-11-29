@@ -26,7 +26,7 @@
  *   4. The disabled tenant row's `disabledAt` field is non-null.
  *   5. Rows carry `authoritiesEnabled` (the A in the CVPMA mask).
  *
- * @version v0.4.2
+ * @version v0.10.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -60,7 +60,7 @@ function buildContext(): any {
       name: "Platform",
       kind: "platform",
       descriptiveStandard: null,
-      crowdsourcingEnabled: false,
+      workSystemEnabled: false,
       vocabularyHubEnabled: false,
       publishPipelineEnabled: false,
       multiRepositoryEnabled: false,
@@ -203,4 +203,4 @@ describe("operator tenants list", () => {
   });
 });
 
-// @version v0.4.2
+// @version v0.10.0

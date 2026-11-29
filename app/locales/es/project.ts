@@ -6,7 +6,7 @@
  * the general-settings form (name, manifest URL, contact email, role,
  * description, conventions) and the surrounding section labels.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 export default {
   settings: {
@@ -116,6 +116,7 @@ export default {
     manifest_urls: "URLs de manifiestos IIIF",
     manifest_placeholder: "Pega URLs de manifiestos IIIF, una por línea",
     added: "Agregada <strong>{{name}}</strong> ({{count}} imágenes)",
+    added_shared: "{{name}} ya estaba en el área de catalogación; ahora también está en este proyecto.",
     expires: "Expira {{date}}",
   },
   new: {
@@ -130,9 +131,13 @@ export default {
     manifest_invalid_url: "La URL no es válida",
     manifest_fetch_failed: "No se pudo obtener el manifiesto (estado {{status}})",
     manifest_ref_code: "No se pudo leer un código de referencia del manifiesto",
+    manifest_no_description: "Ninguna descripción de este espacio de trabajo tiene el código de referencia {{code}}. Crea primero la descripción y luego agrega la unidad compuesta.",
+    manifest_other_volume: "La descripción {{code}} ya tiene una unidad compuesta, creada a partir de otro manifiesto.",
+    already_in_project: "Esta unidad compuesta ya está en el proyecto.",
   },
   error: {
     name_required: "El nombre del proyecto es obligatorio.",
+    project_has_tasks: "Este proyecto tiene tareas, así que no se puede eliminar, pero sí archivar.",
     name_too_long: "El nombre no puede exceder 200 caracteres.",
     invalid_json: "La configuración debe ser JSON válido.",
     invalid_email: "Ingresa una dirección de correo válida.",
@@ -155,3 +160,5 @@ export default {
     placeholder: "colega@ejemplo.com",
   },
 } as const;
+
+// @version v0.10.0

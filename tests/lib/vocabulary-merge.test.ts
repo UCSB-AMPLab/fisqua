@@ -15,7 +15,7 @@
  * the storage layer; the matching storage-layer test lives
  * adjacent in the suite and exercises the SQL round-trip.
  *
- * @version v0.3.0
+ * @version v0.10.0
  */
 import { describe, it, expect } from "vitest";
 
@@ -24,8 +24,7 @@ import { describe, it, expect } from "vitest";
  *
  * These tests validate the business logic contracts for merge, split,
  * deprecate, rename, and propose operations on vocabulary terms.
- * The helper functions are imported from vocabulary-operations.server.ts
- * (created in Task 3).
+ * The helper functions are imported from vocabulary-operations.server.ts.
  */
 
 // Stub types matching the vocabulary_terms schema

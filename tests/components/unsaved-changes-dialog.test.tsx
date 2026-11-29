@@ -35,13 +35,12 @@
  *     delegates to the view. The route consumers use this wrapper;
  *     the tests target the pure view. The Escape behaviour is
  *     verified by smoke (live browser) and the contract is pinned by
- *     the description-editor and viewer-route SUMMARY entries.
+ *     the description-editor and viewer-route tests.
  *
- * Documented as a Rule 3 deviation in the plan SUMMARY (adapt to
- * existing test infrastructure rather than introduce
- * `@testing-library/react` as an architectural change).
+ * The suite uses the existing test infrastructure rather than
+ * introducing `@testing-library/react`.
  *
- * @version v0.4.1
+ * @version v0.10.0
  */
 import { describe, it, expect, vi } from "vitest";
 import type { ReactElement } from "react";
@@ -257,4 +256,4 @@ describe("UnsavedChangesDialogView", () => {
   });
 });
 
-/* @version v0.4.1 */
+/* @version v0.10.0 */

@@ -67,7 +67,24 @@
  * even when the list has deprecated it, and a refused role gets the
  * generic refusal.
  *
- * @version v0.9.0
+ * Every link this page makes, edits, reorders or removes leaves its
+ * `link` or `unlink` row in the journal, in the batch of the write and
+ * read from the stored junction row, so a write the database refuses
+ * leaves no row (`composeStoredLinkJournal`).
+ *
+ * A save stamps `updatedBy` with the editor (migration 0137); the stamp
+ * is attribution, not content, and is left out of the save's diff.
+ *
+ * A save's `update` row of the stewardship journal, the fields it
+ * changed with the commit note, goes in the batch of the save, just
+ * before the UPDATE and under the UPDATE's own condition, so a refused
+ * save leaves no row.
+ *
+ * A hard delete writes the `delete` row of the stewardship journal,
+ * every field the record had, beside the ledger row, in the batch of
+ * the delete and under its condition, so a refused delete leaves none.
+ *
+ * @version v0.10.0
  */
 
 import { useState, useEffect } from "react";
@@ -113,6 +130,7 @@ import {
 } from "~/lib/validation/enums";
 import { placeRoleLabel } from "~/lib/role-options";
 import type { Route } from "./+types/_auth.admin.places.$id";
+import type { BatchItem } from "drizzle-orm/batch";
 import { pageMeta, heading } from "../lib/page-title";
 
 // ---------------------------------------------------------------------------
@@ -697,22 +715,50 @@ export async function action({ params, request, context }: Route.ActionArgs) {
       // above (the one the form's version was checked against, or that a
       // forced overwrite applies to): a save that another lands before
       // changes nothing, and its changes count says so.
+      // The journal row of the fields that changed goes in the same
+      // batch, just before the write and under the write's own
+      // condition, so a refused save leaves no row.
       const { nextVersion } = await import("~/lib/record-version.server");
+      const { computeDiff, composeGuardedJournalEntry } = await import("~/lib/stewardship.server");
       const savedVersion = nextVersion(original.updatedAt);
+      const saveWhere = and(
+        authorityScope(places, tenant.federationId, tenant.id),
+        eq(places.id, id),
+        eq(places.updatedAt, original.updatedAt)
+      )!;
+      const diff = computeDiff(
+        original as unknown as Record<string, unknown>,
+        updatedFields as unknown as Record<string, unknown>
+      );
       try {
-        const result = await db
-          .update(places)
-          .set({
-            ...updatedFields,
-            updatedAt: savedVersion,
-          })
-          .where(
-            and(
-              authorityScope(places, tenant.federationId, tenant.id),
-              eq(places.id, id),
-              eq(places.updatedAt, original.updatedAt)
-            )
-          );
+        const results = await db.batch([
+          ...(diff
+            ? [
+                composeGuardedJournalEntry(
+                  db,
+                  {
+                    recordId: id,
+                    recordType: "place",
+                    userId: user.id,
+                    kind: "update",
+                    diff,
+                    note: (formData.get("commitNote") as string)?.trim() || null,
+                    now: savedVersion,
+                  },
+                  sql`EXISTS (SELECT 1 FROM ${places} WHERE ${saveWhere})`
+                ),
+              ]
+            : []),
+          db
+            .update(places)
+            .set({
+              ...updatedFields,
+              updatedBy: user.id,
+              updatedAt: savedVersion,
+            })
+            .where(saveWhere),
+        ] as unknown as [BatchItem<"sqlite">, ...BatchItem<"sqlite">[]]);
+        const result = results.at(-1) as { meta?: { changes?: number } };
         if ((result.meta?.changes ?? 0) === 0) {
           const current = await db
             .select({ updatedAt: places.updatedAt })
@@ -730,22 +776,6 @@ export async function action({ params, request, context }: Route.ActionArgs) {
           return { ok: false as const, error: "duplicate_code" };
         }
         return { ok: false as const, error: "generic" };
-      }
-
-      // Compute diff and create changelog entry
-      if (original) {
-        const { computeDiff, createChangelogEntry } = await import(
-          "~/lib/changelog.server"
-        );
-        const diff = computeDiff(
-          original as unknown as Record<string, unknown>,
-          updatedFields as unknown as Record<string, unknown>
-        );
-        if (diff) {
-          const commitNote =
-            (formData.get("commitNote") as string)?.trim() || undefined;
-          await createChangelogEntry(db, id, "place", user.id, diff, commitNote);
-        }
       }
 
       // The saved fields supersede the autosaved draft. A request that
@@ -807,18 +837,23 @@ export async function action({ params, request, context }: Route.ActionArgs) {
           asRead: sql<number>`CASE WHEN EXISTS (SELECT 1 FROM ${places} WHERE ${places.id} = ${id} AND ${places.updatedAt} = ${original.updatedAt}) AND NOT EXISTS (SELECT 1 FROM ${places} WHERE ${places.mergedInto} = ${id}) THEN 1 ELSE json('the place changed since it was read') END`,
         })
         .from(sql`(SELECT 1)`);
+      // The `delete` row of the journal, every field read, goes just
+      // before the DELETE and under its condition.
+      const { composeGuardedJournalEntry, deleteSnapshotDiff } = await import("~/lib/stewardship.server");
+      const deleteWhere = and(
+        authorityScope(places, tenant.federationId, tenant.id),
+        eq(places.id, id),
+        eq(places.updatedAt, original.updatedAt)
+      )!;
       try {
         await db.batch([
           asRead,
-          db
-            .delete(places)
-            .where(
-              and(
-                authorityScope(places, tenant.federationId, tenant.id),
-                eq(places.id, id),
-                eq(places.updatedAt, original.updatedAt)
-              )
-            ),
+          composeGuardedJournalEntry(
+            db,
+            { recordId: id, recordType: "place", userId: user.id, kind: "delete", diff: deleteSnapshotDiff(original), now: Date.now() },
+            sql`EXISTS (SELECT 1 FROM ${places} WHERE ${deleteWhere})`
+          ),
+          db.delete(places).where(deleteWhere),
           logAuthorityOperation(db, {
             federationId: tenant.federationId,
             recordType: "place",
@@ -887,14 +922,15 @@ export async function action({ params, request, context }: Route.ActionArgs) {
       // The role is checked inside the INSERT: a code the federation's
       // list does not approve, at the moment of the write, writes nothing.
       const { insertPlaceLink } = await import("~/lib/link-roles.server");
+      const linkedAt = Date.now();
       try {
         const written = await insertPlaceLink(db, tenant.federationId, {
           id: crypto.randomUUID(),
           descriptionId,
           placeId: id,
           role,
-          createdAt: Date.now(),
-        });
+          createdAt: linkedAt,
+        }, { userId: user.id, now: linkedAt });
         if (!written) return { ok: false as const, error: "generic" };
       } catch (e) {
         if (String(e).includes("UNIQUE constraint failed")) {
@@ -922,12 +958,15 @@ export async function action({ params, request, context }: Route.ActionArgs) {
       // The role is checked inside the UPDATE: the link's current code, or
       // one the federation's list approves at the moment of the write.
       const { roleKeptOrApprovedSql } = await import("~/lib/link-roles.server");
-      const placeUpdated = await db
-        .update(descriptionPlaces)
-        .set({ role: role as (typeof PLACE_ROLES)[number], roleNote })
-        .where(and(linkHere(linkId), roleKeptOrApprovedSql(descriptionPlaces.role, tenant.federationId, "place_role", role)))
-        .returning({ id: descriptionPlaces.id });
-      if (placeUpdated.length === 0) return { ok: false as const, error: "generic" };
+      const { updatePlaceLink } = await import("~/lib/link-writes.server");
+      const placeUpdated = await updatePlaceLink(
+        db,
+        linkId,
+        and(linkHere(linkId), roleKeptOrApprovedSql(descriptionPlaces.role, tenant.federationId, "place_role", role))!,
+        { role: role as (typeof PLACE_ROLES)[number], roleNote },
+        { userId: user.id, now: Date.now() },
+      );
+      if (!placeUpdated) return { ok: false as const, error: "generic" };
       return { ok: true as const };
     }
 
@@ -942,7 +981,10 @@ export async function action({ params, request, context }: Route.ActionArgs) {
         .where(linkHere(linkId))
         .get();
       if (!link) throw notFound();
-      await db.delete(descriptionPlaces).where(linkHere(linkId));
+      const { deletePlaceLink } = await import("~/lib/link-writes.server");
+      if (!(await deletePlaceLink(db, linkId, linkHere(linkId)!, { userId: user.id, now: Date.now() }))) {
+        return { ok: false as const, error: "generic" };
+      }
       return { ok: true as const };
     }
 
@@ -1774,4 +1816,4 @@ function EditMode({
   );
 }
 
-/* @version v0.9.0 */
+/* @version v0.10.0 */

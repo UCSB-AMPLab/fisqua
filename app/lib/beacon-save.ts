@@ -20,9 +20,8 @@
  *         (POST `/api/description/save` with `{ entryId, fields }`)
  *       - segmentation viewer → `FormData`
  *         (POST `/api/entries/save` with `volumeId` + serialised entries)
- *     Both endpoints already exist (research §2, "API endpoints —
- *     already exist") and accept the payloads the editors already
- *     send; sendBeacon's session cookie travels automatically.
+ *     Both endpoints already exist and accept the payloads the editors
+ *     already send; sendBeacon's session cookie travels automatically.
  *
  * Beacon size guard (per MDN):
  *
@@ -30,9 +29,9 @@
  *   apply a 60 KiB ceiling to leave one symbolic byte of headroom
  *   and to make the boundary semantic deterministic for tests. The
  *   guard is strict less-than: at exactly `BEACON_MAX_BYTES`,
- *   `shouldSendBeacon` returns `false`. Plan-checker LOW-02.
+ *   `shouldSendBeacon` returns `false`.
  *
- * @version v0.8.0
+ * @version v0.10.0
  */
 
 /**
@@ -83,4 +82,4 @@ export function buildEntriesBeaconBody(
   return fd;
 }
 
-/* @version v0.8.0 */
+/* @version v0.10.0 */

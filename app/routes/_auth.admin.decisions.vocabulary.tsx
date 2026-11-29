@@ -55,7 +55,16 @@
  * between the read and the batch fails it whole, and the merge answers
  * `conflict`.
  *
- * @version v0.9.0
+ * Every update this page makes for a person stamps `updatedBy` with that
+ * person (migration 0137); the stamp is attribution, not content, and is
+ * left out of the journal diff.
+ *
+ * Each entity a merge remaps gets an `update` row of the
+ * stewardship journal, its `primaryFunctionId` from the old term to the
+ * new, in the batch of the remap and under the remap's own condition
+ * (`composeEntityFunctionRemap`).
+ *
+ * @version v0.10.0
  */
 
 import { useEffect, useState } from "react";
@@ -426,6 +435,7 @@ export async function action({ request, context }: Route.ActionArgs) {
         readEntitiesOnTerm,
         entitiesOnTermAsReadGuards,
         entitiesOnTermStillAsRead,
+        composeEntityFunctionRemap,
       } = await import("~/lib/entity-functions.server");
       const scope = authorityScope(entities, tenant.federationId, tenant.id);
       const moved = await readEntitiesOnTerm(db, sourceId, scope);
@@ -449,8 +459,9 @@ export async function action({ request, context }: Route.ActionArgs) {
         .get();
       const targetNeedsApproval = targetTerm?.status === "proposed";
 
-      // Entity reassignment, source deprecation, the target approval
-      // (when the survivor was still proposed), and the ledger row
+      // Entity reassignment with its journal rows, source deprecation,
+      // the target approval (when the survivor was still proposed), and
+      // the ledger row
       // commit in one batch so the ledger cannot fall out of step with
       // the mutation. The target entityCount recompute and the
       // changelog write stay sequential after the batch (denormalised
@@ -460,13 +471,16 @@ export async function action({ request, context }: Route.ActionArgs) {
       // that read it before fails its version check. The ledger is always
       // epoch ms (Date.now()), not this route's second-precision `now`,
       // which only vocabulary_terms and changelog take.
-      const { nextVersionSql } = await import("~/lib/record-version.server");
       const batchStatements = [
         ...entitiesOnTermAsReadGuards(db, sourceId, moved, scope),
-        db
-          .update(entities)
-          .set({ primaryFunctionId: targetId, updatedAt: nextVersionSql(entities.updatedAt) })
-          .where(and(scope, eq(entities.primaryFunctionId, sourceId))),
+        // One `update` row of the journal per entity remapped, under the
+        // remap's own condition (`composeEntityFunctionRemap`).
+        ...composeEntityFunctionRemap(db, {
+          scope,
+          fromTermId: sourceId,
+          toTermId: targetId,
+          journal: { userId: user.id, note: reason || null, now: Date.now() },
+        }),
         db
           .update(vocabularyTerms)
           .set({
@@ -867,4 +881,4 @@ export default function ReviewQueuePage({
   );
 }
 
-/* @version v0.9.0 */
+/* @version v0.10.0 */

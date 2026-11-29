@@ -9,10 +9,9 @@
  * EAD-specific wrapping/placement choices on top.
  *
  * Element placement reflects ISAD(G):
- *   - 3.4.1 Administrative/biographical history → emitted under `<notestmt>`
- *     rather than as a top-level `<bioghist>`. ISAD(G) places biographical
- *     and administrative history in the "Notes" area, not the "Context"
- *     area DACS uses.
+ *   - 3.2.2 Administrative/biographical history → emitted as `<bioghist>`
+ *     under `<archdesc>` and `<c>`. ISAD(G) places it in the Context
+ *     area, as DACS and RAD do.
  *   - 3.2.4 Immediate source of acquisition → emitted as `<acqinfo>` when
  *     `acquisitionInfo` is populated.
  *   - 3.4 Notes area / 3.5 Allied materials area: Preferred citation is
@@ -24,7 +23,7 @@
  * Adding a fourth standard later = adding a sibling profile module under
  * `app/lib/export/ead/profiles/` and one entry in `registry.ts`.
  *
- * @version v0.4.0
+ * @version v0.10.0
  */
 
 import { ISADG_CONFIG } from "../../../standards/isadg";
@@ -33,12 +32,11 @@ import type { EadProfile } from "../../types";
 export const ISADG_EAD_PROFILE: EadProfile = {
   standard: "isadg",
   requiredFieldsForLevel: ISADG_CONFIG.requiredFieldsForLevel,
-  bioghistPlacement: "notes",
   unitdateWrapping: "ranged",
-  includeAdminBiogHistory: false,
+  includeAdminBiogHistory: true,
   includePreferredCitation: false,
   includeAcquisitionInfo: true,
   includeSystemOfArrangement: false,
 };
 
-/* @version v0.4.0 */
+/* @version v0.10.0 */

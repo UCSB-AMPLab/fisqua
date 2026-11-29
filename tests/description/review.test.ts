@@ -16,7 +16,7 @@
  * transitions; cataloguers calling the helper directly throw), and
  * the audit-log row each transition emits.
  *
- * @version v0.3.0
+ * @version v0.10.0
  */
 import {
   describe,
@@ -42,6 +42,7 @@ describe("Reviewer approve/send-back (DESC-07)", () => {
   let db: ReturnType<typeof drizzle>;
   let entryId: string;
   let reviewerUserId: string;
+  let projectId: string;
   let cataloguerUserId: string;
 
   beforeAll(async () => {
@@ -65,7 +66,7 @@ describe("Reviewer approve/send-back (DESC-07)", () => {
     cataloguerUserId = cataloguer.id;
 
     const now = Date.now();
-    const projectId = crypto.randomUUID();
+    projectId = crypto.randomUUID();
     const volumeId = crypto.randomUUID();
     entryId = crypto.randomUUID();
 
@@ -130,7 +131,7 @@ describe("Reviewer approve/send-back (DESC-07)", () => {
   });
 
   test("reviewer can approve a described entry", async () => {
-    await approveDescription(db, entryId, reviewerUserId, "reviewer");
+    await approveDescription(db, entryId, reviewerUserId, "reviewer", projectId);
 
     const [entry] = await db
       .select()
@@ -147,7 +148,8 @@ describe("Reviewer approve/send-back (DESC-07)", () => {
       entryId,
       reviewerUserId,
       "reviewer",
-      "Please fix the dates"
+      "Please fix the dates",
+      projectId
     );
 
     const [entry] = await db
@@ -165,7 +167,8 @@ describe("Reviewer approve/send-back (DESC-07)", () => {
       entryId,
       reviewerUserId,
       "reviewer",
-      "Please fix the dates"
+      "Please fix the dates",
+      projectId
     );
 
     // Simulate cataloguer resuming work via direct DB update
@@ -190,7 +193,8 @@ describe("Reviewer approve/send-back (DESC-07)", () => {
       entryId,
       reviewerUserId,
       "reviewer",
-      "Dates are incorrect"
+      "Dates are incorrect",
+      projectId
     );
 
     const comments = await getCommentsForEntry(db, entryId);
@@ -211,3 +215,5 @@ describe("Reviewer approve/send-back (DESC-07)", () => {
     expect(entry.scopeContent).toBe("Updated by reviewer");
   });
 });
+
+// @version v0.10.0

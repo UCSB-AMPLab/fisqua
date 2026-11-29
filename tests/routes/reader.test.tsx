@@ -54,7 +54,7 @@
  *      confined, and `canReadRecords` admits a Reader and whoever passes
  *      the records area (workspace, super and records admins) only.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -1100,7 +1100,7 @@ describe("Reader", () => {
 
   describe("sidebar", () => {
     const tenant = {
-      crowdsourcingEnabled: true,
+      workSystemEnabled: true,
       vocabularyHubEnabled: true,
       publishPipelineEnabled: true,
       multiRepositoryEnabled: true,
@@ -1178,4 +1178,4 @@ describe("area admins and the Reader rules", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.10.0

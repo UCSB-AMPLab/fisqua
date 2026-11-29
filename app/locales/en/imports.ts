@@ -7,7 +7,7 @@
  * view surfaces, the dry-run report and its rejects table, the commit act,
  * the run list and run detail, and the revert action.
  *
- * @version v0.6.0
+ * @version v0.10.0
  */
 export default {
   title: "Imports",
@@ -509,6 +509,7 @@ export default {
       notRevertable: "This run cannot be reverted.",
       notComplete: "This run has not finished, so it cannot be reverted yet.",
       alreadyReverted: "This run has already been reverted.",
+      hasVolumes: "The following descriptions have volumes in cataloguing: {{codes}}. Remove each volume from its projects before reverting this run.",
       messageRequired: "Enter a message describing this revert.",
     },
   },

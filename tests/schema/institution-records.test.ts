@@ -9,7 +9,10 @@
  * tables the test mirror in `tests/helpers/db.ts` builds have been taken
  * out again, so the constraints under test are the ones D1 will see; one
  * case compares the file-built shape with the mirror so the mirror the
- * other suites use cannot drift.
+ * other suites use cannot drift. The preservation columns migration 0130
+ * adds to `federations` come after these in the mirror, so they are taken
+ * out with them and added again by 0130's own statements; the author
+ * columns 0138 adds to `repositories` likewise, by 0138's file.
  *
  * What the constraints carry: a vocabulary value is unique per
  * federation, list and code, and the same list and code may exist in two
@@ -19,7 +22,7 @@
  * funders with their repository; a federation that still has vocabulary
  * values or authority sources cannot be deleted.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 import { describe, it, expect, beforeAll } from "vitest";
 import { env } from "cloudflare:test";
@@ -52,6 +55,17 @@ const REPOSITORY_COLUMNS_0120 = ["catalogue_licence_uri", "home_order"];
 const REPOSITORY_COLUMNS_0121 = ["credit_statement_es", "credit_statement_en"];
 /** What 0122 adds to `federations`: the hosting statement, one column per language. */
 const FEDERATION_COLUMNS_0122 = ["hosting_statement_es", "hosting_statement_en"];
+/**
+ * What 0130 adds to `federations` after them: the preservation columns
+ * and their two indexes. They are taken out and added again after 0122,
+ * so the columns keep the mirror's order.
+ */
+const FEDERATION_COLUMNS_0130 = [
+  "preservation_enabled", "preservation_bucket", "preservation_endpoint",
+  "preservation_second_copy_type", "preservation_second_copy_root",
+  "preservation_secret_prefix", "preservation_policy",
+];
+const FEDERATION_INDEXES_0130 = ["federations_preservation_bucket_idx", "federations_preservation_secret_prefix_idx"];
 
 const REPOSITORY_COLUMNS = [
   "subtitle_en",
@@ -119,13 +133,39 @@ async function shape(): Promise<Shape> {
   return out;
 }
 
+/**
+ * What 0138 adds to `repositories` after them: the author columns. SQLite
+ * cannot drop a column with a foreign key, so the table is built again
+ * without them (with its indexes) and 0138 runs after 0122, so the
+ * columns keep the mirror's order.
+ */
+const REPOSITORY_AUTHOR_COLUMNS_0138 =
+  ", created_by TEXT REFERENCES users(id) ON DELETE SET NULL, updated_by TEXT REFERENCES users(id) ON DELETE SET NULL";
+
+async function rebuildRepositoriesWithoutAuthors(): Promise<void> {
+  const table = (await env.DB.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'repositories'").first<{ sql: string }>())!.sql
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!table.includes(REPOSITORY_AUTHOR_COLUMNS_0138)) throw new Error("The repositories mirror does not end with the author columns");
+  const { results: dependents } = await env.DB.prepare(
+    "SELECT sql FROM sqlite_master WHERE tbl_name = 'repositories' AND type IN ('index', 'trigger') AND sql IS NOT NULL",
+  ).all<{ sql: string }>();
+  await env.DB.prepare("DROP TABLE repositories").run();
+  await env.DB.prepare(table.replace(REPOSITORY_AUTHOR_COLUMNS_0138, "")).run();
+  for (const d of dependents) await env.DB.prepare(d.sql).run();
+}
+
 /** Takes out what migrations 0119 to 0122 add, so the files can be run on the mirror. */
 async function removeMigrations(): Promise<void> {
+  await rebuildRepositoriesWithoutAuthors();
   for (const table of Object.keys(NEW_TABLES)) {
     await env.DB.prepare(`DROP TABLE IF EXISTS ${table}`).run();
   }
+  for (const index of FEDERATION_INDEXES_0130) {
+    await env.DB.prepare(`DROP INDEX IF EXISTS ${index}`).run();
+  }
   for (const [table, added] of [
-    ["federations", [...FEDERATION_COLUMNS, ...FEDERATION_COLUMNS_0120, ...FEDERATION_COLUMNS_0122]],
+    ["federations", [...FEDERATION_COLUMNS, ...FEDERATION_COLUMNS_0120, ...FEDERATION_COLUMNS_0122, ...FEDERATION_COLUMNS_0130]],
     ["repositories", [...REPOSITORY_COLUMNS, ...REPOSITORY_COLUMNS_0120, ...REPOSITORY_COLUMNS_0121]],
   ] as const) {
     const present = await columns(table);
@@ -207,6 +247,15 @@ describe("migrations 0119, 0120, 0121 and 0122", () => {
     await runMigrationFile("0120_institution_records_licence_citations.sql");
     await runMigrationFile("0121_repository_credit_statements.sql");
     await runMigrationFile("0122_federation_hosting_statement.sql");
+    // 0138's author columns on repositories follow 0121's in the mirror.
+    await runMigrationFile("0138_repository_authors.sql");
+    // 0130's statements on federations, so its columns follow 0122's as
+    // they do in the mirror.
+    for (const statement of migrationStatements("0130_preservation_registry.sql")) {
+      if (/^(ALTER TABLE federations|CREATE UNIQUE INDEX federations_)/.test(statement)) {
+        await env.DB.prepare(statement).run();
+      }
+    }
     // 0125 rebuilds vocabulary_values with the relation lists and columns;
     // the mirror holds that shape, so its vocabulary statements run too.
     for (const statement of migrationStatements("0125_relations.sql")) {
@@ -411,3 +460,5 @@ describe("migrations 0119, 0120, 0121 and 0122", () => {
     await expect(env.DB.prepare("DELETE FROM federations WHERE id = ?").bind(withSource).run()).rejects.toThrow();
   });
 });
+
+// @version v0.10.0

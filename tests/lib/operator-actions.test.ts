@@ -23,7 +23,7 @@
  * No DB, no async — these run at compile speed and pin the validation
  * surface that Tasks 2 + 3 build their action handlers on top of.
  *
- * @version v0.8.0
+ * @version v0.10.0
  */
 import { describe, it, expect } from "vitest";
 import {
@@ -37,7 +37,7 @@ describe("CreateTenantSchema", () => {
       slug: "ahrb",
       name: "Archivo Histórico Regional de Boyacá",
       descriptiveStandard: "isadg",
-      crowdsourcingEnabled: false,
+      workSystemEnabled: false,
       vocabularyHubEnabled: true,
       publishPipelineEnabled: true,
       multiRepositoryEnabled: false,
@@ -107,7 +107,7 @@ describe("CreateTenantSchema", () => {
     });
     expect(result.success).toBe(true);
     if (result.success) {
-      expect(result.data.crowdsourcingEnabled).toBe(false);
+      expect(result.data.workSystemEnabled).toBe(false);
       expect(result.data.vocabularyHubEnabled).toBe(true);
       expect(result.data.publishPipelineEnabled).toBe(true);
       expect(result.data.multiRepositoryEnabled).toBe(false);
@@ -120,7 +120,7 @@ describe("CreateTenantSchema", () => {
 
 describe("diffCapabilities", () => {
   const allOff = {
-    crowdsourcingEnabled: false,
+    workSystemEnabled: false,
     vocabularyHubEnabled: false,
     publishPipelineEnabled: false,
     multiRepositoryEnabled: false,
@@ -128,11 +128,12 @@ describe("diffCapabilities", () => {
     importsEnabled: false,
     mediaPipelineEnabled: false,
     digitizationEnabled: false,
+    volunteersEnabled: false,
   };
 
   it("returns [] when current === submitted (no-op)", () => {
     const current = {
-      crowdsourcingEnabled: false,
+      workSystemEnabled: false,
       vocabularyHubEnabled: true,
       publishPipelineEnabled: true,
       multiRepositoryEnabled: false,
@@ -140,13 +141,14 @@ describe("diffCapabilities", () => {
       importsEnabled: false,
       mediaPipelineEnabled: false,
       digitizationEnabled: false,
+      volunteersEnabled: false,
     };
     expect(diffCapabilities(current, current)).toEqual([]);
   });
 
   it("returns one entry for a single flip", () => {
     const current = {
-      crowdsourcingEnabled: false,
+      workSystemEnabled: false,
       vocabularyHubEnabled: true,
       publishPipelineEnabled: true,
       multiRepositoryEnabled: false,
@@ -154,6 +156,7 @@ describe("diffCapabilities", () => {
       importsEnabled: false,
       mediaPipelineEnabled: false,
       digitizationEnabled: false,
+      volunteersEnabled: false,
     };
     const submitted = { ...current, vocabularyHubEnabled: false };
     const diff = diffCapabilities(current, submitted);
@@ -168,7 +171,7 @@ describe("diffCapabilities", () => {
   it("returns multiple entries for a multi-flip", () => {
     const current = allOff;
     const submitted = {
-      crowdsourcingEnabled: true,
+      workSystemEnabled: true,
       vocabularyHubEnabled: true,
       publishPipelineEnabled: false,
       multiRepositoryEnabled: false,
@@ -176,13 +179,14 @@ describe("diffCapabilities", () => {
       importsEnabled: false,
       mediaPipelineEnabled: false,
       digitizationEnabled: false,
+      volunteersEnabled: false,
     };
     const diff = diffCapabilities(current, submitted);
     expect(diff).toHaveLength(2);
     // Each entry reports from + to correctly.
     const byCap = Object.fromEntries(diff.map((d) => [d.capability, d]));
-    expect(byCap.crowdsourcing).toEqual({
-      capability: "crowdsourcing",
+    expect(byCap.work_system).toEqual({
+      capability: "work_system",
       from: false,
       to: true,
     });
@@ -191,6 +195,11 @@ describe("diffCapabilities", () => {
       from: false,
       to: true,
     });
+  });
+
+  it("reports a volunteers flip after the work system's", () => {
+    const diff = diffCapabilities(allOff, { ...allOff, workSystemEnabled: true, volunteersEnabled: true });
+    expect(diff.map((d) => d.capability)).toEqual(["work_system", "volunteers"]);
   });
 
   it("reports an imports flip as its own entry", () => {
@@ -230,4 +239,4 @@ describe("diffCapabilities", () => {
   });
 });
 
-// @version v0.8.0
+// @version v0.10.0

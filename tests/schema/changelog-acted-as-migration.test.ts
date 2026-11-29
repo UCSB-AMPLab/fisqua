@@ -7,24 +7,24 @@
  * `changelog` built as the test mirror built it before 0127, and pins
  * that:
  *
- *   - the file runs, writes no row, and leaves the table, column for
- *     column and word for word, as the mirror in `tests/helpers/db.ts`
- *     creates it, so the mirror the other suites use cannot drift from
- *     the file;
+ *   - the file runs, writes no row, and, with the journal statements of
+ *     0131 and 0140 after it, leaves the table, column for column and word for
+ *     word, as the mirror in `tests/helpers/db.ts` creates it, so the
+ *     mirror the other suites use cannot drift from the files;
  *   - D1 takes the two values and refuses `member`;
  *   - the app's own journal insert (`composeJournalEntry`) writes NULL
  *     unless it is given a value.
  *
  * Every value here is a test value.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 import { describe, it, expect, beforeAll } from "vitest";
 import { env } from "cloudflare:test";
 import { drizzle } from "drizzle-orm/d1";
 import { applyMigrations, cleanDatabase, seedTenants } from "../helpers/db";
 import { createTestUser } from "../helpers/auth";
-import { runMigrationFile } from "../helpers/migration-file";
+import { migrationStatements, runMigrationFile } from "../helpers/migration-file";
 import { composeJournalEntry } from "../../app/lib/stewardship.server";
 
 type Column = { name: string; type: string; notnull: number; dflt_value: unknown; pk: number };
@@ -57,11 +57,22 @@ describe("migration 0127 under D1", () => {
       .run();
     before = (await env.DB.prepare("SELECT * FROM changelog").all()).results;
     await runMigrationFile("0127_changelog_acted_as.sql");
+    // 0131 adds decision_id to the journal after 0127; its changelog
+    // statements run here too, so the table is compared with the mirror
+    // as the files leave it today.
+    for (const statement of migrationStatements("0131_cataloguing_queries.sql").filter((q) => /\bchangelog\b/.test(q) && !/pending_decisions|decision_assignments/.test(q))) {
+      await run(statement);
+    }
+    // 0140 adds task_id and reviewed_by after 0131; its changelog
+    // statements run here too, for the same reason.
+    for (const statement of migrationStatements("0140_task_envelope.sql").filter((q) => /^(ALTER TABLE|CREATE INDEX) changelog|ON changelog\(/.test(q))) {
+      await run(statement);
+    }
   });
 
   it("writes no row, and leaves the table as the test mirror creates it", async () => {
     const after = (await env.DB.prepare("SELECT * FROM changelog").all()).results;
-    expect(after).toEqual(before.map((r) => ({ ...r, acted_as: null })));
+    expect(after).toEqual(before.map((r) => ({ ...r, acted_as: null, decision_id: null, task_id: null, reviewed_by: null })));
     expect(await columns()).toEqual(mirror.columns);
     expect(await tableSql()).toBe(mirror.sql);
   });
@@ -85,4 +96,4 @@ describe("migration 0127 under D1", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.10.0

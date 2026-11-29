@@ -45,7 +45,7 @@
  * MARK_SAVING / MARK_SAVED / MARK_ERROR transitions inside the
  * hook itself.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { useRevalidator, useBlocker } from "react-router";
@@ -100,14 +100,15 @@ export async function loader({ params, context }: Route.LoaderArgs) {
  "../lib/resegmentation.server"
   );
   const { volumes, volumePages, users, projects } = await import("../db/schema");
+  const { volumeInProjectSql, requireVolumeRole } = await import("../lib/project-volumes.server");
 
   const user = context.get(userContext);
   const tenant = context.get(tenantContext);
   const db = drizzle(context.cloudflare.env.DB);
 
   // The viewer is a full-page route outside the `/projects/:id`
-  // layout, so it carries its own crowdsourcing gate.
-  requireCapability(tenant, "crowdsourcing");
+  // layout, so it carries its own work-system gate.
+  requireCapability(tenant, "work_system");
 
   // Any project member can access the viewer (access level determined by role + assignment)
   const memberships = await requireProjectRole(
@@ -121,7 +122,7 @@ export async function loader({ params, context }: Route.LoaderArgs) {
  .select()
  .from(volumes)
  .where(
- and(eq(volumes.id, params.volumeId), eq(volumes.projectId, params.projectId))
+ and(eq(volumes.id, params.volumeId), eq(volumes.tenantId, tenant.id), volumeInProjectSql(params.projectId))
  )
  .get();
 
@@ -142,10 +143,15 @@ export async function loader({ params, context }: Route.LoaderArgs) {
   const { getDocumentSubtypes } = await import("../lib/project-settings");
   const documentSubtypes = getDocumentSubtypes(projectRow?.settings ?? null);
 
-  // Highest role on this project; admins can arrive with no membership
-  // rows (requireProjectRole bypass), in which case cataloguer is the
-  // access-level floor and isAdmin grants edit anyway.
-  const userRole = highestProjectRole(memberships) ?? "cataloguer";
+  // The strongest role the user holds in any project that holds the
+  // volume, the project in the URL included; admins can
+  // arrive with no membership rows (requireProjectRole bypass), in which
+  // case cataloguer is the access-level floor and isAdmin grants edit
+  // anyway.
+  const { memberships: volumeMemberships } = await requireVolumeRole(
+    db, tenant, user.id, volume.id, [...PROJECT_ROLES], user.isAdmin
+  );
+  const userRole = highestProjectRole(volumeMemberships) ?? "cataloguer";
 
   // Determine access level (edit, review, readonly)
   const accessLevel = requireVolumeAccess(user.id, volume, userRole, user.isAdmin);
@@ -247,8 +253,8 @@ export async function loader({ params, context }: Route.LoaderArgs) {
 
   // open resegmentation flags keyed by entryId.
   // At most one open flag per entry is expected; when the query
-  // returns more (race condition), last-write-wins is fine -- Plan
-  // 05 renders a single ResegmentationCard per entry anyway.
+  // returns more (race condition), last-write-wins is fine -- the
+  // viewer renders a single ResegmentationCard per entry anyway.
   // enrich each flag with reporter display name so
   // ResegmentationCard can render "{reporterName} · {reportedAt}"
   // without a second round-trip. Mirrors the QC-flag enrichment above.
@@ -832,7 +838,7 @@ export default function ViewerRoute({ loaderData }: Route.ComponentProps) {
   // edit, delete, resolve handlers wired to
   // the new endpoints. All three use the same pattern as handlePinMove:
   // fetch with JSON body, log a console.warn on failure (toast wiring
-  // is a separate follow-up tracked in the plan), revalidate in finally
+  // is not done yet), revalidate in finally
   // so the outline reflects server truth on both success and failure.
   const handleCommentEdit = useCallback(
  async (commentId: string, newText: string) => {
@@ -1197,4 +1203,4 @@ export default function ViewerRoute({ loaderData }: Route.ComponentProps) {
   );
 }
 
-// @version v0.9.0
+// @version v0.10.0

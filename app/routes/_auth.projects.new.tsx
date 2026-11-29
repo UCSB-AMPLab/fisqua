@@ -17,7 +17,7 @@
  * subtypes, conventions, JSON settings blob) live on the per-project
  * settings page once the row exists.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 
 import { Form, redirect, useActionData, Link } from "react-router";
@@ -39,7 +39,7 @@ export async function loader({ context }: Route.LoaderArgs) {
   const { requireCapability } = await import("../lib/tenant");
   const user = context.get(userContext);
   requireAdmin(user);
-  requireCapability(context.get(tenantContext), "crowdsourcing");
+  requireCapability(context.get(tenantContext), "work_system");
   // Locale channel for `meta()`: `getLocale` throws if the i18next
   // middleware did not run on this request (direct loader invocation
   // from tests) — fall back to "en".
@@ -63,7 +63,7 @@ export async function action({ request, context }: Route.ActionArgs) {
 
   const user = context.get(userContext);
   requireAdmin(user);
-  requireCapability(context.get(tenantContext), "crowdsourcing");
+  requireCapability(context.get(tenantContext), "work_system");
 
   const formData = await request.formData();
   const raw = {

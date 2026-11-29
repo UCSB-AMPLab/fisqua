@@ -27,7 +27,7 @@
  *
  * `getSidebarSections(user, tenant)` takes a second argument carrying
  * the request tenant's capability booleans
- * (`crowdsourcingEnabled`, `vocabularyHubEnabled`,
+ * (`workSystemEnabled`, `vocabularyHubEnabled`,
  * `publishPipelineEnabled`, `multiRepositoryEnabled`,
  * `authoritiesEnabled`, `importsEnabled`, `digitizationEnabled`).
  * When a
@@ -67,7 +67,7 @@
  *
  * The capability gate map is:
  *
- *   - `crowdsourcingEnabled` → entire `Collaborative Cataloguing`
+ *   - `workSystemEnabled` → entire `Collaborative Cataloguing`
  *     section (My projects, All projects, Team, Promote)
  *   - `vocabularyHubEnabled` → `/admin/vocabularies`
  *   - `publishPipelineEnabled` → `/admin/publish`, the last item of
@@ -110,7 +110,7 @@
  * the stateless rail; `readFoldedSections`, `writeFoldedSections` and
  * `sectionHoldsPath` are exported for testing.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 
 import { useEffect, useState } from "react";
@@ -199,7 +199,7 @@ export interface SidebarUser {
  * row to exercise the gating logic.
  */
 export interface SidebarTenant {
-  crowdsourcingEnabled: boolean;
+  workSystemEnabled: boolean;
   vocabularyHubEnabled: boolean;
   publishPipelineEnabled: boolean;
   multiRepositoryEnabled: boolean;
@@ -272,15 +272,15 @@ export function getSidebarSections(
   }
 
   // Collaborative cataloguing — visible if member OR any collab/admin
-  // flag, AND the tenant has crowdsourcing enabled. When
-  // `crowdsourcingEnabled` is false the entire section (including
+  // flag, AND the tenant has the work system on. When
+  // `workSystemEnabled` is false the entire section (including
   // /proyectos) is omitted; dormant role flags on the user
-  // (`isCataloguer`, `isCollabAdmin` set from before crowdsourcing
-  // was disabled) become no-ops because the section that would
+  // (`isCataloguer`, `isCollabAdmin` set from before the work system
+  // was turned off) become no-ops because the section that would
   // surface them is gone and the route-level capability gate 404s
   // any direct hit.
   if (
-    tenant.crowdsourcingEnabled &&
+    tenant.workSystemEnabled &&
     (user.hasAnyProjectMembership ||
       user.isCollabAdmin ||
       user.isSuperAdmin ||
@@ -305,7 +305,7 @@ export function getSidebarSections(
         },
       );
     }
-    // Promote is a cataloguing feature: the outer crowdsourcing branch
+    // Promote is a cataloguing feature: the outer work-system branch
     // is its capability gate, and the page itself is super-admin-only.
     // The publish pipeline has no part in it.
     if (user.isSuperAdmin) {
@@ -770,4 +770,4 @@ function SidebarNavItem({
   );
 }
 
-// @version v0.9.0
+// @version v0.10.0

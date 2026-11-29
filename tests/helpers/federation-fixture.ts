@@ -13,7 +13,7 @@
  * counts suite use it. Call it after `cleanDatabase()`, which re-seeds
  * the standard tenants and the federation but not the `ahr` tenant.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 import { drizzle } from "drizzle-orm/d1";
 import * as schema from "../../app/db/schema";
@@ -48,7 +48,7 @@ export async function seedFederationFixture(db: Db) {
     kind: "tenant",
     descriptiveStandard: "isadg",
     status: "active",
-    crowdsourcingEnabled: false,
+    workSystemEnabled: false,
     vocabularyHubEnabled: true,
     publishPipelineEnabled: true,
     multiRepositoryEnabled: false,

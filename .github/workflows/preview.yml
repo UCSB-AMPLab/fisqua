@@ -7,7 +7,11 @@
 # tests nor the type-check see. Direct pushes to `main` are gated separately
 # by tests.yml.
 #
-# @version v0.8.0
+# The job's limit is 60 minutes, as in tests.yml: on a slow runner every
+# test file can take three to four times as long as usual, which a
+# 25-minute limit cut off before the suites ended.
+#
+# @version v0.10.0
 
 name: Preview
 
@@ -22,7 +26,7 @@ concurrency:
 jobs:
   preview:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 60
     permissions:
       contents: read
       pull-requests: write
@@ -35,4 +39,7 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: npm run typecheck
+        env:
+          # The type check peaks above Node's default heap on the runner.
+          NODE_OPTIONS: --max-old-space-size=6144
       - run: npm run build

@@ -63,7 +63,18 @@
  * submits the version its field values were loaded from
  * (`useFormVersion`), which a loader revalidation does not move.
  *
- * @version v0.9.0
+ * A save's `update` row of the stewardship journal, the fields it
+ * changed with the commit note, goes in the batch of the save, just
+ * before the UPDATE and under the UPDATE's own condition, so a refused
+ * save leaves no row. A delete writes its `delete` row the same way
+ * (`deleteRepository`). The descriptions' version move is its own
+ * function, `repositoryDescriptionsFollow`, since it writes no
+ * description field and has no row.
+ *
+ * A save stamps `updatedBy` with the editor (migration 0138); the stamp
+ * is attribution, not content, and is left out of the save's diff.
+ *
+ * @version v0.10.0
  */
 
 import { useState, useEffect, useRef, useCallback } from "react";
@@ -90,6 +101,11 @@ import {
 } from "~/components/admin/repository-country-fields";
 import { DescriptionTree } from "~/components/descriptions/description-tree";
 import type { Route } from "./+types/_auth.admin.repositories.$id";
+import type { BatchItem } from "drizzle-orm/batch";
+import type { DrizzleD1Database } from "drizzle-orm/d1";
+import { and, eq, sql } from "drizzle-orm";
+import { descriptions } from "~/db/schema";
+import { nextVersionSql } from "~/lib/record-version.server";
 import { pageMeta, heading } from "../lib/page-title";
 
 // ---------------------------------------------------------------------------
@@ -216,6 +232,31 @@ const REPOSITORY_FIELDS_DESCRIPTIONS_PUBLISH = [
   "attributionEs",
   "attributionEn",
 ] as const;
+
+/**
+ * The version move of a repository's descriptions, for the batch of a
+ * save that changes a field they publish: it runs only once the
+ * repository holds the saved version, so only when the save landed. No
+ * description field is written, so it has no journal row; it is its own
+ * function so the journal coverage scan scores it apart from the save.
+ */
+function repositoryDescriptionsFollow(
+  db: DrizzleD1Database<any>,
+  tenantId: string,
+  repositoryId: string,
+  savedVersion: number,
+): BatchItem<"sqlite"> {
+  return db
+    .update(descriptions)
+    .set({ updatedAt: nextVersionSql(descriptions.updatedAt, savedVersion) })
+    .where(
+      and(
+        eq(descriptions.tenantId, tenantId),
+        eq(descriptions.repositoryId, repositoryId),
+        sql`EXISTS (SELECT 1 FROM repositories r WHERE r.id = ${repositoryId} AND r.tenant_id = ${tenantId} AND r.updated_at = ${savedVersion})`
+      )
+    );
+}
 
 export async function action({ params, request, context }: Route.ActionArgs) {
   const { requireArea, requireAreaWork } = await import("~/lib/user-access.server");
@@ -445,39 +486,49 @@ export async function action({ params, request, context }: Route.ActionArgs) {
       // attribution their EAD and Dublin Core files carry) moves every
       // one of those descriptions' versions, in the same batch, and only
       // while the repository's own write lands.
-      const { nextVersion, nextVersionSql } = await import("~/lib/record-version.server");
+      const { nextVersion } = await import("~/lib/record-version.server");
       const savedVersion = nextVersion(original.updatedAt);
       const publishedFieldChanged = REPOSITORY_FIELDS_DESCRIPTIONS_PUBLISH.some((f) => f in changed);
+      // The journal row of the fields that changed goes just before the
+      // repository's write, under the write's own condition, so a save
+      // that lost the race leaves no row.
+      const { computeDiff, composeGuardedJournalEntry } = await import("~/lib/stewardship.server");
+      const saveWhere = and(
+        eq(repositories.tenantId, tenant.id),
+        eq(repositories.id, id),
+        eq(repositories.updatedAt, original.updatedAt)
+      )!;
+      const diff = computeDiff(stored, changed);
       try {
-        const [result] = await db.batch([
+        const results = await db.batch([
+          ...(diff
+            ? [
+                composeGuardedJournalEntry(
+                  db,
+                  {
+                    recordId: id,
+                    recordType: "repository",
+                    userId: user.id,
+                    kind: "update",
+                    diff,
+                    note: (formData.get("commitNote") as string)?.trim() || null,
+                    now: savedVersion,
+                  },
+                  sql`EXISTS (SELECT 1 FROM ${repositories} WHERE ${saveWhere})`
+                ),
+              ]
+            : []),
           db
             .update(repositories)
             .set({
               ...(changed as Partial<typeof repositories.$inferInsert>),
+              updatedBy: user.id,
               updatedAt: savedVersion,
             })
-            .where(
-              and(
-                eq(repositories.tenantId, tenant.id),
-                eq(repositories.id, id),
-                eq(repositories.updatedAt, original.updatedAt)
-              )
-            ),
-          ...(publishedFieldChanged
-            ? [
-                db
-                  .update(descriptions)
-                  .set({ updatedAt: nextVersionSql(descriptions.updatedAt, savedVersion) })
-                  .where(
-                    and(
-                      eq(descriptions.tenantId, tenant.id),
-                      eq(descriptions.repositoryId, id),
-                      sql`EXISTS (SELECT 1 FROM repositories r WHERE r.id = ${id} AND r.tenant_id = ${tenant.id} AND r.updated_at = ${savedVersion})`
-                    )
-                  ),
-              ]
-            : []),
-        ]);
+            .where(saveWhere),
+          ...(publishedFieldChanged ? [repositoryDescriptionsFollow(db, tenant.id, id, savedVersion)] : []),
+        ] as unknown as [BatchItem<"sqlite">, ...BatchItem<"sqlite">[]]);
+        const result = results[diff ? 1 : 0] as { meta?: { changes?: number } };
         if ((result.meta?.changes ?? 0) === 0) {
           const current = await db
             .select({ updatedAt: repositories.updatedAt })
@@ -497,24 +548,6 @@ export async function action({ params, request, context }: Route.ActionArgs) {
         return { ok: false as const, error: "generic" };
       }
 
-      // Changelog entry for the fields that changed.
-      const { computeDiff, createChangelogEntry } = await import(
-        "~/lib/changelog.server"
-      );
-      const diff = computeDiff(stored, changed);
-      if (diff) {
-        const commitNote =
-          (formData.get("commitNote") as string)?.trim() || undefined;
-        await createChangelogEntry(
-          db,
-          id,
-          "repository",
-          user.id,
-          diff,
-          commitNote
-        );
-      }
-
       // The saved fields supersede the autosaved draft. A request that
       // carried none of them saved nothing, and the draft is kept.
       if (carriesFields) {
@@ -529,37 +562,18 @@ export async function action({ params, request, context }: Route.ActionArgs) {
     case "delete": {
       // Deleting a repository is administration, which a staff grant does not have.
       requireArea(user, "records");
-      // Safety: check description count before deleting
-      const [{ count }] = await db
-        .select({ count: sql<number>`count(*)` })
-        .from(descriptions)
-        .where(
-          and(
-            eq(descriptions.tenantId, tenant.id),
-            eq(descriptions.repositoryId, id)
-          )
-        )
-        .all();
-
-      if (count > 0) {
-        return { ok: false as const, error: "has_descriptions" };
+      // A repository with descriptions, and the workspace's last
+      // repository, are never deleted: a workspace with zero repositories
+      // cannot create descriptions or commit imports. The delete and its
+      // `delete` row of the journal go in one batch, under those rules
+      // and the version read (`repository-writes.server.ts`).
+      const { deleteRepository } = await import("~/lib/repository-writes.server");
+      const outcome = await deleteRepository(db, { tenantId: tenant.id, repositoryId: id, userId: user.id, now: Date.now() });
+      if (!outcome.ok) {
+        if (outcome.reason === "not_found") return redirect("/admin/repositories");
+        if (outcome.reason === "changed") return { ok: false as const, error: "generic" };
+        return { ok: false as const, error: outcome.reason };
       }
-
-      // The tenant's LAST repository is never deletable — for every
-      // tenant, capability or not: a workspace with zero repositories
-      // cannot create descriptions or commit imports.
-      const [{ count: repositoryCount }] = await db
-        .select({ count: sql<number>`count(*)` })
-        .from(repositories)
-        .where(eq(repositories.tenantId, tenant.id))
-        .all();
-      if (repositoryCount <= 1) {
-        return { ok: false as const, error: "last_repository" };
-      }
-
-      await db
-        .delete(repositories)
-        .where(and(eq(repositories.tenantId, tenant.id), eq(repositories.id, id)));
       return redirect("/admin/repositories");
     }
 
@@ -1556,4 +1570,4 @@ function EditTextarea({
   );
 }
 
-// @version v0.9.0
+// @version v0.10.0

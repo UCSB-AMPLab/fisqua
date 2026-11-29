@@ -13,7 +13,7 @@
  * son `tú prefieres / quieres / sabes / eres / tienes`. NUNCA usar
  * `preferís / querés / sabés / sos / tenés`.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 export default {
   brand: "Fisqua Operador",
@@ -39,7 +39,8 @@ export default {
       disabled: "Desactivado",
     },
     capabilities: {
-      crowdsourcing: "Colaboración abierta",
+      work_system: "Catalogación colaborativa",
+      volunteers: "Voluntariado",
       vocabulary_hub: "Centro de vocabularios",
       publish_pipeline: "Canal de publicación",
       multi_repository: "Multi-repositorio",
@@ -162,4 +163,4 @@ export default {
   },
 } as const;
 
-// @version v0.9.0
+// @version v0.10.0

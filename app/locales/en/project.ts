@@ -6,7 +6,7 @@
  * the general-settings form (name, manifest URL, contact email, role,
  * description, conventions) and the surrounding section labels.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 export default {
   settings: {
@@ -116,6 +116,7 @@ export default {
     manifest_urls: "IIIF manifest URLs",
     manifest_placeholder: "Paste IIIF manifest URLs, one per line",
     added: "Added <strong>{{name}}</strong> ({{count}} pages)",
+    added_shared: "{{name}} was already catalogued; it is now in this project too.",
     expires: "Expires {{date}}",
   },
   new: {
@@ -130,9 +131,13 @@ export default {
     manifest_invalid_url: "The URL is not valid",
     manifest_fetch_failed: "The manifest could not be fetched (status {{status}})",
     manifest_ref_code: "A reference code could not be read from the manifest",
+    manifest_no_description: "No description in this workspace has the reference code {{code}}. Create the description first, then add the volume.",
+    manifest_other_volume: "The description {{code}} already has a volume, made from another manifest.",
+    already_in_project: "This volume is already in the project.",
   },
   error: {
     name_required: "Project name is required.",
+    project_has_tasks: "This project has tasks, so it cannot be deleted. Archive it instead.",
     name_too_long: "Project name must be 200 characters or less.",
     invalid_json: "Settings must be valid JSON.",
     invalid_email: "Please enter a valid email address.",
@@ -155,3 +160,5 @@ export default {
     placeholder: "colleague@example.com",
   },
 } as const;
+
+// @version v0.10.0

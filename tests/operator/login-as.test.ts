@@ -31,7 +31,7 @@
  * tenant). Tests invoke the action function directly with a hand-built
  * RouterContextProvider — same shape `tenant-detail.test.ts` uses.
  *
- * @version v0.8.0
+ * @version v0.10.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -68,7 +68,7 @@ function buildContext(): any {
       name: "Platform",
       kind: "platform",
       descriptiveStandard: null,
-      crowdsourcingEnabled: false,
+      workSystemEnabled: false,
       vocabularyHubEnabled: false,
       publishPipelineEnabled: false,
       multiRepositoryEnabled: false,
@@ -270,4 +270,4 @@ describe("/operator/tenants/:slug/login-as — POST action", () => {
   });
 });
 
-// @version v0.8.0
+// @version v0.10.0

@@ -10,7 +10,7 @@
  * below seeds a cataloguer row BEFORE a reviewer row and shows the
  * first-row read yields cataloguer while the helper yields reviewer.
  *
- * @version v0.4.1
+ * @version v0.10.0
  */
 
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
@@ -161,13 +161,13 @@ describe("multi-role membership (DB-backed row-order regression)", () => {
     await expect(
       transitionVolumeStatus(db, volumeId, "segmented", user.id, [
         "reviewer",
-      ]),
+      ], projectId),
     ).rejects.toThrow();
 
     await transitionVolumeStatus(db, volumeId, "segmented", user.id, [
       "reviewer",
       "cataloguer",
-    ]);
+    ], projectId);
 
     const [vol] = await db
       .select({ status: schema.volumes.status })
@@ -177,3 +177,5 @@ describe("multi-role membership (DB-backed row-order regression)", () => {
     expect(vol.status).toBe("segmented");
   });
 });
+
+// @version v0.10.0

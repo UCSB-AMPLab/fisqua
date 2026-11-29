@@ -36,7 +36,18 @@
  * and the cards show its labels for the document and place roles, a
  * relation side's from the relation roles.
  *
- * @version v0.9.0
+ * The new record is written through `composeEntityCreate`, stamped with
+ * the person splitting and journalled with a `create` row; the original
+ * takes that person as its `updatedBy`.
+ *
+ * The stewardship journal records the split in its batch: the
+ * sibling's `create` row, the original's `update` row of the fields the
+ * split changes, under the original's own condition, and an `unlink`
+ * and a `link` row for each link moved to the sibling
+ * (`composeLinkRepoint`), read from the stored link and written only
+ * while the link still points at the original.
+ *
+ * @version v0.10.0
  */
 
 import { useTranslation } from "react-i18next";
@@ -152,6 +163,9 @@ export async function action({ params, request, context }: Route.ActionArgs) {
   } catch {
     linkIds = [];
   }
+  // Each link once: a posted list that names one twice moves it once and
+  // counts it once in the ledger.
+  linkIds = Array.isArray(linkIds) ? [...new Set(linkIds.filter((l): l is string => typeof l === "string"))] : [];
 
   const source = await db
     .select()
@@ -219,17 +233,18 @@ export async function action({ params, request, context }: Route.ActionArgs) {
   // Each link must belong to the record BEING SPLIT — a crafted linkId
   // pointing at another record's junction row is skipped, never
   // repointed (the same ownership discipline as the merge action).
-  // `inArray` on an empty list is a D1 error, so guard it. The ledger's
+  // An empty selection reads nothing, so it is not read. The ledger's
   // movedLinks counts only verified rows.
   let verifiedLinkIds: string[] = [];
   if (linkIds.length > 0) {
-    const { inArray } = await import("drizzle-orm");
+    const { inArray, sql } = await import("drizzle-orm");
     const owned = await db
       .select({ id: descriptionEntities.id })
       .from(descriptionEntities)
       .where(
         and(
-          inArray(descriptionEntities.id, linkIds),
+          // One JSON parameter, however many links are selected.
+          sql`${descriptionEntities.id} IN (SELECT value FROM json_each(${JSON.stringify(linkIds)}))`,
           eq(descriptionEntities.entityId, id),
           // Only links whose description is the request tenant's move.
           inArray(
@@ -273,6 +288,7 @@ export async function action({ params, request, context }: Route.ActionArgs) {
     entitiesStillAsRead,
   } = await import("~/lib/entity-functions.server");
   const sourceFunctions = await readEntityFunctionRows(db, id);
+  const { composeEntityCreate } = await import("~/lib/authority-create.server");
   // The batch runs only while the original is unmerged and holds the
   // version and the function rows read: a merge or a save that lands
   // between these reads and the batch fails it whole, and the split
@@ -290,10 +306,35 @@ export async function action({ params, request, context }: Route.ActionArgs) {
   const splitFromNote = `Split from ${source.displayName} (${source.entityCode}) on ${now}`;
   const splitIntoNote = `Split into ${nameB} (${newCode}) on ${now}`;
 
+  // The original's fields after the split, without the stamp and the
+  // version, which the journal leaves out.
+  const originalFields = {
+    displayName: nameA,
+    nameVariants: JSON.stringify(origVariants),
+    datesOfExistence: toOrig("datesOfExistence") ? source.datesOfExistence : null,
+    dateStart: toOrig("datesOfExistence") ? source.dateStart : null,
+    dateEnd: toOrig("datesOfExistence") ? source.dateEnd : null,
+    history: toOrig("history") ? source.history : null,
+    wikidataId: choices.wikidataId === "original" ? source.wikidataId : null,
+    viafId: choices.viafId === "original" ? source.viafId : null,
+    dbeId: choices.dbeId === "original" ? source.dbeId : null,
+    sources: source.sources ? `${source.sources}\n${splitIntoNote}` : splitIntoNote,
+  };
+  const originalWhere = and(
+    authorityScope(entities, tenant.federationId, tenant.id),
+    eq(entities.id, id),
+    eq(entities.updatedAt, source.updatedAt),
+  )!;
+  const { computeDiff, composeGuardedJournalEntry } = await import("~/lib/stewardship.server");
+  const { composeLinkRepoint } = await import("~/lib/link-writes.server");
+  const originalDiff = computeDiff(source as unknown as Record<string, unknown>, originalFields);
+  const { sql } = await import("drizzle-orm");
+
   const batch = [
     entitiesAsReadGuard(db, asRead),
     // New record: identity fields clone; assignable fields follow choices.
-    db.insert(entities).values({
+    // It is stamped with the person splitting and gets its create row.
+    ...composeEntityCreate(db, {
       federationId: tenant.federationId,
       // The sibling INHERITS the source's ownership rather than taking
       // the federation's minting default: a split preserves what the
@@ -324,44 +365,34 @@ export async function action({ params, request, context }: Route.ActionArgs) {
       dbeId: choices.dbeId === "new" ? source.dbeId : null,
       createdAt: timestamp,
       updatedAt: timestamp,
-    }),
+    }, { userId: user.id, now: timestamp }),
     ...copiedEntityFunctions(db, newId, sourceFunctions, timestamp),
     // Original record: rename; keep only fields whose choice assigns
-    // them to the original (or both).
+    // them to the original (or both). Its journal row goes just before
+    // it, under its own condition.
+    ...(originalDiff
+      ? [
+          composeGuardedJournalEntry(
+            db,
+            { recordId: id, recordType: "entity", userId: user.id, kind: "update", diff: originalDiff, note: reason, now: timestamp },
+            sql`EXISTS (SELECT 1 FROM ${entities} WHERE ${originalWhere})`,
+          ),
+        ]
+      : []),
     db
       .update(entities)
       .set({
-        displayName: nameA,
-        nameVariants: JSON.stringify(origVariants),
-        datesOfExistence: toOrig("datesOfExistence") ? source.datesOfExistence : null,
-        dateStart: toOrig("datesOfExistence") ? source.dateStart : null,
-        dateEnd: toOrig("datesOfExistence") ? source.dateEnd : null,
-        history: toOrig("history") ? source.history : null,
-        wikidataId: choices.wikidataId === "original" ? source.wikidataId : null,
-        viafId: choices.viafId === "original" ? source.viafId : null,
-        dbeId: choices.dbeId === "original" ? source.dbeId : null,
-        sources: source.sources ? `${source.sources}\n${splitIntoNote}` : splitIntoNote,
+        ...originalFields,
+        updatedBy: user.id,
         // Past the version read, whatever the clock, so a save that read
         // the original before the split fails after it.
         updatedAt: nextVersion(source.updatedAt, timestamp),
       })
-      .where(
-        and(
-          authorityScope(entities, tenant.federationId, tenant.id),
-          eq(entities.id, id),
-          eq(entities.updatedAt, source.updatedAt),
-        ),
-      ),
-    ...verifiedLinkIds.map((linkId) =>
-      db
-        .update(descriptionEntities)
-        .set({ entityId: newId })
-        .where(
-          and(
-            eq(descriptionEntities.id, linkId),
-            eq(descriptionEntities.entityId, id),
-          ),
-        ),
+      .where(originalWhere),
+    // Each link moves to the sibling only while it still points at the
+    // original, journalled as `unlink` + `link`.
+    ...verifiedLinkIds.flatMap((linkId) =>
+      composeLinkRepoint(db, { junction: "entity", linkId, fromId: id, toId: newId }, { userId: user.id, now: timestamp }),
     ),
     logAuthorityOperation(db, {
       federationId: tenant.federationId,
@@ -445,4 +476,4 @@ export default function EntitySplitWorkbench({ loaderData }: Route.ComponentProp
   );
 }
 
-/* @version v0.9.0 */
+/* @version v0.10.0 */

@@ -6,6 +6,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-11-29
+
+### Added
+
+- **Description notes.** You can record processing information, a publication note and related materials on a description, each shown under its standard's own label in ISAD(G), DACS and RAD. All three are in the CSV template, the CSV export and the EAD3 export, and they are taken from AtoM imports. Related materials and processing information also go to Zasqua.
+- **Volumes belong to their descriptions.** A volume in collaborative cataloguing is now tied to the description of the volume itself, as ISAD(G) has it. When you add a manifest whose description is already a volume in another project, Fisqua adds that volume to your project instead of making a second copy. Its pages are stored once, and its segmentation and entries are the same in every project that holds it. A person's role on a shared volume is the strongest role they hold in any project that holds it.
+- **Volunteers switch.** An operator can turn on volunteers for a workspace that has collaborative cataloguing. This is groundwork for assigning work to volunteers in a later release.
+
+### Changed
+
+- **Every change is recorded with its author.** Fisqua now records, in the same write as the change, who made each change to a description, person, place or repository, and what it was before. This covers hand edits and saves, links added, edited, reordered and removed, records created and deleted, moves in the tree, merges, splits, and the command-line runs that change records. The records for people, places, and repositories now include who created them and who last changed them.
+- **Adding a manifest needs its description.** A manifest whose reference code matches no description in the workspace is refused, with a note to create the description first.
+- **A description that is a volume can't be deleted.** Deleting a description that is a volume in collaborative cataloguing is refused until the volume is removed from its projects: from the description's page, from an import revert, and from the command line. Before an import revert starts, Fisqua lists the descriptions in the way.
+- **The institution records fill needs an operator.** You now run it with `--actor-email`, so that each change is recorded under a person. An email that matches no one is refused before anything is written.
+
+### Fixed
+
+- **Collaborative cataloguing off means off.** In a workspace with collaborative cataloguing turned off, a workspace admin could still read its projects and their members through the cataloguing pages' data. Fisqua now checks the switch on every cataloguing page, invitation and project membership.
+- **No loops in the tree.** Two people moving descriptions at the same time could place a description under one of its own descendants. Fisqua now checks for that as it makes the move.
+- **Merging places checks for changes.** Fisqua now refuses to merge a place that was saved after you opened the merge, as it already does for people.
+- **EAD3 exports under ISAD(G) validate.** Administrative and biographical history was written where EAD3 doesn't allow it, so an ISAD(G) export with that field filled failed validation. It is now written as `<bioghist>` under every standard, and at component level too, where it used to be left out.
+
 ## [0.9.0] - 2026-11-27
 
 ### Added

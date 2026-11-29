@@ -1,11 +1,12 @@
 /**
  * Tests — import revert step bodies
  *
- * Drives the ImportRevertWorkflow's step functions directly against the
- * real D1 harness with an in-memory staging store (the commit.server.test
- * pattern), so the compensating write path is exercised without the
- * Workflows runtime. Each scenario first COMMITS an import (populating the
- * journal the revert inverts), then reverts it and asserts the outcome.
+ * This suite drives the ImportRevertWorkflow's step functions directly
+ * against the real D1 harness with an in-memory staging store (the
+ * commit.server.test pattern), so the compensating write path is
+ * exercised without the Workflows runtime. Each scenario first COMMITS
+ * an import (populating the journal the revert inverts), then reverts it
+ * and asserts the outcome.
  *
  * Pins: the full create round-trip (untouched creates deleted leaf-first,
  * a hand-edited row KEPT, delete journal rows carry full pre-image
@@ -34,7 +35,7 @@
  * fixtures add placeholder container codes only — never invented archival
  * metadata.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 import { describe, it, expect, beforeAll, beforeEach, vi } from "vitest";
 import { env } from "cloudflare:test";
@@ -75,6 +76,23 @@ import { makeSbmalCsv, SBMAL_REAL_ROWS, SBMAL_DACS_BINDINGS, withBom } from "./f
 
 function db() {
   return drizzle(env.DB);
+}
+
+/**
+ * A target run and a running revert run that holds it, for a step called
+ * with a hand-built plan: every revert step reasserts that its run holds
+ * its target and is running.
+ */
+async function heldRevert(tenantId: string, userId: string): Promise<{ runId: string; targetRunId: string }> {
+  const runId = crypto.randomUUID();
+  const targetRunId = crypto.randomUUID();
+  await env.DB.prepare(
+    "INSERT INTO stewardship_runs (id, tenant_id, kind, message, user_id, status, reverted_by_run_id, created_at) VALUES (?, ?, 'import', 'A test import', ?, 'complete', ?, 1)",
+  ).bind(targetRunId, tenantId, userId, runId).run();
+  await env.DB.prepare(
+    "INSERT INTO stewardship_runs (id, tenant_id, kind, message, user_id, status, reverts_run_id, created_at) VALUES (?, ?, 'revert', 'A test revert', ?, 'running', ?, 2)",
+  ).bind(runId, tenantId, userId, targetRunId).run();
+  return { runId, targetRunId };
 }
 
 function memStore(): StagingStore {
@@ -703,10 +721,10 @@ describe("reconcileContainers — many containers stay within D1 bounds", () => 
       parentIds.push(parent.id);
     }
 
-    const runId = crypto.randomUUID();
+    const { runId, targetRunId } = await heldRevert(tenantId, user.id);
     const config = {
       runId,
-      targetRunId: crypto.randomUUID(),
+      targetRunId,
       tenantId,
       userId: user.id,
       restores: [],
@@ -751,9 +769,9 @@ describe("reconcileContainers — many containers stay within D1 bounds", () => 
     });
     const ahead = Date.now() + 10_000;
     await db().update(descriptions).set({ updatedAt: ahead }).where(eq(descriptions.id, parent.id));
-    const runId = crypto.randomUUID();
+    const { runId, targetRunId } = await heldRevert(tenantId, user.id);
     const config = {
-      runId, targetRunId: crypto.randomUUID(), tenantId, userId: user.id,
+      runId, targetRunId, tenantId, userId: user.id,
       restores: [], deletes: [], reinserts: [], affectedParentIds: [parent.id], totalSteps: 1,
     } as RevertConfig;
     expect((await reconcileContainers(db(), config)).reconciled).toBe(1);
@@ -938,8 +956,9 @@ describe("import revert — writes made from a stale read", () => {
     const parent = await createTestDescription({
       tenantId, repositoryId: repo.id, referenceCode: "RC RACE", descriptionLevel: "fonds", childCount: 5,
     });
+    const held = await heldRevert(tenantId, user.id);
     const config = {
-      runId: crypto.randomUUID(), targetRunId: crypto.randomUUID(), tenantId, userId: user.id,
+      runId: held.runId, targetRunId: held.targetRunId, tenantId, userId: user.id,
       restores: [], deletes: [], reinserts: [], affectedParentIds: [parent.id], totalSteps: 1,
     } as RevertConfig;
     const handVersion = Date.now() + 10_000;
@@ -1006,4 +1025,4 @@ describe("import revert — writes made from a stale read", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.10.0

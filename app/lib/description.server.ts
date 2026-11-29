@@ -42,7 +42,7 @@
  * exactly that basis and fails if the contract stops being stated
  * here.
  *
- * @version v0.7.0
+ * @version v0.10.0
  */
 
 import { eq, sql } from "drizzle-orm";
@@ -205,7 +205,8 @@ export async function approveDescription(
   db: DrizzleD1Database<any>,
   entryId: string,
   userId: string,
-  role: WorkflowRole
+  role: WorkflowRole,
+  projectId: string
 ): Promise<void> {
   const [entry] = await db
     .select({
@@ -248,25 +249,16 @@ export async function approveDescription(
     .set({ descriptionStatus: targetStatus, updatedAt: now })
     .where(eq(entries.id, entryId));
 
-  // Find project for activity log
-  const [vol] = await db
-    .select({ projectId: volumes.projectId })
-    .from(volumes)
-    .where(eq(volumes.id, entry.volumeId))
-    .limit(1)
-    .all();
-
-  if (vol) {
-    await logActivity(db, userId, "description_status_changed", {
-      projectId: vol.projectId,
-      volumeId: entry.volumeId,
-      detail: JSON.stringify({
-        entryId,
-        from: currentStatus,
-        to: targetStatus,
-      }),
-    });
-  }
+  // The activity row names the project the caller acted through.
+  await logActivity(db, userId, "description_status_changed", {
+    projectId,
+    volumeId: entry.volumeId,
+    detail: JSON.stringify({
+      entryId,
+      from: currentStatus,
+      to: targetStatus,
+    }),
+  });
 }
 
 /**
@@ -278,7 +270,8 @@ export async function sendBackDescription(
   entryId: string,
   userId: string,
   role: WorkflowRole,
-  commentText: string
+  commentText: string,
+  projectId: string
 ): Promise<void> {
   const [entry] = await db
     .select({
@@ -319,25 +312,16 @@ export async function sendBackDescription(
     text: commentText,
   });
 
-  // Log activity
-  const [vol] = await db
-    .select({ projectId: volumes.projectId })
-    .from(volumes)
-    .where(eq(volumes.id, entry.volumeId))
-    .limit(1)
-    .all();
-
-  if (vol) {
-    await logActivity(db, userId, "description_status_changed", {
-      projectId: vol.projectId,
-      volumeId: entry.volumeId,
-      detail: JSON.stringify({
-        entryId,
-        from: currentStatus,
-        to: "sent_back",
-      }),
-    });
-  }
+  // The activity row names the project the caller acted through.
+  await logActivity(db, userId, "description_status_changed", {
+    projectId,
+    volumeId: entry.volumeId,
+    detail: JSON.stringify({
+      entryId,
+      from: currentStatus,
+      to: "sent_back",
+    }),
+  });
 }
 
 /**
@@ -407,7 +391,8 @@ export async function loadVolumeEntriesForDescription(
 export async function assignDescriber(
   db: DrizzleD1Database<any>,
   entryId: string,
-  userId: string
+  userId: string,
+  projectId: string
 ): Promise<void> {
   const [entry] = await db
     .select({
@@ -435,21 +420,12 @@ export async function assignDescriber(
 
   await db.update(entries).set(updateData).where(eq(entries.id, entryId));
 
-  // Log activity
-  const [vol] = await db
-    .select({ projectId: volumes.projectId })
-    .from(volumes)
-    .where(eq(volumes.id, entry.volumeId))
-    .limit(1)
-    .all();
-
-  if (vol) {
-    await logActivity(db, userId, "description_assignment_changed", {
-      projectId: vol.projectId,
-      volumeId: entry.volumeId,
-      detail: JSON.stringify({ entryId, assignedDescriber: userId }),
-    });
-  }
+  // The activity row names the project the caller acted through.
+  await logActivity(db, userId, "description_assignment_changed", {
+    projectId,
+    volumeId: entry.volumeId,
+    detail: JSON.stringify({ entryId, assignedDescriber: userId }),
+  });
 }
 
 /**
@@ -527,3 +503,5 @@ export async function getVolumeDescriptionProgress(
   }
   return progress;
 }
+
+// @version v0.10.0

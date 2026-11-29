@@ -35,8 +35,28 @@
  * `parseManifestPages` reads only its canvases. A malformed document
  * throws a token there too, never a `TypeError`.
  *
- * @version v0.8.0
+ * The filing of cataloguing queries reads two more things, to check a
+ * crop of a page image before it is stored. `presentationVersion` tells
+ * a version 3 manifest from a version 2 one, which the filing does not
+ * read. `canvasImageServices` finds a canvas by its id in a version 3
+ * manifest and gives the image services of its painting bodies: each
+ * service's id, its Image API version (from `type`, or version 2's
+ * `@type`) and its compliance level (from `profile`), null where the
+ * manifest does not say; it gives null when the manifest holds no such
+ * canvas. `parseImageInfo` reads an image service's `info.json`, of
+ * either version: its id, version (from `type` or `@context`), level,
+ * size and tile grid, with a tile's missing height read as its width;
+ * an `info.json` without a whole width and height, each a safe integer,
+ * gives null, and a tile or scale factor that is not one is left out,
+ * as is a tile whose height is given but is not one.
+ * The grid's length is not capped here; the stored crop's schema caps it. These
+ * return plain values, not tokens: their caller is the command line,
+ * which words its own refusals.
+ *
+ * @version v0.10.0
  */
+
+import type { TileGrid } from "./iiif-region";
 
 export interface ParsedManifest {
   name: string;
@@ -230,3 +250,101 @@ export function parseManifestPages(manifest: unknown): ParsedManifest["pages"] {
     };
   });
 }
+
+// ---------------------------------------------------------------------------
+// Canvases, image services and info.json, for the filing's crop check
+// ---------------------------------------------------------------------------
+
+export interface ImageServiceRef {
+  id: string;
+  version: 2 | 3 | null;
+  level: 0 | 1 | 2 | null;
+}
+
+export interface ImageInfo {
+  id: string;
+  version: 2 | 3 | null;
+  level: 0 | 1 | 2 | null;
+  width: number;
+  height: number;
+  tiles: TileGrid[];
+}
+
+const asList = (v: unknown): unknown[] => (Array.isArray(v) ? v : v === undefined || v === null ? [] : [v]);
+
+/** The compliance level a `profile` names: `level0`, or a version 2 profile URI. */
+function levelOf(profile: unknown): 0 | 1 | 2 | null {
+  for (const p of asList(profile)) {
+    const m = typeof p === "string" ? p.match(/level([012])(\.json)?$/) : null;
+    if (m) return Number(m[1]) as 0 | 1 | 2;
+  }
+  return null;
+}
+
+function serviceVersionOf(type: unknown): 2 | 3 | null {
+  if (type === "ImageService3") return 3;
+  if (type === "ImageService2") return 2;
+  return null;
+}
+
+/** The Presentation API version a manifest declares, from its `@context` or its shape. */
+export function presentationVersion(manifest: unknown): 2 | 3 | null {
+  if (!isPlainObject(manifest)) return null;
+  const contexts = asList(manifest["@context"]).filter((c): c is string => typeof c === "string");
+  if (contexts.some((c) => c.includes("/presentation/3/"))) return 3;
+  if (contexts.some((c) => c.includes("/presentation/2/"))) return 2;
+  if (Array.isArray(manifest.sequences)) return 2;
+  if (manifest.type === "Manifest" && Array.isArray(manifest.items)) return 3;
+  return null;
+}
+
+/**
+ * The image services of the painting bodies of the canvas `canvasId` in
+ * a version 3 manifest, or null when the manifest holds no such canvas.
+ */
+export function canvasImageServices(manifest: unknown, canvasId: string): ImageServiceRef[] | null {
+  if (!isPlainObject(manifest) || !Array.isArray(manifest.items)) return null;
+  const canvas = manifest.items.find((c: unknown) => isPlainObject(c) && c.id === canvasId);
+  if (!canvas) return null;
+  const services: ImageServiceRef[] = [];
+  for (const page of asList(canvas.items)) {
+    if (!isPlainObject(page)) continue;
+    for (const annotation of asList(page.items)) {
+      if (!isPlainObject(annotation)) continue;
+      for (const body of asList(annotation.body)) {
+        if (!isPlainObject(body)) continue;
+        for (const service of asList(body.service)) {
+          if (!isPlainObject(service)) continue;
+          const id = service.id ?? service["@id"];
+          if (typeof id !== "string" || id === "") continue;
+          services.push({ id, version: serviceVersionOf(service.type ?? service["@type"]), level: levelOf(service.profile) });
+        }
+      }
+    }
+  }
+  return services;
+}
+
+const wholePositive = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v > 0;
+
+/** An image service's `info.json`, of version 2 or 3, or null without a whole width and height. */
+export function parseImageInfo(info: unknown): ImageInfo | null {
+  if (!isPlainObject(info) || !wholePositive(info.width) || !wholePositive(info.height)) return null;
+  const id = info.id ?? info["@id"];
+  const contexts = asList(info["@context"]).filter((c): c is string => typeof c === "string");
+  const version =
+    serviceVersionOf(info.type ?? info["@type"]) ??
+    (contexts.some((c) => c.includes("/image/3/")) ? 3 : contexts.some((c) => c.includes("/image/2/")) ? 2 : null);
+  const tiles: TileGrid[] = [];
+  for (const t of asList(info.tiles)) {
+    if (!isPlainObject(t) || !wholePositive(t.width)) continue;
+    const scaleFactors = asList(t.scaleFactors).filter(wholePositive);
+    if (scaleFactors.length === 0) continue;
+    // A missing height makes a square tile; a height given but not whole and positive drops the entry.
+    if (t.height !== undefined && !wholePositive(t.height)) continue;
+    tiles.push({ width: t.width, height: t.height ?? t.width, scaleFactors });
+  }
+  return { id: typeof id === "string" ? id : "", version, level: levelOf(info.profile), width: info.width, height: info.height, tiles };
+}
+
+// @version v0.10.0

@@ -21,7 +21,16 @@
  * proposed-term INSERTs and one with the entity UPDATEs, applied in that
  * order so the FK targets exist before the entity rows reference them.
  *
- * @version v0.9.0
+ * Each entity remapped is written as the editor's remap writes it
+ * (`entityRemap`): an `update` changelog row of `primaryFunctionId`,
+ * from the term the entity holds when the file runs to the new one, read
+ * from the stored row, then the UPDATE, which stamps `updated_by` with
+ * the acting user and moves the entity's version past the one it holds.
+ * Both run only while the entity does not already name the term, so a
+ * file run twice writes nothing the second time. The caller names the
+ * acting user and how they act (`changelog.acted_as`).
+ *
+ * @version v0.10.0
  */
 import * as fs from "node:fs/promises";
 import * as crypto from "node:crypto";
@@ -29,6 +38,30 @@ import type { ImportResult } from "../lib/types";
 import { escapeSql, generateInserts, writeSqlFiles } from "../lib/sql";
 import { NEOGRANADINA_FEDERATION_ID } from "../../app/lib/tenant";
 import { appendAll } from "../lib/arrays";
+import type { ChangelogActedAs } from "../../app/db/schema";
+
+/** Who the migration acts as: its changelog rows and `updated_by` name them. */
+export interface VocabularyMigrationActor {
+  userId: string;
+  actedAs?: ChangelogActedAs | null;
+}
+
+/**
+ * The SQL that points entity `entityId` at `termId`: its `update`
+ * changelog row read from the stored row, then the UPDATE, under one
+ * condition (module header).
+ */
+export function entityRemap(entityId: string, termId: string, actor: VocabularyMigrationActor, now: number): string {
+  const where = `id = ${escapeSql(entityId)} AND primary_function_id IS NOT ${escapeSql(termId)}`;
+  return [
+    `INSERT INTO changelog (id, record_id, record_type, user_id, note, diff, run_id, kind, created_at, acted_as, decision_id) ` +
+      `SELECT ${escapeSql(crypto.randomUUID())}, id, 'entity', ${escapeSql(actor.userId)}, NULL, ` +
+      `json_object('primaryFunctionId', json_object('old', primary_function_id, 'new', ${escapeSql(termId)})), NULL, 'update', ${now}, ` +
+      `${escapeSql(actor.actedAs ?? null)}, NULL FROM entities WHERE ${where};`,
+    `UPDATE entities SET primary_function_id = ${escapeSql(termId)}, updated_by = ${escapeSql(actor.userId)}, ` +
+      `updated_at = CASE WHEN updated_at >= ${now} THEN updated_at + 1 ELSE ${now} END WHERE ${where};`,
+  ].join("\n");
+}
 
 /**
  * Shape of each entity in the entity data export.
@@ -54,7 +87,8 @@ interface EntityRecord {
 export async function migrateEntityFunctions(
   lookupPath: string,
   entitiesPath: string,
-  outputDir = ".import"
+  outputDir: string,
+  actor: VocabularyMigrationActor,
 ): Promise<ImportResult> {
   const lookupRaw = await fs.readFile(lookupPath, "utf8");
   const lookupMap = JSON.parse(lookupRaw) as Record<string, string | null>;
@@ -63,6 +97,8 @@ export async function migrateEntityFunctions(
   const entities = JSON.parse(entitiesRaw) as EntityRecord[];
 
   const now = Math.floor(Date.now() / 1000);
+  // Entity versions and changelog rows are in milliseconds.
+  const nowMs = Date.now();
 
   // Track new proposed terms to avoid duplicates within this migration
   const proposedTerms = new Map<string, { id: string; canonical: string }>();
@@ -85,9 +121,7 @@ export async function migrateEntityFunctions(
 
     if (termId) {
       // Found in lookup map — direct match
-      updateStatements.push(
-        `UPDATE entities SET primary_function_id = ${escapeSql(termId)} WHERE id = ${escapeSql(entity.id)};`
-      );
+      updateStatements.push(entityRemap(entity.id, termId, actor, nowMs));
       matched++;
     } else if (termId === null) {
       // Null-canonical entry (compound function) — skip linking but don't create proposed
@@ -102,9 +136,7 @@ export async function migrateEntityFunctions(
         };
         proposedTerms.set(lowerFunction, proposed);
       }
-      updateStatements.push(
-        `UPDATE entities SET primary_function_id = ${escapeSql(proposed.id)} WHERE id = ${escapeSql(entity.id)};`
-      );
+      updateStatements.push(entityRemap(entity.id, proposed.id, actor, nowMs));
       unmatched++;
     }
   }
@@ -156,4 +188,4 @@ export async function migrateEntityFunctions(
   };
 }
 
-// @version v0.9.0
+// @version v0.10.0

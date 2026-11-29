@@ -20,7 +20,18 @@
  * The loader reads the federation's role lists once (`readRolePickers`),
  * and the cards show its labels for the place roles.
  *
- * @version v0.9.0
+ * The new record is written through `composePlaceCreate`, stamped with
+ * the person splitting and journalled with a `create` row; the original
+ * takes that person as its `updatedBy`.
+ *
+ * The stewardship journal records the split in its batch: the
+ * sibling's `create` row, the original's `update` row of the fields the
+ * split changes, under the original's own condition, and an `unlink`
+ * and a `link` row for each link moved to the sibling
+ * (`composeLinkRepoint`), read from the stored link and written only
+ * while the link still points at the original.
+ *
+ * @version v0.10.0
  */
 
 import { useTranslation } from "react-i18next";
@@ -133,6 +144,9 @@ export async function action({ params, request, context }: Route.ActionArgs) {
   } catch {
     linkIds = [];
   }
+  // Each link once: a posted list that names one twice moves it once and
+  // counts it once in the ledger.
+  linkIds = Array.isArray(linkIds) ? [...new Set(linkIds.filter((l): l is string => typeof l === "string"))] : [];
 
   const source = await db
     .select()
@@ -198,17 +212,18 @@ export async function action({ params, request, context }: Route.ActionArgs) {
   // Each link must belong to the record BEING SPLIT — a crafted linkId
   // pointing at another record's junction row is skipped, never
   // repointed (the same ownership discipline as the merge action).
-  // `inArray` on an empty list is a D1 error, so guard it. The ledger's
+  // An empty selection reads nothing, so it is not read. The ledger's
   // movedLinks counts only verified rows.
   let verifiedLinkIds: string[] = [];
   if (linkIds.length > 0) {
-    const { inArray } = await import("drizzle-orm");
+    const { inArray, sql } = await import("drizzle-orm");
     const owned = await db
       .select({ id: descriptionPlaces.id })
       .from(descriptionPlaces)
       .where(
         and(
-          inArray(descriptionPlaces.id, linkIds),
+          // One JSON parameter, however many links are selected.
+          sql`${descriptionPlaces.id} IN (SELECT value FROM json_each(${JSON.stringify(linkIds)}))`,
           eq(descriptionPlaces.placeId, id),
           // Only links whose description is the request tenant's move.
           inArray(
@@ -242,6 +257,7 @@ export async function action({ params, request, context }: Route.ActionArgs) {
   const newId = crypto.randomUUID();
   const timestamp = Date.now();
   const { nextVersion } = await import("~/lib/record-version.server");
+  const { composePlaceCreate } = await import("~/lib/authority-create.server");
   const { sql } = await import("drizzle-orm");
   // The batch runs only while the original is unmerged and holds the
   // version read, and each link the split moves still points at it: a
@@ -265,9 +281,32 @@ export async function action({ params, request, context }: Route.ActionArgs) {
     })
     .from(sql`(SELECT 1)`);
 
+  // The original's fields after the split, without the stamp and the
+  // version, which the journal leaves out.
+  const originalFields = {
+    label: nameA,
+    displayName: nameA,
+    nameVariants: JSON.stringify(origVariants),
+    latitude: toOrig("coordinates") ? source.latitude : null,
+    longitude: toOrig("coordinates") ? source.longitude : null,
+    coordinatePrecision: toOrig("coordinates") ? source.coordinatePrecision : null,
+    tgnId: choices.tgnId === "original" ? source.tgnId : null,
+    hgisId: choices.hgisId === "original" ? source.hgisId : null,
+    whgId: choices.whgId === "original" ? source.whgId : null,
+  };
+  const originalWhere = and(
+    authorityScope(places, tenant.federationId, tenant.id),
+    eq(places.id, id),
+    eq(places.updatedAt, source.updatedAt),
+  )!;
+  const { computeDiff, composeGuardedJournalEntry } = await import("~/lib/stewardship.server");
+  const { composeLinkRepoint } = await import("~/lib/link-writes.server");
+  const originalDiff = computeDiff(source as unknown as Record<string, unknown>, originalFields);
+
   const batch = [
     asRead,
-    db.insert(places).values({
+    // The new record, stamped with the person splitting, and its create row.
+    ...composePlaceCreate(db, {
       federationId: tenant.federationId,
       // The sibling inherits the source's ownership rather than the
       // federation's minting default, so both halves of a split stay
@@ -289,40 +328,32 @@ export async function action({ params, request, context }: Route.ActionArgs) {
       whgId: choices.whgId === "new" ? source.whgId : null,
       createdAt: timestamp,
       updatedAt: timestamp,
-    }),
+    }, { userId: user.id, now: timestamp }),
+    // The original, renamed and keeping the fields assigned to it, with
+    // its journal row just before it, under its own condition.
+    ...(originalDiff
+      ? [
+          composeGuardedJournalEntry(
+            db,
+            { recordId: id, recordType: "place", userId: user.id, kind: "update", diff: originalDiff, note: reason, now: timestamp },
+            sql`EXISTS (SELECT 1 FROM ${places} WHERE ${originalWhere})`,
+          ),
+        ]
+      : []),
     db
       .update(places)
       .set({
-        label: nameA,
-        displayName: nameA,
-        nameVariants: JSON.stringify(origVariants),
-        latitude: toOrig("coordinates") ? source.latitude : null,
-        longitude: toOrig("coordinates") ? source.longitude : null,
-        coordinatePrecision: toOrig("coordinates") ? source.coordinatePrecision : null,
-        tgnId: choices.tgnId === "original" ? source.tgnId : null,
-        hgisId: choices.hgisId === "original" ? source.hgisId : null,
-        whgId: choices.whgId === "original" ? source.whgId : null,
+        ...originalFields,
+        updatedBy: user.id,
         // Past the version read, whatever the clock, so a save that read
         // the original before the split fails after it.
         updatedAt: nextVersion(source.updatedAt, timestamp),
       })
-      .where(
-        and(
-          authorityScope(places, tenant.federationId, tenant.id),
-          eq(places.id, id),
-          eq(places.updatedAt, source.updatedAt),
-        ),
-      ),
-    ...verifiedLinkIds.map((linkId) =>
-      db
-        .update(descriptionPlaces)
-        .set({ placeId: newId })
-        .where(
-          and(
-            eq(descriptionPlaces.id, linkId),
-            eq(descriptionPlaces.placeId, id),
-          ),
-        ),
+      .where(originalWhere),
+    // Each link moves to the sibling only while it still points at the
+    // original, journalled as `unlink` + `link`.
+    ...verifiedLinkIds.flatMap((linkId) =>
+      composeLinkRepoint(db, { junction: "place", linkId, fromId: id, toId: newId }, { userId: user.id, now: timestamp }),
     ),
     logAuthorityOperation(db, {
       federationId: tenant.federationId,
@@ -414,4 +445,4 @@ export default function PlaceSplitWorkbench({ loaderData }: Route.ComponentProps
   );
 }
 
-// @version v0.9.0
+// @version v0.10.0

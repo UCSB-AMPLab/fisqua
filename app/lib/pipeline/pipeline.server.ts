@@ -15,7 +15,7 @@
  * project filter nor a resolved entry PK is allowed to stand alone
  * here.
  *
- * @version v0.7.0
+ * @version v0.10.0
  */
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import { eq, and, notInArray } from "drizzle-orm";
@@ -26,6 +26,7 @@ import {
   users,
   projectMembers,
 } from "~/db/schema";
+import { volumeInProjectSql } from "~/lib/project-volumes.server";
 
 // ---------------------------------------------------------------------------
 // Column definitions
@@ -153,6 +154,10 @@ export function groupEntriesByColumn(
 /**
  * Build the kanban columns for one project.
  *
+ * The project's volumes are the ones it holds (`project_volumes`); a
+ * volume shared with another project appears on both boards, each item
+ * under the requested project.
+ *
  * `tenantId` is the REQUEST tenant and `projectId` is mandatory. Both
  * are load-bearing: an optional project filter used to leave
  * `volumeConditions` undefined, which returned every volume on the
@@ -169,18 +174,17 @@ export async function getPipelineData(
       id: volumes.id,
       name: volumes.name,
       status: volumes.status,
-      projectId: volumes.projectId,
       projectName: projects.name,
       assigneeName: users.name,
       updatedAt: volumes.updatedAt,
     })
     .from(volumes)
-    .leftJoin(projects, eq(volumes.projectId, projects.id))
+    .leftJoin(projects, eq(projects.id, projectId))
     .leftJoin(users, eq(volumes.assignedTo, users.id))
     .where(
       and(
         eq(volumes.tenantId, tenantId),
-        eq(volumes.projectId, projectId)
+        volumeInProjectSql(projectId)
       )
     )
     .all();
@@ -189,7 +193,7 @@ export async function getPipelineData(
     id: row.id,
     name: row.name,
     assignee: row.assigneeName ?? null,
-    projectId: row.projectId,
+    projectId,
     projectName: row.projectName ?? "",
     updatedAt: row.updatedAt,
     isSentBack: false,
@@ -201,7 +205,7 @@ export async function getPipelineData(
   const entryBaseConditions = [
     notInArray(entries.descriptionStatus, ["unassigned", "promoted"]),
     eq(entries.tenantId, tenantId),
-    eq(volumes.projectId, projectId),
+    volumeInProjectSql(projectId),
   ];
 
   const entryRows = await db
@@ -210,14 +214,13 @@ export async function getPipelineData(
       title: entries.title,
       descriptionStatus: entries.descriptionStatus,
       volumeId: entries.volumeId,
-      projectId: volumes.projectId,
       projectName: projects.name,
       assigneeName: users.name,
       updatedAt: entries.updatedAt,
     })
     .from(entries)
     .innerJoin(volumes, eq(entries.volumeId, volumes.id))
-    .leftJoin(projects, eq(volumes.projectId, projects.id))
+    .leftJoin(projects, eq(projects.id, projectId))
     .leftJoin(users, eq(entries.assignedDescriber, users.id))
     .where(and(...entryBaseConditions))
     .all();
@@ -226,7 +229,7 @@ export async function getPipelineData(
     id: row.id,
     name: row.title ?? "(untitled)",
     assignee: row.assigneeName ?? null,
-    projectId: row.projectId,
+    projectId,
     projectName: row.projectName ?? "",
     updatedAt: row.updatedAt,
     isSentBack: false,
@@ -323,3 +326,5 @@ export async function getTeamMembers(
 
   return rows;
 }
+
+// @version v0.10.0

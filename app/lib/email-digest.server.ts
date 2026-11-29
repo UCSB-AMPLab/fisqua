@@ -44,7 +44,7 @@
  * around them is our own and interpolates nothing but a count and the
  * app name.
  *
- * @version v0.7.0
+ * @version v0.10.0
  */
 import type { TFunction } from "i18next";
 import type { NOTIFICATION_KINDS } from "../db/schema";
@@ -175,4 +175,4 @@ export function renderDigestEmail(
   return { subject, html };
 }
 
-// @version v0.7.0
+// @version v0.10.0

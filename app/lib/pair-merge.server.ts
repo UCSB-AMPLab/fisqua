@@ -140,7 +140,11 @@
  * passes it for a platform admin or the lead's admin, and the app
  * passes none.
  *
- * @version v0.9.0
+ * The survivor's and the loser's updates stamp `updatedBy` with the
+ * actor (migration 0137); neither diff carries it, as neither carries
+ * `updatedAt`.
+ *
+ * @version v0.10.0
  */
 
 import { and, eq, inArray, sql } from "drizzle-orm";
@@ -177,7 +181,8 @@ import {
   type MergeEvidence,
   type MergeEvidenceInput,
 } from "./merge-evidence.server";
-import { composeJournalEntry, linkDiff, unlinkDiff } from "./stewardship.server";
+import { composeJournalEntry, composeStoredLinkJournal, linkDiff, unlinkDiff } from "./stewardship.server";
+import { composeCycleDrops, deferForeignKeys, composeKeptGuard, composeLinkDrop, composeLinkRepoint, dependencyOrder, isGuardRefusal, keptLinksHold, namingFirst, type KeptLink } from "./link-writes.server";
 import { formatIsoDateTime } from "./format";
 import type { Tenant, User } from "../context";
 
@@ -300,6 +305,12 @@ export interface LinkPlan {
   movedLinks: number;
   /** Each dropped entity link and the link kept in its place, to which any link naming the dropped one is repointed. */
   repointed: Array<{ droppedId: string; keptId: string }>;
+  /** With `guarded`: each drop's kept link and dropped link as read, for `keptLinksHold`. */
+  kept?: KeptLink[];
+  /** The plan drops a cycle of links: its batch must open with `deferForeignKeys`. */
+  deferForeignKeys?: boolean;
+  /** With `guarded`: how many statements at the head of `statements` are drop guards, which must precede any repoint. */
+  leadingGuards?: number;
   /**
    * The entity links the plan deletes and the ids of the links read that
    * name one of them, for `incomingReferencesAsReadGuard`; absent when the
@@ -403,6 +414,19 @@ export function heldKey(link: { descriptionId: string; role: string | null; rela
  * which each entry's content before is the previous entry's content
  * after, and the last is the row as stored.
  *
+ * With `guarded` (the pair merge), a drop runs only while the kept link
+ * and the dropped link both still hold the key read (`composeLinkDrop`),
+ * Every drop's guard leads the plan's statements (`leadingGuards`), so
+ * the caller puts the relation repoints after them: a repoint the merge
+ * itself plans changes a kept link's `related_to`. The plan returns the
+ * drops as `kept`, so the caller can tell that
+ * failure apart and answer it as changed since read; and a move runs
+ * only while the link is still the loser's, its `unlink` and `link`
+ * rows read from the stored row at their point in the batch
+ * (`composeLinkRepoint`), so an edit made since the read (a note, a
+ * reorder) is in both and the chain ends at the stored row. `current`
+ * is then not used.
+ *
  * Every statement it plans is followed by the journal row that records
  * it (module header): a dropped link is one `unlink`, a repointed link
  * is an `unlink` of the old content plus a `link` of the new. They ride
@@ -419,10 +443,16 @@ export function composeLinkMoves(
   now: number,
   current: ReadonlyMap<string, JunctionRow> = new Map(),
   actedAs: ChangelogActedAs | null = null,
+  guarded: { loserId: string } | null = null,
 ): LinkPlan {
   const statements: any[] = [];
   const droppedLinks: unknown[] = [];
   const repointed: LinkPlan["repointed"] = [];
+  const kept: KeptLink[] = [];
+  const guards: any[] = [];
+  // Drops of links that name each other in a cycle go together, last.
+  const cyclic = guarded ? dependencyOrder(links).cyclic : new Set<string>();
+  const cycleDrops: KeptLink[] = [];
   let movedLinks = 0;
   const junction = recordType === "place" ? descriptionPlaces : descriptionEntities;
   const pointer = recordType === "place" ? "placeId" : "entityId";
@@ -435,6 +465,19 @@ export function composeLinkMoves(
         throw new Error(`link ${link.id} collides with no kept link to repoint its relation to`);
       }
       droppedLinks.push(link);
+      if (guarded) {
+        const k: KeptLink = {
+          id: keptId!, recordId: survivorId, descriptionId: link.descriptionId, role: link.role,
+          relatedTo: recordType === "entity" ? ((link.relatedTo as string | null | undefined) ?? null) : undefined,
+          donorId: link.id, donorRecordId: guarded.loserId,
+        };
+        kept.push(k);
+        guards.push(composeKeptGuard(db, recordType, k));
+        if (cyclic.has(link.id)) cycleDrops.push(k);
+        else statements.push(...composeLinkDrop(db, { junction: recordType, kept: k, withGuard: false }, { userId, now, actedAs }));
+        if (recordType === "entity") repointed.push({ droppedId: link.id, keptId: keptId! });
+        continue;
+      }
       statements.push(
         db.delete(junction).where(eq(junction.id, link.id)),
         composeJournalEntry(db, {
@@ -450,6 +493,12 @@ export function composeLinkMoves(
       if (recordType === "entity") repointed.push({ droppedId: link.id, keptId: keptId! });
     } else {
       movedLinks += 1;
+      if (guarded) {
+        statements.push(
+          ...composeLinkRepoint(db, { junction: recordType, linkId: link.id, fromId: guarded.loserId, toId: survivorId }, { userId, now, actedAs }),
+        );
+        continue;
+      }
       statements.push(
         db
           .update(junction as typeof descriptionPlaces)
@@ -476,7 +525,15 @@ export function composeLinkMoves(
       );
     }
   }
-  return { statements, droppedLinks, movedLinks, repointed };
+  if (cycleDrops.length > 0) statements.push(...composeCycleDrops(db, cycleDrops, { userId, now, actedAs }));
+  return {
+    statements: [...guards, ...statements],
+    droppedLinks,
+    movedLinks,
+    repointed,
+    ...(guarded ? { kept, leadingGuards: guards.length } : {}),
+    ...(cycleDrops.length > 0 ? { deferForeignKeys: true } : {}),
+  };
 }
 
 /**
@@ -485,18 +542,17 @@ export function composeLinkMoves(
  * A link that is itself dropped is not repointed. Each repoint is an
  * UPDATE that touches the row only while it still names the dropped
  * link, journaled as the merge journals a moved link: an `unlink` of the
- * content before and a `link` of the content after. The statements go
- * before the batch's moves and drops, since the foreign key on
- * `related_to` refuses the delete of a link that is still named; the
- * content journaled before is therefore the link as read.
+ * content before and a `link` of the content after, each read from the
+ * stored row at its point in the batch (`composeStoredLinkJournal`), so
+ * a column changed since the read (a reorder's `sequence`) is journaled
+ * as it was overwritten and as it is left. The `link` row is written
+ * only when the `unlink` row was. The statements go before the batch's
+ * moves and drops, since the foreign key on `related_to` refuses the
+ * delete of a link that is still named.
  *
- * `after` holds each repointed link's content after the repoint, for
- * the caller to pass to `composeLinkMoves` (or to the split's journal)
- * so that a later move of the same link journals from it. A caller
- * whose moves are not journaled (the merge workbench) passes
- * `finalEntity`, the entity each repointed link will hold once the
- * batch's moves are made, and the repoint's content after is then the
- * row as the batch leaves it.
+ * `after` holds each repointed link's content after the repoint as read,
+ * for the caller to pass to `composeLinkMoves` (or to the split's
+ * journal) so that a later move of the same link journals from it.
  */
 export function composeRepoints(
   db: DrizzleD1Database<any>,
@@ -505,7 +561,6 @@ export function composeRepoints(
   dropped: ReadonlySet<string>,
   userId: string,
   now: number,
-  finalEntity: ReadonlyMap<string, string> = new Map(),
   actedAs: ChangelogActedAs | null = null,
 ): { statements: any[]; rows: Array<{ id: string; relatedTo: string }>; after: Map<string, JunctionRow> } {
   const statements: any[] = [];
@@ -514,32 +569,20 @@ export function composeRepoints(
   for (const { droppedId, keptId } of repointed) {
     for (const p of pointing.get(droppedId) ?? []) {
       if (dropped.has(p.id)) continue;
-      const before = { ...p };
-      const next = { ...before, relatedTo: keptId };
-      after.set(p.id, next);
+      after.set(p.id, { ...p, relatedTo: keptId });
       rows.push({ id: p.id, relatedTo: keptId });
+      const names = and(eq(descriptionEntities.id, p.id), eq(descriptionEntities.relatedTo, droppedId))!;
+      const before = crypto.randomUUID();
+      const journal = { userId, now, actedAs, junction: "entity" as const };
       statements.push(
-        db
-          .update(descriptionEntities)
-          .set({ relatedTo: keptId })
-          .where(and(eq(descriptionEntities.id, p.id), eq(descriptionEntities.relatedTo, droppedId))),
-        composeJournalEntry(db, {
-          recordId: p.descriptionId,
-          recordType: "description",
-          userId,
-          actedAs,
-          kind: "unlink",
-          diff: unlinkDiff(before),
-          now,
-        }),
-        composeJournalEntry(db, {
-          recordId: p.descriptionId,
-          recordType: "description",
-          userId,
-          actedAs,
+        composeStoredLinkJournal(db, { ...journal, where: names, kind: "unlink", id: before }),
+        db.update(descriptionEntities).set({ relatedTo: keptId }).where(names),
+        composeStoredLinkJournal(db, {
+          ...journal,
+          where: eq(descriptionEntities.id, p.id),
           kind: "link",
-          diff: linkDiff(finalEntity.has(p.id) ? { ...next, entityId: finalEntity.get(p.id) } : next),
-          now,
+          id: crypto.randomUUID(),
+          onlyIfJournal: before,
         }),
       );
     }
@@ -755,11 +798,11 @@ async function planLinkMoves(
         .all(),
     ]);
     return composeLinkMoves(
-      db, recordType, survivorId, links, held(survivorLinks), userId, now,
+      db, recordType, survivorId, links, held(survivorLinks), userId, now, new Map(), null, { loserId },
     );
   }
 
-  const [links, survivorLinks] = await Promise.all([
+  const [readLinks, survivorLinks] = await Promise.all([
     db
       .select()
       .from(descriptionEntities)
@@ -786,11 +829,14 @@ async function planLinkMoves(
       )
       .all(),
   ]);
+  // In dependency order, so a drop never meets the foreign key on
+  // `related_to`, whatever order the database returns the links in.
+  const links = namingFirst(readLinks);
   // Collisions are decided first; when a drop is named by other links,
   // those are repointed ahead of everything else and the moves are then
   // composed from the repointed content, so each link journals one chain.
   const decided = composeLinkMoves(
-    db, recordType, survivorId, links, held(survivorLinks), userId, now,
+    db, recordType, survivorId, links, held(survivorLinks), userId, now, new Map(), null, { loserId },
   );
   if (decided.repointed.length === 0) return decided;
   // The links naming the loser's links: the other sides of its relations,
@@ -845,9 +891,11 @@ async function planLinkMoves(
   );
   if (collisions.length > 0) throw await linkCollisionError(db, collisions[0], tenantId);
   const plan = composeLinkMoves(
-    db, recordType, survivorId, links, held(survivorLinks), userId, now, repoints.after,
+    db, recordType, survivorId, links, held(survivorLinks), userId, now, repoints.after, null, { loserId },
   );
-  plan.statements.unshift(...repoints.statements);
+  // After the drop guards, which read the links as planned, and before
+  // the moves and drops.
+  plan.statements.splice(plan.leadingGuards ?? 0, 0, ...repoints.statements);
   // The guard's read set is exactly the links naming a link the batch
   // deletes; links naming a loser link that moves are not in it.
   plan.incoming = {
@@ -944,13 +992,14 @@ export function composeMergeStatements(
     recordType === "place"
       ? db
           .update(places)
-          .set({ mergedInto: survivor.id, updatedAt: loserVersion })
+          .set({ mergedInto: survivor.id, updatedBy: userId, updatedAt: loserVersion })
           .where(and(scope, eq(places.id, loser.id)))
       : db
           .update(entities)
           .set({
             mergedInto: survivor.id,
             sources: loserSources,
+            updatedBy: userId,
             updatedAt: loserVersion,
           })
           .where(and(scope, eq(entities.id, loser.id)));
@@ -958,6 +1007,7 @@ export function composeMergeStatements(
   // `updated_at` is deliberately absent from both diffs: it is a clock
   // stamp, not editorial content, and a revert that wrote an old
   // timestamp back would defeat the conflict test that reads it.
+  // `updated_by` is absent too: it is attribution, not content.
   const loserDiff: Record<string, { old: unknown; new: unknown }> = {
     mergedInto: { old: loser.mergedInto, new: survivor.id },
     ...(recordType === "place"
@@ -988,7 +1038,7 @@ export function composeMergeStatements(
     }),
     db
       .update(table as any)
-      .set({ nameVariants: survivorVariants, updatedAt: survivorVersion })
+      .set({ nameVariants: survivorVariants, updatedBy: userId, updatedAt: survivorVersion })
       .where(and(scope, eq(table.id, survivor.id))),
     composeJournalEntry(db, {
       recordId: survivor.id,
@@ -1167,6 +1217,8 @@ export async function rulePairMerge(
 
   const incoming = linkPlan.incoming;
   const batch: any[] = [
+    // A cycle of dropped links is deleted whole, its foreign keys checked at the commit.
+    ...(linkPlan.deferForeignKeys ? [deferForeignKeys(db)] : []),
     // The cited links are as read: one removed since fails the merge whole.
     ...(evidence ? [evidenceStillLinkedGuard(db, tenant.id, evidence)] : []),
     // The pair's decision row is as read: none, or the open row read. A
@@ -1201,10 +1253,14 @@ export async function rulePairMerge(
     if (
       !(await decision.stillAsRead()) ||
       (asRead.length > 0 && !(await entitiesStillAsRead(db, asRead))) ||
-      (incoming && !(await incomingReferencesStillAsRead(db, incoming)))
+      (incoming && !(await incomingReferencesStillAsRead(db, incoming))) ||
+      (linkPlan.kept && !(await keptLinksHold(db, recordType, linkPlan.kept)))
     ) {
       throw new Response("Changed since read", { status: 409 });
     }
+    // A guard refused the batch: whatever the re-reads find now, it is
+    // answered as changed since read, never with the raw error.
+    if (isGuardRefusal(err)) throw new Response("Changed since read", { status: 409 });
     throw err;
   }
 
@@ -1228,4 +1284,4 @@ export async function rulePairMerge(
   };
 }
 
-// @version v0.9.0
+// @version v0.10.0

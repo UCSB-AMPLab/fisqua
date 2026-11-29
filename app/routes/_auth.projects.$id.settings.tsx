@@ -6,7 +6,9 @@
  * `requireProjectRole`. It hosts three groups
  * of controls: the project name / description / conventions / settings
  * JSON form, the Colombian Spanish document subtype list editor, and
- * the danger-zone archive and delete actions.
+ * the danger-zone archive and delete actions. A project that has
+ * tasks is not deleted (tasks are kept, and name their project); the
+ * page says so and points to archiving instead.
  *
  * The settings JSON blob is split into typed helpers in
  * `app/lib/project-settings.ts`; this page still exposes a raw JSON
@@ -14,13 +16,15 @@
  * type level, while `documentSubtypes` owns its own dedicated form
  * and action handler.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 import { useState } from "react";
+import { requireWorkSystem } from "../lib/tenant";
 import { Form, useActionData, useNavigate, useNavigation } from "react-router";
 import { useTranslation } from "react-i18next";
 import { Loader2, GripVertical, Plus, X } from "lucide-react";
 import { userContext, tenantContext } from "../context";
+import type { BatchItem } from "drizzle-orm/batch";
 import type { Route } from "./+types/_auth.projects.$id.settings";
 import { pageMeta, heading, projectName } from "../lib/page-title";
 
@@ -33,6 +37,8 @@ export function meta(args: Route.MetaArgs) {
 }
 
 export async function loader({ params, context }: Route.LoaderArgs) {
+  // Its own work-system gate: no gate rests on the layout above.
+  requireWorkSystem(context.get(tenantContext));
   const { drizzle } = await import("drizzle-orm/d1");
   const { requireProjectRole } = await import("../lib/permissions.server");
   const { getProject } = await import("../lib/projects.server");
@@ -57,27 +63,26 @@ export async function loader({ params, context }: Route.LoaderArgs) {
 
 export async function action({ request, params, context }: Route.ActionArgs) {
   const { drizzle } = await import("drizzle-orm/d1");
-  const { eq } = await import("drizzle-orm");
+  const { eq, and, sql } = await import("drizzle-orm");
   const { requireProjectRole } = await import("../lib/permissions.server");
+  const { composeRepointHomes } = await import("../lib/project-volumes.server");
+  const { composeVolumeRowsDelete } = await import("../lib/volumes.server");
   const { requireSuperAdmin } = await import("../lib/superadmin.server");
   const { getInstance } = await import("~/middleware/i18next");
   const {
     projects,
     projectMembers,
     projectInvites,
-    volumes,
-    volumePages,
-    entries,
+    projectVolumes,
     activityLog,
+    tasks,
   } = await import("../db/schema");
 
   const user = context.get(userContext);
   const tenant = context.get(tenantContext);
-  // The parent layout checks crowdsourcing in its loader, which does
-  // not run for a POST to this route: check it here, before any read
-  // or write.
-  const { requireCapability } = await import("../lib/tenant");
-  requireCapability(tenant, "crowdsourcing");
+  // Each handler checks the work system itself: the layout's loader
+  // runs neither for a POST nor for this route asked for alone.
+  requireWorkSystem(tenant);
   const env = context.cloudflare.env;
   const db = drizzle(env.DB);
   const i18n = getInstance(context);
@@ -184,23 +189,42 @@ export async function action({ request, params, context }: Route.ActionArgs) {
   if (intent === "deleteProject") {
     requireSuperAdmin(user);
 
-    const projectVolumes = await db
-      .select({ id: volumes.id })
-      .from(volumes)
-      .where(eq(volumes.projectId, params.id))
-      .all();
-    const volumeIds = projectVolumes.map((v) => v.id);
-
-    for (const volId of volumeIds) {
-      await db.delete(entries).where(eq(entries.volumeId, volId));
-      await db.delete(volumePages).where(eq(volumePages.volumeId, volId));
+    // Tasks are kept and RESTRICT their project, so the delete is one D1
+    // batch: the guards first, then deletes that each name the project's
+    // volumes through `project_volumes` at write time, so nothing added to
+    // the project meanwhile is missed and nothing is half done. A task
+    // filed while this runs stops the batch and D1 keeps the project as
+    // it was; the deletes written here are also conditioned on there
+    // being no task. A volume another project also holds stays, with its
+    // pages and entries, and its `project_id` moves to that project; a
+    // volume this project alone holds goes with its rows. The project's
+    // join rows, activity, invites and members go before the project.
+    const { composeBatchGuard, isBatchGuardError } = await import("../lib/batch-guard.server");
+    const P = params.id;
+    const noTasks = sql`NOT EXISTS (SELECT 1 FROM ${tasks} WHERE ${tasks.projectId} = ${P})`;
+    const inWorkspace = sql`EXISTS (SELECT 1 FROM ${projects} WHERE ${projects.id} = ${P} AND ${projects.tenantId} = ${tenant.id})`;
+    const soleVolumes = sql`(SELECT pv.volume_id FROM project_volumes pv
+      WHERE pv.tenant_id = ${tenant.id} AND pv.project_id = ${P}
+        AND NOT EXISTS (SELECT 1 FROM project_volumes o WHERE o.volume_id = pv.volume_id AND o.project_id != ${P}))`;
+    const statements: BatchItem<"sqlite">[] = [
+      composeBatchGuard(db, noTasks, "project_has_tasks"),
+      composeBatchGuard(db, inWorkspace, "project_not_found"),
+      ...composeVolumeRowsDelete(db, tenant.id, soleVolumes),
+      composeRepointHomes(db, tenant.id, P),
+      db.delete(projectVolumes).where(and(eq(projectVolumes.tenantId, tenant.id), eq(projectVolumes.projectId, P), noTasks)),
+      db.delete(activityLog).where(and(eq(activityLog.projectId, P), noTasks)),
+      db.delete(projectInvites).where(and(eq(projectInvites.projectId, P), noTasks)),
+      db.delete(projectMembers).where(and(eq(projectMembers.projectId, P), noTasks)),
+      db.delete(projects).where(and(eq(projects.id, P), eq(projects.tenantId, tenant.id), noTasks)),
+    ];
+    try {
+      await db.batch(statements as [BatchItem<"sqlite">, ...BatchItem<"sqlite">[]]);
+    } catch (error) {
+      if (isBatchGuardError(error, "project_has_tasks")) {
+        return { ok: false, error: "project_has_tasks", _action: "deleteProject" };
+      }
+      throw error;
     }
-
-    await db.delete(volumes).where(eq(volumes.projectId, params.id));
-    await db.delete(activityLog).where(eq(activityLog.projectId, params.id));
-    await db.delete(projectInvites).where(eq(projectInvites.projectId, params.id));
-    await db.delete(projectMembers).where(eq(projectMembers.projectId, params.id));
-    await db.delete(projects).where(eq(projects.id, params.id));
 
     const { redirect } = await import("react-router");
     return redirect("/admin/cataloguing/projects");
@@ -567,6 +591,11 @@ export default function ProjectSettings({ loaderData }: Route.ComponentProps) {
                   {t("common:button.delete")}
                 </button>
               </div>
+              {actionData?._action === "deleteProject" && "error" in actionData && actionData.error === "project_has_tasks" && (
+                <p role="alert" className="mt-2 font-sans text-sm text-madder">
+                  {t("project:error.project_has_tasks")}
+                </p>
+              )}
               {showDeleteConfirm && (
                 <div className="mt-3 rounded-md border border-madder bg-madder-tint p-4">
                   <p className="font-sans text-sm text-stone-700">
@@ -611,4 +640,4 @@ export default function ProjectSettings({ loaderData }: Route.ComponentProps) {
   );
 }
 
-// @version v0.9.0
+// @version v0.10.0

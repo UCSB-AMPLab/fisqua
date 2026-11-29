@@ -15,7 +15,7 @@
  *   - IMPERSONATION_HANDOFF_TTL_MS constant equals 30_000.
  *   - reason nullable round-trips correctly (null in, null out).
  *
- * @version v0.4.0
+ * @version v0.10.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -32,9 +32,8 @@ import {
 } from "../../app/lib/impersonation-handoff.server";
 import { PLATFORM_TENANT_ID } from "../../app/lib/tenant";
 
-// Locked operator-user id for these tests. Once Task 4 lands
-// `seedOperatorUser`, this constant moves to tests/helpers/db.ts; for
-// now the test inlines the INSERT to keep Task 2 self-contained.
+// Locked operator-user id for these tests. The test inlines the INSERT
+// rather than calling `seedOperatorUser`, so it stays self-contained.
 const TEST_OPERATOR_USER_ID = "44444444-4444-4444-8444-444444444444";
 
 async function seedOperatorUserInline(): Promise<void> {

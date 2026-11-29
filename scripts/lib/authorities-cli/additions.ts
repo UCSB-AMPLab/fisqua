@@ -136,7 +136,13 @@
  * description of the acting tenant (`tenantLinkGuards`, a constant, not
  * a value read).
  *
- * @version v0.9.0
+ * The changelog rows of a row that cites a decision carry it in
+ * `decision_id` (`opts.decisionOf`, `./decisions.ts`).
+ *
+ * A record created by the file takes the actor as `created_by` and
+ * `updated_by` (migration 0137), and its `create` row's snapshot holds both.
+ *
+ * @version v0.10.0
  */
 
 import { changelog, descriptionEntities, descriptionPlaces, entities, type ChangelogActedAs } from "../../../app/db/schema";
@@ -148,6 +154,7 @@ import { newRecordId, readerDb, recordValuesOf, type RowReader } from "../author
 import { chunks, composer, guard, idList, matchingGuards, render, storedValue, typed } from "../authority-merges";
 import { blank, sameName, text } from "../entity-splits";
 import { escapeSql } from "../sql";
+import { citing } from "../cli/decision-citations";
 import { ADDITION_OPS, ATTRIBUTE_COLUMN, AuthoritiesStop, type ChangeRow, type Op } from "./change-file";
 import { PLACE_NAMESPACES, changedSince, tenantLinkGuards } from "./places";
 import { appendAll } from "../arrays";
@@ -913,7 +920,11 @@ const DONE: readonly AdditionStatus[] = ["already created", "already linked", "a
 export function buildAdditionStatements(
   plan: AdditionsPlan,
   state: AdditionsState,
-  opts: { userId: string; now: number; tenantId: string; federationId: string; owner: string | null; recordColumns: readonly string[]; actedAs?: ChangelogActedAs | null },
+  opts: {
+    userId: string; now: number; tenantId: string; federationId: string; owner: string | null; recordColumns: readonly string[]; actedAs?: ChangelogActedAs | null;
+    /** The decision a row cites, which the changelog rows it writes carry (`./decisions.ts`). */
+    decisionOf?: (row: ChangeRow) => string | null;
+  },
 ): AdditionsBuild {
   const db = composer();
   const out: AdditionsBuild = { before: [], writes: [], after: [], created: 0, linked: 0, placeLinked: 0, related: 0 };
@@ -990,17 +1001,20 @@ export function buildAdditionStatements(
   }
 
   // Writes: records first, since the links name them.
-  const journal = (id: string, recordId: string, recordType: string, kind: "create" | "link", diff: unknown, note: string) =>
-    render(db.insert(changelog).values({ id, recordId, recordType, userId: opts.userId, note, diff: JSON.stringify(diff), runId: null, kind, createdAt: opts.now, actedAs: opts.actedAs ?? null }));
+  const journal = (id: string, recordId: string, recordType: string, kind: "create" | "link", diff: unknown, note: string, row: ChangeRow) =>
+    render(db.insert(changelog).values({
+      id, recordId, recordType, userId: opts.userId, note, diff: JSON.stringify(diff), runId: null, kind, createdAt: opts.now, actedAs: opts.actedAs ?? null,
+      ...citing(opts.decisionOf?.(row)),
+    }));
   const created: unknown[][] = [];
   for (const p of writing.filter((x) => x.status === "create")) {
     const [recordId, journalId] = [...p.journal][0];
     const values: Record<string, unknown> = {
       federationId: opts.federationId, tenantId: opts.owner, id: recordId, entityCode: state.minted.get(recordId)!, ...p.record,
-      primaryFunctionId: null, createdAt: opts.now, updatedAt: opts.now,
+      primaryFunctionId: null, createdBy: opts.userId, updatedBy: opts.userId, createdAt: opts.now, updatedAt: opts.now,
     };
     out.writes.push(render(db.insert(entities).values(values as never)));
-    out.writes.push(journal(journalId, recordId, "entity", "create", createSnapshotDiff(values), p.note));
+    out.writes.push(journal(journalId, recordId, "entity", "create", createSnapshotDiff(values), p.note, p.row));
     created.push([recordId, opts.federationId, opts.owner, values.entityCode, values.displayName, null, values.gender, values.knownOnlyFromRelation ? 1 : 0, values.qualifiedName]);
     out.created++;
   }
@@ -1022,7 +1036,7 @@ export function buildAdditionStatements(
       out.related++;
     }
     for (const l of p.links) {
-      out.writes.push(journal(p.journal.get(l.id)!, l.descriptionId, "description", "link", linkDiff(linkContent(l)), p.note));
+      out.writes.push(journal(p.journal.get(l.id)!, l.descriptionId, "description", "link", linkDiff(linkContent(l)), p.note, p.row));
       linked.push(LINK_READ.map((c) => ({
         id: l.id, description_id: l.descriptionId, entity_id: l.entityId, role: l.role, role_note: l.roleNote, role_raw: l.roleRaw,
         sequence: l.sequence, honorific: l.honorific, name_as_recorded: l.nameAsRecorded, related_to: l.relatedTo,
@@ -1035,7 +1049,7 @@ export function buildAdditionStatements(
     const l = p.placeLink!;
     const content = { ...l, createdAt: opts.now };
     out.writes.push(render(db.insert(descriptionPlaces).values(content as never)));
-    out.writes.push(journal(p.journal.get(l.id)!, l.descriptionId, "description", "link", linkDiff(content), p.note));
+    out.writes.push(journal(p.journal.get(l.id)!, l.descriptionId, "description", "link", linkDiff(content), p.note, p.row));
     placeLinked.push([l.id, l.descriptionId, l.placeId, l.role, l.roleNote, null]);
     out.placeLinked++;
   }
@@ -1058,4 +1072,4 @@ export function buildAdditionStatements(
 /** Whether a row is an addition. */
 export const isAdditionOp = (op: string): op is Op => (ADDITION_OPS as readonly string[]).includes(op);
 
-// @version v0.9.0
+// @version v0.10.0

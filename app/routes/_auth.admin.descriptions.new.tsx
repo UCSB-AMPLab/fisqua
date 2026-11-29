@@ -43,12 +43,14 @@
  * description row to `tenant.id` rather than a single-tenant
  * hard-code.
  *
- * The create runs in one batch with the parent's child count, whose
- * version moves past the one it holds, and with the version moves of
- * the descriptions that record the new code as a former reference code
+ * The create runs in one batch with its `create` row of the
+ * stewardship journal (the whole row as stored), with the parent's
+ * child count, whose version moves past the one it holds
+ * (`parentCountUp`), and with the version moves of the descriptions
+ * that record the new code as a former reference code
  * (`formerCodeHoldersFollow`), which stop publishing it once it is live.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 
 import { useState } from "react";
@@ -522,59 +524,56 @@ export async function action({ request, context }: Route.ActionArgs) {
   const position = siblingCount?.count ?? 0;
   const now = Date.now();
 
-  const { nextVersionSql } = await import("~/lib/record-version.server");
   const { formerCodeHoldersFollow } = await import("~/lib/export/former-codes.server");
+  const { composeJournalEntry, createSnapshotDiff, storedRowOf } = await import("~/lib/stewardship.server");
+  const { parentCountUp } = await import("~/lib/description-tree.server");
   try {
-    // One batch: the new row; the parent's child count, which is part of
-    // the parent's published record, so the parent's version moves with
-    // it (`nextVersionSql`: past the version it holds, whatever the
-    // clock), and an edit form open on the parent fails its version
-    // check; and the versions of the descriptions that record the new
-    // code as a former one, which stops being published once the code
-    // is live (`formerCodeHoldersFollow`).
+    // One batch: the new row and its `create` row of the journal, the
+    // snapshot of the whole row as stored (`storedRowOf`); the parent's
+    // child count, which is part of the parent's published record, so
+    // the parent's version moves with it (`parentCountUp`: past the
+    // version it holds, whatever the clock), and an edit form open on
+    // the parent fails its version check; and the versions of the
+    // descriptions that record the new code as a former one, which
+    // stops being published once the code is live
+    // (`formerCodeHoldersFollow`). A refused insert writes none of them.
     const holders = formerCodeHoldersFollow(db, tenant.id, [parsed.data.referenceCode], now);
+    const row = storedRowOf(descriptions, {
+      tenantId: tenant.id,
+      id,
+      repositoryId: parsed.data.repositoryId,
+      parentId: parsed.data.parentId ?? null,
+      position,
+      rootDescriptionId,
+      depth,
+      childCount: 0,
+      pathCache,
+      descriptionLevel: parsed.data.descriptionLevel,
+      referenceCode: parsed.data.referenceCode,
+      localIdentifier: parsed.data.localIdentifier,
+      title: parsed.data.title,
+      // Config-derived column names, already narrowed to this level's
+      // required set above; the cast is the price of a data-driven
+      // column list, and `FieldConfig.column` is contracted to name a
+      // real `descriptions` column.
+      ...(levelValues as Partial<typeof descriptions.$inferInsert>),
+      isPublished: false, // new descriptions default to unpublished
+      createdBy: user.id,
+      updatedBy: user.id,
+      createdAt: now,
+      updatedAt: now,
+    });
     await db.batch([
-      db.insert(descriptions).values({
-        tenantId: tenant.id,
-        id,
-        repositoryId: parsed.data.repositoryId,
-        parentId: parsed.data.parentId ?? null,
-        position,
-        rootDescriptionId,
-        depth,
-        childCount: 0,
-        pathCache,
-        descriptionLevel: parsed.data.descriptionLevel,
-        referenceCode: parsed.data.referenceCode,
-        localIdentifier: parsed.data.localIdentifier,
-        title: parsed.data.title,
-        // Config-derived column names, already narrowed to this level's
-        // required set above; the cast is the price of a data-driven
-        // column list, and `FieldConfig.column` is contracted to name a
-        // real `descriptions` column.
-        ...(levelValues as Partial<typeof descriptions.$inferInsert>),
-        isPublished: false, // new descriptions default to unpublished
-        createdBy: user.id,
-        updatedBy: user.id,
-        createdAt: now,
-        updatedAt: now,
+      db.insert(descriptions).values(row as typeof descriptions.$inferInsert),
+      composeJournalEntry(db, {
+        recordId: id,
+        recordType: "description",
+        userId: user.id,
+        kind: "create",
+        diff: createSnapshotDiff(row),
+        now,
       }),
-      ...(parentRow
-        ? [
-            db
-              .update(descriptions)
-              .set({
-                childCount: parentRow.childCount + 1,
-                updatedAt: nextVersionSql(descriptions.updatedAt, now),
-              })
-              .where(
-                and(
-                  eq(descriptions.tenantId, tenant.id),
-                  eq(descriptions.id, parentRow.id)
-                )
-              ),
-          ]
-        : []),
+      ...(parentRow ? [parentCountUp(db, tenant.id, parentRow.id, now)] : []),
       ...(holders ? [holders] : []),
     ] as any);
   } catch (e) {
@@ -949,4 +948,4 @@ function FieldTextarea({
   );
 }
 
-// @version v0.9.0
+// @version v0.10.0

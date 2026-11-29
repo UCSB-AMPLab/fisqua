@@ -40,7 +40,7 @@
  * The 24 October place merge list, re-expressed as `merge-place` rows,
  * is checked in `authorities-cli-places-proof.test.ts`.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 import { describe, it, expect } from "vitest";
 import { DatabaseSync } from "node:sqlite";
@@ -199,6 +199,7 @@ describe("create-place", () => {
     });
     expect(ramiriqui.place_code).toMatch(/^nl-[a-z2-9]{6}$/);
     expect(boyaca).toMatchObject({ parent_id: TUNJA.id, fclass: null });
+    for (const p of made) expect(p).toMatchObject({ created_by: "user_001", updated_by: "user_001" });
     const journal = all(db, `SELECT * FROM changelog WHERE record_id = '${ramiriqui.id}'`);
     expect(journal.map((j) => [j.record_type, j.kind, j.note])).toEqual([["place", "create", "From the places list"]]);
     expect(JSON.parse(journal[0].diff).label).toEqual({ old: null, new: "Ramiriquí" });
@@ -306,6 +307,8 @@ describe("update-place", () => {
       tgn_id: "1009", hgis_id: "hg-1", parent_id: TUNJA.id, notes: "Nombre muisca", name_variants: '["Tunxa"]',
     });
     expect(p.updated_at).toBe(NOW);
+    expect(p).toMatchObject({ created_by: null, updated_by: "user_001" });
+    expect(JSON.parse(all(db, `SELECT diff FROM changelog WHERE record_id = '${TUNXA.id}'`)[0].diff)).not.toHaveProperty("updatedBy");
     const journal = all(db, `SELECT * FROM changelog WHERE record_id = '${TUNXA.id}'`);
     expect(journal).toHaveLength(1);
     expect(journal[0]).toMatchObject({ record_type: "place", kind: "update", note: "Corrected" });
@@ -370,6 +373,8 @@ describe("merge-place", () => {
 
     const loser = one(db, `SELECT * FROM places WHERE id = '${TUNXA.id}'`);
     expect(loser.merged_into).toBe(TUNJA.id);
+    expect(loser.updated_by).toBe("user_001");
+    expect(one(db, `SELECT updated_by FROM places WHERE id = '${TUNJA.id}'`).updated_by).toBe("user_001");
     expect(loser.updated_at).toBe(NOW);
     const s = one(db, `SELECT * FROM places WHERE id = '${TUNJA.id}'`);
     expect(s).toMatchObject({
@@ -1051,4 +1056,4 @@ describe("acted_as on the changelog", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.10.0

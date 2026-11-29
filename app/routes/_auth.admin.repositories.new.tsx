@@ -20,7 +20,10 @@
  * open-redirect guard (`safeReturnTo`: internal paths only), a successful
  * create redirects there instead of the new repository's edit page.
  *
- * @version v0.9.0
+ * The insert goes in one batch with its `create` row of the stewardship
+ * journal (`composeRepositoryCreate`), so a duplicate code leaves no row.
+ *
+ * @version v0.10.0
  */
 
 import { Form, useActionData, redirect, Link, useSearchParams } from "react-router";
@@ -84,7 +87,6 @@ export async function loader({ context }: Route.LoaderArgs) {
 export async function action({ request, context }: Route.ActionArgs) {
   const { requireAreaWork } = await import("~/lib/user-access.server");
   const { drizzle } = await import("drizzle-orm/d1");
-  const { repositories } = await import("~/db/schema");
   const { createRepositorySchema } = await import(
     "~/lib/validation/repository"
   );
@@ -155,23 +157,32 @@ export async function action({ request, context }: Route.ActionArgs) {
   const now = Date.now();
 
   try {
-    await db.insert(repositories).values({
-      tenantId: tenant.id,
-      id,
-      ...parsed.data,
-      shortName: parsed.data.shortName ?? null,
-      country: parsed.data.country ?? null,
-      city: parsed.data.city ?? null,
-      address: parsed.data.address ?? null,
-      website: parsed.data.website ?? null,
-      notes: parsed.data.notes ?? null,
-      rightsText: rightsText ?? null,
-      manifestRights: manifestFields.values.manifestRights,
-      attributionEn: manifestFields.values.attributionEn,
-      attributionEs: manifestFields.values.attributionEs,
-      createdAt: now,
-      updatedAt: now,
-    });
+    // The insert and its `create` row of the journal, in one batch, so
+    // a refused insert leaves no row (`repository-writes.server.ts`).
+    const { composeRepositoryCreate } = await import("~/lib/repository-writes.server");
+    await db.batch(
+      composeRepositoryCreate(
+        db,
+        {
+          tenantId: tenant.id,
+          id,
+          ...parsed.data,
+          shortName: parsed.data.shortName ?? null,
+          country: parsed.data.country ?? null,
+          city: parsed.data.city ?? null,
+          address: parsed.data.address ?? null,
+          website: parsed.data.website ?? null,
+          notes: parsed.data.notes ?? null,
+          rightsText: rightsText ?? null,
+          manifestRights: manifestFields.values.manifestRights,
+          attributionEn: manifestFields.values.attributionEn,
+          attributionEs: manifestFields.values.attributionEs,
+          createdAt: now,
+          updatedAt: now,
+        },
+        { userId: user.id, now },
+      ),
+    );
   } catch (e) {
     if (String(e).includes("UNIQUE constraint failed")) {
       return { ok: false as const, error: "duplicate_code" };
@@ -482,4 +493,4 @@ function FieldTextarea({
   );
 }
 
-// @version v0.9.0
+// @version v0.10.0

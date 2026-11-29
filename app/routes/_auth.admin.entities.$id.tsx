@@ -93,7 +93,24 @@
  * even when the list has deprecated it, and a refused role gets the
  * generic refusal.
  *
- * @version v0.9.0
+ * Every link this page makes, edits, reorders or removes leaves its
+ * `link` or `unlink` row in the journal, in the batch of the write and
+ * read from the stored junction row, so a write the database refuses
+ * leaves no row (`composeStoredLinkJournal`).
+ *
+ * A save stamps `updatedBy` with the editor (migration 0137); the stamp
+ * is attribution, not content, and is left out of the save's diff.
+ *
+ * A save's `update` row of the stewardship journal, the fields it
+ * changed (the function lines as the `functions` field among them) with
+ * the commit note, goes first in the batch of the save, under the entity
+ * UPDATE's own condition, so a save that lost the race leaves no row.
+ *
+ * A hard delete writes the `delete` row of the stewardship journal,
+ * every field the record had, beside the ledger row, in the batch of
+ * the delete and under its condition, so a refused delete leaves none.
+ *
+ * @version v0.10.0
  */
 
 import { useState, useEffect } from "react";
@@ -873,22 +890,50 @@ export async function action({ params, request, context }: Route.ActionArgs) {
         // version is past the one read even when the clock is not, so a
         // merge that read the old version always sees the save. The
         // function rows are replaced only when the request carries them.
+        // The journal row of the fields that changed (the function lines
+        // as the `functions` field among them) goes first, under the
+        // entity update's own condition, before any statement that could
+        // move the entity: a save that lost the race leaves no row.
         const now = savedVersion;
         const { functionStatements } = functionsSubmitted
           ? entityFunctionsReplacement(db, id, lines, existingFunctions, original.updatedAt, now)
           : { functionStatements: [] };
+        const { computeDiff, composeGuardedJournalEntry } = await import("~/lib/stewardship.server");
+        const saveWhere = and(
+          authorityScope(entities, tenant.federationId, tenant.id),
+          eq(entities.id, id),
+          eq(entities.updatedAt, original.updatedAt)
+        )!;
+        const diff = computeDiff(
+          {
+            ...original,
+            functions: functionsText(existingFunctions),
+          } as unknown as Record<string, unknown>,
+          updatedFields as unknown as Record<string, unknown>
+        );
         const results = await db.batch([
+          ...(diff
+            ? [
+                composeGuardedJournalEntry(
+                  db,
+                  {
+                    recordId: id,
+                    recordType: "entity",
+                    userId: user.id,
+                    kind: "update",
+                    diff,
+                    note: (formData.get("commitNote") as string)?.trim() || null,
+                    now,
+                  },
+                  sql`EXISTS (SELECT 1 FROM ${entities} WHERE ${saveWhere})`
+                ),
+              ]
+            : []),
           ...functionStatements,
           db
             .update(entities)
-            .set({ ...entityFields, updatedAt: now })
-            .where(
-              and(
-                authorityScope(entities, tenant.federationId, tenant.id),
-                eq(entities.id, id),
-                eq(entities.updatedAt, original.updatedAt)
-              )
-            ),
+            .set({ ...entityFields, updatedBy: user.id, updatedAt: now })
+            .where(saveWhere),
         ] as unknown as [BatchItem<"sqlite">, ...BatchItem<"sqlite">[]]);
         if (((results.at(-1) as { meta?: { changes?: number } }).meta?.changes ?? 0) === 0) {
           const current = await db
@@ -941,25 +986,6 @@ export async function action({ params, request, context }: Route.ActionArgs) {
           };
         }
         return { ok: false as const, error: "generic" };
-      }
-
-      // Compute diff and create changelog entry
-      if (original) {
-        const { computeDiff, createChangelogEntry } = await import(
-          "~/lib/changelog.server"
-        );
-        const diff = computeDiff(
-          {
-            ...original,
-            functions: functionsText(existingFunctions),
-          } as unknown as Record<string, unknown>,
-          updatedFields as unknown as Record<string, unknown>
-        );
-        if (diff) {
-          const commitNote =
-            (formData.get("commitNote") as string)?.trim() || undefined;
-          await createChangelogEntry(db, id, "entity", user.id, diff, commitNote);
-        }
       }
 
       // The saved fields supersede the autosaved draft. A request that
@@ -1017,19 +1043,24 @@ export async function action({ params, request, context }: Route.ActionArgs) {
         return { ok: false as const, error: "merge_survivor" };
       }
       const asRead = [{ id, version: original.updatedAt }];
+      // The `delete` row of the journal, every field read, goes just
+      // before the DELETE and under its condition.
+      const { composeGuardedJournalEntry, deleteSnapshotDiff } = await import("~/lib/stewardship.server");
+      const deleteWhere = and(
+        authorityScope(entities, tenant.federationId, tenant.id),
+        eq(entities.id, id),
+        eq(entities.updatedAt, original.updatedAt)
+      )!;
       try {
         await db.batch([
           entitiesAsReadGuard(db, asRead),
           entityNotMergeSurvivorGuard(db, id),
-          db
-            .delete(entities)
-            .where(
-              and(
-                authorityScope(entities, tenant.federationId, tenant.id),
-                eq(entities.id, id),
-                eq(entities.updatedAt, original.updatedAt)
-              )
-            ),
+          composeGuardedJournalEntry(
+            db,
+            { recordId: id, recordType: "entity", userId: user.id, kind: "delete", diff: deleteSnapshotDiff(original), now: Date.now() },
+            sql`EXISTS (SELECT 1 FROM ${entities} WHERE ${deleteWhere})`
+          ),
+          db.delete(entities).where(deleteWhere),
           logAuthorityOperation(db, {
             federationId: tenant.federationId,
             recordType: "entity",
@@ -1121,6 +1152,7 @@ export async function action({ params, request, context }: Route.ActionArgs) {
       // The role is checked inside the INSERT: a code the federation's
       // list does not approve, at the moment of the write, writes nothing.
       const { insertEntityLink } = await import("~/lib/link-roles.server");
+      const linkedAt = Date.now();
       try {
         const written = await insertEntityLink(db, tenant.federationId, {
           id: crypto.randomUUID(),
@@ -1128,8 +1160,8 @@ export async function action({ params, request, context }: Route.ActionArgs) {
           entityId: id,
           role,
           sequence: 0,
-          createdAt: Date.now(),
-        });
+          createdAt: linkedAt,
+        }, { userId: user.id, now: linkedAt });
         if (!written) return { ok: false as const, error: "generic" };
       } catch (e) {
         if (String(e).includes("UNIQUE constraint failed")) {
@@ -1174,7 +1206,7 @@ export async function action({ params, request, context }: Route.ActionArgs) {
       const roleAllowed = roleKeptOrApprovedSql(descriptionEntities.role, tenant.federationId, "entity_role", role);
       const updated = await updateLinkAsRead(db, linkId, and(linkHere(linkId), roleAllowed), asRead ?? OUTSIDE_RELATIONS, {
         role: role as (typeof ENTITY_ROLES)[number], roleNote, sequence, honorific, attributes: withOfficeSql(func), nameAsRecorded,
-      });
+      }, { userId: user.id, now: Date.now() });
       if (!updated) {
         const refusal = await relationRefusal(db, linkId, linkHere(linkId), asRead, "save");
         if (refusal === null) throw notFound();
@@ -1202,7 +1234,7 @@ export async function action({ params, request, context }: Route.ActionArgs) {
       const { OUTSIDE_RELATIONS, isRelationSide, relationAsReadFrom } = await import("~/lib/relation-as-read");
       const asRead = relationAsReadFrom(formData);
       if (asRead && isRelationSide(asRead)) return { ok: false as const, error: "relation_side_remove" as const };
-      if (!(await deleteLinkAsRead(db, linkId, linkHere(linkId), asRead ?? OUTSIDE_RELATIONS))) {
+      if (!(await deleteLinkAsRead(db, linkId, linkHere(linkId), asRead ?? OUTSIDE_RELATIONS, { userId: user.id, now: Date.now() }))) {
         const refusal = await relationRefusal(db, linkId, linkHere(linkId), asRead, "remove");
         if (refusal === null) throw notFound();
         return { ok: false as const, error: refusal };
@@ -1968,4 +2000,4 @@ function EditMode({
   );
 }
 
-/* @version v0.9.0 */
+/* @version v0.10.0 */

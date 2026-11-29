@@ -1,8 +1,8 @@
 /**
- * Tests — revert action + run-scoped report download (spec §4)
+ * Tests — the revert action and the run-scoped report download
  *
- * Pins the run-detail route's revert intent (the gated compensating act)
- * and the revert report download loader:
+ * This suite pins the run-detail route's revert intent (the gated
+ * compensating act) and the revert report download loader:
  *   - revert gating: a non-complete target is refused (`notComplete`); an
  *     already-reverted target is refused (`alreadyReverted`); an empty
  *     message is refused (`messageRequired`); a valid revert mints the
@@ -18,7 +18,7 @@
  * The staging store is mocked to a shared in-memory backing and the
  * IMPORT_REVERT Workflow binding is stubbed, so no Workflow actually runs.
  *
- * @version v0.6.0
+ * @version v0.10.0
  */
 import { describe, it, expect, beforeAll, beforeEach, vi } from "vitest";
 import { env } from "cloudflare:test";
@@ -237,7 +237,7 @@ describe("revert action — gating", () => {
 
     expect(rc.workflowCreate).toHaveBeenCalledTimes(1);
     const arg = rc.workflowCreate.mock.calls[0][0];
-    expect(arg.id).toBe(`revert-${targetId}`);
+    expect(arg.id).toBe(`revert-${revertRunId}`);
     expect(arg.params).toMatchObject({ runId: revertRunId });
   });
 

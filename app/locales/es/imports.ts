@@ -1,18 +1,18 @@
 /**
  * Spanish translations — imports namespace
  *
- * Este namespace lleva las cadenas en español de toda la superficie del
- * módulo de importaciones en `/admin/imports`: la carga de archivos y la
- * lista de cargas preparadas, la elección de perfiles predefinidos y las
- * superficies para crear, editar y ver perfiles de asignación, el informe
- * de simulación con su tabla de rechazos, la confirmación, la lista de
- * ejecuciones y el detalle de cada una, y la acción de reversión.
+ * This locale namespace carries the Spanish strings for the whole
+ * imports module at `/admin/imports`: the file upload and the list of
+ * staged uploads, the choice of starter profiles, the screens that
+ * create, edit and show mapping profiles, the dry-run report with its
+ * rejections table, the confirmation, the run list and each run's
+ * detail, and the revert action.
  *
- * Español colombiano: tuteo, sin voseo. Las etiquetas, los marcadores de
- * posición y los textos de accesibilidad van en infinitivo; el
- * imperativo con tú se reserva para el texto de ayuda instructivo.
+ * Colombian Spanish, tú-form, no voseo. Labels, placeholders and
+ * accessibility text use the infinitive; the tú imperative is kept for
+ * instructional help text.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 export default {
   title: "Importaciones",
@@ -514,6 +514,7 @@ export default {
       notRevertable: "Esta ejecución no se puede revertir.",
       notComplete: "Esta ejecución no ha terminado, así que aún no se puede revertir.",
       alreadyReverted: "Esta ejecución ya fue revertida.",
+      hasVolumes: "Las siguientes descripciones tienen unidades compuestas en el área de catalogación: {{codes}}. Retira cada unidad compuesta de los proyectos en que está antes de revertir esta ejecución.",
       messageRequired: "Escribe un mensaje que describa esta reversión.",
     },
   },
@@ -528,4 +529,4 @@ export default {
   },
 } as const;
 
-/* @version v0.9.0 */
+/* @version v0.10.0 */

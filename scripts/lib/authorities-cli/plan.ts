@@ -214,6 +214,13 @@
  * code of `target_codes`, both resolved here) and may not name a pair
  * the moves record.
  *
+ * A row may name, in `decision`, the cataloguing query whose ruling it
+ * carries out. No decision can be cited until cataloguing queries return
+ * as tasks: once every row is planned, `planAuthorityCitations`
+ * (`./decisions.ts`) refuses every row whose `decision` is not empty,
+ * and no decision is read. A file whose `decision` cells are all empty
+ * plans as before, and its changelog rows carry no decision.
+ *
  * The rerun contract. A file is applied whole or not at all, so a run of
  * the same file again finds every row done (or "same", which is
  * neither done nor pending) and writes nothing. A file in
@@ -251,7 +258,7 @@
  * among that record's rows changed between the two reads, and is
  * refused; the later read stands for every row both found.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 
 import { functionKey } from "../../../app/lib/export/entities.server";
@@ -311,6 +318,8 @@ import {
   isLedgerRowOp, movedPairs, planBackfillRow, planMoveLedger, readLedgerState, type LedgerPlan, type LedgerState, type LedgerStatus,
 } from "./ledger";
 import { appendAll } from "../arrays";
+import { DECISION_COLUMN, noCitedDecisions, type CitedDecision } from "../cli/decision-citations";
+import { planAuthorityCitations, type AuthorityCitations } from "./decisions";
 
 /** The namespace of the ids `functionRowId` makes. */
 export const FUNCTION_ID_NAMESPACE = "entity-function";
@@ -430,6 +439,10 @@ export interface AuthoritiesState {
   ledger: LedgerState;
   /** The tenant's slug, for the refusals that name it. */
   tenantSlug?: string;
+  /** The decisions the rows cite, by id: those found (`../cli/decision-citations.ts`). */
+  decisions: Map<string, CitedDecision>;
+  /** For each existing entity a citing move names: the decisions its create changelog row cites. */
+  createdCiting: Map<string, Set<string>>;
 }
 
 /** The operation a function row's changelog id is made under, for the rows whose changelog row a rerun reads. */
@@ -454,6 +467,25 @@ async function readIn(rows: RowReader, ids: string[], size: number, query: (part
 }
 
 const FUNCTION_SELECT = `${typed(FUNCTION_COLUMNS)}, rowid AS rid`;
+
+/** The moves a split may cite: their existing targets' creation rows are read. */
+const CITING_MOVES = ["move-link", "move-function", "copy-function"];
+
+/** For each existing entity a citing move names as its target: the decisions its create changelog row cites. */
+async function readCreatedCiting(rows: RowReader, input: ChangeRow[], byCode: Map<string, StoredRecord>): Promise<Map<string, Set<string>>> {
+  const ids = input
+    .filter((r) => r.cells.decision !== "" && CITING_MOVES.includes(r.cells.op))
+    .flatMap((r) => targetCodes(r).filter((c) => !c.startsWith("new:")).map((c) => text(byCode.get(c)?.id)))
+    .filter(Boolean);
+  const out = new Map<string, Set<string>>();
+  for (const r of await readIn(rows, ids, 100, (p) =>
+    `SELECT record_id, decision_id FROM changelog WHERE record_type = 'entity' AND kind = 'create' AND decision_id IS NOT NULL AND record_id IN (${p})`,
+  )) {
+    const id = text(r.record_id);
+    out.set(id, (out.get(id) ?? new Set()).add(text(r.decision_id)));
+  }
+  return out;
+}
 
 /** Everything planning needs, read from the target. */
 export async function readAuthoritiesState(
@@ -642,6 +674,9 @@ export async function readAuthoritiesState(
   return {
     tenantId: scope.tenantId, federationId: F, byCode, byId, functions, fullSets, mergeTargetSets, derived, terms, updateJournalIds, links, pointing, evidenceDescriptions, staleNamed, linkCodes, journalIds, journalFound,
     unsettled, additions, places, linkMoves, deletes, ledger, tenantSlug: scope.tenantSlug,
+    // None is read, as none can be cited (`../cli/decision-citations.ts`).
+    decisions: noCitedDecisions(),
+    createdCiting: await readCreatedCiting(rows, input.rows, byCode),
   };
 }
 
@@ -731,6 +766,8 @@ export interface AuthoritiesPlan {
   deletes: DeletesPlan;
   /** The split and separate ledger rows, of the link moves and of the backfill rows, as `./ledger.ts` plans them. */
   ledger: LedgerPlan;
+  /** The rulings the rows cite (`./decisions.ts`). */
+  citations: AuthorityCitations;
 }
 
 /** The merge's view of a stored record. */
@@ -841,7 +878,7 @@ export function planAuthorities(input: { file: string; rows: ChangeRow[] }, stat
     // a candidate, so a column no operation fills (a document link's certainty) refuses the row too.
     // A link addition may carry authority_name as a check of the record it names (`./additions.ts`).
     const authorityColumns = KEYED_OPS.includes(op) ? (NAME_CHECKED_OPS.includes(op) ? ["authority_name"] : []) : ["authority_code", "authority_name"];
-    const kept = new Set<string>(["op", "changelog_note", ...REVIEWER_COLUMNS, ...authorityColumns]);
+    const kept = new Set<string>(["op", "changelog_note", DECISION_COLUMN, ...REVIEWER_COLUMNS, ...authorityColumns]);
     const stray = Object.keys(c).filter((k) => !kept.has(k)).filter((k, i, a) => {
       if (a.indexOf(k) !== i || allowed.has(k) || c[k] === "") return false;
       const side = ATTRIBUTE_COLUMN.exec(k)?.[1];
@@ -1564,6 +1601,23 @@ export function planAuthorities(input: { file: string; rows: ChangeRow[] }, stat
     }
   }
 
+  // The rulings the rows cite, once every row is planned.
+  // The changes each value update's planner computed, by column: what a cited ruling is checked against.
+  const snake = (key: string) => key.replace(/[A-Z]/g, (m) => `_${m.toLowerCase()}`);
+  const byColumn = (changes: Record<string, { old: unknown; new: unknown }>) =>
+    Object.fromEntries(Object.entries(changes).map(([k, v]) => [snake(k), v]));
+  const changesOf = (row: ChangeRow): Record<string, { old: unknown; new: unknown }> => {
+    if (row.cells.op === "update-entity") return byColumn(plans.find((x) => x.row === row)?.fields?.changes ?? {});
+    if (row.cells.op === "update-place") return byColumn(placed.plan.updates.find((u) => u.row === row)?.changes ?? {});
+    const m = moved.plan.rows.find((x) => x.row === row);
+    if (row.cells.op !== "update-link" || !m || m.status !== "update link") return {};
+    return byColumn(Object.fromEntries(Object.entries(m.set ?? {}).map(([k, v]) => [k, { old: m.link[k] ?? null, new: v }])));
+  };
+  const citations = planAuthorityCitations(plans, {
+    tenantId: state.tenantId, federationId: state.federationId, decisions: state.decisions, byCode: state.byCode, placesByCode: state.places.byCode,
+    changesOf, createdCiting: state.createdCiting,
+  }, refuse);
+
   // The rerun contract: a file applies whole, so a run of it again finds every row done. A file with
   // some rows done and others to write was applied before and has changed since: it is refused whole.
   const done = plans.find((p) => p.status.startsWith("already"));
@@ -1573,7 +1627,7 @@ export function planAuthorities(input: { file: string; rows: ChangeRow[] }, stat
       `(line ${done.row.line} is ${done.status}; line ${pending.row.line} would ${pending.status})`);
   }
 
-  return { rows: plans, refusals, merges, mergeRows, mergeEvidence, additions: added.plan, places: placed.plan, linkMoves: moved.plan, deletes: removed.plan, ledger };
+  return { rows: plans, refusals, merges, mergeRows, mergeEvidence, additions: added.plan, places: placed.plan, linkMoves: moved.plan, deletes: removed.plan, ledger, citations };
 }
 
 /**
@@ -1632,4 +1686,4 @@ export function functionFieldsOf(f: StoredFunction): ComparedFields {
 /** The functions of a record as text, one per line in entry order, as the editor's changelog gives them. */
 export const functionsTextOf = (rows: Array<{ function: unknown }>) => functionsText(rows.map((r) => ({ function: text(r.function) })));
 
-// @version v0.9.0
+// @version v0.10.0

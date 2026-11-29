@@ -27,7 +27,7 @@
  * same guards, and a workspace they may not act in, or shared records
  * of a federation they are no steward of, stop the run.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 import { describe, it, expect, afterAll } from "vitest";
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
@@ -67,12 +67,12 @@ const desc = (id: string, referenceCode: string, legacyIds: string): Description
 function entityDb(rows: AuthorityRow[]): DatabaseSync {
   const db = new DatabaseSync(":memory:");
   db.exec(
-    "CREATE TABLE entities (id TEXT PRIMARY KEY, federation_id TEXT, tenant_id TEXT, entity_code TEXT, merged_into TEXT, legacy_ids TEXT, updated_at INTEGER NOT NULL);" +
-      "CREATE TABLE places (id TEXT PRIMARY KEY, federation_id TEXT, tenant_id TEXT, place_code TEXT, merged_into TEXT, legacy_ids TEXT, updated_at INTEGER NOT NULL);" +
+    "CREATE TABLE entities (id TEXT PRIMARY KEY, federation_id TEXT, tenant_id TEXT, entity_code TEXT, merged_into TEXT, legacy_ids TEXT, updated_at INTEGER NOT NULL, created_by TEXT, updated_by TEXT);" +
+      "CREATE TABLE places (id TEXT PRIMARY KEY, federation_id TEXT, tenant_id TEXT, place_code TEXT, merged_into TEXT, legacy_ids TEXT, updated_at INTEGER NOT NULL, created_by TEXT, updated_by TEXT);" +
       "CREATE TABLE descriptions (id TEXT PRIMARY KEY, tenant_id TEXT, reference_code TEXT, legacy_ids TEXT, updated_at INTEGER NOT NULL, updated_by TEXT);" +
       "CREATE TABLE changelog (id TEXT, record_id TEXT, record_type TEXT, user_id TEXT, note TEXT, diff TEXT, created_at INTEGER, kind TEXT, acted_as TEXT);",
   );
-  const insert = db.prepare("INSERT INTO entities VALUES (?, ?, ?, ?, ?, ?, ?)");
+  const insert = db.prepare("INSERT INTO entities (id, federation_id, tenant_id, entity_code, merged_into, legacy_ids, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)");
   for (const r of rows) insert.run(r.id, r.federationId, r.tenantId, r.code, r.mergedInto, r.legacyIds, r.updatedAt);
   return db;
 }
@@ -348,6 +348,15 @@ describe("dangling place codes", () => {
     ]);
     expect(plan.writes[0].added).toEqual([{ provider: "zasqua-2026-04", id: "nl-z9ruz" }]);
   });
+
+  it("retired codes on an entity or a place stamp updated_by when the run has an actor", () => {
+    const rows = [ent("p-palma", "nl-kp3cv8", 97587)];
+    const plan = planAuthorities("place", [], rows, liveCodesByFederation([], rows), [{ code: "nl-z9ruz", recordId: "p-palma" }]);
+    const sql = buildStatements([plan], { userId: "user_001", now: 1_000, newId: () => "cl-1" });
+    expect(sql.find((s) => s.startsWith("UPDATE places"))).toContain(`updated_by = 'user_001'`);
+    const without = buildStatements([plan], { userId: null, now: 1_000, newId: () => "cl-1" });
+    expect(without.some((s) => s.includes("updated_by"))).toBe(false);
+  });
 });
 
 describe("planDescriptions", () => {
@@ -536,8 +545,8 @@ describe("buildStatements", () => {
     const statements = buildStatements([plan2], opts());
     for (const [change, collides] of [
       ["UPDATE entities SET entity_code = 'ne-x2x2x' WHERE id = 'e1'", true],
-      ["INSERT INTO places VALUES ('p1', 'fed-1', NULL, 'ne-x2x2x', NULL, '[]', 1)", true],
-      ["INSERT INTO places VALUES ('p1', 'fed-2', NULL, 'ne-x2x2x', NULL, '[]', 1)", false],
+      ["INSERT INTO places (id, federation_id, tenant_id, place_code, merged_into, legacy_ids, updated_at) VALUES ('p1', 'fed-1', NULL, 'ne-x2x2x', NULL, '[]', 1)", true],
+      ["INSERT INTO places (id, federation_id, tenant_id, place_code, merged_into, legacy_ids, updated_at) VALUES ('p1', 'fed-2', NULL, 'ne-x2x2x', NULL, '[]', 1)", false],
     ] as const) {
       const db = entityDb(rows2);
       db.exec(change);
@@ -582,6 +591,7 @@ describe("buildStatements", () => {
     expect(changelog[0]).toContain("'entity'");
     expect(changelog[1]).toContain("'description'");
     expect(withUser.find((s) => s.startsWith("UPDATE descriptions"))).toContain("updated_by = 'user_001'");
+    expect(withUser.find((s) => s.startsWith("UPDATE entities"))).toContain("updated_by = 'user_001'");
     const without = buildStatements([plan, descPlan], { ...opts(), userId: null });
     expect(without.some((s) => s.includes("changelog"))).toBe(false);
     expect(without.some((s) => s.includes("updated_by"))).toBe(false);
@@ -649,7 +659,7 @@ describe("who writes the retired codes", () => {
         ('t-far', 'far', 'fed-2', 1);
       INSERT INTO users (id, email, name, tenant_id, is_admin) VALUES ('user_001', 'lead@example.org', 'Lead', 't-lead', 1);
       INSERT INTO descriptions VALUES ('d-lead', 't-lead', 'co-lead-1', '${dj(21)}', 500, NULL), ('d-ahr', 't-ahr', 'co-ahr-1', '${dj(22)}', 500, NULL);`);
-    db.prepare("INSERT INTO entities VALUES (?, ?, ?, ?, ?, ?, ?)").run("e1", "fed-1", null, "ne-aaaaaa", null, dj(1), 500);
+    db.prepare("INSERT INTO entities (id, federation_id, tenant_id, entity_code, merged_into, legacy_ids, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)").run("e1", "fed-1", null, "ne-aaaaaa", null, dj(1), 500);
     return db;
   }
   const reader = (db: DatabaseSync) => async (sql: string) => db.prepare(sql).all() as Record<string, unknown>[];
@@ -697,4 +707,4 @@ describe("who writes the retired codes", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.10.0

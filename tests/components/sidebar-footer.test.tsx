@@ -11,7 +11,7 @@
  * over the real locale bundles, inside `createRoutesStub`, as
  * `tests/admin/users-reach.test.tsx` does.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 import { describe, it, expect } from "vitest";
 import React from "react";
@@ -24,7 +24,7 @@ import { Sidebar, type SidebarTenant, type SidebarUser } from "../../app/compone
 import { VERSION } from "../../app/components/layout/footer";
 
 const tenant: SidebarTenant = {
-  crowdsourcingEnabled: false,
+  workSystemEnabled: false,
   vocabularyHubEnabled: false,
   publishPipelineEnabled: false,
   multiRepositoryEnabled: false,
@@ -93,4 +93,4 @@ describe("the foot of the sidebar", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.10.0

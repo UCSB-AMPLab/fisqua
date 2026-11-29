@@ -89,7 +89,21 @@
  * (`./ledger.ts`) come between the link moves and the deletes, in each
  * of the three parts.
  *
- * @version v0.9.0
+ * A row that cites a decision (`./decisions.ts`) writes it into the
+ * `decision_id` of every changelog row it writes, here and in each part
+ * above; the merges, composed together, write the decision every merge
+ * row cites; the ledger rows of the merges and the link moves carry it
+ * in their `detail`. Each record an earlier file made for a split this
+ * file's moves go to still has a create changelog row citing the split.
+ * No row can cite a decision now (`../cli/decision-citations.ts`), so
+ * every changelog row this module writes reads `decision_id` NULL.
+ *
+ * Every record the file writes takes the actor as `updated_by`
+ * (migration 0137): one whose fields it sets, and one whose function
+ * rows it moves, copies, renames or deletes, which the journal records as
+ * an update of that record.
+ *
+ * @version v0.10.0
  */
 
 import { and, eq } from "drizzle-orm";
@@ -119,6 +133,8 @@ import {
 } from "./plan";
 import { appendAll, maxOf } from "../arrays";
 import { escapeSql } from "../sql";
+import { citing, citingComposer } from "../cli/decision-citations";
+import type { ChangeRow } from "./change-file";
 
 export interface BuildOptions {
   userId: string;
@@ -183,7 +199,17 @@ export function buildAuthorityStatements(
 ): BuildResult {
   const F = opts.federationId;
   const scope = eq(entities.federationId, F);
+  // The decision a row cites, which every changelog row it writes carries.
+  const cites = (row: ChangeRow) => plan.citations.decisionOf.get(row) ?? null;
   const before: string[] = [];
+  // A record an earlier file made for a split this file's moves carry on: its creation row still cites the split.
+  for (const m of plan.citations.madeEarlier) {
+    before.push(guard(
+      `EXISTS (SELECT 1 FROM changelog WHERE record_id = ${escapeSql(m.entityId)} AND record_type = 'entity' AND kind = 'create' ` +
+        `AND decision_id = ${escapeSql(m.decisionId)})`,
+      "a record a split's moves go to was not made citing the split",
+    ));
+  }
   const writes: any[] = [];
   const raw: string[] = [];
   const after: string[] = [];
@@ -247,7 +273,7 @@ export function buildAuthorityStatements(
       writes.push(db.insert(changelog).values({
         id: p.journalId!, recordId: source, recordType: "entity", userId: opts.userId, note: p.note,
         diff: JSON.stringify({ functions: { old: beforeText, new: textOf(source) }, ...diff, foldedInto: { old: null, new: [{ record: source, row: fold.id }] } }),
-        runId: null, kind: "update", createdAt: opts.now, actedAs: opts.actedAs ?? null,
+        runId: null, kind: "update", createdAt: opts.now, actedAs: opts.actedAs ?? null, ...citing(cites(p.row)),
       }));
       journalIds.push(p.journalId!);
       continue;
@@ -277,7 +303,7 @@ export function buildAuthorityStatements(
       // Under the id that names this row and its record: a rerun's evidence.
       writes.push(db.insert(changelog).values({
         id: p.journalId!, recordId: source, recordType: "entity", userId: opts.userId, note: p.note, diff: JSON.stringify(diff),
-        runId: null, kind: "update", createdAt: opts.now, actedAs: opts.actedAs ?? null,
+        runId: null, kind: "update", createdAt: opts.now, actedAs: opts.actedAs ?? null, ...citing(cites(p.row)),
       }));
       journalIds.push(p.journalId!);
       continue;
@@ -308,7 +334,7 @@ export function buildAuthorityStatements(
       bump(t.id);
       const pick = (v: Partial<Record<FillableFunctionField, string | null>>) =>
         Object.fromEntries(Object.keys(t.foldInto!.set).map((k) => [k, v[k as FillableFunctionField] ?? null]));
-      writes.push(composeJournalEntry(db, {
+      writes.push(composeJournalEntry(citingComposer(db, cites(p.row)), {
         recordId: t.id, recordType: "entity", userId: opts.userId, kind: "update",
         diff: { functionFields: { old: { id: into, function: t.foldInto.function, ...pick(before) }, new: { id: into, function: t.foldInto.function, ...pick(after) } } },
         note: p.note, now: opts.now, actedAs: opts.actedAs ?? null,
@@ -357,11 +383,11 @@ export function buildAuthorityStatements(
         writes.push(db.insert(changelog).values({
           id: p.journalId, recordId: entry.recordId, recordType: entry.recordType, userId: entry.userId, note: entry.note,
           diff: JSON.stringify({ ...entry.diff, ...(folds.length > 0 ? { foldedInto: { old: null, new: folds } } : {}) }),
-          runId: null, kind: entry.kind, createdAt: entry.now, actedAs: entry.actedAs,
+          runId: null, kind: entry.kind, createdAt: entry.now, actedAs: entry.actedAs, ...citing(cites(p.row)),
         }));
         journalIds.push(p.journalId);
       } else {
-        writes.push(composeJournalEntry(db, entry));
+        writes.push(composeJournalEntry(citingComposer(db, cites(p.row)), entry));
       }
     }
   }
@@ -382,12 +408,15 @@ export function buildAuthorityStatements(
     // Under the id made from the file and the record (`entityUpdateJournalId`): a rerun's evidence.
     writes.push(db.insert(changelog).values({
       id: p.journalId!, recordId: o.id, recordType: "entity", userId: opts.userId, note: o.note, diff: JSON.stringify(o.changes),
-      runId: null, kind: "update", createdAt: opts.now, actedAs: opts.actedAs ?? null,
+      runId: null, kind: "update", createdAt: opts.now, actedAs: opts.actedAs ?? null, ...citing(cites(p.row)),
     }));
     journalIds.push(p.journalId!);
   }
+  // Every record whose version moves here is one a row of the file writes
+  // and journals as an update (its fields or its function rows), so each
+  // takes the actor as its last editor.
   for (const [id, v] of versions) {
-    writes.push(db.update(entities).set({ ...(fieldSets.get(id) ?? {}), updatedAt: v.to }).where(and(scope, eq(entities.id, id))));
+    writes.push(db.update(entities).set({ ...(fieldSets.get(id) ?? {}), updatedBy: opts.userId, updatedAt: v.to }).where(and(scope, eq(entities.id, id))));
   }
   for (const t of terms) raw.push(recountStatement(t, F, opts.tenantId, opts.now));
 
@@ -407,10 +436,13 @@ export function buildAuthorityStatements(
       userId: opts.userId, actedAs: opts.actedAs ?? null, now: opts.now, tenantId: opts.tenantId, functionsByEntity, pointing: state.pointing, staleNamed: state.staleNamed,
       source: {
         reason: (row) => noteOf(row.ref),
-        detail: (row) => ({ file: opts.file, line: lineOf(row.ref), evidence: plan.mergeEvidence.get(row.ref) }),
+        detail: (row) => ({
+          file: opts.file, line: lineOf(row.ref), evidence: plan.mergeEvidence.get(row.ref),
+          ...(plan.citations.mergeDecision ? { decision: plan.citations.mergeDecision } : {}),
+        }),
         labelNote: (rows) => [...new Set(rows.map((r) => noteOf(r.ref)))].join("\n"),
       },
-    }, db);
+    }, citingComposer(db, plan.citations.mergeDecision));
     // Every link the entity merges write, each loser's links (moved or dropped) and the links whose
     // related_to a drop repoints, is in a description of the acting tenant: a constant, not a value read.
     const written: string[] = [];
@@ -520,13 +552,15 @@ export function buildAuthorityStatements(
 
   const additions = buildAdditionStatements(plan.additions, state.additions, {
     userId: opts.userId, actedAs: opts.actedAs ?? null, now: opts.now, tenantId: opts.tenantId, federationId: F, owner: opts.owner ?? null, recordColumns: RECORD_READ,
+    decisionOf: cites,
   });
 
   const placed = buildPlaceStatements(plan.places, state.places, {
     userId: opts.userId, actedAs: opts.actedAs ?? null, now: opts.now, tenantId: opts.tenantId, federationId: F, owner: opts.owner ?? null, file: opts.file,
+    decisionOf: cites, mergeDecision: plan.citations.placeMergeDecision,
   });
-  const moves = buildLinkMoveStatements(plan.linkMoves, state.linkMoves, { userId: opts.userId, now: opts.now, tenantId: opts.tenantId, actedAs: opts.actedAs ?? null });
-  const ledger = buildLedgerStatements(plan.ledger, { userId: opts.userId, now: opts.now, federationId: F });
+  const moves = buildLinkMoveStatements(plan.linkMoves, state.linkMoves, { userId: opts.userId, now: opts.now, tenantId: opts.tenantId, actedAs: opts.actedAs ?? null, decisionOf: cites });
+  const ledger = buildLedgerStatements(plan.ledger, { userId: opts.userId, now: opts.now, federationId: F, decisionOf: cites });
   const deletes = buildDeleteStatements(plan.deletes, { userId: opts.userId, now: opts.now, tenantId: opts.tenantId, federationId: F });
 
   const sql = [
@@ -545,4 +579,4 @@ export function buildAuthorityStatements(
   };
 }
 
-// @version v0.9.0
+// @version v0.10.0

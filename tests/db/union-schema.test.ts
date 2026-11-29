@@ -1,7 +1,9 @@
 /**
  * Tests — union schema
  *
- * This suite verifies the 9 confirmed-dead columns are dropped; the 6 new
+ * This suite verifies the 8 confirmed-dead columns that stay dropped are
+ * absent, and that `descriptions.related_materials`, dropped by 0036, is
+ * present again since 0136; the 6 new
  * columns + 3 legacyIds JSON columns are added; places.fclass CHECK
  * rejects values outside P/H/A/T/S; anticipatory bibliographic +
  * external-authority columns survive drizzle/0036; descriptions
@@ -10,7 +12,7 @@
  * omit it; per-standard validators live in
  * `app/lib/validation/standard-aware-description.ts`.
  *
- * @version v0.4.2
+ * @version v0.10.0
  */
 
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
@@ -54,8 +56,8 @@ describe("union schema", () => {
     db = drizzle(env.DB, { schema });
   });
 
-  it("drops — historicalGobernacion, historicalPartido, historicalRegion, countryCode, adminLevel1, adminLevel2, wikidataId on places; legalStatus on entities; relatedMaterials on descriptions all gone", async () => {
-    // 9 confirmed-dead columns gone from D1 per migration 0036.
+  it("drops — historicalGobernacion, historicalPartido, historicalRegion, countryCode, adminLevel1, adminLevel2, wikidataId on places; legalStatus on entities all gone; relatedMaterials on descriptions back since 0136", async () => {
+    // Confirmed-dead columns gone from D1 per migration 0036.
     expect(await columnExists("places", "historical_gobernacion")).toBe(false);
     expect(await columnExists("places", "historical_partido")).toBe(false);
     expect(await columnExists("places", "historical_region")).toBe(false);
@@ -64,7 +66,8 @@ describe("union schema", () => {
     expect(await columnExists("places", "admin_level_2")).toBe(false);
     expect(await columnExists("places", "wikidata_id")).toBe(false);
     expect(await columnExists("entities", "legal_status")).toBe(false);
-    expect(await columnExists("descriptions", "related_materials")).toBe(false);
+    // Dropped in 0036 as empty and restored in 0136 as a text field.
+    expect(await columnExists("descriptions", "related_materials")).toBe(true);
   });
 
   it("adds — places.fclass, descriptions.publicationTitle, descriptions/places/entities.legacyIds, entities.dbeId all exist", async () => {

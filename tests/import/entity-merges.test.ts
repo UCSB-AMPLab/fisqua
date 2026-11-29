@@ -40,7 +40,7 @@
  *     function row added to or taken from a loser after the read fails
  *     the file.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 import { describe, it, expect } from "vitest";
 import { DatabaseSync } from "node:sqlite";
@@ -151,14 +151,14 @@ PRAGMA foreign_keys = ON;
 CREATE TABLE entities (id TEXT PRIMARY KEY, federation_id TEXT NOT NULL, tenant_id TEXT, entity_code TEXT,
   display_name TEXT NOT NULL, sort_name TEXT NOT NULL, name_variants TEXT DEFAULT '[]', merged_into TEXT, wikidata_id TEXT,
   viaf_id TEXT, dbe_id TEXT, sources TEXT, legacy_ids TEXT NOT NULL DEFAULT '[]', created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL);
+  updated_at INTEGER NOT NULL, created_by TEXT, updated_by TEXT);
 CREATE TABLE description_entities (id TEXT PRIMARY KEY, description_id TEXT NOT NULL, entity_id TEXT NOT NULL,
   role TEXT NOT NULL, role_note TEXT, role_raw TEXT, sequence INTEGER NOT NULL DEFAULT 0, honorific TEXT,
   name_as_recorded TEXT, created_at INTEGER NOT NULL, related_to TEXT REFERENCES description_entities(id) ON DELETE NO ACTION, relation_certainty TEXT,
   attributes TEXT NOT NULL DEFAULT '{}');
 CREATE UNIQUE INDEX de_unique_idx ON description_entities (description_id, entity_id, role, COALESCE(related_to, ''));
 CREATE TABLE changelog (id TEXT PRIMARY KEY, record_id TEXT NOT NULL, record_type TEXT NOT NULL, user_id TEXT NOT NULL,
-  note TEXT, diff TEXT NOT NULL, run_id TEXT, kind TEXT NOT NULL DEFAULT 'update', created_at INTEGER NOT NULL, acted_as TEXT);
+  note TEXT, diff TEXT NOT NULL, run_id TEXT, kind TEXT NOT NULL DEFAULT 'update', created_at INTEGER NOT NULL, acted_as TEXT, decision_id TEXT, task_id TEXT, reviewed_by TEXT);
 CREATE TABLE authority_operations (id TEXT PRIMARY KEY, federation_id TEXT NOT NULL, record_type TEXT NOT NULL,
   operation TEXT NOT NULL, source_id TEXT NOT NULL, target_id TEXT, user_id TEXT NOT NULL, detail TEXT, created_at INTEGER NOT NULL);
 CREATE TABLE descriptions (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL);
@@ -369,6 +369,9 @@ describe("the SQL", () => {
     expect(JSON.parse(rows[juana.code].name_variants)).toEqual([]);
     expect(rows[escovar.code].merged_into).toBe(escavar.id);
     expect(rows[escovar.code].sources).toBe(`Merged into Joseph Escovar (${escavar.code}) on 2025-10-24`);
+    // Survivor and loser take the actor as their last editor.
+    const by = Object.fromEntries((db.prepare("SELECT entity_code, updated_by FROM entities").all() as any[]).map((r) => [r.entity_code, r.updated_by]));
+    for (const e of [escavar, escovar, gregorio, gregario, juana, juanA]) expect(by[e.code]).toBe(opts.userId);
     expect(rows[gregario.code].sources).toBe(`Libro 3\nMerged into Gregorio Paniso (${gregorio.code}) on 2025-10-24`);
     for (const [e, s] of built.finalVariants) expect(JSON.parse(s)).toEqual(plan.groups.find((g) => g.survivor.id === e)!.finalVariants);
 
@@ -825,4 +828,4 @@ describe("who merges, on a member workspace", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.10.0

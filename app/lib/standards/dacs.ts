@@ -27,25 +27,18 @@
  * label override; per-standard locale overrides flag it as the
  * Rights Statements area for DACS tenants.
  *
- * Schema-coverage note: an earlier design proposed
- * `descriptionsArchivists`, `revisionHistory`, and
- * `languageOfDescription` columns for the DACS `description_control`
- * section. None of those columns exist on `descriptions` in
- * `app/db/schema.ts` — only the 5 union-schema additions from
- * `drizzle/0036_union_schema.sql` (adminBiogHistory,
- * preferredCitation, acquisitionInfo, systemOfArrangement,
- * physicalCharacteristics) and the standard-neutral columns. Adding
- * those three would either require a follow-up schema migration or
- * leave render dereferences against `description[col]` returning
- * undefined. For v0.4 the DACS config uses only existing schema
- * columns; if a real DACS tenant onboards and needs those three,
- * surface as a schema follow-up.
+ * Schema-coverage note: DACS § 8.1 Description Control has no section
+ * here. `descriptions` has no columns for its parts (sources used,
+ * rules or conventions, archivist and date), and a config field naming
+ * a missing column would render against `description[col]` as
+ * undefined, so the config declares only columns `app/db/schema.ts`
+ * has. Processing information is § 7.1.8, in the notes area.
  *
  * [CITED: https://saa-ts-dacs.github.io/dacs/06_part_I/02_chapter_01.html]
  *   Society of American Archivists — DACS, Chapter 1: Levels of
  *   Description and Required Elements (canonical online source).
  *
- * @version v0.4.0
+ * @version v0.10.0
  */
 
 import type { DescriptionLevel, StandardConfig } from "./types";
@@ -307,6 +300,20 @@ export const DACS_CONFIG: StandardConfig = {
         { column: "locationOfOriginals", primitive: "text", requiredAt: [] },
         { column: "locationOfCopies", primitive: "text", requiredAt: [] },
         {
+          column: "relatedMaterials",
+          primitive: "textarea",
+          requiredAt: [],
+          hints: { rows: 4 },
+          guidance: "6.3",
+        },
+        {
+          column: "publicationNote",
+          primitive: "textarea",
+          requiredAt: [],
+          hints: { rows: 4 },
+          guidance: "6.4",
+        },
+        {
           column: "findingAids",
           primitive: "textarea",
           requiredAt: [],
@@ -315,7 +322,8 @@ export const DACS_CONFIG: StandardConfig = {
       ],
     },
     {
-      // DACS § 7 — Notes (includes preferred citation, § 7.1.5)
+      // DACS § 7 — Notes (preferred citation, § 7.1.5; processing
+      // information, § 7.1.8)
       id: "notes",
       fields: [
         {
@@ -332,6 +340,13 @@ export const DACS_CONFIG: StandardConfig = {
         },
         // Recommended (not required) per DACS § 7.1.5.
         { column: "preferredCitation", primitive: "text", requiredAt: [] },
+        {
+          column: "processingInfo",
+          primitive: "textarea",
+          requiredAt: [],
+          hints: { rows: 3 },
+          guidance: "7.1.8",
+        },
       ],
     },
     {
@@ -374,4 +389,4 @@ export const DACS_CONFIG: StandardConfig = {
   requiredFieldsForLevel: (level) => DACS_REQUIRED_BY_LEVEL[level] ?? [],
 };
 
-/* @version v0.4.0 */
+/* @version v0.10.0 */

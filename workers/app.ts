@@ -32,7 +32,11 @@
  * request (the app identity, the host suffix tenant subdomains hang off,
  * a mail transport, the media object reader) is assembled here from
  * `env` and handed in, so the sweeps themselves stay free of Worker
- * plumbing.
+ * plumbing. A third cron, daily, runs the preservation registry dump
+ * (`app/lib/preservation/dump.server.ts`) and nothing else; the handler
+ * recognises it by its cron string before the dispatch map is read. A
+ * missing dump secret logs a safe line and skips the dump, and any other
+ * failure is logged by its error name only.
  *
  * Before any of that, the request side refuses two kinds of request with
  * a bare 403 (`app/lib/same-origin.server.ts`). The first is a
@@ -58,7 +62,7 @@
  * server build for the app and is resolved during the bundle step, not at
  * runtime.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 
 import { createRequestHandler, RouterContextProvider } from "react-router";
@@ -67,6 +71,7 @@ import { Resend } from "resend";
 import { getAppConfig } from "../app/lib/config.server";
 import { formatRecheckResult, recheckFailureLine, runDuplicateRecheck } from "../app/lib/duplicate-recheck.server";
 import { scheduledJobs } from "../app/lib/scheduled-dispatch";
+import { DUMP_CRON, runRegistryDump } from "../app/lib/preservation/dump.server";
 import { runNotificationSweep } from "../app/lib/notification-sweep.server";
 import { runPipelineSweep } from "../app/lib/pipeline/sweep.server";
 import { getMediaObjectReader } from "../app/lib/pipeline/store.server";
@@ -164,6 +169,10 @@ export default {
   },
 
   async scheduled(controller, env, ctx) {
+    if (controller.cron === DUMP_CRON) {
+      await runRegistryDumpTick(env);
+      return;
+    }
     const jobs = scheduledJobs(controller.cron);
     if (jobs.includes("duplicates")) await runDuplicateRecheckTick(env);
     if (jobs.includes("sweeps")) await runSweeps(env);
@@ -187,6 +196,18 @@ async function runDuplicateRecheckTick(env: Env): Promise<void> {
     console.log(formatRecheckResult(r));
   } catch (err) {
     console.error(recheckFailureLine(err));
+  }
+}
+
+// The preservation registry dump, on its own daily cron, so the five- and
+// fifteen-minute ticks never carry it. A missing secret is logged and
+// skipped inside the run; any other failure is logged by its error name
+// only and swallowed.
+async function runRegistryDumpTick(env: Env): Promise<void> {
+  try {
+    await runRegistryDump(env, { now: Date.now() });
+  } catch (err) {
+    console.error(`registry dump failed: ${err instanceof Error ? err.name : "error"}`);
   }
 }
 
@@ -255,4 +276,4 @@ async function runSweeps(env: Env): Promise<void> {
   );
 }
 
-// @version v0.9.0
+// @version v0.10.0

@@ -19,7 +19,7 @@
  * Markdown and are stored as given, apart from surrounding whitespace.
  * The changelog records the new fields as it records the others.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -113,10 +113,13 @@ async function seedRepository() {
   return repo;
 }
 
-/** Every column of `before` and `after` except `changed` and the version is equal. */
+/**
+ * Every column of `before` and `after` except `changed`, the version and
+ * the editor's stamp (`updatedBy`, migration 0138) is equal.
+ */
 function expectUnchangedExcept(before: Record<string, unknown>, after: Record<string, unknown>, changed: string[]) {
   for (const [col, value] of Object.entries(before)) {
-    if (changed.includes(col) || col === "updatedAt") continue;
+    if (changed.includes(col) || col === "updatedAt" || col === "updatedBy") continue;
     expect(after[col], col).toEqual(value);
   }
 }
@@ -340,4 +343,4 @@ describe("repository edit save: institution record fields", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.10.0

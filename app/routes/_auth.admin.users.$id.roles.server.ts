@@ -9,7 +9,7 @@
  * request. The route's loader reads `writableRoleFlags` to decide which
  * checkboxes to enable; its action calls `applyUpdateRoles`.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 
 import type { DrizzleD1Database } from "drizzle-orm/d1";
@@ -30,11 +30,11 @@ import { readIsPlatformAdmin } from "../lib/platform-admin.server";
 const FLAG_CAPABILITY: Partial<
   Record<
     RoleFlag,
-    "crowdsourcingEnabled" | "authoritiesEnabled" | "importsEnabled" | "digitizationEnabled"
+    "workSystemEnabled" | "authoritiesEnabled" | "importsEnabled" | "digitizationEnabled"
   >
 > = {
-  isCollabAdmin: "crowdsourcingEnabled",
-  isCataloguer: "crowdsourcingEnabled",
+  isCollabAdmin: "workSystemEnabled",
+  isCataloguer: "workSystemEnabled",
   isAuthoritiesAdmin: "authoritiesEnabled",
   isImportsAdmin: "importsEnabled",
   isDigitizationAdmin: "digitizationEnabled",
@@ -42,14 +42,14 @@ const FLAG_CAPABILITY: Partial<
 
 /**
  * The flags of `flags` the workspace has the area for: the cataloguing
- * pair needs crowdsourcing, and each area admin needs its area. The
+ * pair needs the work system, and each area admin needs its area. The
  * others belong to every workspace.
  */
 export function writableRoleFlags(
   flags: readonly RoleFlag[],
   tenant: Pick<
     Tenant,
-    "crowdsourcingEnabled" | "authoritiesEnabled" | "importsEnabled" | "digitizationEnabled"
+    "workSystemEnabled" | "authoritiesEnabled" | "importsEnabled" | "digitizationEnabled"
   >,
 ): RoleFlag[] {
   return flags.filter((flag) => {
@@ -159,4 +159,4 @@ export async function applyUpdateRoles(args: {
   });
 }
 
-// @version v0.9.0
+// @version v0.10.0

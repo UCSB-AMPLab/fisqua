@@ -21,7 +21,7 @@
  * `dbe_id` is written as that export's integer. `gender`,
  * `known_only_from_relation` and `qualified_name` are written as stored.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 import { describe, it, expect } from "vitest";
 import {
@@ -134,7 +134,7 @@ describe("formatEntity", () => {
     expect(result.name_variants).toEqual(["Juan Cruz", "J. de la Cruz"]);
   });
 
-  it("sets particle to null (no D1 column, per research A4)", () => {
+  it("sets particle to null (the entities table has no column for it)", () => {
     const result = formatEntity(makeEntityRow());
     expect(result.particle).toBeNull();
   });
@@ -402,4 +402,4 @@ describe("modified_at (place)", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.10.0

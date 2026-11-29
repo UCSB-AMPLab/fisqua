@@ -87,7 +87,7 @@
  * Every value here is a test value: no real tenant, bucket, endpoint,
  * reference code or digest.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 import { describe, it, expect } from "vitest";
 import { createHash } from "node:crypto";
@@ -587,7 +587,7 @@ describe("the capture manifest", () => {
       message = (err as Error).message;
     }
     expect(message.split("\n")).toHaveLength(MAX_SHAPE_PROBLEMS + 2);
-  }, 60_000);
+  }, 300_000); // CI runners run this up to ten times slower than a workstation.
 
   it.each(REFUSED)("refuses the whole file with %s, naming the problem", (_name, make, path) => {
     let message = "";
@@ -1881,4 +1881,4 @@ describe("who acts, and the guards that open the SQL file", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.10.0

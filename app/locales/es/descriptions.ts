@@ -25,7 +25,7 @@
  * `preferís`, `sabés`, `tenés`, `sos`; siempre `quieres`, `prefieres`,
  * `sabes`, `tienes`, `eres`.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 export default {
   // Página
@@ -99,8 +99,12 @@ export default {
       "En el caso de que la unidad de descripción esté formada por copias, indicar la existencia, localización, disponibilidad y/o eliminación de los originales.",
     "locationOfCopies.isadg":
       "Indicar la existencia, localización y disponibilidad de copias de la unidad de descripción.",
+    "relatedMaterials.isadg": "Identificar las unidades de descripción relacionadas.",
+    "publicationNote.isadg":
+      "Identificar cualquier tipo de publicación que trate o esté basada en el uso, estudio o análisis de la unidad de descripción.",
     "notes.isadg":
       "Dar información que no haya podido ser incluida en ninguna de las otras áreas.",
+    "processingInfo.isadg": "Explicar quién y cómo ha preparado la descripción.",
     // DACS: Describing Archives: A Content Standard, 2019.0.3 (Society
     // of American Archivists), del "Purpose and Scope" de cada elemento.
     // A diferencia de ISAD(G), DACS NO tiene edición en español: estas
@@ -128,6 +132,14 @@ export default {
       "Este elemento aporta información sobre las restricciones de acceso derivadas de la naturaleza de la información contenida en los materiales descritos, como las que imponen el donante, el repositorio o requisitos legales o reglamentarios.",
     "language.dacs":
       "Este elemento identifica las lenguas, escrituras y sistemas de símbolos empleados en los materiales descritos, sobre todo en cuanto puedan afectar su uso.",
+    "relatedMaterials.dacs":
+      "Este elemento indica la existencia y la ubicación de materiales de archivo que, por su procedencia, su ámbito de actividad o su tema, guardan una relación estrecha con los materiales descritos, ya sea en el mismo repositorio, en otros repositorios o en otra parte.",
+    "publicationNote.dacs":
+      "Este elemento identifica las publicaciones que tratan sobre los materiales descritos o que se basan en su uso, estudio o análisis.",
+    // El "Purpose and Scope" de 7.1 abarca todas las notas, así que aquí
+    // se traduce la regla que cita el config, la 7.1.8.
+    "processingInfo.dacs":
+      "Consigna la información que pueda influir en cómo se interpretan los documentos o se entiende lo que dice el instrumento de descripción: lo que hicieron el archivista, los custodios o los productores de los documentos, o las convenciones del propio instrumento.",
     // RAD: Rules for Archival Description (Canadian Council of
     // Archives), capítulo 1, versión revisada de julio de 2008. El texto
     // de RAD tiene todos los derechos reservados, así que estos son
@@ -153,6 +165,8 @@ export default {
       "Las funciones o actividades de las que provienen los documentos, la relación entre ellos, cómo están organizados y sus tipos documentales, además del periodo, la materia y el ámbito geográfico que abarcan.",
     "systemOfArrangement.rad":
       "La organización que ayuda a entender los documentos pero no cabe en alcance y contenido: una reorganización hecha por el productor, la ordenación hecha por el archivista, un cambio en el cuadro de clasificación.",
+    "relatedMaterials.rad":
+      "Grupos de documentos que están fuera de la unidad descrita y guardan una relación significativa con ella porque comparten la responsabilidad de su creación o el ámbito de actividad.",
     "notes.rad":
       "Información descriptiva que no cabe en ninguna otra área.",
   },
@@ -269,12 +283,20 @@ export default {
     // Materiales relacionados
     locationOfOriginals: "Localización de originales",
     locationOfCopies: "Localización de copias",
+    relatedMaterials: "Unidades de descripción relacionadas",
+    "relatedMaterials.dacs": "Materiales de archivo relacionados",
+    "relatedMaterials.rad": "Grupos de documentos relacionados",
+    publicationNote: "Nota de publicaciones",
     findingAids: "Instrumentos de descripción",
 
     // Notas / citación
     notes: "Notas",
     internalNotes: "Notas internas",
     preferredCitation: "Citación preferida",
+
+    // Control de la descripción
+    processingInfo: "Nota del archivista",
+    "processingInfo.dacs": "Información sobre el procesamiento",
 
     // Adquisición (DACS)
     acquisitionInfo: "Información de adquisición",
@@ -408,6 +430,8 @@ export default {
   // Base form: i18next falls back to it when Spanish selects the "many" category.
   error_delete_blocked:
     "No se puede eliminar porque tiene {{count}} descripciones subordinadas.",
+  error_delete_has_volume:
+    "Esta descripción tiene una unidad compuesta en el área de catalogación. Retira la unidad compuesta de los proyectos en que está antes de eliminar la descripción.",
   error_delete_cascade:
     "Al eliminar esta descripción se eliminarán {{entityCount}} vínculos con entidades y {{placeCount}} vínculos con lugares.",
   error_delete_confirm:
@@ -495,4 +519,4 @@ export default {
   next_page: "Página siguiente",
 } as const;
 
-/* @version v0.9.0 */
+/* @version v0.10.0 */

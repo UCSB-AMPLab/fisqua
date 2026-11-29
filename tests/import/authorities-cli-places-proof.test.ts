@@ -21,7 +21,7 @@
  * `place-merges_production_2026-10-24T23-29-09Z.json` and `.sql`); the
  * artefacts are read and never written.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -76,5 +76,5 @@ describe("the 24 October place merge list as merge-place rows", () => {
     console.log(`place merge proof: ${f.rows.length} rows, ${r.totals.placeLinksMovedByMerges} links moved, ${r.totals.placeLinksDroppedByMerges} dropped; ` +
       `${r.statements} statements, ${r.bytes} bytes, largest ${r.largest} (budget ${STATEMENT_BUDGET})`);
     expect(r.largest).toBeLessThanOrEqual(STATEMENT_BUDGET);
-  }, 120_000);
+  }, 600_000); // CI runners run this up to ten times slower than a workstation.
 });

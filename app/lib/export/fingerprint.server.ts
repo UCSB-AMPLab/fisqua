@@ -59,7 +59,7 @@
  * entry. A forced run computes and records the fingerprint but never
  * skips.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 
 import { and, asc, eq, gt, inArray, like } from "drizzle-orm";
@@ -71,7 +71,7 @@ import { liveFormerCodes } from "./pipeline.server";
 import type { ExportTenant } from "./types";
 
 /** Raised whenever the bytes a per-fonds file is written with change. */
-export const EXPORT_FORMAT_VERSION = 2;
+export const EXPORT_FORMAT_VERSION = 3;
 
 /** The per-fonds step kinds that keep a fingerprint. */
 export type FingerprintKind = "descriptions" | "children" | "ead" | "dc";
@@ -307,4 +307,4 @@ export async function runUnlessUnchanged<R extends object>(
   return { ...result, skipped: false };
 }
 
-// @version v0.9.0
+// @version v0.10.0

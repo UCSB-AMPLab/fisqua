@@ -15,7 +15,7 @@
  * `volumes` directly — keeping every status change behind one
  * guarded handler is what lets the state machine stay enforceable.
  *
- * @version v0.7.0
+ * @version v0.10.0
  */
 
 import { userContext, tenantContext } from "../context";
@@ -36,6 +36,7 @@ export async function action({ request, context }: Route.ActionArgs) {
   const { WORKFLOW_ROLE_PRECEDENCE } = await import("../lib/workflow");
   const { transitionVolumeStatus } = await import("../lib/workflow.server");
   const { volumes } = await import("../db/schema");
+  const { volumeInProjectSql, requireVolumeRole } = await import("../lib/project-volumes.server");
 
   const user = context.get(userContext);
   const tenant = context.get(tenantContext);
@@ -43,7 +44,7 @@ export async function action({ request, context }: Route.ActionArgs) {
 
   // Crowdsourcing endpoint: 404 where the tenant does not have the
   // module, matching the member routes that call it.
-  requireCapability(tenant, "crowdsourcing");
+  requireCapability(tenant, "work_system");
 
   const formData = await request.formData();
   const volumeId = formData.get("volumeId") as string;
@@ -77,7 +78,7 @@ export async function action({ request, context }: Route.ActionArgs) {
   const [linkedVolume] = await db
     .select({ id: volumes.id })
     .from(volumes)
-    .where(and(eq(volumes.id, volumeId), eq(volumes.projectId, projectId)))
+    .where(and(eq(volumes.id, volumeId), eq(volumes.tenantId, tenant.id), volumeInProjectSql(projectId)))
     .limit(1)
     .all();
 
@@ -88,13 +89,24 @@ export async function action({ request, context }: Route.ActionArgs) {
     );
   }
 
+  // The roles that count are the user's in every project that holds the
+  // volume, not only in the project the request names.
+  const { memberships: volumeMemberships } = await requireVolumeRole(
+    db,
+    tenant,
+    user.id,
+    volumeId,
+    [...PROJECT_ROLES],
+    user.isAdmin
+  );
+
   // All held roles, not the first row: previously a user holding both
   // reviewer and cataloguer memberships got whichever role the DB
   // returned first, making transition permissions row-order-dependent.
   // The transition machine is role-partitioned, so every held role is
   // passed and a move is allowed if any of them permits it.
   const heldRoles: WorkflowRole[] = WORKFLOW_ROLE_PRECEDENCE.filter((r) =>
-    memberships.some((m) => m.role === r)
+    volumeMemberships.some((m) => m.role === r)
   );
   const userRoles: WorkflowRole[] =
     heldRoles.length > 0 ? heldRoles : ["cataloguer"];
@@ -106,6 +118,7 @@ export async function action({ request, context }: Route.ActionArgs) {
       targetStatus as VolumeStatus,
       user.id,
       userRoles,
+      projectId,
       comment
     );
     return Response.json({ ok: true });
@@ -121,3 +134,5 @@ export async function action({ request, context }: Route.ActionArgs) {
     return Response.json({ ok: false, error: "generic" }, { status: 500 });
   }
 }
+
+// @version v0.10.0
