@@ -86,7 +86,7 @@
  * Cloudflare's default 100% head sampling rate; this can be lowered
  * later if log volume becomes a cost concern.
  *
- * Version: v0.9.0
+ * Version: v0.10.0
  */
 {
   "$schema": "node_modules/wrangler/config-schema.json",
@@ -112,17 +112,24 @@
     { "pattern": "fisqua.org", "custom_domain": true },
     { "pattern": "*fisqua.org/*", "zone_name": "fisqua.org" }
   ],
-  // Two ticks. Every fifteen minutes runs the sweeps, including the
+  // Three ticks. Daily at 05:00 UTC runs the preservation registry dump
+  // alone; the dump's own settings are in `vars`. Every fifteen minutes
+  // runs the sweeps, including the
   // notification sweep: fifteen minutes is the floor of the
   // digest-frequency enum, so every other frequency is a multiple of it,
   // and recipients who are not yet due are skipped in the handler. Every
   // five minutes runs the duplicate recheck alone. The handler picks the
   // jobs from the cron string (app/lib/scheduled-dispatch.ts).
   "triggers": {
-    "crons": ["*/15 * * * *", "*/5 * * * *"]
+    "crons": ["*/15 * * * *", "*/5 * * * *", "0 5 * * *"]
   },
   // Secrets (set via `wrangler secret put` or .dev.vars):
   // SESSION_SECRET, RESEND_API_KEY, GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET
+  //
+  // Registry dump secrets, set per environment with `wrangler secret put`:
+  // PRESERVATION_DUMP_KEY_ID, PRESERVATION_DUMP_SECRET_KEY (the write key
+  // of the bucket the daily dump goes to). With either unset the dump is
+  // skipped. Rotating old dumps is a lifecycle rule on that bucket.
   //
   // Media pipeline secrets, set per environment with `wrangler secret put`:
   // PIPELINE_GITHUB_APP_ID, PIPELINE_GITHUB_APP_INSTALLATION_ID,
@@ -184,7 +191,11 @@
     // main at 3d7c656, which verifies a volume's calibration shots, and the
     // script version that image reports. Staging pins the same image below.
     "PIPELINE_RUNNER_IMAGE": "ghcr.io/ucsb-amplab/fisqua-media-pipeline@sha256:4d2834c63d63c5cc1b79365a3d4379688c7f96c2abcddb28626f6a4dac095502",
-    "PIPELINE_SCRIPT_VERSION": "v1.3.0"
+    "PIPELINE_SCRIPT_VERSION": "v1.3.0",
+    // The registry dump's bucket: outside Object Lock, so old dumps can be
+    // rotated, and not the storage the registry describes.
+    "PRESERVATION_DUMP_ENDPOINT": "https://s3.us-west-001.backblazeb2.com",
+    "PRESERVATION_DUMP_BUCKET": "zasqua-backups"
   },
   "d1_databases": [
     {
@@ -276,7 +287,8 @@
         { "pattern": "sbmal.staging.fisqua.org/*", "zone_name": "fisqua.org" },
         { "pattern": "cobos.staging.fisqua.org/*", "zone_name": "fisqua.org" }
       ],
-      // Staging runs only the duplicate recheck, on the five-minute cron.
+      // Staging runs the duplicate recheck, on the five-minute cron, and
+      // the registry dump, on the daily cron.
       // "triggers" is an INHERITABLE wrangler key, so omitting it here
       // would silently give staging the production crons, and this block
       // must not list the sweep cron: the sweep must not run on staging.
@@ -286,7 +298,7 @@
       // sent. Likewise no PUBLIC_HOST_SUFFIX below (vars are NOT
       // inheritable, so that one is absent by default).
       "triggers": {
-        "crons": ["*/5 * * * *"]
+        "crons": ["*/5 * * * *", "0 5 * * *"]
       },
       "vars": {
         "APP_NAME": "Fisqua [Staging]",
@@ -323,7 +335,10 @@
         // volume's calibration shots) and the script version that image
         // reports, as production does above.
         "PIPELINE_RUNNER_IMAGE": "ghcr.io/ucsb-amplab/fisqua-media-pipeline@sha256:4d2834c63d63c5cc1b79365a3d4379688c7f96c2abcddb28626f6a4dac095502",
-        "PIPELINE_SCRIPT_VERSION": "v1.3.0"
+        "PIPELINE_SCRIPT_VERSION": "v1.3.0",
+        // The registry dump goes to a bucket of staging's own.
+        "PRESERVATION_DUMP_ENDPOINT": "https://s3.us-west-001.backblazeb2.com",
+        "PRESERVATION_DUMP_BUCKET": "zasqua-backups-staging"
       },
       "d1_databases": [
         {

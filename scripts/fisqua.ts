@@ -5,7 +5,8 @@
  * This script is Fisqua's command line: one command for bulk changes to
  * catalogue data, each read from a reviewed file, checked against D1 and
  * written as one unit, and for read-only exports, for starting a publish
- * run, and for the files a Captua capture appliance hands over. Six nouns:
+ * run, for the files a Captua capture appliance hands over, and for the
+ * preservation registry. Seven nouns:
  *
  *   authorities   function rows, record fields and merges of entities,
  *                 new entities, document links, place links and
@@ -44,7 +45,24 @@
  *                 job that runs every five minutes refills the table of
  *                 duplicate candidates; it takes no file and needs
  *                 `--confirm-production` against production
- *                 (`scripts/lib/duplicates-cli/`).
+ *                 (`scripts/lib/duplicates-cli/`);
+ *   preservation  two verbs: `register`, which records the BagIt bags under
+ *                 a prefix of the federation's preservation bucket in the
+ *                 registry, read from each bag's own tag files: a unit per
+ *                 reference code, a bag, a canonical copy and a
+ *                 `registered` event each, and one imported fixity check
+ *                 per row of a reviewed checks file, acting as a platform
+ *                 admin, an admin of the federation's lead workspace or a
+ *                 steward of the federation;
+ *                 and `check`, which downloads and hashes the selected
+ *                 copies of registered bags at one location (`--bag`,
+ *                 `--prefix` or `--due`) on this machine, compares them
+ *                 with their manifests, and records one `fixity-check`
+ *                 event per copy, each written as soon as its bag is
+ *                 checked; both take `plan` and `apply` as below, except
+ *                 that their plans write no SQL file, and before an apply
+ *                 they print the database's bookmark
+ *                 (`scripts/lib/preservation-cli/`).
  *
  * `export` has no plan or apply: it only reads, one SELECT at a time, at
  * least 1 s apart, checking the sign-in page every 20 statements, waiting
@@ -58,6 +76,18 @@
  * running wrangler's `cli.js` without npx (`scripts/lib/export-cli/d1.ts`),
  * and never retried by the runner itself; the Worker version in its
  * summary is the latest deployment `wrangler deployments list` reports.
+ *
+ * `preservation register` and `preservation check` read B2 with rclone
+ * (`scripts/lib/preservation-cli/rclone.ts`), through a remote defined
+ * only in the environment of each call, its key read from the operator's
+ * Keychain (service `fisqua-ops`) each time; `preservation check` reads a
+ * `dropbox:` location through the Dropbox remote of the operator's own
+ * rclone config (`dropbox`, or `--dropbox-remote`). Their reports and SQL
+ * files are named as below, `.import/preservation-register_...` and
+ * `.import/preservation-check_<target>_<stamp>-<suffix>`, the check's SQL
+ * one file per bag (`-NNNN.sql`). The bookmark is `wrangler d1
+ * time-travel info`'s; an apply to production stops without one. The
+ * first Ctrl-C stops a check once the bag in flight is recorded.
  *
  * `publish` has no plan or apply either. `publish start` checks what
  * `POST /api/publish` checks, inserts the run with the API's own
@@ -120,6 +150,11 @@
  * B2_APPLICATION_KEY in the operator's environment (a key that can list
  * the masters bucket, or read and write both buckets of a rename map).
  * `capture register plan` without them reports the inventory unchecked.
+ * For `preservation register` and `preservation check` of B2, the Keychain
+ * entries `fisqua-ops` / `B2_APPLICATION_KEY_ID` and `B2_APPLICATION_KEY`
+ * (a key that can list and read the preservation bucket), and `rclone` on
+ * the PATH; for `preservation check` of Dropbox, a Dropbox remote in the
+ * operator's rclone config.
  *
  * Usage:
  *   npx tsx scripts/fisqua.ts authorities plan <file> --target staging --tenant <slug> --actor-email <email>
@@ -145,8 +180,17 @@
  *   npx tsx scripts/fisqua.ts capture copy-renamed apply <rename-map.json> --tenant <slug> [--source-record staging] --confirm-production
  *   npx tsx scripts/fisqua.ts duplicates rebuild --target staging [--batch 2000]
  *   npx tsx scripts/fisqua.ts duplicates rebuild --target production --confirm-production
+ *   npx tsx scripts/fisqua.ts preservation register plan --target staging --federation <slug> \
+ *     --location b2:<bucket> --prefix co-ahr/ --actor-email <email> --unit-kind <kind> [--collection-bags <file>] \
+ *     [--checks <file>]
+ *   npx tsx scripts/fisqua.ts preservation register apply --target production ... --confirm-production
+ *   npx tsx scripts/fisqua.ts preservation check plan --target staging --federation <slug> --actor-email <email> \
+ *     --location b2:<bucket> --method bagit-full --due [--workers N]
+ *   npx tsx scripts/fisqua.ts preservation check apply --target production --federation <slug> --actor-email <email> \
+ *     --location dropbox:<root> [--dropbox-remote <name>] --method manifest-compare --prefix co-ahr/ \
+ *     [--not-checked-since <date>] --confirm-production
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 
 import { execFileSync } from "node:child_process";
@@ -182,6 +226,19 @@ import {
   parseDescriptionsArgs,
   runDescriptions,
 } from "./lib/descriptions-cli/run";
+import { rcloneBagStore, rcloneConfigFile, rcloneDropboxStore } from "./lib/preservation-cli/rclone";
+import {
+  exitCodeOf as preservationCheckExitCodeOf,
+  parseCheckArgs,
+  runPreservationCheck,
+} from "./lib/preservation-cli/check";
+import {
+  exitCodeOf as preservationExitCodeOf,
+  parseChecksFile,
+  parseCollectionBags,
+  parseRegisterArgs,
+  runPreservationRegister,
+} from "./lib/preservation-cli/register";
 
 const runWrangler: CommandRunner = (command, args, opts) =>
   execFileSync(command, args, {
@@ -331,11 +388,84 @@ async function capture(argv: string[], log: (line: string) => void): Promise<voi
   if (!apply) log("\nPlan only: nothing was copied. Run `capture copy-renamed apply` to copy.");
 }
 
+/** The target database's current bookmark, from `wrangler d1 time-travel info`, or null when wrangler gives none. */
+function d1Bookmark(target: "staging" | "production"): string | null {
+  const database = d1Args(target)[3];
+  try {
+    const out = execFileSync(
+      "npx",
+      ["wrangler", "d1", "time-travel", "info", database, "--json", ...(target === "staging" ? ["--env", "staging"] : [])],
+      { encoding: "utf8", stdio: ["pipe", "pipe", "pipe"] },
+    );
+    const parsed = JSON.parse(out.slice(out.search(/[[{]/))) as { bookmark?: unknown };
+    return typeof parsed.bookmark === "string" && parsed.bookmark ? parsed.bookmark : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * `fisqua preservation check plan|apply ...`. The first Ctrl-C stops the
+ * run once the bag in flight is recorded (its rclone, stopped by the same
+ * Ctrl-C, makes that check partial); a second one exits at once.
+ */
+async function preservationCheck(argv: string[], log: (line: string) => void): Promise<void> {
+  const args = parseCheckArgs(argv);
+  const apply = args.command === "apply";
+  const gate = new InterruptGate();
+  process.on("SIGINT", () => {
+    if (gate.press() === "exit") process.exit(130);
+    log("\nCtrl-C: stopping once the bag in flight is recorded. Ctrl-C again exits at once.");
+  });
+  const location = args.location;
+  const store = location.type === "b2"
+    ? rcloneBagStore(location.bucket)
+    : rcloneDropboxStore(location.root, { remote: location.remote, configFile: rcloneConfigFile() });
+  const report = await runPreservationCheck(
+    args,
+    { ...providersFor(args), store, bookmark: () => d1Bookmark(args.target), interrupted: () => gate.interrupted() },
+    log,
+  );
+  if (!apply && report.outcome === "dry run") log("\nPlan only: no bag was read and nothing was written to D1. Run `preservation check apply` to check.");
+  process.exitCode = preservationCheckExitCodeOf(report);
+}
+
+/** `fisqua preservation register|check plan|apply ...`. */
+async function preservation(argv: string[], log: (line: string) => void): Promise<void> {
+  if (argv[1] === "check") {
+    await preservationCheck(argv, log);
+    return;
+  }
+  const args = parseRegisterArgs(argv);
+  const apply = args.command === "apply";
+  const report = await runPreservationRegister(
+    args,
+    {
+      collectionBags: args.collectionBagsFile
+        ? parseCollectionBags(readChangeFile(args.collectionBagsFile), path.basename(args.collectionBagsFile))
+        : [],
+      checks: args.checksFile ? parseChecksFile(readChangeFile(args.checksFile), path.basename(args.checksFile)) : null,
+    },
+    {
+      ...providersFor(args),
+      store: rcloneBagStore(args.location.bucket),
+      bookmark: () => d1Bookmark(args.target),
+    },
+    log,
+  );
+  if (!apply && report.outcome === "dry run") log("\nPlan only: nothing was written to D1. Run `preservation register apply` to write.");
+  process.exitCode = preservationExitCodeOf(report);
+}
+
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
   const log = (line: string) => console.log(line);
   if (argv[0] === "capture") {
     await capture(argv, log);
+    return;
+  }
+  if (argv[0] === "preservation") {
+    await preservation(argv, log);
     return;
   }
   if (argv[0] === "publish") {
@@ -415,4 +545,4 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   });
 }
 
-// @version v0.9.0
+// @version v0.10.0
