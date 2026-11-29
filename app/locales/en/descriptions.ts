@@ -25,11 +25,12 @@
  * — matches the `accessConditions` column area concept and aligns
  * with `app/lib/standards/isadg.ts`'s ISAD 3.4 section id.
  *
- * The legacy related-materials flat key is removed: the corresponding
- * column was dropped in migration 0036 (0% populated in the production
- * audit); the locale entry is removed in lockstep.
+ * Where a standard names an element differently from the shared
+ * label, the field carries an override for it: RAD's "Title proper",
+ * DACS's "Related archival materials" and "Processing information", RAD's
+ * "Related groups of records".
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 export default {
   // Page
@@ -101,8 +102,12 @@ export default {
       "To indicate the existence, location, availability and/or destruction of originals where the unit of description consists of copies.",
     "locationOfCopies.isadg":
       "To indicate the existence, location and availability of copies of the unit of description.",
+    "relatedMaterials.isadg": "To identify related units of description.",
+    "publicationNote.isadg":
+      "To identify any publications that are about or are based on the use, study, or analysis of the unit of description.",
     "notes.isadg":
       "To provide information that cannot be accommodated in any of the other areas.",
+    "processingInfo.isadg": "To explain how the description was prepared and by whom.",
     // DACS: Describing Archives: A Content Standard, 2019.0.3 (Society
     // of American Archivists), quoted from the "Purpose and Scope"
     // statement of each element, trimmed at the Commentary. DACS is
@@ -134,6 +139,14 @@ export default {
       "This element provides information about access restrictions due to the nature of the information in the materials being described, such as those imposed by the donor, by the repository, or by statutory/regulatory requirements.",
     "language.dacs":
       "This element identifies the language(s), script(s), and symbol systems employed in the materials being described, particularly as they may affect its use.",
+    "relatedMaterials.dacs":
+      "This element indicates the existence and location of archival materials that are closely related to the materials being described by provenance, sphere of activity, or subject matter, either in the same repository, in other repositories, or elsewhere.",
+    "publicationNote.dacs":
+      "This element identifies any publications that are about or are based on the use, study, or analysis of the materials being described.",
+    // 7.1's Purpose and Scope covers every note, so the field quotes
+    // the rule it cites, 7.1.8, instead.
+    "processingInfo.dacs":
+      "Provide information about actions of the archivist, custodians, or creators of the records or conventions in the finding aid that may have an impact on a researcher's interpretation of the records or understanding of the information provided in the finding aid.",
     // RAD: Rules for Archival Description (Canadian Council of
     // Archives), Chapter 1, revised July 2008. RAD's text is all rights
     // reserved, so these are SUMMARIES in our own words, not quotations
@@ -159,6 +172,8 @@ export default {
       "The functions or activities the records arise from, how they relate to each other, how they are organized and their documentary forms, with the period, subject matter and geographical area they cover.",
     "systemOfArrangement.rad":
       "Arrangement that matters for understanding the material but does not belong in scope and content — a reorganization by the creator, arrangement by the archivist, a change of classification scheme.",
+    "relatedMaterials.rad":
+      "Groups of records outside the unit being described that have a significant relationship with it through shared responsibility or a shared sphere of activity.",
     "notes.rad":
       "Descriptive information that does not fit any other area.",
   },
@@ -271,12 +286,20 @@ export default {
     // Allied materials
     locationOfOriginals: "Location of originals",
     locationOfCopies: "Location of copies",
+    relatedMaterials: "Related units of description",
+    "relatedMaterials.dacs": "Related archival materials",
+    "relatedMaterials.rad": "Related groups of records",
+    publicationNote: "Publication note",
     findingAids: "Finding aids",
 
     // Notes / citation
     notes: "Notes",
     internalNotes: "Internal notes",
     preferredCitation: "Preferred citation",
+
+    // Description control
+    processingInfo: "Archivist's note",
+    "processingInfo.dacs": "Processing information",
 
     // Acquisition (DACS)
     acquisitionInfo: "Acquisition information",
@@ -410,6 +433,8 @@ export default {
   // Base form: i18next falls back to it when Spanish selects the "many" category.
   error_delete_blocked:
     "Cannot delete -- {{count}} child descriptions",
+  error_delete_has_volume:
+    "This description is a volume in cataloguing. Remove the volume from its projects before deleting the description.",
   error_delete_cascade:
     "Deleting this description will remove {{entityCount}} entity links and {{placeCount}} place links.",
   error_delete_confirm:
@@ -497,4 +522,4 @@ export default {
   next_page: "Next page",
 } as const;
 
-/* @version v0.9.0 */
+/* @version v0.10.0 */

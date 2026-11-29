@@ -33,7 +33,7 @@
  *   AtoM's ISAD(G) data template; mirrors the official ICA-CDS spec
  *   for the 26-element field set and area structure.
  *
- * @version v0.8.0
+ * @version v0.10.0
  */
 
 import type { DescriptionLevel, StandardConfig } from "./types";
@@ -293,8 +293,20 @@ export const ISADG_CONFIG: StandardConfig = {
           requiredAt: [],
           guidance: "3.5.2",
         },
-        // relatedMaterials field was dropped in
-        // drizzle/0036_union_schema.sql (0% populated in the audit).
+        {
+          column: "relatedMaterials",
+          primitive: "textarea",
+          requiredAt: [],
+          hints: { rows: 4 },
+          guidance: "3.5.3",
+        },
+        {
+          column: "publicationNote",
+          primitive: "textarea",
+          requiredAt: [],
+          hints: { rows: 4 },
+          guidance: "3.5.4",
+        },
         {
           column: "findingAids",
           primitive: "text",
@@ -319,6 +331,20 @@ export const ISADG_CONFIG: StandardConfig = {
           primitive: "textarea",
           requiredAt: [],
           hints: { rows: 4 },
+        },
+      ],
+    },
+    {
+      // ISAD 3.7 — Description Control Area. Of its three elements only
+      // the archivist's note (3.7.1) has a column.
+      id: "description_control",
+      fields: [
+        {
+          column: "processingInfo",
+          primitive: "textarea",
+          requiredAt: [],
+          hints: { rows: 3 },
+          guidance: "3.7.1",
         },
       ],
     },
@@ -367,4 +393,4 @@ export const ISADG_CONFIG: StandardConfig = {
   requiredFieldsForLevel: (level) => ISADG_REQUIRED_BY_LEVEL[level] ?? [],
 };
 
-/* @version v0.8.0 */
+/* @version v0.10.0 */

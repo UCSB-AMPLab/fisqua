@@ -18,7 +18,7 @@
  * empty strings to `null` so the frontend's JSON consumers don't
  * have to discriminate "" vs missing.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 import { describe, it, expect } from "vitest";
 import {
@@ -71,11 +71,13 @@ function makeDescriptionRow(overrides: Record<string, unknown> = {}) {
     language: "192",
     locationOfOriginals: null as string | null,
     locationOfCopies: null as string | null,
-    // related_materials dropped in 0036 (0% populated).
+    relatedMaterials: null as string | null,
+    publicationNote: null as string | null,
     findingAids: null as string | null,
     sectionTitle: null as string | null,
     notes: null as string | null,
     internalNotes: null as string | null,
+    processingInfo: null as string | null,
     creatorDisplay: "Juan de la Cruz",
     placeDisplay: "Rionegro",
     iiifManifestUrl: "https://iiif.zasqua.org/manifests/co-ahr-gob-caj001-car001.json",
@@ -349,4 +351,4 @@ describe("modified_at (description)", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.10.0

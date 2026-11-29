@@ -25,7 +25,7 @@
  * reads the roots' children after the tenants' METS bases, then the
  * federation's row, then the repositories' funders.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -56,7 +56,7 @@ const TEST_TENANT: ExportTenant = {
  * Tests for the per-step pure functions introduced in 23-06.
  *
  * The legacy `runExportPipeline` orchestration is gone — that responsibility
- * lives in the PublishExportWorkflow now (Task 3). These tests cover each
+ * lives in the PublishExportWorkflow now. These tests cover each
  * extracted step function in isolation, with a chainable mock DB that can
  * be configured per query.
  */
@@ -136,11 +136,13 @@ function makeDescRow(overrides: Record<string, unknown> = {}) {
     language: "192",
     locationOfOriginals: null,
     locationOfCopies: null,
-    // related_materials dropped in 0036 (0% populated).
+    relatedMaterials: null,
+    publicationNote: null,
     findingAids: null,
     sectionTitle: null,
     notes: null,
     internalNotes: null,
+    processingInfo: null,
     creatorDisplay: null,
     placeDisplay: null,
     iiifManifestUrl: null,
@@ -633,4 +635,4 @@ describe("readExportOcrText", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.10.0

@@ -25,7 +25,7 @@
  * The parent's version moves strictly past the one it holds, even when
  * that one is ahead of the clock.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import {
@@ -133,11 +133,13 @@ function makeParentDescription(overrides: Record<string, unknown> = {}) {
     language: null,
     locationOfOriginals: null,
     locationOfCopies: null,
-    // related_materials dropped in 0036 (0% populated).
+    relatedMaterials: null,
+    publicationNote: null,
     findingAids: null,
     sectionTitle: null,
     notes: null,
     internalNotes: null,
+    processingInfo: null,
     creatorDisplay: null,
     placeDisplay: null,
     iiifManifestUrl: null,

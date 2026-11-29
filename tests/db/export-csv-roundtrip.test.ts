@@ -36,7 +36,7 @@
  * resolution and multi-row cases in one scope; one of the two children
  * carries the quote/comma/newline title.
  *
- * @version v0.8.0
+ * @version v0.10.0
  */
 import { describe, it, expect, beforeAll } from "vitest";
 import { env } from "cloudflare:test";
@@ -129,6 +129,9 @@ async function seedDescription(values: {
   title: string;
   parentId?: string | null;
   position?: number;
+  relatedMaterials?: string;
+  publicationNote?: string;
+  processingInfo?: string;
 }): Promise<void> {
   const now = Date.now();
   await db().insert(schema.descriptions).values({
@@ -140,6 +143,9 @@ async function seedDescription(values: {
     descriptionLevel: values.parentId ? "item" : "series",
     referenceCode: values.referenceCode,
     title: values.title,
+    relatedMaterials: values.relatedMaterials ?? null,
+    publicationNote: values.publicationNote ?? null,
+    processingInfo: values.processingInfo ?? null,
     legacyIds: "[]",
     createdAt: now,
     updatedAt: now,
@@ -242,6 +248,9 @@ describe("canonical CSV round trip", () => {
       title: "Carta ordinaria",
       parentId,
       position: 1,
+      relatedMaterials: "Test related materials",
+      publicationNote: "Test publication note",
+      processingInfo: "Test processing information",
     });
   });
 
@@ -289,6 +298,9 @@ describe("canonical CSV round trip", () => {
 
       const plainRow = byRef.get("CSV-RT-C02");
       expect(plainRow?.[titleIdx]).toBe("Carta ordinaria");
+      expect(plainRow?.[parsed.headers.indexOf("relatedMaterials")]).toBe("Test related materials");
+      expect(plainRow?.[parsed.headers.indexOf("publicationNote")]).toBe("Test publication note");
+      expect(plainRow?.[parsed.headers.indexOf("processingInfo")]).toBe("Test processing information");
       expect(plainRow?.[parentIdx]).toBe("CSV-RT-P01");
       expect(plainRow?.[hasDigitalIdx]).toBe("");
     });

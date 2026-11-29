@@ -5,21 +5,23 @@
  * records, used by the create, edit, autosave, and bulk-import write
  * paths.
  *
- * Migration `drizzle/0036_union_schema.sql` dropped `related_materials`
- * (0% populated in production audit). `publication_title` and the
- * DACS/RAD union additions (`admin_biog_history`, `preferred_citation`,
+ * The union shape carries every standard's columns: `publication_title`,
+ * the DACS/RAD additions (`admin_biog_history`, `preferred_citation`,
  * `acquisition_info`, `system_of_arrangement`,
- * `physical_characteristics`) landed alongside `legacy_ids` JSON.
- * `local_identifier` was RELAXED to nullable (DACS/RAD do not mandate
- * it). Per-standard mandatoriness lives in the standard-aware
- * validators under `app/lib/standards/` — this base schema captures
- * the union shape only.
+ * `physical_characteristics`) and `legacy_ids` JSON. `local_identifier`
+ * is nullable (DACS/RAD do not mandate it). Per-standard mandatoriness
+ * lives in the standard-aware validators under `app/lib/standards/` —
+ * this base schema captures the union shape only.
+ *
+ * `relatedMaterials`, `publicationNote` and `processingInfo` are free
+ * text that any standard may leave empty, so each accepts a string,
+ * null (a cleared value) or absence.
  *
  * OCR text is not part of the schema: transcripts are held as OCR page
  * rows that no description write path edits, so a posted `ocrText` is
  * stripped like any other unknown key.
  *
- * @version v0.8.0
+ * @version v0.10.0
  */
 
 import { z } from "zod/v4";
@@ -74,6 +76,8 @@ export const descriptionSchema = z.object({
   language: z.string().max(100).optional(),
   locationOfOriginals: z.string().optional(),
   locationOfCopies: z.string().optional(),
+  relatedMaterials: z.string().nullable().optional(),
+  publicationNote: z.string().nullable().optional(),
   findingAids: z.string().optional(),
   // Union-schema additions for DACS + RAD (drizzle/0036).
   adminBiogHistory: z.string().optional(),
@@ -86,6 +90,7 @@ export const descriptionSchema = z.object({
   sectionTitle: z.string().max(500).optional(),
   notes: z.string().optional(),
   internalNotes: z.string().optional(),
+  processingInfo: z.string().nullable().optional(),
   creatorDisplay: z.string().max(500).optional(),
   placeDisplay: z.string().max(500).optional(),
   iiifManifestUrl: z.string().url().optional(),

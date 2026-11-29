@@ -25,7 +25,16 @@
  * description level of a description's published children
  * (`childrenLevel`), and `publication_title` is the stored value.
  *
- * @version v0.9.0
+ * `related_materials` and `archivist_note` carry the description's
+ * related materials and processing information under the names the
+ * Zasqua data contract gives them (ISAD(G) 3.5.3 and 3.7.1). The
+ * contract types `related_materials` as a string or null, and
+ * `archivist_note` as a string only, so an empty related materials is
+ * written as null and an empty archivist's note leaves the key out. The
+ * publication note has no key in the contract and is not published
+ * here.
+ *
+ * @version v0.10.0
  */
 
 import type { ExportDescription } from "./types";
@@ -107,8 +116,10 @@ export function formatDescription(
     language: string | null;
     locationOfOriginals: string | null;
     locationOfCopies: string | null;
+    relatedMaterials: string | null;
     findingAids: string | null;
     notes: string | null;
+    processingInfo: string | null;
     imprint: string | null;
     editionStatement: string | null;
     seriesStatement: string | null;
@@ -162,9 +173,7 @@ export function formatDescription(
     language: LANGUAGE_MAP[row.language ?? ""] ?? row.language ?? null,
     location_of_originals: row.locationOfOriginals,
     location_of_copies: row.locationOfCopies,
-    // Dropped in 0036 (0% populated); preserved as null in export
-    // shape for downstream-snapshot continuity.
-    related_materials: null,
+    related_materials: row.relatedMaterials || null,
     finding_aids: row.findingAids,
     notes: row.notes,
     publication_title: row.publicationTitle || null,
@@ -176,8 +185,9 @@ export function formatDescription(
     pages: row.pages,
     creator_display: row.creatorDisplay,
     place_display: row.placeDisplay,
+    ...(row.processingInfo ? { archivist_note: row.processingInfo } : {}),
     ...(modifiedAt ? { modified_at: modifiedAt } : {}),
   };
 }
 
-// @version v0.9.0
+// @version v0.10.0

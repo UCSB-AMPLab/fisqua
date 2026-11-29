@@ -21,7 +21,7 @@
  * conversion between the cataloguer-side `resource_type` values
  * and the archival-standard equivalents.
  *
- * @version v0.4.0
+ * @version v0.10.0
  */
 import { describe, it, expect } from "vitest";
 import { mapEntryToDescription } from "../../app/lib/promote/field-mapping";
@@ -211,8 +211,10 @@ describe("mapEntryToDescription", () => {
     expect(result.description.reproductionConditions).toBeUndefined();
     expect(result.description.locationOfOriginals).toBeUndefined();
     expect(result.description.locationOfCopies).toBeUndefined();
-    // relatedMaterials dropped in 0036 (0% populated).
+    expect(result.description.relatedMaterials).toBeUndefined();
+    expect(result.description.publicationNote).toBeUndefined();
     expect(result.description.findingAids).toBeUndefined();
+    expect(result.description.processingInfo).toBeUndefined();
   });
 });
 
