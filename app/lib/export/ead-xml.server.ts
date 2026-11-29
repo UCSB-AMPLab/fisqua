@@ -38,7 +38,7 @@
  * public site; a workspace encoding its own scope as a finding aid is
  * not publishing it, and the confirm bar already stated the count.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 
 import { buildEad3ForSet } from "./ead/builder";
@@ -113,6 +113,9 @@ export async function emitEadXml(
     acquisitionInfo: s.row.acquisitionInfo,
     systemOfArrangement: s.row.systemOfArrangement,
     physicalCharacteristics: s.row.physicalCharacteristics,
+    relatedMaterials: s.row.relatedMaterials,
+    publicationNote: s.row.publicationNote,
+    processingInfo: s.row.processingInfo,
   }));
 
   await ctx.checkpoint("serializing", 0, 1);
@@ -205,4 +208,4 @@ function scopeTitle(input: ExportEmitInput): string {
   }
 }
 
-/* @version v0.9.0 */
+/* @version v0.10.0 */

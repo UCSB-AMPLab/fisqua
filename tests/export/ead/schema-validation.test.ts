@@ -17,7 +17,11 @@
  * `xmllint-wasm` calls `node:fs` to load its own WASM blob, which the
  * Workers pool sandbox does not expose.
  *
- * @version v0.4.0
+ * The description-notes block validates documents carrying
+ * `<relatedmaterial>`, `<bibliography>` and `<processinfo>` at both
+ * `<archdesc>` and `<c>` level, through both entry points.
+ *
+ * @version v0.10.0
  */
 
 import { readFile } from "node:fs/promises";
@@ -25,7 +29,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, it, expect, beforeAll } from "vitest";
 import { validateXML } from "xmllint-wasm";
-import { buildEad3 } from "../../../app/lib/export/ead/builder";
+import { buildEad3, buildEad3ForSet } from "../../../app/lib/export/ead/builder";
 import { ISADG_EAD_PROFILE } from "../../../app/lib/export/ead/profiles/isadg";
 import { DACS_EAD_PROFILE } from "../../../app/lib/export/ead/profiles/dacs";
 import { RAD_EAD_PROFILE } from "../../../app/lib/export/ead/profiles/rad";
@@ -103,4 +107,79 @@ describe("EAD3 RNG validation — DACS profile with adminBiogHistory populated",
   });
 });
 
-/* @version v0.4.0 */
+describe("EAD3 RNG validation — description notes at every level", () => {
+  const NOTES = {
+    relatedMaterials: "Ver también AHR & <Notaría>\n\nSegundo párrafo.",
+    publicationNote: "Publicado en Revista & <Boletín>",
+    processingInfo: "Descrito por el archivo & <equipo>",
+    physicalCharacteristics: "Papel",
+    acquisitionInfo: "Donación",
+  };
+  const withNotes = sampleFondsRows.map((r) => ({ ...r, ...NOTES }) as EadInput);
+
+  for (const [name, profile] of PROFILES) {
+    it(`emits valid EAD3 for the ${name} profile with the notes on every row`, async () => {
+      const xml = buildEad3(withNotes, sampleRepositoryById, profile, CREATE_DATE);
+      expect(xml).toContain("<processinfo>");
+      expect(xml).toContain("<bibliography>");
+      expect(xml).toContain("<relatedmaterial>");
+      await assertValid(xml, `${name}-description-notes`);
+    });
+
+    it(`emits valid EAD3 for the ${name} profile through the set entry point, nested and multi-root`, async () => {
+      const nested = withNotes.map((r, i) =>
+        i === 0 ? { ...r, parentReferenceCode: null } : { ...r, parentReferenceCode: withNotes[0].referenceCode },
+      );
+      const options = { recordId: "export-1", scopeTitle: "Export", agencyName: "AHR" };
+      await assertValid(
+        buildEad3ForSet(nested, sampleRepositoryById, profile, CREATE_DATE, options),
+        `${name}-set-nested-notes`,
+      );
+      const multiRoot = withNotes.map((r) => ({ ...r, parentReferenceCode: null }));
+      await assertValid(
+        buildEad3ForSet(multiRoot, sampleRepositoryById, profile, CREATE_DATE, options),
+        `${name}-set-multi-root-notes`,
+      );
+    });
+  }
+});
+
+describe("EAD3 RNG validation — ISAD(G) with admin/biog history", () => {
+  // ISAD(G) 3.2.2 is a context-area element, written as <bioghist>. The
+  // builder once wrote it as <notestmt> under <archdesc>, which the RNG
+  // allows only inside <control><filedesc>; no test here filled the field
+  // under ISAD(G), so nothing caught it.
+  const withBiog = sampleFondsRows.map(
+    (r) => ({ ...r, adminBiogHistory: "Historia del cabildo & <sus> oficios" }) as EadInput,
+  );
+  const options = { recordId: "export-1", scopeTitle: "Export", agencyName: "AHR" };
+
+  function assertBioghist(xml: string): void {
+    expect(xml).toContain("<bioghist>");
+    const afterControl = xml.slice(xml.indexOf("</control>"));
+    expect(afterControl).not.toContain("<notestmt>");
+  }
+
+  it("validates through buildEad3", async () => {
+    const xml = buildEad3(withBiog, sampleRepositoryById, ISADG_EAD_PROFILE, CREATE_DATE);
+    assertBioghist(xml);
+    await assertValid(xml, "isadg-bioghist");
+  });
+
+  it("validates through buildEad3ForSet, nested and multi-root", async () => {
+    const nested = withBiog.map((r, i) => ({
+      ...r,
+      parentReferenceCode: i === 0 ? null : withBiog[0].referenceCode,
+    }));
+    const nestedXml = buildEad3ForSet(nested, sampleRepositoryById, ISADG_EAD_PROFILE, CREATE_DATE, options);
+    assertBioghist(nestedXml);
+    await assertValid(nestedXml, "isadg-set-nested-bioghist");
+
+    const multiRoot = withBiog.map((r) => ({ ...r, parentReferenceCode: null }));
+    const multiXml = buildEad3ForSet(multiRoot, sampleRepositoryById, ISADG_EAD_PROFILE, CREATE_DATE, options);
+    assertBioghist(multiXml);
+    await assertValid(multiXml, "isadg-set-multi-root-bioghist");
+  });
+});
+
+/* @version v0.10.0 */

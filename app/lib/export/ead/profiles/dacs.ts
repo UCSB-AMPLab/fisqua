@@ -16,7 +16,7 @@
  *
  * Element placement reflects DACS:
  *   - § 2.7 Administrative/biographical history → emitted as `<bioghist>`
- *     directly under `<archdesc>`. DACS treats biographical history as a
+ *     under `<archdesc>` and `<c>`. DACS treats biographical history as a
  *     CONTEXT element, not a notes element.
  *   - § 5 Acquisition and appraisal → `<acqinfo>` (single-level optimum).
  *   - § 7.1.5 Preferred citation → `<prefercite>` (single-level optimum,
@@ -29,7 +29,7 @@
  * as a single string per `<unitdate>` rather than wrapped in a range
  * element. RNG validation catches any drift.
  *
- * @version v0.4.0
+ * @version v0.10.0
  */
 
 import { DACS_CONFIG } from "../../../standards/dacs";
@@ -38,7 +38,6 @@ import type { EadProfile } from "../../types";
 export const DACS_EAD_PROFILE: EadProfile = {
   standard: "dacs",
   requiredFieldsForLevel: DACS_CONFIG.requiredFieldsForLevel,
-  bioghistPlacement: "context",
   unitdateWrapping: "single",
   includeAdminBiogHistory: true,
   includePreferredCitation: true,
@@ -46,4 +45,4 @@ export const DACS_EAD_PROFILE: EadProfile = {
   includeSystemOfArrangement: false,
 };
 
-/* @version v0.4.0 */
+/* @version v0.10.0 */

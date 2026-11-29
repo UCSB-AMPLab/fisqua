@@ -108,7 +108,7 @@
  * (`scripts/commands/entity-functions.ts`), one of the writers of
  * `entity_functions` that `exportEntities` names, was removed with it.
  *
- * @version v0.9.0
+ * @version v0.10.0
  */
 
 import {
@@ -911,6 +911,9 @@ function toEadInput(r: typeof descriptions.$inferSelect): EadInput {
     acquisitionInfo: r.acquisitionInfo ?? null,
     systemOfArrangement: r.systemOfArrangement ?? null,
     physicalCharacteristics: r.physicalCharacteristics ?? null,
+    relatedMaterials: r.relatedMaterials ?? null,
+    publicationNote: r.publicationNote ?? null,
+    processingInfo: r.processingInfo ?? null,
   };
 }
 
@@ -1986,4 +1989,4 @@ export async function recordStepEnd(
     .where(eq(exportRuns.id, exportId));
 }
 
-// @version v0.9.0
+// @version v0.10.0

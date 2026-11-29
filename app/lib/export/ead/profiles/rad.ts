@@ -27,7 +27,7 @@
  * convention (single date string per `<unitdate>`); RNG validation
  * surfaces any drift.
  *
- * @version v0.4.0
+ * @version v0.10.0
  */
 
 import { RAD_CONFIG } from "../../../standards/rad";
@@ -36,7 +36,6 @@ import type { EadProfile } from "../../types";
 export const RAD_EAD_PROFILE: EadProfile = {
   standard: "rad",
   requiredFieldsForLevel: RAD_CONFIG.requiredFieldsForLevel,
-  bioghistPlacement: "context",
   unitdateWrapping: "single",
   includeAdminBiogHistory: true,
   includePreferredCitation: false,
@@ -44,4 +43,4 @@ export const RAD_EAD_PROFILE: EadProfile = {
   includeSystemOfArrangement: true,
 };
 
-/* @version v0.4.0 */
+/* @version v0.10.0 */

@@ -20,10 +20,18 @@
  *   - Two `legacyIds` providers ("ca", "django") so the primary +
  *     secondary unitid emission scheme is exercised end-to-end.
  *
- * @version v0.9.0
+ * The description-notes block covers the three notes migration 0136
+ * restored: the archivist's note as `<processinfo>`, related units of
+ * description as `<relatedmaterial>` and the publication note as
+ * `<bibliography>`, each at `<archdesc>` and at `<c>` level, through
+ * both entry points. Administrative/biographical history is `<bioghist>`
+ * under every profile, at `<archdesc>` and `<c>`.
+ *
+ * @version v0.10.0
  */
 
 import { describe, it, expect } from "vitest";
+import { buildEad3ForSet } from "../../../app/lib/export/ead/builder";
 import { buildEad3 } from "../../../app/lib/export/ead/builder";
 import { ISADG_EAD_PROFILE } from "../../../app/lib/export/ead/profiles/isadg";
 import { DACS_EAD_PROFILE } from "../../../app/lib/export/ead/profiles/dacs";
@@ -134,18 +142,27 @@ describe("buildEad3 — per-standard profile divergence", () => {
     expect(scopeIdx).toBeGreaterThan(bioghistIdx);
   });
 
-  it("ISADG places admin/biog under <notestmt> rather than <bioghist> (notes placement)", () => {
-    const fondsWithBiog = sampleFondsRows.map((r, i) =>
-      i === 0 ? { ...r, adminBiogHistory: "Administrative history" } : r,
-    );
-    const xml = buildEad3(fondsWithBiog, sampleRepositoryById, ISADG_EAD_PROFILE, CREATE_DATE);
-    // ISAD(G) routes admin/biog into <notestmt><note>, not a top-level <bioghist>.
-    expect(xml).not.toContain("<bioghist>");
-    expect(xml).toContain("<notestmt>");
-    expect(xml).toContain("Administrative history");
-  });
+  // ISAD(G) 3.2.2 puts administrative/biographical history in the
+  // context area, as DACS and RAD do, so every profile writes <bioghist>.
+  // These two tests replace ones that expected ISAD(G) to write it as
+  // <notestmt> under <archdesc>, which the EAD3 RNG allows only inside
+  // <control><filedesc>.
+  for (const profile of [ISADG_EAD_PROFILE, DACS_EAD_PROFILE, RAD_EAD_PROFILE]) {
+    it(`${profile.standard}: writes admin/biog history as <bioghist> at <archdesc> and <c>, never <notestmt>`, () => {
+      const rows = sampleFondsRows.map((r, i) =>
+        i <= 1 ? { ...r, adminBiogHistory: `Historia & <${i}>` } : r,
+      );
+      const xml = buildEad3(rows, sampleRepositoryById, profile, CREATE_DATE);
+      expect(archdescOwn(xml)).toContain("    <bioghist>\n      <p>Historia &amp; &lt;0&gt;</p>\n    </bioghist>\n");
+      const c = componentFor(xml, "co-ahr-gob-s1");
+      expect(c).toContain("        <bioghist>\n          <p>Historia &amp; &lt;1&gt;</p>\n        </bioghist>\n");
+      // <bioghist> follows <did> and precedes <scopecontent> in the <c>.
+      expect(c.indexOf("<bioghist>")).toBeGreaterThan(c.indexOf("</did>"));
+      expect(xml).not.toContain("<notestmt>");
+    });
+  }
 
-  it("ISADG omits <bioghist> AND <notestmt> when adminBiogHistory is null", () => {
+  it("ISADG omits <bioghist> and <notestmt> when adminBiogHistory is null", () => {
     const xml = buildEad3(sampleFondsRows, sampleRepositoryById, ISADG_EAD_PROFILE, CREATE_DATE);
     expect(xml).not.toContain("<bioghist>");
     expect(xml).not.toContain("<notestmt>");
@@ -197,6 +214,166 @@ describe("buildEad3 — per-standard profile divergence", () => {
   });
 });
 
+// ---------------------------------------------------------------------------
+// Description notes: <relatedmaterial>, <bibliography>, <processinfo>
+// ---------------------------------------------------------------------------
+
+const NOTES = {
+  relatedMaterials: "Ver también AHR & <Notaría>",
+  publicationNote: "Publicado en Revista & <Boletín>",
+  processingInfo: "Descrito por el archivo & <equipo>",
+};
+
+const TWO_PARAGRAPHS = "Primer párrafo.\n\nSegundo párrafo.";
+
+/** The sample rows with `notes` merged into the row at `index`. */
+function rowsWithNotes(index: number, notes: Record<string, string | null>) {
+  return sampleFondsRows.map((r, i) => (i === index ? { ...r, ...notes } : r));
+}
+
+/** The `<archdesc>` body up to `<dsc>`: its own children, not its components'. */
+function archdescOwn(xml: string): string {
+  const start = xml.indexOf("<archdesc");
+  const dsc = xml.indexOf("<dsc>");
+  return xml.slice(start, dsc === -1 ? xml.indexOf("</archdesc>") : dsc);
+}
+
+/** The first `<c>` block whose `<did>` carries `referenceCode`. */
+function componentFor(xml: string, referenceCode: string): string {
+  const at = xml.indexOf(`<unitid>${referenceCode}</unitid>`);
+  const start = xml.lastIndexOf("<c ", at);
+  const end = xml.indexOf("</c>", at);
+  return xml.slice(start, end);
+}
+
+const ELEMENTS = [
+  ["relatedMaterials", "relatedmaterial", "Ver también AHR &amp; &lt;Notaría&gt;"],
+  ["publicationNote", "bibliography", "Publicado en Revista &amp; &lt;Boletín&gt;"],
+  ["processingInfo", "processinfo", "Descrito por el archivo &amp; &lt;equipo&gt;"],
+] as const;
+
+describe("buildEad3 — description notes", () => {
+  for (const profile of [ISADG_EAD_PROFILE, DACS_EAD_PROFILE, RAD_EAD_PROFILE]) {
+    for (const [, element, escaped] of ELEMENTS) {
+      it(`${profile.standard}: emits <${element}> at <archdesc> level, escaped, wrapped in <p>`, () => {
+        const xml = buildEad3(rowsWithNotes(0, NOTES), sampleRepositoryById, profile, CREATE_DATE);
+        const own = archdescOwn(xml);
+        expect(own).toContain(`    <${element}>\n      <p>${escaped}</p>\n    </${element}>\n`);
+        expect(xml).not.toContain("<Notaría>");
+        // Not inside <did>.
+        const did = own.slice(own.indexOf("<did>"), own.indexOf("</did>"));
+        expect(did).not.toContain(`<${element}>`);
+      });
+
+      it(`${profile.standard}: emits <${element}> at <c> level, escaped, wrapped in <p>`, () => {
+        const xml = buildEad3(rowsWithNotes(1, NOTES), sampleRepositoryById, profile, CREATE_DATE);
+        expect(archdescOwn(xml)).not.toContain(`<${element}>`);
+        const c = componentFor(xml, "co-ahr-gob-s1");
+        expect(c).toContain(`        <${element}>\n          <p>${escaped}</p>\n        </${element}>\n`);
+        const did = c.slice(c.indexOf("<did>"), c.indexOf("</did>"));
+        expect(did).not.toContain(`<${element}>`);
+      });
+    }
+  }
+
+  it("keeps a two-paragraph note in one <p>, as every neighbouring note does", () => {
+    const xml = buildEad3(
+      rowsWithNotes(0, {
+        relatedMaterials: TWO_PARAGRAPHS,
+        publicationNote: TWO_PARAGRAPHS,
+        processingInfo: TWO_PARAGRAPHS,
+        scopeContent: TWO_PARAGRAPHS,
+      }),
+      sampleRepositoryById,
+      ISADG_EAD_PROFILE,
+      CREATE_DATE,
+    );
+    for (const element of ["scopecontent", "relatedmaterial", "bibliography", "processinfo"]) {
+      expect(xml).toContain(`<${element}>\n      <p>${TWO_PARAGRAPHS}</p>\n    </${element}>`);
+    }
+  });
+
+  it("emits no element for a null or empty note, at either level", () => {
+    for (const value of [null, ""]) {
+      const empty = { relatedMaterials: value, publicationNote: value, processingInfo: value };
+      for (const index of [0, 1]) {
+        const xml = buildEad3(rowsWithNotes(index, empty), sampleRepositoryById, DACS_EAD_PROFILE, CREATE_DATE);
+        for (const [, element] of ELEMENTS) expect(xml).not.toContain(`<${element}`);
+      }
+    }
+    // And the sample rows, which carry none of the three fields.
+    const xml = buildEad3(sampleFondsRows, sampleRepositoryById, RAD_EAD_PROFILE, CREATE_DATE);
+    for (const [, element] of ELEMENTS) expect(xml).not.toContain(`<${element}`);
+  });
+
+  it("orders the notes after <phystech> and before <dsc> in <archdesc>", () => {
+    const xml = buildEad3(
+      rowsWithNotes(0, {
+        ...NOTES,
+        acquisitionInfo: "Donación",
+        physicalCharacteristics: "Papel",
+        adminBiogHistory: "Historia",
+      }),
+      sampleRepositoryById,
+      ISADG_EAD_PROFILE,
+      CREATE_DATE,
+    );
+    const positions = ["</did>", "<bioghist>", "<scopecontent>", "<accessrestrict>", "<acqinfo>",
+      "<phystech>", "<relatedmaterial>", "<bibliography>", "<processinfo>", "<dsc>"]
+      .map((tag) => xml.indexOf(tag));
+    expect(positions.every((p) => p > -1)).toBe(true);
+    expect([...positions].sort((a, b) => a - b)).toEqual(positions);
+  });
+
+  it("orders the notes after <scopecontent> in a <c>", () => {
+    const xml = buildEad3(
+      rowsWithNotes(1, { ...NOTES, scopeContent: "Alcance" }),
+      sampleRepositoryById,
+      DACS_EAD_PROFILE,
+      CREATE_DATE,
+    );
+    const c = componentFor(xml, "co-ahr-gob-s1");
+    const positions = ["</did>", "<scopecontent>", "<relatedmaterial>", "<bibliography>", "<processinfo>"]
+      .map((tag) => c.indexOf(tag));
+    expect(positions.every((p) => p > -1)).toBe(true);
+    expect([...positions].sort((a, b) => a - b)).toEqual(positions);
+  });
+});
+
+describe("buildEad3ForSet — description notes", () => {
+  const SET_OPTIONS = { recordId: "export-1", scopeTitle: "Export", agencyName: "AHR" };
+
+  it("emits the three notes at <archdesc> for a single root and in a nested <c>", () => {
+    const rows = [
+      { ...sampleFondsRows[0], ...NOTES },
+      { ...sampleFondsRows[1], parentReferenceCode: "co-ahr-gob", ...NOTES },
+    ];
+    const xml = buildEad3ForSet(rows, sampleRepositoryById, RAD_EAD_PROFILE, CREATE_DATE, SET_OPTIONS);
+    const own = archdescOwn(xml);
+    const c = componentFor(xml, "co-ahr-gob-s1");
+    for (const [, element, escaped] of ELEMENTS) {
+      expect(own).toContain(`    <${element}>\n      <p>${escaped}</p>\n    </${element}>\n`);
+      expect(c).toContain(`<${element}>\n          <p>${escaped}</p>\n        </${element}>\n`);
+    }
+  });
+
+  it("emits the notes in each root <c> under the synthesised wrapper, and none when empty", () => {
+    const rows = [
+      { ...sampleFondsRows[0], ...NOTES },
+      { ...sampleFondsRows[1], parentReferenceCode: null },
+    ];
+    const xml = buildEad3ForSet(rows, sampleRepositoryById, ISADG_EAD_PROFILE, CREATE_DATE, SET_OPTIONS);
+    expect(archdescOwn(xml)).not.toContain("<processinfo>");
+    const first = componentFor(xml, "co-ahr-gob");
+    const second = componentFor(xml, "co-ahr-gob-s1");
+    for (const [, element, escaped] of ELEMENTS) {
+      expect(first).toContain(`<p>${escaped}</p>`);
+      expect(first).toContain(`<${element}>`);
+      expect(second).not.toContain(`<${element}>`);
+    }
+  });
+});
+
 describe("getEadProfile (registry)", () => {
   it("returns the right profile for known standards", () => {
     expect(getEadProfile("isadg").standard).toBe("isadg");
@@ -210,3 +387,5 @@ describe("getEadProfile (registry)", () => {
     );
   });
 });
+
+/* @version v0.10.0 */
