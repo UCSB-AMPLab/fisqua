@@ -9,10 +9,15 @@
  * The Worker has two entry points, not one. `fetch` is the request side
  * described above. `scheduled` is the clock side: Cloudflare invokes it on
  * the crons declared in `wrangler.jsonc` with no request, no session, and
- * no tenant. The five-minute cron runs the duplicate recheck and nothing
- * else (`app/lib/scheduled-dispatch.ts` maps each cron to its jobs): up
- * to ten batches of marks a run, with one log line of totals; a failure
- * there is logged by its cause, never its message, and swallowed. The
+ * no tenant. The five-minute cron runs the duplicate recheck and then the
+ * preservation intake step (`app/lib/scheduled-dispatch.ts` maps each
+ * cron to its jobs). The recheck makes up to ten batches of marks a run,
+ * with one log line of totals; a failure there is logged by its cause,
+ * never its message, and swallowed. The intake step
+ * (`runPreservationIntakeTick`) starts the preservation run of each
+ * capture volume whose capture QC hold has lifted and retries failed
+ * second copies, a few each tick, with one log line of counts; a failure
+ * is logged by its error name only and swallowed. The
  * fifteen-minute cron runs
  * the sweeps and not the recheck, and runs three steps in turn:
  * the media pipeline sweep, the review run sweep and the notification
@@ -62,7 +67,7 @@
  * server build for the app and is resolved during the bundle step, not at
  * runtime.
  *
- * @version v0.10.0
+ * @version v0.11.0
  */
 
 import { createRequestHandler, RouterContextProvider } from "react-router";
@@ -175,6 +180,7 @@ export default {
     }
     const jobs = scheduledJobs(controller.cron);
     if (jobs.includes("duplicates")) await runDuplicateRecheckTick(env);
+    if (jobs.includes("preservation")) await runPreservationIntakeStep(env);
     if (jobs.includes("sweeps")) await runSweeps(env);
   },
 } satisfies ExportedHandler<Env>;
@@ -196,6 +202,22 @@ async function runDuplicateRecheckTick(env: Env): Promise<void> {
     console.log(formatRecheckResult(r));
   } catch (err) {
     console.error(recheckFailureLine(err));
+  }
+}
+
+// The preservation intake step, on the five-minute cron after the
+// recheck: preservation runs for capture volumes whose hold has lifted,
+// and second-copy retries. A failure is logged by its error name only.
+async function runPreservationIntakeStep(env: Env): Promise<void> {
+  try {
+    const { intakeDepsFor, runPreservationIntakeTick } = await import("../app/lib/preservation/intake.server");
+    const counts = await runPreservationIntakeTick(intakeDepsFor(env as any));
+    console.log(
+      `preservation intake: started=${counts.started} copy_retries=${counts.copyRetries} ` +
+        `considered=${counts.considered} declined=${counts.declined}`,
+    );
+  } catch (err) {
+    console.error(`preservation intake failed: ${err instanceof Error ? err.name : "error"}`);
   }
 }
 
@@ -276,4 +298,4 @@ async function runSweeps(env: Env): Promise<void> {
   );
 }
 
-// @version v0.10.0
+// @version v0.11.0

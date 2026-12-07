@@ -3,10 +3,10 @@
  *
  * This module deals with putting the modules' stage reads side by side
  * for the volume board. `STAGE_READS` lists the reads by name: capture,
- * media pipeline, cataloguing and export. Each is a `StageRead`
- * (`volume-stage.ts`) in its own module's directory, so a module's read
- * is added to the board, replaced, or left out by changing its line here
- * and nothing else.
+ * media pipeline, preservation, cataloguing and export. Each is a
+ * `StageRead` (`volume-stage.ts`) in its own module's directory, so a
+ * module's read is added to the board, replaced, or left out by changing
+ * its line here and nothing else.
  *
  * `readStagesWith(reads, …)` runs the given reads for the same
  * description ids, one after another rather than in parallel, to keep
@@ -14,17 +14,19 @@
  * description id. An id that is not a description of the tenant is left
  * out, as each read leaves it out. `readVolumeStages` is that, with
  * `STAGE_READS`. Each module's read carries its own detail, including
- * the `failing` flag of capture and the media pipeline.
+ * the `failing` flag of capture, the media pipeline and preservation,
+ * and preservation's `overdue` mark.
  *
  * Which descriptions are volumes, for the board's list, is the board's
  * question; this read answers for the ids it is given.
  *
- * @version v0.10.0
+ * @version v0.11.0
  */
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import type { StageRead } from "./volume-stage";
 import { readCaptureStages } from "./capture/volume-stage.server";
 import { readPipelineStages } from "./pipeline/volume-stage.server";
+import { readPreservationStages } from "./preservation/volume-stage.server";
 import { readCataloguingStages } from "./cataloguing-stage.server";
 import { readExportStages } from "./export/volume-stage.server";
 
@@ -32,7 +34,7 @@ import { readExportStages } from "./export/volume-stage.server";
 export const STAGE_READS = {
   capture: readCaptureStages,
   pipeline: readPipelineStages,
-  // Preservation is added here once the 0.11.0 OCFL registry exists.
+  preservation: readPreservationStages,
   cataloguing: readCataloguingStages,
   export: readExportStages,
 } as const;
@@ -77,4 +79,4 @@ export function readVolumeStages(
   return readStagesWith(STAGE_READS, db, tenantId, descriptionIds, now);
 }
 
-// @version v0.10.0
+// @version v0.11.0

@@ -78,6 +78,12 @@
  * to `pipeline_run_volumes`, so a review run holds no volume and
  * releases no capture QC hold.
  *
+ * A preservation run (kind `preserve_volume`) reports on the same route
+ * too. After the token check its report goes to `handleIntakeCallback`
+ * (`app/lib/preservation/intake.server.ts`), which runs steps 5 to 13
+ * against the run's intake row and writes the preservation registry;
+ * it writes nothing to the volume or to `pipeline_run_volumes` either.
+ *
  * `handleChunkComplete` receives the report a chunk's completion job
  * posts once every job in its chunk has ended. It shares steps 1 to 4
  * with the per-volume callback, answers an exact replay (the stored
@@ -97,11 +103,19 @@
  * re-run of its workflow) replaces the stored report while the run is
  * open, and adds nothing for rows already recorded. For a review run,
  * whose one chunk holds every review row of the run, the rows marked and
- * counted are its review rows, and the volume records nothing.
+ * counted are its review rows, and the volume records nothing; for a
+ * preservation run, its one intake row. A preservation run's chunk
+ * report holds an intake row still waiting for review, since the runner
+ * may have written the version, and is taken only while the run holds its
+ * volume (its row of
+ * `preservation_volume_holders`): the check before the batch and the
+ * chunk's claim inside it both require it, so a run that lost the hold
+ * writes nothing to the run, the chunk or the intake row, and is answered
+ * 409 `not_current_holder`.
  *
  * Nothing here logs the `Authorization` header or the token.
  *
- * @version v0.8.0
+ * @version v0.11.0
  */
 
 import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
@@ -627,9 +641,14 @@ export async function handleVolumeCallback(
   );
   if (check === "invalid" || run === null) return invalidToken();
 
-  // A review run's volumes are recorded in their own table.
+  // A review run's volumes are recorded in their own table, and so is a
+  // preservation run's one volume.
   if (run.kind === "review_run") {
     return handleReviewCallback(deps, request, { run, params, raw, bodySha256, check, now });
+  }
+  if (run.kind === "preserve_volume") {
+    const { handleIntakeCallback } = await import("../preservation/intake.server");
+    return handleIntakeCallback(deps, request, { run, params, raw, bodySha256, check, now });
   }
 
   // 5. Row and exact replay.
@@ -1051,6 +1070,21 @@ export interface ChunkCompleteWrite {
   now: number;
 }
 
+/**
+ * A preservation run's hold on its volume: the volume's row of
+ * `preservation_volume_holders` names the run. Only the holder's chunk
+ * report is taken.
+ */
+const preserveHoldsSql = (runId: string, tenantId: string): SQL =>
+  sql`EXISTS (SELECT 1 FROM preservation_volume_holders h JOIN preservation_intake_runs r
+    ON r.tenant_id = h.tenant_id AND r.pipeline_volume_id = h.pipeline_volume_id
+    WHERE r.tenant_id = ${tenantId} AND r.run_id = ${runId} AND h.run_id = ${runId})`;
+
+async function holdsVolume(db: DrizzleD1Database<any>, run: Pick<RunRow, "id" | "tenantId">): Promise<boolean> {
+  const row = await db.get<{ held: number }>(sql`SELECT ${preserveHoldsSql(run.id, run.tenantId)} AS held`);
+  return Number(row?.held ?? 0) === 1;
+}
+
 /** The batch of the chunk report, in order. Pure: it builds, it does not run. */
 export function buildChunkCompleteStatements(
   db: DrizzleD1Database<any>,
@@ -1085,12 +1119,16 @@ export function buildChunkCompleteStatements(
           eq(pipelineRunChunks.tenantId, tenantId),
           sql`${pipelineRunChunks.idempotencyKey} IS ${w.observedKey}`,
           sql`EXISTS (SELECT 1 FROM pipeline_runs WHERE id = ${run.id} AND tenant_id = ${tenantId} AND token_revoked_at IS NULL)`,
+          // A preservation run reports only while it holds its volume.
+          run.kind === "preserve_volume" ? preserveHoldsSql(run.id, tenantId) : sql`1`,
         ),
       ),
   );
 
   if (run.kind === "review_run") {
     statements.push(...reviewChunkStatements(db, w, claimed, aborted));
+  } else if (run.kind === "preserve_volume") {
+    statements.push(...intakeChunkStatements(db, w, claimed, aborted));
   } else {
     statements.push(...processingChunkStatements(db, w, claimed, aborted));
   }
@@ -1256,6 +1294,42 @@ function reviewChunkStatements(
   return statements;
 }
 
+/**
+ * Steps b to e of a preservation run's chunk report, on its intake row.
+ * The run has one chunk and one row: a row still waiting (`dispatched`,
+ * or `dispatch_unknown` after a dispatch that got no answer) is held for
+ * review (`needs_review`), whether or not the report lists its volume,
+ * and counted once: the runner may have written all or part of the
+ * version, so no other run of the volume starts until a person clears it.
+ * The chunk's claim, which every statement here depends on, requires the
+ * run's token open and the run to hold its volume.
+ */
+function intakeChunkStatements(
+  db: DrizzleD1Database<any>,
+  w: ChunkCompleteWrite,
+  claimed: () => SQL,
+  aborted: (message: string) => string,
+): BatchItem<"sqlite">[] {
+  const { run, body, now } = w;
+  const tenantId = run.tenantId;
+  const listed = body.unreported_volume_ids.length > 0;
+  return [
+    rawBatchItem(
+      db,
+      sql`UPDATE preservation_intake_runs SET status = 'needs_review',
+          error = json_object('class', 'dispatch', 'stage', 'no_report', 'message', ${listed ? NO_CALLBACK : NOT_LISTED}),
+          claim_id = ${w.newClaim}, reported_at = ${now}
+        WHERE tenant_id = ${tenantId} AND run_id = ${run.id} AND status IN ('dispatched', 'dispatch_unknown') AND ${claimed()}`,
+    ),
+    db
+      .update(pipelineRuns)
+      .set({
+        volumesReported: sql`${pipelineRuns.volumesReported} + (SELECT COUNT(*) FROM preservation_intake_runs WHERE run_id = ${run.id} AND tenant_id = ${tenantId} AND claim_id = ${w.newClaim} AND status = 'needs_review')`,
+      })
+      .where(and(eq(pipelineRuns.id, run.id), eq(pipelineRuns.tenantId, tenantId), claimed())),
+  ];
+}
+
 export async function handleChunkComplete(
   deps: ChunkCompleteDeps,
   request: Request,
@@ -1303,8 +1377,9 @@ export async function handleChunkComplete(
     return tokenExpired();
   }
 
-  // 4. Closed run.
+  // 4. Closed run, and a preservation run that no longer holds its volume.
   if (run.tokenRevokedAt !== null) return conflict("run_closed");
+  if (run.kind === "preserve_volume" && !(await holdsVolume(db, run))) return conflict("not_current_holder");
 
   // 5. Body, key and chunk.
   let parsed: unknown;
@@ -1336,7 +1411,11 @@ export async function handleChunkComplete(
   // 6. Every listed volume belongs to this chunk; a review run's one
   // chunk holds every review row of the run.
   const rows =
-    run.kind === "review_run"
+    run.kind === "preserve_volume"
+      ? await db.all<{ pipelineVolumeId: string }>(
+          sql`SELECT pipeline_volume_id AS pipelineVolumeId FROM preservation_intake_runs WHERE run_id = ${run.id} AND tenant_id = ${run.tenantId}`,
+        )
+      : run.kind === "review_run"
       ? await db
           .select({ pipelineVolumeId: captureReviewRuns.pipelineVolumeId })
           .from(captureReviewRuns)
@@ -1394,8 +1473,9 @@ export async function handleChunkComplete(
     .from(pipelineRuns)
     .where(and(eq(pipelineRuns.id, run.id), eq(pipelineRuns.tenantId, run.tenantId)))
     .get();
+  if (run.kind === "preserve_volume" && !(await holdsVolume(db, run))) return conflict("not_current_holder");
   if (current && current.tokenRevokedAt !== null) return conflict("run_closed");
   return conflict("concurrent_report");
 }
 
-// @version v0.8.0
+// @version v0.11.0
