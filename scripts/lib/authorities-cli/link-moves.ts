@@ -49,6 +49,12 @@
  *               approved: it names what is stored. A link that already
  *               holds every value is "same". The fields are checked as the
  *               editor checks them (`descriptionEntitySchema`).
+ *               `attribution_certainty` is `probable`, `possible` or
+ *               `NULL` (the source states the link), and its
+ *               `current_attribution_certainty` blank or `NULL` for none.
+ * update-place-link changes a place link's `attribution_certainty` by
+ *               the same rules, naming the link as `drop-place-link`
+ *               does; its role is not changed.
  * drop-relation removes a relation's two sides: `a_entity` and `a_role`
  *               name one side, `b_entity` and `b_role` the other, both
  *               existing records in scope, not merged away and named by
@@ -109,7 +115,7 @@
  * The changelog rows of a row that cites a decision carry it in
  * `decision_id` (`opts.decisionOf`, `./decisions.ts`).
  *
- * @version v0.10.0
+ * @version v0.11.0
  */
 
 import { and, eq } from "drizzle-orm";
@@ -122,7 +128,9 @@ import { blank, sameNfc, text } from "../entity-splits";
 import { descriptionEntitySchema } from "../../../app/lib/validation/junctions";
 import { escapeSql } from "../sql";
 import { citing } from "../cli/decision-citations";
-import { LINK_MOVE_OPS, LINK_UPDATE_FIELDS, targetCodes, type ChangeRow } from "./change-file";
+import { LINK_MOVE_OPS, LINK_UPDATE_FIELDS, PLACE_LINK_UPDATE_FIELDS, targetCodes, type ChangeRow } from "./change-file";
+import { isAttributionCertainty } from "../../../app/lib/validation/enums";
+import type { JunctionRow } from "../../../app/lib/pair-merge.server";
 import { PLACE_LINK_COLUMNS, changedSince, placeVocabularyOf, tenantLinkGuards, type PlaceResolver, type PlacesState, type Stored } from "./places";
 import { appendAll } from "../arrays";
 
@@ -134,7 +142,8 @@ export type LinkMoveStatus =
   | "already moved link" | "already dropped link" | "already updated link" | "already dropped relation";
 
 type Kind = "place" | "entity";
-const kindOf = (op: string): Kind => (op === "move-place-link" || op === "drop-place-link" ? "place" : "entity");
+const kindOf = (op: string): Kind => (op === "move-place-link" || op === "drop-place-link" || op === "update-place-link" ? "place" : "entity");
+const isUpdate = (op: string) => op === "update-link" || op === "update-place-link";
 const isMove = (op: string) => op === "move-place-link" || op === "move-link";
 const NEW = "new:";
 const where = (r: ChangeRow) => `${r.file} line ${r.line}`;
@@ -177,7 +186,7 @@ export interface LinkMoveIds {
  */
 function identitiesOf(op: string, description: string, source: string, role: string, target: string): string[] {
   if (isMove(op)) return [identity(op, description, source, role, target, "unlink"), identity(op, description, source, role, target, "link")];
-  if (op === "update-link") return [identity(op, description, source, role, "unlink"), identity(op, description, source, role, "link")];
+  if (isUpdate(op)) return [identity(op, description, source, role, "unlink"), identity(op, description, source, role, "link")];
   return [identity(op, description, source, role, "unlink")];
 }
 
@@ -323,6 +332,11 @@ export interface LinkMovesContext {
 const UPDATE_FIELDS: ReadonlyArray<{ field: (typeof LINK_UPDATE_FIELDS)[number]; key: string }> = [
   { field: "role_note", key: "roleNote" }, { field: "role_raw", key: "roleRaw" }, { field: "honorific", key: "honorific" },
   { field: "name_as_recorded", key: "nameAsRecorded" }, { field: "sequence", key: "sequence" },
+  { field: "attribution_certainty", key: "attributionCertainty" },
+];
+/** An update-place-link field: its column and its Drizzle key. */
+const PLACE_UPDATE_FIELDS: ReadonlyArray<{ field: (typeof PLACE_LINK_UPDATE_FIELDS)[number]; key: string }> = [
+  { field: "attribution_certainty", key: "attributionCertainty" },
 ];
 const nfc = (v: string) => v.normalize("NFC").trim();
 const STYLING_CHECK = descriptionEntitySchema.pick({ honorific: true, nameAsRecorded: true });
@@ -337,6 +351,15 @@ function holdsValue(field: string, stored: unknown, value: string | number | nul
 function holdsCurrent(field: string, stored: unknown, current: string): boolean {
   if (field === "sequence") return /^\d+$/.test(current) && typeof stored === "number" && stored === Number(current);
   return current === "" || current === "NULL" ? blank(stored) : !blank(stored) && sameNfc(stored, current);
+}
+
+/** A stored link as the journal records it, by Drizzle key. */
+function linkContentOf(kind: Kind, l: Stored, descriptionId: string, sourceId: string): JunctionRow {
+  if (kind === "entity") return junctionRowOf((col) => l[col]);
+  return {
+    id: text(l.id), descriptionId, placeId: sourceId, role: l.role as string, roleNote: l.role_note, roleRaw: l.role_raw, createdAt: l.created_at,
+    attributionCertainty: l.attribution_certainty,
+  };
 }
 
 /** Checks the link move, drop and update rows against what was read and plans each. */
@@ -361,7 +384,7 @@ export function planLinkMoves(
     const no = (reason: string) => refuse(where(r), reason);
     const kind = kindOf(c.op);
     const move = isMove(c.op);
-    const update = c.op === "update-link";
+    const update = isUpdate(c.op);
     if (c.description_code === "") { no(`${c.op} names no description_code`); continue; }
     if (c.op === "drop-relation") {
       if (c.a_role === "" || c.b_role === "") { no("drop-relation names both a_role and b_role"); continue; }
@@ -490,7 +513,7 @@ export function planLinkMoves(
       newRole = c.new_role === c.role ? "" : c.new_role;
       if (c.new_role === "NULL") { no("new_role cannot be NULL"); continue; }
       let problem = "";
-      for (const { field, key } of UPDATE_FIELDS) {
+      for (const { field, key } of kind === "place" ? PLACE_UPDATE_FIELDS : UPDATE_FIELDS) {
         const v = c[field];
         if (v === "") {
           if (c[`current_${field}`] !== "") { problem = `current_${field} is given and ${field} is not`; break; }
@@ -500,6 +523,12 @@ export function planLinkMoves(
           // The editor's range, within the safe integers, so the SQL file writes it as an INTEGER.
           if (!/^\d+$/.test(v) || !Number.isSafeInteger(Number(v))) { problem = `sequence ${JSON.stringify(v)} is not a whole number from 0 to ${Number.MAX_SAFE_INTEGER}`; break; }
           given.push({ field, key, value: Number(v), current: c[`current_${field}`] });
+        } else if (field === "attribution_certainty") {
+          // NULL clears it: the source states the link. A current value is blank or NULL for none, or the value.
+          if (v !== "NULL" && !isAttributionCertainty(v)) { problem = `attribution_certainty ${JSON.stringify(v)} is not probable, possible or NULL`; break; }
+          const cur = c[`current_${field}`];
+          if (cur !== "" && cur !== "NULL" && !isAttributionCertainty(cur)) { problem = `current_attribution_certainty ${JSON.stringify(cur)} is not blank, NULL, probable or possible`; break; }
+          given.push({ field, key, value: v === "NULL" ? null : v, current: cur });
         } else {
           given.push({ field, key, value: v === "NULL" ? null : nfc(v), current: c[`current_${field}`] });
         }
@@ -511,7 +540,7 @@ export function planLinkMoves(
       });
       if (!styling.success) { no(styling.error.issues.map((i) => `${i.path[0] === "nameAsRecorded" ? "name_as_recorded" : "honorific"}: ${i.message}`).join("; ")); continue; }
       if (newRole !== "" && !vocabulary.get("entity_role")!.has(newRole)) { no(`new_role ${JSON.stringify(newRole)} is not in the federation's entity_role list`); continue; }
-      if (given.length === 0 && c.new_role === "") { no("update-link gives no field to change"); continue; }
+      if (given.length === 0 && c.new_role === "") { no(`${c.op} gives no field to change`); continue; }
     }
     /** Whether a link holds every value the update gives, in the role it leaves the link in. */
     const holdsUpdate = (l: Stored) => text(l.role) === (newRole || c.role) && given.every((g) => holdsValue(g.field, l[g.field], g.value));
@@ -528,7 +557,7 @@ export function planLinkMoves(
       if (update) {
         // Done when the link holds what the row gives, and the changelog rows record it as read (each
         // stated current value) and as written (each value the row gives).
-        if (!there || text(there.entity_id) !== sourceId) { no(`the changelog of this file records an update of link ${linkId}, which ${c.authority_code} does not hold on ${c.description_code}`); continue; }
+        if (!there || text(there[pointer]) !== sourceId) { no(`the changelog of this file records an update of link ${linkId}, which ${c.authority_code} does not hold on ${c.description_code}`); continue; }
         if (!holdsUpdate(there)) {
           no(changedSince(r, `part of its effect is present: the changelog of this file records an update of link ${linkId}, and the row would write more`));
           continue;
@@ -604,7 +633,7 @@ export function planLinkMoves(
       // Held already, with no changelog row of this file: nothing to write and no evidence needed.
       if (Object.keys(set).length === 0) { statuses.set(r, "same"); continue; }
       statuses.set(r, "update link");
-      plan.rows.push({ row: r, kind, status: "update link", note, link: junctionRowOf((col) => l[col]), set, sourceId, targetId: null, journalIds });
+      plan.rows.push({ row: r, kind, status: "update link", note, link: linkContentOf(kind, l, d, sourceId), set, sourceId, targetId: null, journalIds });
       continue;
     }
 
@@ -620,9 +649,7 @@ export function planLinkMoves(
       arriving.set(key, r.line);
     }
     reliedOn.set(linkId, r.line);
-    const link = kind === "place"
-      ? { id: linkId, descriptionId: d, placeId: sourceId, role: l.role, roleNote: l.role_note, roleRaw: l.role_raw, createdAt: l.created_at }
-      : junctionRowOf((col) => l[col]);
+    const link = linkContentOf(kind, l, d, sourceId);
     statuses.set(r, move ? "move link" : "drop link");
     plan.rows.push({ row: r, kind, status: move ? "move link" : "drop link", note, link, sourceId, targetId, journalIds });
   }
@@ -716,17 +743,24 @@ export function buildLinkMoveStatements(
   const moved: unknown[][] = [];
   const dropped: Array<[string, Kind]> = [];
   const updated: unknown[][] = [];
+  const placeUpdated: unknown[][] = [];
   for (const p of plan.rows) {
     const id = String(p.link.id);
     const descriptionId = String(p.link.descriptionId);
     if (p.status === "update link") {
       // The link keeps its id, description, record and every column the row does not give.
-      out.writes.push(render(db.update(descriptionEntities).set(p.set as never)
-        .where(and(eq(descriptionEntities.id, id), eq(descriptionEntities.entityId, p.sourceId), eq(descriptionEntities.role, String(p.link.role) as never)))));
+      if (p.kind === "place") {
+        out.writes.push(render(db.update(descriptionPlaces).set(p.set as never)
+          .where(and(eq(descriptionPlaces.id, id), eq(descriptionPlaces.placeId, p.sourceId), eq(descriptionPlaces.role, String(p.link.role) as never)))));
+      } else {
+        out.writes.push(render(db.update(descriptionEntities).set(p.set as never)
+          .where(and(eq(descriptionEntities.id, id), eq(descriptionEntities.entityId, p.sourceId), eq(descriptionEntities.role, String(p.link.role) as never)))));
+      }
       const after = { ...p.link, ...p.set };
       out.writes.push(journal(p.journalIds[0], descriptionId, "unlink", unlinkDiff(p.link), p.note, p.row));
       out.writes.push(journal(p.journalIds[1], descriptionId, "link", linkDiff(after), p.note, p.row));
-      updated.push([id, p.sourceId, after.role, after.roleNote, after.roleRaw, after.honorific, after.nameAsRecorded, after.sequence]);
+      if (p.kind === "place") placeUpdated.push([id, p.sourceId, after.role, after.attributionCertainty ?? null]);
+      else updated.push([id, p.sourceId, after.role, after.roleNote, after.roleRaw, after.honorific, after.nameAsRecorded, after.sequence, after.attributionCertainty ?? null]);
       out.updated++;
       continue;
     }
@@ -772,8 +806,11 @@ export function buildLinkMoveStatements(
     "a moved place link does not name its target"));
   appendAll(out.after, matchingGuards("description_entities", ["id", "entity_id"], moved.filter((m) => m[2] === "entity").map((m) => [m[0], m[1]]),
     "a moved link does not name its target"));
-  appendAll(out.after, matchingGuards("description_entities", ["id", "entity_id", "role", "role_note", "role_raw", "honorific", "name_as_recorded", "sequence"], updated,
+  appendAll(out.after, matchingGuards("description_entities",
+    ["id", "entity_id", "role", "role_note", "role_raw", "honorific", "name_as_recorded", "sequence", "attribution_certainty"], updated,
     "an updated link does not hold the values planned"));
+  appendAll(out.after, matchingGuards("description_places", ["id", "place_id", "role", "attribution_certainty"], placeUpdated,
+    "an updated place link does not hold the values planned"));
   for (const [table, kind] of [["description_places", "place"], ["description_entities", "entity"]] as const) {
     for (const part of chunks(dropped.filter((x) => x[1] === kind).map((x) => x[0]), 200)) {
       out.after.push(guard(`(SELECT count(*) FROM ${table} WHERE id IN (${idList(part)})) = 0`, "a dropped link is still there"));
@@ -788,4 +825,4 @@ export function buildLinkMoveStatements(
 /** Whether a row is a link move or drop. */
 export const isLinkMoveOp = (op: string) => (LINK_MOVE_OPS as readonly string[]).includes(op);
 
-// @version v0.10.0
+// @version v0.11.0

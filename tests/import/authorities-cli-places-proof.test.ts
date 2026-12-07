@@ -21,7 +21,7 @@
  * `place-merges_production_2026-10-24T23-29-09Z.json` and `.sql`); the
  * artefacts are read and never written.
  *
- * @version v0.10.0
+ * @version v0.11.0
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -33,6 +33,28 @@ import { PROOF_HEADER, canonical, database, proofFixture, seed, stateOf, type Pr
 const DIR = process.env.PLACE_MERGES_PROOF_DIR;
 const RUN = "place-merges_production_2026-10-24T23-29-09Z";
 
+/**
+ * The run's journal as it reads after migration 0143: the 24 October run
+ * predates `attribution_certainty`, so its link diffs lack the key, and
+ * every link it read held what the column holds for an existing row,
+ * NULL. The merge journals each link's full content, and the ledger
+ * each dropped link's, the key with it.
+ */
+function after0143(expected: ProofFixture["expected"]): ProofFixture["expected"] {
+  const withKey = (d: unknown) =>
+    d && typeof d === "object" && "placeId" in (d as object) && !("attributionCertainty" in (d as object))
+      ? { ...(d as object), attributionCertainty: null }
+      : d;
+  return {
+    ...expected,
+    ledger: expected.ledger.map((l) => ({ ...l, droppedLinks: l.droppedLinks.map(withKey) })),
+    // In the order `stateOf` gives, which sorts on each row's JSON.
+    journal: expected.journal
+      .map((j) => (j.kind === "link" || j.kind === "unlink" ? { ...j, diff: withKey(j.diff) } : j))
+      .sort((a, b) => (JSON.stringify(a) < JSON.stringify(b) ? -1 : 1)),
+  };
+}
+
 async function prove(f: ProofFixture) {
   const db = database();
   seed(db, f);
@@ -41,7 +63,7 @@ async function prove(f: ProofFixture) {
   expect(report.refusals).toEqual([]);
   expect(report.problems).toEqual([]);
   expect(report.outcome).toBe("verified");
-  expect(canonical(stateOf(db, f))).toEqual(canonical(f.expected));
+  expect(canonical(stateOf(db, f))).toEqual(canonical(after0143(f.expected)));
   const again = await runFile(db, f.rows, { ...opts, apply: true });
   expect(again.report.outcome).toBe("nothing to write");
   expect(new Set(again.report.rows.map((r) => r.status))).toEqual(new Set(["already merged"]));
@@ -78,3 +100,5 @@ describe("the 24 October place merge list as merge-place rows", () => {
     expect(r.largest).toBeLessThanOrEqual(STATEMENT_BUDGET);
   }, 600_000); // CI runners run this up to ten times slower than a workstation.
 });
+
+// @version v0.11.0

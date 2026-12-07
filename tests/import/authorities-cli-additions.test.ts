@@ -35,7 +35,7 @@
  *   - a vocabulary value or a description changed between plan and
  *     apply aborts the file whole.
  *
- * @version v0.10.0
+ * @version v0.11.0
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -83,10 +83,10 @@ CREATE TABLE description_entities (id TEXT PRIMARY KEY, description_id TEXT NOT 
   role_note TEXT, role_raw TEXT, sequence INTEGER NOT NULL DEFAULT 0, honorific TEXT, name_as_recorded TEXT,
   created_at INTEGER NOT NULL, related_to TEXT REFERENCES description_entities(id) ON DELETE NO ACTION,
   relation_certainty TEXT CHECK (relation_certainty IS NULL OR relation_certainty IN ('doubtful','inferred','derived')),
-  attributes TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(attributes) AND json_type(attributes) = 'object'));
+  attributes TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(attributes) AND json_type(attributes) = 'object'), attribution_certainty TEXT CHECK (attribution_certainty IS NULL OR attribution_certainty IN ('probable','possible')));
 CREATE UNIQUE INDEX de_unique_idx ON description_entities (description_id, entity_id, role, COALESCE(related_to, ''));
 CREATE TABLE description_places (id TEXT PRIMARY KEY, description_id TEXT NOT NULL REFERENCES descriptions(id),
-  place_id TEXT NOT NULL REFERENCES places(id), role TEXT NOT NULL, role_note TEXT, role_raw TEXT, created_at INTEGER NOT NULL);
+  place_id TEXT NOT NULL REFERENCES places(id), role TEXT NOT NULL, role_note TEXT, role_raw TEXT, created_at INTEGER NOT NULL, attribution_certainty TEXT CHECK (attribution_certainty IS NULL OR attribution_certainty IN ('probable','possible')));
 CREATE UNIQUE INDEX dp_unique_idx ON description_places (description_id, place_id, role);
 CREATE TABLE entity_functions (id TEXT PRIMARY KEY, entity_id TEXT NOT NULL, honorific TEXT, function TEXT NOT NULL, date_start TEXT,
   date_end TEXT, date_note TEXT, certainty TEXT DEFAULT 'probable', source TEXT, notes TEXT, created_at INTEGER NOT NULL,
@@ -137,9 +137,9 @@ function database(): DatabaseSync {
 const HEADER = [
   "op", "new_key", "display_name", "sort_name", "surname", "given_name", "entity_type", "gender", "qualified_name", "known_only_from_relation",
   "description_code", "entity", "place", "role", "name_as_recorded", "role_raw", "honorific", "attr_office", "attr_residence", "role_note",
-  "sequence", "certainty",
-  "a_entity", "a_role", "a_name_as_recorded", "a_role_raw", "a_honorific", "a_attr_office", "a_attr_residence", "a_role_note", "a_sequence", "a_certainty",
-  "b_entity", "b_role", "b_name_as_recorded", "b_role_raw", "b_honorific", "b_attr_office", "b_attr_residence", "b_role_note", "b_sequence", "b_certainty",
+  "sequence", "certainty", "attribution_certainty",
+  "a_entity", "a_role", "a_name_as_recorded", "a_role_raw", "a_honorific", "a_attr_office", "a_attr_residence", "a_role_note", "a_sequence", "a_certainty", "a_attribution_certainty",
+  "b_entity", "b_role", "b_name_as_recorded", "b_role_raw", "b_honorific", "b_attr_office", "b_attr_residence", "b_role_note", "b_sequence", "b_certainty", "b_attribution_certainty",
   "changelog_note", "evidence",
 ];
 
@@ -490,6 +490,54 @@ describe("add-link", () => {
     );
     const twice = await run(database(), [link(AA.code, "witness"), link(AA.code, "witness", { sequence: "2" })]);
     expect(reasons(twice.report)).toMatch(/line 3: line 2 makes the same link/);
+  });
+});
+
+describe("attribution certainty", () => {
+  it("writes it on a document link, a place link and each side of a relation, blank as NULL", async () => {
+    const db = database();
+    const { report } = await run(db, [
+      link(AA.code, "witness", { attribution_certainty: "probable" }),
+      link(BB.code, "witness"),
+      placeLink(PLACE.code, "venue", { attribution_certainty: "possible" }),
+      relation(AA.code, "parent", CC.code, "child", { a_attribution_certainty: "possible", a_certainty: "doubtful" }),
+    ], { apply: true });
+    expect(reasons(report)).toBe("");
+    expect(report.outcome).toBe("verified");
+    expect(all(db, `SELECT entity_id, role, attribution_certainty, relation_certainty FROM description_entities ORDER BY entity_id, role`)).toEqual([
+      { entity_id: AA.id, role: "parent", attribution_certainty: "possible", relation_certainty: "doubtful" },
+      { entity_id: AA.id, role: "witness", attribution_certainty: "probable", relation_certainty: null },
+      { entity_id: BB.id, role: "witness", attribution_certainty: null, relation_certainty: null },
+      { entity_id: CC.id, role: "child", attribution_certainty: null, relation_certainty: null },
+    ]);
+    expect(all(db, "SELECT attribution_certainty FROM description_places")).toEqual([{ attribution_certainty: "possible" }]);
+    const journal = all(db, "SELECT diff FROM changelog WHERE kind = 'link'").map((r) => JSON.parse(r.diff));
+    expect(journal.find((d) => d.entityId === AA.id && d.role === "witness")).toMatchObject({ attributionCertainty: "probable" });
+  });
+
+  it("refuses any value but blank, probable and possible", async () => {
+    const { report } = await run(database(), [
+      link(AA.code, "witness", { attribution_certainty: "doubtful" }),
+      placeLink(PLACE.code, "venue", { attribution_certainty: "certain" }),
+      relation(AA.code, "parent", CC.code, "child", { b_attribution_certainty: "Probable" }),
+    ]);
+    const r = reasons(report);
+    expect(r).toMatch(/line 2: attribution_certainty "doubtful" is not blank, probable or possible/);
+    expect(r).toMatch(/line 3: attribution_certainty "certain" is not blank, probable or possible/);
+    expect(r).toMatch(/line 4: b_attribution_certainty "Probable" is not blank, probable or possible/);
+  });
+
+  it("finds a held link same only when it holds the row's attribution certainty", async () => {
+    const db = database();
+    db.exec(`INSERT INTO description_entities (id, description_id, entity_id, role, attributes, attribution_certainty, created_at) VALUES ('l-y', 'd1', '${AA.id}', 'witness', '{}', 'probable', 1)`);
+    db.exec(`INSERT INTO description_places (id, description_id, place_id, role, attribution_certainty, created_at) VALUES ('pl-y', 'd1', '${PLACE.id}', 'venue', 'possible', 1)`);
+    const same = await run(db, [link(AA.code, "witness", { attribution_certainty: "probable" }), placeLink(PLACE.code, "venue", { attribution_certainty: "possible" })]);
+    expect(reasons(same.report)).toBe("");
+    expect(same.report.rows.map((r) => r.status)).toEqual(["same", "same"]);
+    const other = await run(db, [link(AA.code, "witness"), placeLink(PLACE.code, "venue", { attribution_certainty: "probable" })]);
+    const r = reasons(other.report);
+    expect(r).toMatch(/line 2: .*\(link l-y\), not by this file, with other values in attribution_certainty/);
+    expect(r).toMatch(/line 3: .*\(link pl-y\), not by this file, with other values in attribution_certainty/);
   });
 });
 
@@ -968,4 +1016,4 @@ describe("what was read, as read", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.11.0

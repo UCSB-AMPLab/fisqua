@@ -35,7 +35,7 @@
  *
  * Every value here is a test value.
  *
- * @version v0.10.0
+ * @version v0.11.0
  */
 import { describe, it, expect } from "vitest";
 import { DatabaseSync } from "node:sqlite";
@@ -104,7 +104,7 @@ function links(db: DatabaseSync, rows: Array<[string, string, string, string, st
 
 type Cells = Record<string, string>;
 
-const LINK_FIELDS = ["role_note", "role_raw", "honorific", "name_as_recorded", "sequence"];
+const LINK_FIELDS = ["role_note", "role_raw", "honorific", "name_as_recorded", "sequence", "attribution_certainty"];
 const HEADER = [
   "op", "authority_code", "authority_name", "description_code", "role", "new_role", ...LINK_FIELDS, ...LINK_FIELDS.map((f) => `current_${f}`),
   "a_entity", "a_role", "b_entity", "b_role", "target_codes", "label_to_keep", "name_variants_add", "new_key", "display_name", "sort_name",
@@ -355,6 +355,48 @@ describe("update-link", () => {
     ].join("\n"));
   });
 
+  it("sets the attribution certainty, clears it with NULL, and leaves it when the row gives none", async () => {
+    const db = seed();
+    await appliesAndReruns(db, [updateLink(AA, "co-test-001-d001", "witness", { attribution_certainty: "probable" })], ["already updated link"]);
+    expect(one(db, "SELECT attribution_certainty, relation_certainty, role_note FROM description_entities WHERE id = 'doc-1'"))
+      .toEqual({ attribution_certainty: "probable", relation_certainty: null, role_note: "por su padre" });
+    const journal = all(db, "SELECT kind, diff FROM changelog ORDER BY rowid").map((j) => [j.kind, JSON.parse(j.diff).attributionCertainty]);
+    expect(journal).toEqual([["unlink", null], ["link", "probable"]]);
+    // A row that gives another field leaves the certainty as it is.
+    await run(db, [updateLink(AA, "co-test-001-d001", "witness", { honorific: "doña" })], { apply: true, file: "honorific.csv" });
+    expect(one(db, "SELECT attribution_certainty AS v FROM description_entities WHERE id = 'doc-1'").v).toBe("probable");
+    await run(db, [updateLink(AA, "co-test-001-d001", "witness", { attribution_certainty: "NULL", current_attribution_certainty: "probable" })],
+      { apply: true, file: "clear.csv" });
+    expect(one(db, "SELECT attribution_certainty AS v FROM description_entities WHERE id = 'doc-1'").v).toBeNull();
+  });
+
+  it("refuses an attribution certainty it does not know, and one whose stated current value is not stored", async () => {
+    const db = seed();
+    db.exec("UPDATE description_entities SET attribution_certainty = 'possible' WHERE id = 'doc-2'");
+    expect(await refused(db, [
+      updateLink(AA, "co-test-001-d001", "witness", { attribution_certainty: "doubtful" }),
+      updateLink(BB, "co-test-001-d001", "witness", { attribution_certainty: "probable", current_attribution_certainty: "probable" }),
+      updateLink(BB, "co-test-001-d001", "plaintiff", { attribution_certainty: "probable", current_attribution_certainty: "certain" }),
+    ])).toBe([
+      `${FILE} line 2: attribution_certainty "doubtful" is not probable, possible or NULL`,
+      `${FILE} line 3: current_attribution_certainty "probable" is not the stored "possible"`,
+      `${FILE} line 4: current_attribution_certainty "certain" is not blank, NULL, probable or possible`,
+    ].join("\n"));
+  });
+
+  it("aborts with nothing written when the certainty changes between plan and apply", async () => {
+    const db = seed();
+    let before = "";
+    await expect(run(db, [updateLink(AA, "co-test-001-d001", "witness", { attribution_certainty: "probable" })], {
+      apply: true,
+      beforeApply: (d) => {
+        d.exec("UPDATE description_entities SET attribution_certainty = 'possible' WHERE id = 'doc-1'");
+        before = snapshot(d);
+      },
+    })).rejects.toThrow(/ABORT|malformed JSON/);
+    expect(snapshot(db)).toBe(before);
+  });
+
   it("refuses a rerun when the link was changed after the apply", async () => {
     const db = seed();
     const row = updateLink(AA, "co-test-001-d001", "witness", { role_note: "en nombre propio", current_role_note: "por su padre" });
@@ -462,4 +504,4 @@ describe("minted codes in the report", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.11.0

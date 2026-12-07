@@ -237,6 +237,11 @@
  * (the changelog rows of this file, the state it left) is therefore
  * never weighed against new work in the same file.
  *
+ * A merge writes the links of each loser and, when a dropped link is
+ * less certain than the survivor's link that holds its key, that kept
+ * link too (it takes the less certain attribution certainty), so a move,
+ * drop or update row naming it is refused.
+ *
  * A link whose role an `update-link` row changes is counted under its new
  * role in the check of the links as the whole file leaves them, so a
  * pair the update would make under one key of the unique index refuses
@@ -258,7 +263,7 @@
  * among that record's rows changed between the two reads, and is
  * refused; the later read stands for every row both found.
  *
- * @version v0.10.0
+ * @version v0.11.0
  */
 
 import { functionKey } from "../../../app/lib/export/entities.server";
@@ -318,6 +323,10 @@ import {
   isLedgerRowOp, movedPairs, planBackfillRow, planMoveLedger, readLedgerState, type LedgerPlan, type LedgerState, type LedgerStatus,
 } from "./ledger";
 import { appendAll } from "../arrays";
+import { isAttributionCertainty, lessCertainAttribution, type AttributionCertainty } from "../../../app/lib/validation/enums";
+
+/** A stored attribution certainty, or null for none. */
+const certaintyOf = (v: unknown): AttributionCertainty | null => (isAttributionCertainty(v) ? v : null);
 import { DECISION_COLUMN, noCitedDecisions, type CitedDecision } from "../cli/decision-citations";
 import { planAuthorityCitations, type AuthorityCitations } from "./decisions";
 
@@ -584,13 +593,8 @@ export async function readAuthoritiesState(
           `AND id > ${escapeSql(last)} ORDER BY id LIMIT 1000`,
       );
       for (const r of page) {
-        const v = (c: string) => storedValue(r, c);
-        const link: JunctionRow = {
-          id: String(v("id")), descriptionId: String(v("description_id")), entityId: String(v("entity_id")), role: v("role") as string,
-          roleNote: v("role_note"), roleRaw: v("role_raw"), sequence: v("sequence"), honorific: v("honorific"), attributes: v("attributes"),
-          nameAsRecorded: v("name_as_recorded"), createdAt: v("created_at"), relatedTo: v("related_to"),
-          relationCertainty: v("relation_certainty"),
-        };
+        // Every column of `LINK_COLUMNS`, so the guards and the collision plan read the link as stored.
+        const link = junctionRowOf((c) => storedValue(r, c));
         links.set(String(link.entityId), [...(links.get(String(link.entityId)) ?? []), link]);
       }
       if (page.length < 1000) break;
@@ -1365,19 +1369,45 @@ export function planAuthorities(input: { file: string; rows: ChangeRow[] }, stat
     const r = mergeRows.get(m.ref)!;
     survivorRows.set(m.survivorCode, [...(survivorRows.get(m.survivorCode) ?? []), r]);
   }
+  // A kept link the merge gives the less certain attribution certainty of
+  // its own and a dropped link's is written by the merge as well.
+  const raises = (kept: Map<string, unknown>, keptId: string, dropped: unknown, line: number) => {
+    const next = lessCertainAttribution(certaintyOf(kept.get(keptId)), certaintyOf(dropped));
+    if (next === certaintyOf(kept.get(keptId))) return;
+    kept.set(keptId, next);
+    writtenLinks.set(keptId, `the merge of line ${line}, which gives it the less certain attribution_certainty`);
+  };
   for (const [survivorCode, rs] of survivorRows) {
-    const holds = heldLinks(state.links.get(text(state.byCode.get(survivorCode)?.id)) ?? []);
+    const survivorLinks = state.links.get(text(state.byCode.get(survivorCode)?.id)) ?? [];
+    const holds = heldLinks(survivorLinks);
+    const kept = new Map<string, unknown>(survivorLinks.map((l) => [l.id, l.attributionCertainty]));
     for (const r of rs) {
       for (const l of state.links.get(text(state.byCode.get(r.cells.authority_code)?.id)) ?? []) {
         writtenLinks.set(l.id, `the merge of line ${r.line}`);
         if (holds.has(heldKey(l))) {
           for (const p of state.pointing.get(l.id) ?? []) writtenLinks.set(p.id, `the merge of line ${r.line}, which repoints its related_to`);
-        } else holds.set(heldKey(l), l.id);
+          raises(kept, holds.get(heldKey(l))!, l.attributionCertainty, r.line);
+        } else {
+          holds.set(heldKey(l), l.id);
+          kept.set(l.id, l.attributionCertainty);
+        }
       }
     }
   }
   for (const g of placed.plan.groups) {
-    for (const p of g.pairs) for (const l of state.places.links.get(text(p.loser.id)) ?? []) writtenLinks.set(l.id, `the merge of line ${p.row.line}`);
+    const survivorLinks = state.places.links.get(text(g.survivor.id)) ?? [];
+    const holds = heldLinks(survivorLinks);
+    const kept = new Map<string, unknown>(survivorLinks.map((l) => [l.id, l.attributionCertainty]));
+    for (const p of g.pairs) {
+      for (const l of state.places.links.get(text(p.loser.id)) ?? []) {
+        writtenLinks.set(l.id, `the merge of line ${p.row.line}`);
+        if (holds.has(heldKey(l))) raises(kept, holds.get(heldKey(l))!, l.attributionCertainty, p.row.line);
+        else {
+          holds.set(heldKey(l), l.id);
+          kept.set(l.id, l.attributionCertainty);
+        }
+      }
+    }
   }
   // A link an addition finds held ("same") is relied on by that row: no move or drop row may name it.
   for (const a of added.plan.rows) if (a.held) writtenLinks.set(a.held, `line ${a.row.line}, which finds it held`);
@@ -1569,7 +1599,7 @@ export function planAuthorities(input: { file: string; rows: ChangeRow[] }, stat
       }
     }
     const opOf: Record<string, string> = {
-      "merge-entity": "the merge", "move-link": "the move", "update-link": "the update", "add-link": "the addition", "add-relation": "the addition",
+      "merge-entity": "the merge", "move-link": "the move", "update-link": "the update", "update-place-link": "the update", "add-link": "the addition", "add-relation": "the addition",
     };
     const refusedHere = new Set<ChangeRow>();
     for (const c of linkCollisions(rowsRead, changes)) {
@@ -1610,7 +1640,7 @@ export function planAuthorities(input: { file: string; rows: ChangeRow[] }, stat
     if (row.cells.op === "update-entity") return byColumn(plans.find((x) => x.row === row)?.fields?.changes ?? {});
     if (row.cells.op === "update-place") return byColumn(placed.plan.updates.find((u) => u.row === row)?.changes ?? {});
     const m = moved.plan.rows.find((x) => x.row === row);
-    if (row.cells.op !== "update-link" || !m || m.status !== "update link") return {};
+    if ((row.cells.op !== "update-link" && row.cells.op !== "update-place-link") || !m || m.status !== "update link") return {};
     return byColumn(Object.fromEntries(Object.entries(m.set ?? {}).map(([k, v]) => [k, { old: m.link[k] ?? null, new: v }])));
   };
   const citations = planAuthorityCitations(plans, {
@@ -1686,4 +1716,4 @@ export function functionFieldsOf(f: StoredFunction): ComparedFields {
 /** The functions of a record as text, one per line in entry order, as the editor's changelog gives them. */
 export const functionsTextOf = (rows: Array<{ function: unknown }>) => functionsText(rows.map((r) => ({ function: text(r.function) })));
 
-// @version v0.10.0
+// @version v0.11.0

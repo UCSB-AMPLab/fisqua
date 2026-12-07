@@ -40,7 +40,7 @@
  * The 24 October place merge list, re-expressed as `merge-place` rows,
  * is checked in `authorities-cli-places-proof.test.ts`.
  *
- * @version v0.10.0
+ * @version v0.11.0
  */
 import { describe, it, expect } from "vitest";
 import { DatabaseSync } from "node:sqlite";
@@ -646,7 +646,7 @@ describe("reruns and reversals", () => {
   it("is not done when links have come back to the loser", async () => {
     const db = database();
     await run(db, [merge()], { apply: true });
-    db.exec(`INSERT INTO description_places VALUES ('dp-back', 'd3', '${TUNXA.id}', 'venue', NULL, NULL, 3)`);
+    db.exec(`INSERT INTO description_places VALUES ('dp-back', 'd3', '${TUNXA.id}', 'venue', NULL, NULL, 3, NULL)`);
     const { report } = await run(db, [merge()]);
     expect(reasons(report)).toMatch(/nl-xxxxxx is merged into nl-tttttt, and holds links of the tenant's descriptions again \(dp-back\)/);
   });
@@ -665,7 +665,7 @@ describe("reruns and reversals", () => {
     const db = database();
     const rows = [dropPlaceLink(LEIVA, "co-test-001-d003", "mentioned")];
     await run(db, rows, { apply: true });
-    db.exec(`INSERT INTO description_places VALUES ('dp-6', 'd1', '${LEIVA.id}', 'mentioned', NULL, NULL, 3)`);
+    db.exec(`INSERT INTO description_places VALUES ('dp-6', 'd1', '${LEIVA.id}', 'mentioned', NULL, NULL, 3, NULL)`);
     const { report } = await run(db, rows);
     expect(reasons(report)).toMatch(/records the removal of link dp-6, which is still there/);
     const entity = database();
@@ -912,7 +912,7 @@ describe("guards", () => {
     await aborts([mergePlace(TUNXA, TUNJA, { name_variants_add: "Tunxa | Hunza" })], (d) => d.exec(`UPDATE places SET whg_id = 'w-2' WHERE id = '${TUNJA.id}'`));
   });
   it("aborts a merge when a link is added to the loser", async () => {
-    await aborts([mergePlace(TUNXA, TUNJA, { name_variants_add: "Tunxa | Hunza" })], (d) => d.exec(`INSERT INTO description_places VALUES ('dp-9', 'd3', '${TUNXA.id}', 'venue', NULL, NULL, 3)`));
+    await aborts([mergePlace(TUNXA, TUNJA, { name_variants_add: "Tunxa | Hunza" })], (d) => d.exec(`INSERT INTO description_places VALUES ('dp-9', 'd3', '${TUNXA.id}', 'venue', NULL, NULL, 3, NULL)`));
   });
   it("aborts an update when the place changes", async () => {
     await aborts([updatePlace(TUNJA, { notes: "x" })], (d) => d.exec(`UPDATE places SET notes = 'y' WHERE id = '${TUNJA.id}'`));
@@ -927,7 +927,7 @@ describe("guards", () => {
     const swap = (d: DatabaseSync) => d.exec(`UPDATE descriptions SET tenant_id = CASE id WHEN 'd2' THEN 't-2' ELSE '${TENANT}' END WHERE id IN ('d2', 'd8')`);
     const db = database();
     db.exec("INSERT INTO descriptions VALUES ('d8', 't-2', 'co-other-d008')");
-    db.exec(`INSERT INTO description_places VALUES ('dp-8', 'd8', '${TUNJA.id}', 'venue', NULL, NULL, 3)`);
+    db.exec(`INSERT INTO description_places VALUES ('dp-8', 'd8', '${TUNJA.id}', 'venue', NULL, NULL, 3, NULL)`);
     let before = "";
     await expect(run(db, [merge()], { apply: true, beforeApply: (d) => { swap(d); before = snapshot(d); } })).rejects.toThrow(/ABORT|malformed JSON/);
     expect(snapshot(db)).toBe(before);
@@ -1056,4 +1056,94 @@ describe("acted_as on the changelog", () => {
   });
 });
 
-// @version v0.10.0
+// ---------------------------------------------------------------------------
+// attribution certainty: update-place-link, and a merge that raises a kept link
+// ---------------------------------------------------------------------------
+
+describe("attribution certainty", () => {
+  const CERTAINTY_HEADER = [...HEADER, "attribution_certainty", "current_attribution_certainty"];
+  const runC = (db: DatabaseSync, rows: Cells[], opts: RunOptions = {}) => run(db, rows, { header: CERTAINTY_HEADER, ...opts });
+  const updatePlaceLink = (p: { code: string; label: string }, description: string, role: string, over: Cells = {}): Cells => ({
+    op: "update-place-link", authority_code: p.code, authority_name: p.label, description_code: description, role, changelog_note: "Marked in the source", ...over,
+  });
+  const certainty = (db: DatabaseSync, id: string) => one(db, `SELECT attribution_certainty AS v FROM description_places WHERE id = '${id}'`).v;
+
+  it("update-place-link sets the certainty, journals the link as read and as written, and a rerun writes nothing", async () => {
+    const db = database();
+    const row = updatePlaceLink(LEIVA, "co-test-001-d003", "venue", { attribution_certainty: "probable" });
+    await appliesAndReruns(db, [row], ["already updated link"], { header: CERTAINTY_HEADER });
+    expect(certainty(db, "dp-5")).toBe("probable");
+    expect(certainty(db, "dp-6")).toBeNull();
+    const journal = all(db, "SELECT kind, record_id, diff FROM changelog ORDER BY rowid");
+    expect(journal.map((j) => [j.kind, j.record_id, JSON.parse(j.diff).id, JSON.parse(j.diff).attributionCertainty])).toEqual([
+      ["unlink", "d3", "dp-5", null], ["link", "d3", "dp-5", "probable"],
+    ]);
+  });
+
+  it("update-place-link clears the certainty with NULL, naming the stored value", async () => {
+    const db = database();
+    db.exec("UPDATE description_places SET attribution_certainty = 'possible' WHERE id = 'dp-5'");
+    await appliesAndReruns(db, [updatePlaceLink(LEIVA, "co-test-001-d003", "venue", { attribution_certainty: "NULL", current_attribution_certainty: "possible" })],
+      ["already updated link"], { header: CERTAINTY_HEADER, file: "clear.csv" });
+    expect(certainty(db, "dp-5")).toBeNull();
+  });
+
+  it("update-place-link refuses a stated value that differs, a value it does not know, and a row that gives nothing", async () => {
+    const db = database();
+    db.exec("UPDATE description_places SET attribution_certainty = 'possible' WHERE id = 'dp-5'");
+    const { report } = await runC(db, [
+      updatePlaceLink(LEIVA, "co-test-001-d003", "venue", { attribution_certainty: "probable" }),
+      updatePlaceLink(LEIVA, "co-test-001-d003", "mentioned", { attribution_certainty: "doubtful" }),
+      updatePlaceLink(LEIVA, "co-test-001-d003", "mentioned", {}),
+    ]);
+    const r = reasons(report);
+    expect(r).toMatch(/line 2: current_attribution_certainty "" is not the stored "possible"/);
+    expect(r).toMatch(/line 3: attribution_certainty "doubtful" is not probable, possible or NULL/);
+    expect(r).toMatch(/line 4: update-place-link gives no field to change/);
+  });
+
+  it("update-place-link aborts with nothing written when the link's certainty changes between plan and apply", async () => {
+    const db = database();
+    let before = "";
+    await expect(runC(db, [updatePlaceLink(LEIVA, "co-test-001-d003", "venue", { attribution_certainty: "probable" })], {
+      apply: true,
+      beforeApply: (d) => {
+        d.exec("UPDATE description_places SET attribution_certainty = 'possible' WHERE id = 'dp-5'");
+        before = snapshot(d);
+      },
+    })).rejects.toThrow(/ABORT|malformed JSON/);
+    expect(snapshot(db)).toBe(before);
+  });
+
+  it("merge-entity plans and applies with a probable loser link colliding with a stated survivor link, and the kept link ends probable", async () => {
+    const db = database();
+    // de-2 (Juana Díaz, d2, witness) collides with de-3 (Diego Díaz, d2, witness) and drops; de-1 moves.
+    db.exec("UPDATE description_entities SET attribution_certainty = 'probable' WHERE id IN ('de-1', 'de-2')");
+    const merge: Cells = {
+      op: "merge-entity", authority_code: AA.code, authority_name: AA.name, target_codes: BB.code, name_variants_add: AA.name,
+      facts: "office", evidence_codes: "co-test-001-d002",
+    };
+    const dry = await runC(db, [merge]);
+    expect(reasons(dry.report)).toBe("");
+    await appliesAndReruns(db, [merge], ["already merged"], { header: CERTAINTY_HEADER });
+    expect(all(db, "SELECT id, entity_id, attribution_certainty FROM description_entities WHERE id IN ('de-1', 'de-2', 'de-3') ORDER BY id")).toEqual([
+      { id: "de-1", entity_id: BB.id, attribution_certainty: "probable" },
+      { id: "de-3", entity_id: BB.id, attribution_certainty: "probable" },
+    ]);
+  });
+
+  it("a merge gives the kept link the dropped link's less certain value, and a row naming that link is refused", async () => {
+    const db = database();
+    // dp-2 (Tunxa, d1, mentioned) collides with dp-1 (Tunja, d1, mentioned) and drops.
+    db.exec("UPDATE description_places SET attribution_certainty = 'probable' WHERE id = 'dp-2'");
+    const merge = mergePlace(TUNXA, TUNJA, { name_variants_add: "Tunxa | Hunza" });
+    const { report } = await runC(db, [merge, updatePlaceLink(TUNJA, "co-test-001-d001", "mentioned", { attribution_certainty: "possible" })]);
+    // The row names the survivor, which the merge of line 2 names, so it is refused before the
+    // link it names is looked at; the merge's entry for dp-1 in the links it writes is the backstop.
+    expect(reasons(report)).toMatch(/line 3: (nl-tttttt is merged by line 2|link dp-1 is written by the merge of line 2)/);
+    await appliesAndReruns(db, [merge], ["already merged"], { header: CERTAINTY_HEADER });
+    expect(certainty(db, "dp-1")).toBe("probable");
+  });
+});
+
+// @version v0.11.0

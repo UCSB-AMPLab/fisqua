@@ -41,11 +41,16 @@
  * `gender`, `qualified_name`, `known_only_from_relation`),
  * `description_code`, `entity`, `place`, the link's fields (`role`,
  * `name_as_recorded`, `role_raw`, `honorific`, `role_note`,
- * `sequence`), and for each side of a relation under `a_` and `b_` the
+ * `sequence`, `attribution_certainty`), and for each side of a relation under `a_` and `b_` the
  * same fields with `entity` and `certainty` (the side's relation
  * certainty). A document link has no certainty: the `certainty` column
  * is read so that a file may carry it, and a value in it refuses the
- * row, as any column outside the row's operation does. An attribute of a link is a column
+ * row, as any column outside the row's operation does.
+ * `attribution_certainty` (and a side's `a_attribution_certainty` or
+ * `b_attribution_certainty`) is how certain it is that the description
+ * belongs to the linked record: blank when the source states the link,
+ * `probable` or `possible` otherwise; it is not the relation's
+ * certainty. An attribute of a link is a column
  * `attr_<key>`, and of a relation side `a_attr_<key>` or
  * `b_attr_<key>` (`ATTRIBUTE_COLUMN`): any `<key>` is read here, and the
  * plan refuses the file whole when the federation's `link_attribute`
@@ -65,7 +70,7 @@
  *   cover-functions   (none): the file names every function row the authority holds
  *   create-entity     new_key and the new record's fields
  *   add-link          description_code, entity, the link fields (no certainty), attr_<key>
- *   add-place-link    description_code, place, role, role_note
+ *   add-place-link    description_code, place, role, role_note, attribution_certainty
  *   add-relation      description_code, and a_ and b_ entity, the link fields, attr_<key>
  *   create-place      new_key, the place fields (`PLACE_FIELDS`), name_variants_add
  *   update-place      the place fields, current_<field> for each but label, name_variants_add, name_variants_remove
@@ -78,6 +83,7 @@
  *   drop-link         description_code, role
  *   update-link       description_code, role, new_role, the link fields it changes (`LINK_UPDATE_FIELDS`),
  *                     current_<field> for each (`LINK_CURRENT`)
+ *   update-place-link description_code, role, attribution_certainty, current_attribution_certainty
  *   drop-relation     description_code, a_entity, a_role, b_entity, b_role
  *   delete-entity     (none)
  *   delete-place      (none)
@@ -116,11 +122,15 @@
  * `update-link` names a document link or a relation side as `drop-link`
  * does (`authority_code`, `description_code`, `role`) and changes its
  * role (`new_role`, an `entity_role` code; never a relation side's) and
- * the fields `role_note`, `role_raw`, `honorific`, `name_as_recorded`
- * and `sequence`: blank leaves a field, `NULL` clears a text field, and
+ * the fields `role_note`, `role_raw`, `honorific`, `name_as_recorded`,
+ * `sequence` and `attribution_certainty` (`probable` or `possible`):
+ * blank leaves a field, `NULL` clears a text field or the certainty, and
  * each field given names its stored value in `current_<field>` (blank or
  * `NULL` for an empty text), as an `update-place` row does; the stored
  * role is `role`. A link's attributes are not changed by this operation.
+ * `update-place-link` names a place link as `drop-place-link` does and
+ * changes its `attribution_certainty` alone, by the same rules, naming
+ * the stored value in `current_attribution_certainty`.
  *
  * `delete-entity` and `delete-place` name the record in `authority_code`
  * and `authority_name` (an entity's display name, a place's label) and
@@ -143,7 +153,7 @@
  * row's takes the run's clock. The link moves of a file write such rows themselves
  * (`./ledger.ts`).
  *
- * @version v0.10.0
+ * @version v0.11.0
  */
 
 import { parseCsv, CsvParseError } from "../../../app/lib/import/csv";
@@ -162,7 +172,7 @@ export const OPS = [
   "keep-function", "move-function", "copy-function", "delete-function", "rename-function", "update-entity", "merge-entity", "cover-functions",
   "create-entity", "add-link", "add-place-link", "add-relation",
   "create-place", "update-place", "merge-place", "move-place-link", "drop-place-link", "move-link", "drop-link",
-  "update-link", "drop-relation", "delete-entity", "delete-place", "record-split", "record-separate",
+  "update-link", "update-place-link", "drop-relation", "delete-entity", "delete-place", "record-split", "record-separate",
 ] as const;
 export type Op = (typeof OPS)[number];
 
@@ -179,7 +189,9 @@ export const KEYED_OPS: readonly Op[] = [...ADDITION_OPS, "create-place", "drop-
 export const PLACE_OPS: readonly Op[] = ["create-place", "update-place", "merge-place"];
 
 /** The link moves, drops and updates, planned by `./link-moves.ts`. */
-export const LINK_MOVE_OPS: readonly Op[] = ["move-place-link", "drop-place-link", "move-link", "drop-link", "update-link", "drop-relation"];
+export const LINK_MOVE_OPS: readonly Op[] = [
+  "move-place-link", "drop-place-link", "move-link", "drop-link", "update-link", "update-place-link", "drop-relation",
+];
 
 /** The deletes of whole records, planned by `./deletes.ts`. */
 export const DELETE_OPS: readonly Op[] = ["delete-entity", "delete-place"];
@@ -202,7 +214,9 @@ export const CREATE_FIELDS = [
   "new_key", "display_name", "sort_name", "surname", "given_name", "entity_type", "gender", "qualified_name", "known_only_from_relation",
 ] as const;
 /** A link's fields, beside its attributes; a relation side has them under `a_` and `b_`. */
-export const LINK_FIELDS = ["entity", "role", "name_as_recorded", "role_raw", "honorific", "role_note", "sequence", "certainty"] as const;
+export const LINK_FIELDS = [
+  "entity", "role", "name_as_recorded", "role_raw", "honorific", "role_note", "sequence", "attribution_certainty", "certainty",
+] as const;
 const SIDE_FIELDS = ["a_", "b_"].flatMap((p) => LINK_FIELDS.map((f) => `${p}${f}`));
 
 /** A place's fields, as a create or an update gives them. */
@@ -212,9 +226,13 @@ export const PLACE_FIELDS = [
 /** The stored value of each place field an update gives, `label` aside (`authority_name` names it). */
 export const PLACE_CURRENT = PLACE_FIELDS.filter((f) => f !== "label").map((f) => `current_${f}`);
 /** The fields of a document link or relation side that `update-link` may change, beside its role (`new_role`). */
-export const LINK_UPDATE_FIELDS = ["role_note", "role_raw", "honorific", "name_as_recorded", "sequence"] as const;
+export const LINK_UPDATE_FIELDS = ["role_note", "role_raw", "honorific", "name_as_recorded", "sequence", "attribution_certainty"] as const;
 /** The stored value of each link field an `update-link` row gives; the stored role is `role`, which names the link. */
 export const LINK_CURRENT = LINK_UPDATE_FIELDS.map((f) => `current_${f}`);
+/** The fields of a place link that `update-place-link` may change; its role names the link and is not changed. */
+export const PLACE_LINK_UPDATE_FIELDS = ["attribution_certainty"] as const;
+/** The stored value of each place link field an `update-place-link` row gives. */
+export const PLACE_LINK_CURRENT = PLACE_LINK_UPDATE_FIELDS.map((f) => `current_${f}`);
 /** The values a place merge carries into an empty field of the survivor. */
 export const PLACE_CARRIED = ["tgn_id", "hgis_id", "whg_id", "latitude", "longitude", "coordinate_precision"] as const;
 
@@ -233,7 +251,7 @@ export const OP_COLUMNS: Record<Op, readonly string[]> = {
   "cover-functions": [],
   "create-entity": CREATE_FIELDS,
   "add-link": ["description_code", ...LINK_FIELDS.filter((f) => f !== "certainty")],
-  "add-place-link": ["description_code", "place", "role", "role_note"],
+  "add-place-link": ["description_code", "place", "role", "role_note", "attribution_certainty"],
   "add-relation": ["description_code", ...SIDE_FIELDS],
   "create-place": ["new_key", ...PLACE_FIELDS, "name_variants_add"],
   "update-place": [...PLACE_FIELDS, ...PLACE_CURRENT, "name_variants_add", "name_variants_remove"],
@@ -243,6 +261,7 @@ export const OP_COLUMNS: Record<Op, readonly string[]> = {
   "move-link": ["description_code", "role", "target_codes"],
   "drop-link": ["description_code", "role"],
   "update-link": ["description_code", "role", "new_role", ...LINK_UPDATE_FIELDS, ...LINK_CURRENT],
+  "update-place-link": ["description_code", "role", ...PLACE_LINK_UPDATE_FIELDS, ...PLACE_LINK_CURRENT],
   "drop-relation": ["description_code", "a_entity", "a_role", "b_entity", "b_role"],
   "delete-entity": [],
   "delete-place": [],
@@ -325,4 +344,4 @@ export const spacedList = (value: string) => value.split(/\s+/).filter(Boolean);
 /** Variants separated by " | ". */
 export const variantList = (value: string) => value.split(" | ").map((v) => v.trim()).filter(Boolean);
 
-// @version v0.10.0
+// @version v0.11.0
