@@ -17,7 +17,7 @@
  * every namespace — adding a `tests/i18n/` directory would imply a
  * narrower scope.
  *
- * @version v0.8.0
+ * @version v0.11.0
  */
 import { describe, it, expect } from "vitest";
 import es from "../app/locales/es";
@@ -71,6 +71,7 @@ const NAMESPACES = [
   "repositories",
   "entities",
   "places",
+  "preservation",
   "descriptions_admin",
   "publish",
   "promote",
@@ -268,4 +269,4 @@ describe("qc_flags namespace structural shape (EN)", () => {
   });
 });
 
-// @version v0.8.0
+// @version v0.11.0

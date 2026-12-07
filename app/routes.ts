@@ -91,7 +91,10 @@
  * Digitization section's pages, gated in their loaders (and the
  * scanner's in its action), as is `/admin/capture/queue`, whose action
  * changes the queue; `/admin/capture/queue/add` is action-only, with `/admin/capture/qc/:volumeId`, the
- * capture QC viewer, gated in its loader. The viewers and the
+ * capture QC viewer, gated in its loader. `/admin/preservation` and
+ * `/admin/preservation/objects/:objectId` are the read-only preservation
+ * pages, gated in their loaders by the federation's preservation
+ * capability and by stewardship. The viewers and the
  * description editor break out of the chrome via a path check in
  * `_auth.tsx`.
  *
@@ -106,7 +109,7 @@
  * tenant subdomain falls through to React Router's no-match 404
  * because no `/operator/*` route is registered on `_auth`.
  *
- * @version v0.9.0
+ * @version v0.11.0
  */
 
 import {
@@ -372,6 +375,11 @@ export default [
     // search and handlists.
     route("admin/capture/queue", "routes/_auth.admin.capture.queue.tsx"),
     route("admin/capture/queue/add", "routes/_auth.admin.capture.queue.add.tsx"),
+    // Preservation: the federation's OCFL objects and one object's page.
+    // Read-only; gated in the loader by the federation's preservation
+    // capability and by stewardship.
+    route("admin/preservation", "routes/_auth.admin.preservation.tsx"),
+    route("admin/preservation/objects/:objectId", "routes/_auth.admin.preservation.objects.$objectId.tsx"),
     // Capture QC: records decisions on a volume's openings, assigns its
     // reviewer and starts its review run. All action-only, gated in the
     // action.
@@ -446,4 +454,4 @@ export default [
   ]),
 ] satisfies RouteConfig;
 
-// @version v0.9.0
+// @version v0.11.0

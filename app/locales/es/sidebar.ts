@@ -7,7 +7,7 @@
  * Entidades, Lugares, Repositorios, Publicar, Promover,
  * Catalogación colaborativa).
  *
- * @version v0.9.0
+ * @version v0.11.0
  */
 export default {
   search: "Buscar",
@@ -40,6 +40,7 @@ export default {
   retakes: "Capturas por repetir",
   capture_queue: "Cola de digitalización",
   scanner: "Escáner",
+  preservation: "Preservación",
   my_settings: "Mi configuración",
   users: "Usuarios",
   no_users: "No se encontraron usuarios.",
@@ -64,4 +65,4 @@ export default {
   section_hide: "Ocultar la sección “{{section}}”",
 } as const;
 
-// @version v0.9.0
+// @version v0.11.0

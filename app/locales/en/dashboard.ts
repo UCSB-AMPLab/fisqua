@@ -5,9 +5,10 @@
  * authenticated-tree chrome — the primary side-nav (Home, Projects,
  * Members, My assignments, All volumes, Settings, Log out, Admin) and
  * the per-section headings on the dashboard surface, including the
- * admin-only "Pending decisions" card (`pending_decisions`).
+ * admin-only "Pending decisions" card (`pending_decisions`), and the stewards' count of preservation copies
+ * that need a fixity check (`preservation`).
  *
- * @version v0.9.0
+ * @version v0.11.0
  */
 export default {
   nav: {
@@ -68,6 +69,12 @@ export default {
     approved: "Approved",
     projects: "Projects",
     team: "Team",
+    volume: {
+      ready_to_start: "Ready to start",
+      completed: "Completed",
+      reviewed: "Reviewed",
+      approved: "Approved",
+    },
     reseg_pending: "Re-segmentation pending",
   },
   empty: {
@@ -118,10 +125,21 @@ export default {
     vocabulary_proposals_one: "{{count}} vocabulary proposal",
     vocabulary_proposals_other: "{{count}} vocabulary proposals",
   },
+  preservation: {
+    need_check_one: "{{count}} copy needs a fixity check",
+    need_check_other: "{{count}} copies need a fixity check",
+    part_overdue_one: "{{count}} overdue",
+    part_overdue_other: "{{count}} overdue",
+    part_failing_one: "{{count}} failing",
+    part_failing_other: "{{count}} failing",
+    part_never_checked: "{{count}} never checked",
+    part_stale_one: "{{count}} out of date",
+    part_stale_other: "{{count}} out of date",
+  },
   by: "by {{name}}",
   unnamed: "Unnamed",
-  vol_abbr: "vol.",
-  item_abbr: "items",
+  item_count_one: "{{count}} item",
+  item_count_other: "{{count}} items",
   attention: {
     reseg_flag: "Re-segmentation pending on “{{volume}}”",
     unassigned_volumes: "{{volumes}} unassigned in “{{project}}”",

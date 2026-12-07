@@ -16,7 +16,9 @@
  * capability flags to the `<Sidebar>` so capability-off nav surfaces
  * are hidden. On a tenant with the digitization capability it also
  * reads whether the user works in capture or reviews one of the
- * tenant's volumes, which decides the Digitization section's items.
+ * tenant's volumes; on every tenant it reads whether they steward a
+ * federation with the preservation capability. Together these decide
+ * the Digitization section's items.
  *
  * Two middlewares run before any loader or action under this layout:
  * `authMiddleware`, which resolves the user and tenant, then
@@ -41,7 +43,7 @@
  * `serviceBusyMiddleware` answers 503 with the busy page in place of the
  * router's 500.
  *
- * @version v0.10.0
+ * @version v0.11.0
  */
 
 import { useState, useEffect } from "react";
@@ -141,6 +143,11 @@ export async function loader({ request, context }: Route.LoaderArgs) {
     const { captureAccess } = await import("../lib/capture/screens.server");
     capture = await captureAccess(db, tenant, user, site);
   }
+  // The Preservation item, last in the Digitization section, or alone
+  // under its heading where the capability is off: for the stewards of a
+  // federation with the preservation capability, on every tenant.
+  const { canOpenPreservation } = await import("../lib/preservation/access.server");
+  const preservation = (await canOpenPreservation(db, user, tenant, site)) !== null;
 
   // Pending-decisions badge for its sidebar entry: the whole open
   // queue, not one tab — candidate duplicate pairs plus open authority
@@ -277,6 +284,7 @@ export async function loader({ request, context }: Route.LoaderArgs) {
     access,
     tenant: tenantCaps,
     impersonating: impersonatingForBanner,
+    preservation,
     duplicateCount,
     capture,
   };
@@ -406,6 +414,7 @@ export default function CatalogacionLayout({ loaderData }: Route.ComponentProps)
                   access: loaderData.access,
                   isCaptureWorker: loaderData.capture.worker,
                   isCaptureReviewer: loaderData.capture.reviewer,
+                  canOpenPreservation: loaderData.preservation,
                 }}
                 tenant={loaderData.tenant}
                 collapsed={effectiveCollapsed}
@@ -431,6 +440,7 @@ export default function CatalogacionLayout({ loaderData }: Route.ComponentProps)
               access: loaderData.access,
               isCaptureWorker: loaderData.capture.worker,
               isCaptureReviewer: loaderData.capture.reviewer,
+              canOpenPreservation: loaderData.preservation,
             }}
             tenant={loaderData.tenant}
             collapsed={effectiveCollapsed}
@@ -460,4 +470,4 @@ export default function CatalogacionLayout({ loaderData }: Route.ComponentProps)
   );
 }
 
-// @version v0.10.0
+// @version v0.11.0
