@@ -569,6 +569,32 @@ describe("set-federation-preservation: the Dropbox root namespace", () => {
     expect(t.row().preservation_second_copy_root_namespace).toBeNull();
   });
 
+  it("refuses a change of the Dropbox root while the federation has a Dropbox copy, in any state", async () => {
+    const t = setup();
+    await runSetFederationPreservation(options([...FULL, "--apply"]), t.providers, t.log);
+    t.db.exec("INSERT INTO preservation_objects VALUES ('obj-1', 'fed-1'), ('obj-2', 'fed-2')");
+    t.db.exec("INSERT INTO preservation_copies VALUES ('c-1', 'obj-1', 'b2', 'present'), ('c-2', 'obj-2', 'dropbox', 'present')");
+    // Only B2 copies here, and another federation's Dropbox copy: allowed.
+    await runSetFederationPreservation(options([...base, "--second-copy-root", "Moved Root", "--apply"]), t.providers, t.log);
+    expect(t.row().preservation_second_copy_root).toBe("Moved Root");
+    t.db.exec("INSERT INTO preservation_copies VALUES ('c-3', 'obj-1', 'dropbox', 'retired')");
+    await expect(runSetFederationPreservation(options([...base, "--second-copy-root", "Other Root", "--apply"]), t.providers, t.log))
+      .rejects.toThrow(/has Dropbox copies registered/);
+    expect(t.row().preservation_second_copy_root).toBe("Moved Root");
+    // The same root given again is no change.
+    await runSetFederationPreservation(options([...base, "--second-copy-root", "Moved Root", "--min-copies", "2", "--apply"]), t.providers, t.log);
+  });
+
+  it("refuses a change of the Dropbox root when the Dropbox copy is registered after the read", async () => {
+    const t = setup();
+    await runSetFederationPreservation(options([...FULL, "--apply"]), t.providers, t.log);
+    t.db.exec("INSERT INTO preservation_objects VALUES ('obj-1', 'fed-1')");
+    t.setBeforeWrite(() => t.db.exec("INSERT INTO preservation_copies VALUES ('c-1', 'obj-1', 'dropbox', 'present')"));
+    await expect(runSetFederationPreservation(options([...base, "--second-copy-root", "Moved Root", "--apply"]), t.providers, t.log))
+      .rejects.toThrow(/changed after it was read/);
+    expect(t.row().preservation_second_copy_root).toBe("Test Copia seguridad");
+  });
+
   it("refuses both namespace flags together", () => {
     expect(() => parseArgs([...base, "--dropbox-root-namespace", "42", "--clear-dropbox-root-namespace"]))
       .toThrow(/not both/);

@@ -10,7 +10,8 @@
  *     and true (mapping #2), including the long input that falls back to
  *     a digest path, md5 for #1 and sha512 for #2;
  *   - the escape of `=u` followed by four hex digits, and only then;
- *   - the length limits, for one segment and for the whole path;
+ *   - the length limits, for one segment and for the whole path, and a
+ *     fallback digest algorithm the layout cannot compute, refused;
  *   - Neogranadina's ids, which map to themselves under `encodeUTF: true`;
  *   - `ocfl_layout.json` (the spec's `extension` and `description`) and
  *     the extension's `config.json` (`extensionName`, `encodeUTF`).
@@ -135,6 +136,12 @@ describe("length limits", () => {
   it("refuses tuples that take the whole digest", async () => {
     await expect(objectPathFor("x", { numberOfFallbackTuples: 32 })).rejects.toThrow();
     await expect(objectPathFor("x", { maxPathSegmentLen: 0 })).rejects.toThrow();
+  });
+
+  it("refuses a fallback digest algorithm it cannot compute, before any id needs the fallback", async () => {
+    const params = { fallbackDigestAlgorithm: "blake2b-512" } as unknown as Partial<typeof DIRECT_CLEAN_DEFAULTS>;
+    await expect(objectPathFor("x", params)).rejects.toThrow(/unsupported fallbackDigestAlgorithm blake2b-512/);
+    expect(() => layoutConfigJson(params)).toThrow(/unsupported fallbackDigestAlgorithm blake2b-512/);
   });
 });
 

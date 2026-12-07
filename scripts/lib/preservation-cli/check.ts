@@ -112,22 +112,37 @@
  *      named for that version inventory's own digest algorithm, which for
  *      Fisqua's objects is always the root's, `sha256`: a sidecar of
  *      another algorithm is E015 and a missing one E058), and checks that
- *      the inventory's id is the object's;
- *   4. reads each version's `inventory.json` and compares it with that
- *      version's registered inventory, and each version's sidecar with
- *      it (E060, E061). Then it hashes every object of the folder with
+ *      the inventory's id is the object's. An inventory that is not valid,
+ *      or whose digest algorithm is not `sha256`, is a `fail` recorded
+ *      incomplete, since its content was not hashed;
+ *   4. reads each version's `inventory.json`, validates it
+ *      (`parseInventory`) and compares it with that version's registered
+ *      inventory, and each version's sidecar with it (E060, E061). Then it hashes every object of the folder with
  *      `rclone hashsum sha256 --download`, `--workers` objects at a time
  *      (one by default, at most four; rclone's `--transfers`, and
  *      `--checkers` held to the same), and compares every content path of
  *      the manifest, of every version, with its digest (missing,
- *      differing). When the hashsum fails on a few files
+ *      differing), and every `sha256` digest the fixity block of the root
+ *      inventory or of any version's inventory gives a file with the
+ *      file's hash (a difference is E093, a differing file, OCFL 1.1
+ *      §3.5.4); a non-empty fixity block of another algorithm the
+ *      inventory parser recognises, which the check does not compute,
+ *      leaves the check incomplete, and a block of an algorithm the parser
+ *      does not recognise is ignored, as the parser ignores it. When the hashsum fails on a few files
  *      (`RETRY_LIMIT` or fewer listed files left unhashed) for a reason
  *      other than a stop, a timeout or a refusal, as when Dropbox answers
  *      "unexpected error occurred" for one file of thousands, each of
  *      those files is hashed again on its own (`hashFile`), up to three
  *      times, after waits of `RETRY_DELAYS_MS`; when every one of them is
  *      hashed, the hash pass counts as complete, and the detail's
- *      `retried` says how many were hashed again. The object must not
+ *      `retried` says how many were hashed again. An attempt that fails
+ *      with a stop, a timeout or a refusal, or a run interrupted between
+ *      attempts, ends the retries, and that failure's class is the one
+ *      recorded. A failed read's class is read from its message without
+ *      the paths in it (the store's root, the object's key and files, and
+ *      every word holding a `/`), so a file's name does not decide it; a
+ *      process stopped by a signal is a stop, before anything its stderr
+ *      says is read. The object must not
  *      change between the first reads and the hash pass: the pass's files are exactly the listing's (nothing
  *      added; once the pass has finished, nothing gone), a second listing
  *      gives the same keys at the same sizes, modification times and,
@@ -138,7 +153,12 @@
  *      hashes to what was read and validated. Any difference is a `fail`
  *      with `error` `diverged` and a `DIVERGED` problem naming the path; a
  *      file of the structure that was listed but never read whole (a
- *      sidecar of another algorithm) is `UNREAD`. It lists as extra every file that is neither a content
+ *      sidecar of another algorithm) is `UNREAD`, unless its read at the
+ *      start failed, which is recorded as a failed read already; such a
+ *      file whose digest is known (the declaration's text, a version's
+ *      registered inventory) is compared with the pass's hash, and a
+ *      difference fails as it would have on the first read (E007,
+ *      `REGISTRY-VERSION`). It lists as extra every file that is neither a content
  *      path nor part of the object's structure (the declaration, the
  *      inventories and their sidecars, `logs/`, `extensions/`). A path the
  *      listing showed or the hashsum read is in the copy;
@@ -236,7 +256,7 @@ import { copyStanding, isFullCheck, type CopyStatusName, type LedgerCheck, type 
 import { recordLatestCheckSql } from "../../../app/lib/preservation/copy-status-sql";
 import { readPreservationPolicy, type PreservationPolicy } from "../../../app/lib/preservation/policy";
 import { OBJECT_DECLARATION } from "../../../app/lib/preservation/ocfl/declarations";
-import { INVENTORY_FILE, parseInventory, sortedVersionNames, versionNumber, type Inventory } from "../../../app/lib/preservation/ocfl/inventory";
+import { FIXITY_ALGORITHMS, INVENTORY_FILE, parseInventory, sortedVersionNames, versionNumber, type Inventory } from "../../../app/lib/preservation/ocfl/inventory";
 import { PRESERVATION_LISTING_POLICY, validateObjectListing } from "../../../app/lib/preservation/ocfl/listing";
 import type { OcflIssue } from "../../../app/lib/preservation/ocfl/report";
 import { checkSidecar, sidecarName } from "../../../app/lib/preservation/ocfl/sidecar";
@@ -618,11 +638,20 @@ export interface CopyCheck {
 /** A failed read's class, or `diverged` for a root inventory found changed. */
 export type ReadErrorClass = "unreadable" | "interrupted" | "timeout" | "refused" | "diverged";
 
-/** The class of a failed read, from its message; see the module header. */
-export function readErrorClass(message: string): Exclude<ReadErrorClass, "diverged"> {
-  if (/timed? ?out|deadline exceeded/i.test(message)) return "timeout";
-  if (/\b40[13]\b|forbidden|access denied|permission denied|unauthori[sz]ed/i.test(message)) return "refused";
-  if (/interrupt|signal|killed|exit 130|stopped before/i.test(message)) return "interrupted";
+/**
+ * The class of a failed read, from its message; see the module header. The message is read without the paths
+ * in it: each of `paths` (the object's key, its files, the store's root), longest first, and then every word
+ * holding a `/`, so a file named `403.tif` or `timeout/` does not decide the class. A process stopped by a signal
+ * (`(signal SIGINT)` in the message, as `failureOf` in `./rclone.ts` writes it) is a stop, whatever its stderr says.
+ */
+export function readErrorClass(message: string, paths: readonly string[] = []): Exclude<ReadErrorClass, "diverged"> {
+  if (/\(signal [A-Z0-9]+\)/.test(message)) return "interrupted";
+  let text = message;
+  for (const p of [...paths].filter((x) => x !== "").sort((a, b) => b.length - a.length)) text = text.split(p).join(" ");
+  text = text.replace(/\S*\/\S*/g, " ");
+  if (/timed? ?out|deadline exceeded/i.test(text)) return "timeout";
+  if (/\b40[13]\b|forbidden|access denied|permission denied|unauthori[sz]ed/i.test(text)) return "refused";
+  if (/interrupt|signal|killed|exit 130|stopped before/i.test(text)) return "interrupted";
   return "unreadable";
 }
 
@@ -661,7 +690,7 @@ export async function checkCopy(
   store: BagStore,
   planned: PlannedCheck,
   transfers: number,
-  options: { sleep?: (ms: number) => Promise<void> } = {},
+  options: { sleep?: (ms: number) => Promise<void>; interrupted?: () => boolean } = {},
 ): Promise<CopyCheck> {
   const sleep = options.sleep ?? wait;
   const files = noCounts();
@@ -678,9 +707,13 @@ export async function checkCopy(
   const errors: Partial<Record<ReadErrorClass, number>> = {};
   const errorText: string[] = [];
   const key = planned.key;
+  // The paths a failed read's message may hold, which never decide its class: the store's root, the object's key
+  // and, once listed, its files.
+  const knownPaths = [store.location.slice(store.location.indexOf(":") + 1), key];
+  const classOf = (message: string) => readErrorClass(message, knownPaths);
   /** Records a failed read by its class; the text is kept apart from what the registry gets. */
   const failedRead = (what: string, message: string, phrase = "could not be read") => {
-    const cls = readErrorClass(message);
+    const cls = classOf(message);
     error ??= cls;
     errors[cls] = (errors[cls] ?? 0) + 1;
     errorText.push(`${what}: ${message}`);
@@ -694,6 +727,9 @@ export async function checkCopy(
     if (isFault(err)) throw err;
     failedRead(what, (err as Error).message);
   };
+  // The files of the structure whose read at the start failed: already recorded as not read, so the hash pass
+  // finding them is no `UNREAD` problem.
+  const notReadWhole = new Set<string>();
   const finish = (): CopyCheck => {
     const complete = incomplete.length === 0;
     // A difference found is a difference, complete or not.
@@ -716,6 +752,7 @@ export async function checkCopy(
     return finish();
   }
   const sizes = new Map(listing.map((o) => [o.path, o.size]));
+  for (const o of listing) knownPaths.push(`${key}${o.path}`, o.path);
   if (!sizes.has(INVENTORY_FILE)) {
     inventory = "missing";
     incomplete.push(`the object has no root ${INVENTORY_FILE}`);
@@ -760,16 +797,19 @@ export async function checkCopy(
       problems.push(...(await checkSidecar(Buffer.from(rootSidecar).toString("utf8"), inventoryBytes, "sha256")).errors);
     } catch (err) {
       readFailed(`the root ${SIDECAR}`, err);
+      notReadWhole.add(SIDECAR);
     }
   }
   if (!parsed.inventory) {
     problems.push(...parsed.report.errors);
+    incomplete.push("the content was not hashed: the root inventory is not valid");
     return finish();
   }
   const inv = parsed.inventory;
   if (inv.id !== planned.object) problems.push({ code: "REGISTRY-ID", message: `the inventory's id is ${inv.id}, not the registry's ${planned.object}` });
   if (inv.digestAlgorithm !== "sha256") {
     problems.push({ code: "POLICY-DIGEST", message: `the inventory's digest algorithm is ${inv.digestAlgorithm}, not sha256` });
+    incomplete.push("the content was not hashed: the inventory's digest algorithm is not sha256");
     return finish();
   }
   // Every file of the object's structure that the check reads whole, by path: its SHA-256 as read here. The
@@ -784,6 +824,7 @@ export async function checkCopy(
       return bytes;
     } catch (err) {
       readFailed(p, err);
+      notReadWhole.add(p);
       return null;
     }
   };
@@ -799,6 +840,9 @@ export async function checkCopy(
   const versionDigestAlgorithms = Object.fromEntries(Object.keys(inv.versions).map((name) => [name, inv.digestAlgorithm]));
   problems.push(...validateObjectListing(inv, listing, { policy: PRESERVATION_LISTING_POLICY, versionDigestAlgorithms }).errors);
   // Each version's inventory against the registry, and its sidecar against it (a missing one is the listing's E058).
+  // The fixity blocks to compare with the hash pass: the root inventory's and each version inventory's, since a
+  // later inventory may leave out an earlier one's fixity values.
+  const fixityBlocks: Array<NonNullable<Inventory["fixity"]>> = inv.fixity ? [inv.fixity] : [];
   for (const name of sortedVersionNames(inv)) {
     const p = `${name}/${INVENTORY_FILE}`;
     const sidecarPath = `${name}/${SIDECAR}`;
@@ -807,6 +851,12 @@ export async function checkCopy(
     if (versionInventory && registered !== undefined && sha256(versionInventory) !== registered) {
       differing.push(p);
       problems.push({ code: "REGISTRY-VERSION", message: `${p} is not the registered inventory of ${name}` });
+    }
+    if (versionInventory) {
+      const own = parseInventory(Buffer.from(versionInventory).toString("utf8"));
+      if (own.inventory) {
+        if (own.inventory.fixity) fixityBlocks.push(own.inventory.fixity);
+      } else problems.push(...own.report.errors.map((e) => ({ code: e.code, message: `${p}: ${e.message}` })));
     }
     const sidecar = sizes.has(sidecarPath) ? await readWhole(sidecarPath) : null;
     if (sidecar && versionInventory) {
@@ -830,26 +880,41 @@ export async function checkCopy(
   }
   if (hashsumError !== null) {
     // A few files the store could not read (not a stop, a timeout or a refusal) are hashed again one by one.
+    // An attempt that fails other than as unreadable, or a stop of the run, ends the retries, and its class is
+    // the one recorded.
     const left = listing.map((o) => o.path).filter((p) => !hashes.has(p) && !hasLineBreak(p));
-    if (readErrorClass(hashsumError) === "unreadable" && left.length > 0 && left.length <= RETRY_LIMIT) {
-      for (const p of left) {
+    let retryStop: { what: string; message: string } | null = null;
+    if (classOf(hashsumError) === "unreadable" && left.length > 0 && left.length <= RETRY_LIMIT) {
+      files: for (const p of left) {
         for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt++) {
           if (attempt > 0) await sleep(RETRY_DELAYS_MS[attempt - 1]);
+          if (options.interrupted?.()) {
+            retryStop = { what: "the hashing again of the files the hashsum could not read", message: "interrupted" };
+            break files;
+          }
           try {
             hashes.set(p, await store.hashFile(`${key}${p}`));
             retried++;
             break;
           } catch (err) {
             if (isFault(err)) throw err;
+            const message = (err as Error).message;
+            if (classOf(message) !== "unreadable") {
+              retryStop = { what: `${p}, hashed again on its own,`, message };
+              break files;
+            }
           }
         }
       }
-      if (left.every((p) => hashes.has(p))) {
+      if (retryStop === null && left.every((p) => hashes.has(p))) {
         hashsumComplete = true;
         hashsumError = null;
       }
     }
-    if (hashsumError !== null) failedRead("the hashsum", hashsumError, "stopped before it finished");
+    if (retryStop !== null) {
+      errorText.push(`the hashsum: ${hashsumError}`);
+      failedRead(retryStop.what, retryStop.message, "stopped before it finished");
+    } else if (hashsumError !== null) failedRead("the hashsum", hashsumError, "stopped before it finished");
   }
   bytesRead += [...hashes.keys()].reduce((n, p) => n + (sizes.get(p) ?? 0), 0);
   const diverged = (p: string, message: string) => {
@@ -885,7 +950,22 @@ export async function checkCopy(
     if (!isReadWhole(p)) continue;
     const expected = readAtStart.get(p);
     if (expected === undefined) {
-      if (sizes.has(p)) problems.push({ code: "UNREAD", message: `${p} is a file of the object's structure this check does not read` });
+      if (notReadWhole.has(p)) {
+        // Read whole by the pass only: compared with the digest known for it, where one is known.
+        const versionInventory = /^(v\d+)\/inventory\.json$/.exec(p);
+        if (p === OBJECT_DECLARATION.name && hash !== sha256(new TextEncoder().encode(OBJECT_DECLARATION.content))) {
+          if (!differing.includes(p)) differing.push(p);
+          problems.push({ code: "E007", message: `${OBJECT_DECLARATION.name} does not hold ${JSON.stringify(OBJECT_DECLARATION.content)}` });
+        } else if (versionInventory) {
+          const registered = planned.versionInventories[versionNumber(versionInventory[1]) ?? 0];
+          if (registered !== undefined && hash !== registered) {
+            if (!differing.includes(p)) differing.push(p);
+            problems.push({ code: "REGISTRY-VERSION", message: `${p} is not the registered inventory of ${versionInventory[1]}` });
+          }
+        }
+      } else if (sizes.has(p)) {
+        problems.push({ code: "UNREAD", message: `${p} is a file of the object's structure this check does not read` });
+      }
     } else if (hash !== expected) {
       if (p === INVENTORY_FILE) inventory = "diverged";
       diverged(p, "changed after it was read");
@@ -896,9 +976,11 @@ export async function checkCopy(
   const observed = new Set<string>([...sizes.keys(), ...hashes.keys()]);
   let lineBreaks = 0;
   const contentPaths = new Set<string>();
+  const manifestDigestOf = new Map<string, string>();
   for (const [want, paths] of Object.entries(inv.manifest)) {
     for (const p of paths) {
       contentPaths.add(p);
+      manifestDigestOf.set(p, want.toLowerCase());
       files.expected++;
       if (hasLineBreak(p)) {
         files.unchecked++;
@@ -916,6 +998,41 @@ export async function checkCopy(
         files.checked++;
       }
     }
+  }
+  // Every digest an inventory's fixity block gives a file must match it (OCFL 1.1 §3.5.4). Only the algorithms
+  // the inventory parser recognises count; any other is optional and ignored, as the parser ignores it. The
+  // check computes sha256 only: a sha256 digest is compared with the bytes hashed, and a non-empty block of any
+  // other recognised algorithm leaves the check incomplete.
+  const fixityMismatch = new Set<string>();
+  const fixityUnchecked = new Set<string>();
+  for (const fixity of fixityBlocks) {
+    for (const [algorithm, block] of Object.entries(fixity)) {
+      if (!FIXITY_ALGORITHMS.includes(algorithm) || block === null || typeof block !== "object") continue;
+      if (Object.keys(block).length === 0) continue;
+      if (algorithm !== "sha256") {
+        fixityUnchecked.add(algorithm);
+        continue;
+      }
+      for (const [want, paths] of Object.entries(block)) {
+        if (!Array.isArray(paths)) continue;
+        for (const p of paths) {
+          const hash = hashes.get(p);
+          if (hash === undefined || hash === want.toLowerCase() || fixityMismatch.has(`${p}\n${want.toLowerCase()}`)) continue;
+          fixityMismatch.add(`${p}\n${want.toLowerCase()}`);
+          if (!differing.includes(p)) {
+            differing.push(p);
+            if (hash === manifestDigestOf.get(p)) {
+              files.differing++;
+              files.matched--;
+            }
+          }
+          problems.push({ code: "E093", message: `${p} does not match its fixity sha256 digest ${want}` });
+        }
+      }
+    }
+  }
+  for (const algorithm of fixityUnchecked) {
+    incomplete.push(`the inventory's fixity ${algorithm} digests were not checked: this check computes sha256`);
   }
   for (const p of [...observed].sort()) {
     if (contentPaths.has(p) || isStructure(p, inv)) continue;
@@ -1165,7 +1282,7 @@ export async function runPreservationCheck(
     const c = state.planned[i];
     const entry = report.copies[i];
     log(`\n[${i + 1}/${state.planned.length}] ${c.object} v${c.headVersion} at ${c.locator}`);
-    const result = await checkCopy(providers.store, c, args.workers, { sleep: providers.sleep });
+    const result = await checkCopy(providers.store, c, args.workers, { sleep: providers.sleep, interrupted: providers.interrupted });
     report.bytesRead += result.bytesRead;
     t.checked++;
     t[result.result]++;

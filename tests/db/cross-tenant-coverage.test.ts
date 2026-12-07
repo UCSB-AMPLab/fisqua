@@ -179,7 +179,7 @@
  * tenant-scoped tables (users/repositories/descriptions). See the
  * TENANT_TABLES / FEDERATION_TABLES split below.
  *
- * @version v0.10.0
+ * @version v0.11.0
  */
 import { describe, it, expect } from "vitest";
 
@@ -431,8 +431,8 @@ const STATEMENT_EXEMPTIONS: ReadonlyArray<StatementExemption> = [
   },
   {
     file: "../../app/lib/pipeline/run-state.server.ts",
-    match: "where(and(isNull(pipelineRuns.tokenRevokedAt), lte(pipelineRuns.tokenExpiresAt, now)))",
-    why: "the scheduled sweep's token expiry runs with no tenant and closes every tenant's expired open runs; it changes only the run rows themselves, by the same rule a tenant-scoped expiry applies",
+    match: "where(and(...sweepConditions))",
+    why: "the scheduled sweep's token expiry (and preservation intake's, of its own run kind) runs with no tenant and closes every tenant's expired open runs; it changes only the run rows themselves, by the same rule a tenant-scoped expiry applies",
   },
   {
     file: "../../app/lib/pipeline/publish.server.ts",
@@ -1102,4 +1102,4 @@ describe("cross-tenant coverage", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.11.0

@@ -90,7 +90,18 @@
  * held for review and not cleared, fewer than `INTAKE_MAX_ATTEMPTS` runs
  * at that revision, and the gap after the last failed one passed
  * (`INTAKE_RETRY_GAPS_MS`). It starts at most `INTAKE_STARTS_PER_TICK`
- * runs between those and the copy retries. A delivery whose states set
+ * runs between those and the copy retries: first one copy retry, when
+ * one can start, so new runs never take every slot; then new runs; then
+ * further copy retries in the slots left. Copy retries are read oldest
+ * first in pages of `INTAKE_CANDIDATE_PAGE`, each page past the last
+ * version read and leaving out the federations declined, up to
+ * `INTAKE_CANDIDATE_PAGES` pages, so versions that are declined on every
+ * tick never hold back later ones. A copy retry declined for a reason of
+ * the federation's (no federation, no Dropbox second copy, or one whose
+ * root or namespace is not valid) leaves the federation's other copy
+ * retries out of the rest of the tick. The tick first closes the
+ * preservation runs whose token has expired (`expireRun`, of kind
+ * `preserve_volume` only; other runs keep the sweep's schedule). A delivery whose states set
  * the object's head version already records (`unchanged`), or that a
  * refusal of its own declines, is recorded as considered with the reason
  * and its capture QC set's revision
@@ -162,8 +173,17 @@
  * retry-copy` writes; a request starts the count again, and the claim of
  * a copy retry counts the attempts and the gap again. The copy-only
  * spec is the full run's spec, read from the spec store, with the new
- * run's id, time, callback and working space, and `copy_only: true`
- * (its second copy, root namespace included, as the full run named it); its
+ * run's id, time, callback and working space, `copy_only: true`, and its
+ * second copy at the federation's Dropbox root and root namespace as they
+ * stand when the retry starts (`<root>/<object id>/`, as for a full run;
+ * the claim's guard holds those columns, and a federation with no valid
+ * second copy declines the retry), which the run's expectation records
+ * as its second copy's path. Only Dropbox copies at that path count
+ * towards the version it needs: when the version before is registered
+ * only under another root, the retry is declined
+ * (`earlier_version_not_at_second_copy`), since the runner would refuse
+ * it, and a version already there is declined too
+ * (`version_at_second_copy`); its
  * `object.version` is the version it copies, which the runner's report
  * gives as its head. A report of it sets the Dropbox copy's head seen to
  * that version (registering the copy on the first one), never lowering
@@ -189,8 +209,8 @@
  * The report. The runner posts it to the per-volume callback route,
  * where `handleVolumeCallback` checks the host, size, run and token and
  * hands a `preserve_volume` run to `handleIntakeCallback`. That handler
- * answers an exact replay (the stored idempotency key and body hash)
- * with the stored response, which is always the answer given to that key
+ * answers an exact replay (the stored idempotency key and body hash, at
+ * the run's own volume) with the stored response, which is always the answer given to that key
  * and body: an acceptance, a rejection or a hold, with its HTTP status
  * (`http_status` in the stored JSON when it is not 200); closes a run
  * whose token has expired (401); refuses a closed run (409) and a volume
@@ -329,6 +349,7 @@ import {
 import { resolveTenantDestination, TenantDestinationError } from "../pipeline/tenant-destination.server";
 import { closeRunIfChunksDone, expireRun } from "../pipeline/run-state.server";
 import { mintRunToken } from "../pipeline/token.server";
+import { PIPELINE_PRESERVE_RUN_KINDS } from "../validation/enums";
 import { captureQcPendingSql } from "../capture/hold.server";
 import { scriptVersionAtLeast } from "../capture/review-run.server";
 import { hasControlCharacter } from "../capture/manifest";
@@ -609,6 +630,23 @@ export const versionMessageOf = (referenceCode: string, deliveryId: string, corr
     ? `Correction of the capture states of ${referenceCode} from delivery ${deliveryId}`
     : `Captures of ${referenceCode} from delivery ${deliveryId}`;
 
+type SecondCopyColumns = Pick<IntakeFederation, "preservationSecondCopyType" | "preservationSecondCopyRoot" | "preservationSecondCopyRootNamespace">;
+
+/** The federation's Dropbox second copy (its root and root namespace), null when it has none, or why it cannot have one (module header). */
+function secondCopySettingsOf(f: SecondCopyColumns): { root: string; rootNamespace: string | null } | IntakeRefusal | null {
+  if (f.preservationSecondCopyType !== null && f.preservationSecondCopyType !== "dropbox") {
+    return { refused: "second_copy_unsupported", detail: { type: f.preservationSecondCopyType } };
+  }
+  const root = f.preservationSecondCopyType === "dropbox" ? f.preservationSecondCopyRoot ?? "" : "";
+  if (root === "") return null;
+  if (!isRelativePath(root) || hasControlCharacter(root)) return { refused: "second_copy_root_invalid" };
+  const rootNamespace = f.preservationSecondCopyRootNamespace ?? null;
+  if (rootNamespace !== null && !DROPBOX_ROOT_NAMESPACE_PATTERN.test(rootNamespace)) {
+    return { refused: "second_copy_root_namespace_invalid" };
+  }
+  return { root, rootNamespace };
+}
+
 /** A preservation run's spec, or why the volume cannot have one (module header). */
 export async function intakeSpecFor(i: IntakeSpecInput): Promise<PreserveVolumeSpec | IntakeRefusal> {
   const f = i.federation;
@@ -619,21 +657,14 @@ export async function intakeSpecFor(i: IntakeSpecInput): Promise<PreserveVolumeS
     ["preservation_secret_prefix", f.preservationSecretPrefix],
   ].filter(([, v]) => v === null || v.trim() === "").map(([n]) => n);
   if (missing.length > 0) return { refused: "destination_unset", detail: { missing } };
-  if (f.preservationSecondCopyType !== null && f.preservationSecondCopyType !== "dropbox") {
-    return { refused: "second_copy_unsupported", detail: { type: f.preservationSecondCopyType } };
-  }
-  const root = f.preservationSecondCopyType === "dropbox" ? f.preservationSecondCopyRoot ?? "" : "";
-  if (root !== "" && (!isRelativePath(root) || hasControlCharacter(root))) return { refused: "second_copy_root_invalid" };
-  const rootNamespace = root !== "" ? f.preservationSecondCopyRootNamespace ?? null : null;
-  if (rootNamespace !== null && !DROPBOX_ROOT_NAMESPACE_PATTERN.test(rootNamespace)) {
-    return { refused: "second_copy_root_namespace_invalid" };
-  }
+  const second = secondCopySettingsOf(f);
+  if (second !== null && "refused" in second) return second;
   if (i.releasedBy === null || i.releasedBy.trim() === "") return { refused: "released_by_unknown" };
   const code = i.description.referenceCode;
   const country = i.repositoryCountryCode === null ? null : COUNTRY_SEGMENTS[i.repositoryCountryCode.toUpperCase()] ?? null;
   const named = await preserveObjectId(code, { country, archive: i.tenant.slug });
   if (named === null) return { refused: "object_id_unavailable", detail: { reference_code: code } };
-  const secondCopy = root !== "" ? { root, path: `${root}/${named.id}/`, rootNamespace } : null;
+  const secondCopy = second !== null ? { ...second, path: `${second.root}/${named.id}/` } : null;
   try {
     return buildPreserveVolumeSpec({
       runId: i.runId,
@@ -1450,6 +1481,11 @@ const dropboxNextSql = (objectId: SQL | string) =>
   sql`(SELECT COALESCE(MAX(nx.head_version_seen), 0) + 1 FROM preservation_copies nx WHERE nx.object_id = ${objectId}
     AND nx.location_type = 'dropbox' AND nx.state = 'present')`;
 
+/** The version the object's Dropbox copy at `locator` needs next: one after the highest it verified, or v1. */
+const dropboxNextAtSql = (objectId: SQL | string, locator: string) =>
+  sql`(SELECT COALESCE(MAX(nx.head_version_seen), 0) + 1 FROM preservation_copies nx WHERE nx.object_id = ${objectId}
+    AND nx.location_type = 'dropbox' AND nx.state = 'present' AND nx.locator = ${locator})`;
+
 /** The registry holds a present Dropbox copy of the object that verified `version`. */
 const dropboxAtSql = (objectId: SQL | string, version: SQL | number) =>
   sql`EXISTS (SELECT 1 FROM preservation_copies dbx WHERE dbx.object_id = ${objectId} AND dbx.location_type = 'dropbox'
@@ -1550,7 +1586,15 @@ interface CopyCandidate {
  * them passed: every condition is in the query, before its limit, so
  * versions whose attempts are spent never fill the page.
  */
-async function readCopyCandidates(db: DrizzleD1Database<any>, now: number): Promise<CopyCandidate[]> {
+async function readCopyCandidates(
+  db: DrizzleD1Database<any>,
+  now: number,
+  after: { at: number; fullRunId: string } | null,
+  skip: readonly string[],
+): Promise<CopyCandidate[]> {
+  const past = after === null ? sql`1`
+    : sql`(COALESCE(c.reportedAt, c.createdAt) > ${after.at} OR (COALESCE(c.reportedAt, c.createdAt) = ${after.at} AND c.fullRunId > ${after.fullRunId}))`;
+  const outside = skip.length === 0 ? sql`1` : sql`c.federationId NOT IN ${skip}`;
   const attempts = sql`(SELECT COUNT(*) FROM preservation_intake_runs x WHERE x.federation_id = c.federationId
     AND x.ocfl_id = c.ocflId AND x.version = c.version AND x.copy_only = 1 AND x.created_at >= c.since)`;
   const lastAttempt = sql`(SELECT MAX(COALESCE(x.reported_at, x.created_at)) FROM preservation_intake_runs x
@@ -1575,6 +1619,7 @@ async function readCopyCandidates(db: DrizzleD1Database<any>, now: number): Prom
           AND NOT ${intakeOpenSql(sql`r.tenant_id`, sql`r.pipeline_volume_id`, now)}) c
       WHERE ${attempts} < ${COPY_RETRY_MAX_ATTEMPTS}
         AND MAX(c.since, COALESCE(${lastAttempt}, 0)) + ${gap} <= ${now}
+        AND ${past} AND ${outside}
       ORDER BY COALESCE(c.reportedAt, c.createdAt), c.fullRunId
       LIMIT ${INTAKE_CANDIDATE_PAGE}`,
   );
@@ -1630,16 +1675,45 @@ export async function runPreservationIntakeTick(deps: IntakeDeps): Promise<Intak
   }
   if (!scriptVersionAtLeast(settings.scriptVersion, PRESERVE_RUNNER_FROM)) return counts;
   const now = deps.now();
-  await expireRun(deps.db, { allTenants: true }, now);
+  await expireRun(deps.db, { allTenants: true, kinds: PIPELINE_PRESERVE_RUN_KINDS }, now);
   await holdUnansweredDispatches(deps.db, now);
 
   const skip = new Set<string>();
+  const copySkip = new Set<string>();
+  const slotsUsed = () => counts.started + counts.copyRetries;
+  // Copy retries, oldest first, paged past every version read and leaving out the federations declined, so
+  // versions that stay eligible or are declined never hold back later ones.
+  let copyAfter: { at: number; fullRunId: string } | null = null;
+  let copiesDone = false;
+  const startCopyRetries = async (limit: number) => {
+    for (let page = 0; page < INTAKE_CANDIDATE_PAGES && !copiesDone; page++) {
+      const candidates = await readCopyCandidates(deps.db, now, copyAfter, [...skip, ...copySkip]);
+      for (const c of candidates) {
+        if (counts.copyRetries >= limit || slotsUsed() >= INTAKE_STARTS_PER_TICK) return;
+        copyAfter = { at: Number(c.reportedAt ?? c.createdAt), fullRunId: c.fullRunId };
+        if (skip.has(c.federationId) || copySkip.has(c.federationId)) continue;
+        const { attempts, base } = await copyAttempts(deps.db, c);
+        if (attempts >= COPY_RETRY_MAX_ATTEMPTS) continue;
+        if (now < base + COPY_RETRY_GAPS_MS[Math.min(attempts, COPY_RETRY_GAPS_MS.length - 1)]) continue;
+        const outcome = await startCopyRetry(deps, settings, c, attempts);
+        if (outcome.started) counts.copyRetries++;
+        else {
+          counts.declined++;
+          if (!outcome.perDelivery) copySkip.add(c.federationId);
+        }
+      }
+      if (candidates.length < INTAKE_CANDIDATE_PAGE) copiesDone = true;
+    }
+  };
+  // One copy retry first, so new runs never take every slot of the tick.
+  await startCopyRetries(1);
+
   // Page past every delivery read, so deliveries that stay eligible never hold back newer ones.
   let after: { receivedAt: number; id: string } | null = null;
-  for (let page = 0; page < INTAKE_CANDIDATE_PAGES && counts.started < INTAKE_STARTS_PER_TICK; page++) {
+  for (let page = 0; page < INTAKE_CANDIDATE_PAGES && slotsUsed() < INTAKE_STARTS_PER_TICK; page++) {
     const candidates = await readDeliveryCandidates(deps.db, now, after, [...skip]);
     for (const c of candidates) {
-      if (counts.started >= INTAKE_STARTS_PER_TICK) break;
+      if (slotsUsed() >= INTAKE_STARTS_PER_TICK) break;
       after = { receivedAt: Number(c.receivedAt), id: c.deliveryId };
       if (skip.has(c.federationId)) continue;
       const outcome = await startIntakeRun(deps, settings, c);
@@ -1652,16 +1726,7 @@ export async function runPreservationIntakeTick(deps: IntakeDeps): Promise<Intak
     }
     if (candidates.length < INTAKE_CANDIDATE_PAGE) break;
   }
-  for (const c of await readCopyCandidates(deps.db, now)) {
-    if (counts.started + counts.copyRetries >= INTAKE_STARTS_PER_TICK) break;
-    if (skip.has(c.federationId)) continue;
-    const { attempts, base } = await copyAttempts(deps.db, c);
-    if (attempts >= COPY_RETRY_MAX_ATTEMPTS) continue;
-    if (now < base + COPY_RETRY_GAPS_MS[Math.min(attempts, COPY_RETRY_GAPS_MS.length - 1)]) continue;
-    const outcome = await startCopyRetry(deps, settings, c, attempts);
-    if (outcome.started) counts.copyRetries++;
-    else counts.declined++;
-  }
+  await startCopyRetries(INTAKE_STARTS_PER_TICK);
   return counts;
 }
 
@@ -1891,6 +1956,35 @@ export async function startCopyRetry(
   const { db, env } = deps;
   const now = deps.now();
   const decline = (reason: string): StartOutcome => ({ started: false, considered: false, perDelivery: true, reason });
+  // A reason of the federation's own: the tick starts no other copy retry of the federation.
+  const declineFederation = (reason: string): StartOutcome => ({ started: false, considered: false, perDelivery: false, reason });
+  // The second copy goes where the federation's settings name now, not where the full run named it.
+  const federation = await db.get<{ copyType: string | null; copyRoot: string | null; copyRootNamespace: string | null }>(
+    sql`SELECT preservation_second_copy_type AS copyType, preservation_second_copy_root AS copyRoot,
+        preservation_second_copy_root_namespace AS copyRootNamespace
+      FROM federations WHERE id = ${c.federationId}`,
+  );
+  if (!federation) return declineFederation("federation_missing");
+  const columns: SecondCopyColumns = {
+    preservationSecondCopyType: federation.copyType ?? null,
+    preservationSecondCopyRoot: federation.copyRoot ?? null,
+    preservationSecondCopyRootNamespace: federation.copyRootNamespace ?? null,
+  };
+  const second = secondCopySettingsOf(columns);
+  if (second === null) return declineFederation("second_copy_unset");
+  if ("refused" in second) return declineFederation(second.refused);
+  const secondCopy = {
+    type: "dropbox" as const,
+    root: second.root,
+    path: `${second.root}/${c.ocflId}/`,
+    ...(second.rootNamespace !== null ? { root_namespace: second.rootNamespace } : {}),
+  };
+  // The runner copies a version only onto the one before it at the same destination: a version before this one
+  // held under another root does not count.
+  const at = await db.get<{ next: number }>(sql`SELECT ${dropboxNextAtSql(c.objectId, secondCopy.path)} AS next`);
+  const next = Number(at?.next ?? 1);
+  if (next < c.version) return decline("earlier_version_not_at_second_copy");
+  if (next > c.version) return decline("version_at_second_copy");
   const full = await db
     .select({ specKey: pipelineRuns.specKey })
     .from(pipelineRuns)
@@ -1927,16 +2021,20 @@ export async function startCopyRetry(
         token: minted.token,
       },
       working: { ...original.working, prefix: workingPrefix },
-      volumes: [{ ...entry, copy_only: true, staging: { ...entry.staging, prefix: `${workingPrefix}staging/` } }],
+      volumes: [{ ...entry, copy_only: true, second_copy: secondCopy, staging: { ...entry.staging, prefix: `${workingPrefix}staging/` } }],
     });
   } catch {
     return decline("copy_spec_invalid");
   }
-  const expect: IntakeExpectation = { ...(JSON.parse(c.expect) as IntakeExpectation), copy_only: true };
+  const expect: IntakeExpectation = { ...(JSON.parse(c.expect) as IntakeExpectation), copy_only: true, second_copy_path: secondCopy.path };
   const specJson = JSON.stringify(spec);
   const specSha256 = await sha256Hex(specJson);
   const guard = sql`EXISTS (SELECT 1 FROM preservation_objects WHERE id = ${c.objectId} AND head_version >= ${c.version} AND state = 'active')
-    AND ${dropboxNextSql(c.objectId)} = ${c.version}
+    AND EXISTS (SELECT 1 FROM federations WHERE id = ${c.federationId}
+      AND preservation_second_copy_type IS ${columns.preservationSecondCopyType}
+      AND preservation_second_copy_root IS ${columns.preservationSecondCopyRoot}
+      AND preservation_second_copy_root_namespace IS ${columns.preservationSecondCopyRootNamespace})
+    AND ${dropboxNextAtSql(c.objectId, secondCopy.path)} = ${c.version}
     AND NOT ${intakeOpenSql(c.tenantId, c.volumeId, now)}
     AND ${copyAttemptsAllowedSql(c, now)}`;
   const claimed = await claimRun(deps, {
@@ -2183,7 +2281,8 @@ export async function handleIntakeCallback(
   // 5. Row and exact replay.
   const row = await readIntakeRow(db, run);
   const key = request.headers.get("Idempotency-Key");
-  if (row !== null && key !== null && row.idempotencyKey === key && row.bodySha256 === c.bodySha256 && row.storedResponse !== null) {
+  if (row !== null && row.pipelineVolumeId === params.volumeId && key !== null && row.idempotencyKey === key &&
+    row.bodySha256 === c.bodySha256 && row.storedResponse !== null) {
     return stored(row.storedResponse);
   }
 

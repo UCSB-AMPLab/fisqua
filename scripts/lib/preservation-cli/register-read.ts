@@ -45,6 +45,8 @@
  *     (`validateInventory`) or its sidecar, names another id, a head other
  *     than its version, an algorithm other than `sha256`, a content path
  *     the listing lacks or that the root inventory gives another digest,
+ *     leaves out a content path of its own version or an earlier one that
+ *     the root inventory lists (OCFL 1.1 §3.3.1),
  *     or a block for any of its versions unlike the root inventory's
  *     (OCFL 1.1 E066); or the head version's inventory is not the root
  *     inventory's bytes.
@@ -370,6 +372,17 @@ export async function readObject(store: BagStore, found: FoundObject, params: Di
             if (!sizeOf.has(p)) reasons.push(`${own} names ${p}, which the object does not hold`);
             else if (!rootPaths.get(digest.toLowerCase())?.has(p)) {
               reasons.push(`${own} gives ${p} to a digest the root inventory does not, ${digest}`);
+            }
+          }
+        }
+        // Every file of this version's content directory, and of each earlier one's, is in the version's
+        // manifest under the root's digest for it (OCFL 1.1 §3.3.1).
+        const ownPaths = new Map(Object.entries(v.manifest).map(([d, p]) => [d.toLowerCase(), new Set(p)]));
+        for (const [digest, paths] of Object.entries(inventory.manifest)) {
+          for (const p of paths) {
+            const version = p.slice(0, p.indexOf("/"));
+            if (version in v.versions && !ownPaths.get(digest.toLowerCase())?.has(p)) {
+              reasons.push(`${own} does not list ${p}, a file of ${version}'s content directory`);
             }
           }
         }

@@ -19,13 +19,22 @@
  *   - the report is authenticated as every callback is: a wrong token is
  *     401 and writes nothing; a `done` report registers object, version,
  *     two copies and five events, and its replay answers the stored
- *     response; a report that disagrees with the spec is 400 and writes
+ *     response, at the run's own volume only (another volume's URL is
+ *     404); a report that disagrees with the spec is 400 and writes
  *     nothing;
  *   - a `second_copy_failed` report registers the version with its
  *     canonical copy, and the next tick starts exactly one `copy_only`
  *     run of that version from the first run's spec, after its gap; the
  *     attempts stop at the cap, and an operator's request starts them
  *     again; a copy retry that succeeds adds the Dropbox copy at the head;
+ *     a copy retry writes to the federation's Dropbox root and namespace
+ *     as they stand when it starts, and registers the copy there; one
+ *     whose version before is registered only under another root is
+ *     declined, and versions declined on every tick never hold back a
+ *     later retry;
+ *   - a tick starts a waiting copy retry before new runs take every slot,
+ *     within the same cap, and closes only preservation runs whose token
+ *     expired;
  *   - a `failed` report of class `destination` at stage `canonical` is
  *     held for review with the object root a partial version may sit at,
  *     registers nothing, and no run of the volume starts until it is
@@ -124,7 +133,9 @@ import { validatePreserveVolumeSpec, type PreserveVolumeSpec } from "../../app/l
 import {
   COPY_RETRY_GAPS_MS,
   COPY_RETRY_MAX_ATTEMPTS,
+  INTAKE_CANDIDATE_PAGE,
   INTAKE_MAX_ATTEMPTS,
+  INTAKE_STARTS_PER_TICK,
   INTAKE_RETRY_GAPS_MS,
   INTAKE_TOKEN_MS,
   runPreservationIntakeTick,
@@ -154,6 +165,7 @@ let sent: Json[] = [];
 let volumeOf = "";
 let descriptionId = "";
 let deciderId = "";
+let repositoryId = "";
 let seq = 0;
 /** What the stub GitHub answers a dispatch with; 0 stands for a request that got no answer. */
 let dispatchStatus = 204;
@@ -427,6 +439,7 @@ beforeEach(async () => {
   await seedTenantDestination();
   await enablePreservation();
   const repo = await createTestRepository({ tenantId: DEFAULT_TEST_TENANT_ID, code: `repo-${crypto.randomUUID().slice(0, 6)}`, countryCode: "COL" });
+  repositoryId = repo.id;
   const d = await createTestDescription({
     tenantId: DEFAULT_TEST_TENANT_ID, repositoryId: repo.id, descriptionLevel: "volume", referenceCode: CODE,
     title: "Test volume", dateExpression: "1700",
@@ -557,6 +570,48 @@ describe("the report", () => {
     ]);
     clock += 10 * COPY_RETRY_GAPS_MS.at(-1)!;
     expect((await runPreservationIntakeTick(deps())).copyRetries).toBe(0);
+  });
+
+  it("answers a replay of a report at another volume's URL with 404, not the stored response", async () => {
+    await deliver([{ record: 1, name: "p1" }]);
+    await runPreservationIntakeTick(deps());
+    const spec = await specOf((await runs())[0].id);
+    expect((await post(spec, reportFor(spec))).status).toBe(200);
+    const other = crypto.randomUUID();
+    const request = new Request(`${ORIGIN}/api/pipeline/runs/${spec.run_id}/volumes/${other}/callback`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${spec.callback.token}`, "Idempotency-Key": `${spec.run_id}:report` },
+      body: JSON.stringify(reportFor(spec)),
+    });
+    const res = await handleVolumeCallback(
+      { db: drizzle(env.DB), env: testEnv(), reader: { getText: async () => null } as any, waitUntil: () => {}, now: () => clock, newId: () => crypto.randomUUID() },
+      request,
+      { runId: spec.run_id, volumeId: other },
+    );
+    expect(res.status).toBe(404);
+    expect(await res.json()).toEqual({ error: "unknown_volume" });
+    expect(await count("preservation_events")).toBe(5);
+  });
+
+  it("writes a copy retry's second copy to the federation's current Dropbox root and namespace", async () => {
+    await deliver([{ record: 1, name: "p1" }]);
+    await runPreservationIntakeTick(deps());
+    const spec = await specOf((await runs())[0].id);
+    expect((await post(spec, secondCopyFailed(spec))).status).toBe(200);
+    await env.DB.prepare(
+      "UPDATE federations SET preservation_second_copy_root = 'Moved Root', preservation_second_copy_root_namespace = '1234567890' WHERE id = ?",
+    ).bind(DEFAULT_TEST_FEDERATION_ID).run();
+    clock += COPY_RETRY_GAPS_MS[0];
+    expect((await runPreservationIntakeTick(deps())).copyRetries).toBe(1);
+    const retry = await specOf((await runs())[1].id);
+    expect(retry.volumes[0].second_copy).toEqual({
+      type: "dropbox", root: "Moved Root", path: `Moved Root/${OCFL_ID}/`, root_namespace: "1234567890",
+    });
+    expect(retry.volumes[0].object).toEqual(spec.volumes[0].object);
+    expect(retry.volumes[0].canonical).toEqual(spec.volumes[0].canonical);
+    expect((await post(retry, reportFor(retry, "done", { inventoryOf: spec.run_id }))).status).toBe(200);
+    expect(await first("SELECT locator, head_version_seen FROM preservation_copies WHERE location_type = 'dropbox'"))
+      .toEqual({ locator: `Moved Root/${OCFL_ID}/`, head_version_seen: 1 });
   });
 
   it("stores the report's warnings with the run, and they change nothing registered", async () => {
@@ -1097,6 +1152,125 @@ describe("overlapping ticks and copy retries", () => {
     })) };
     expect((await runPreservationIntakeTick(tickB)).copyRetries).toBe(0);
     expect(await first("SELECT COUNT(*) AS n FROM preservation_intake_runs WHERE copy_only = 1")).toEqual({ n: COPY_RETRY_MAX_ATTEMPTS });
+  });
+});
+
+/** Another volume of the workspace, with its own description and code. */
+async function anotherVolume(code: string): Promise<string> {
+  const d = await createTestDescription({
+    tenantId: DEFAULT_TEST_TENANT_ID, repositoryId, descriptionLevel: "volume", referenceCode: code, title: `Volume ${code}`, dateExpression: "1700",
+  });
+  const id = crypto.randomUUID();
+  await insertRow("pipeline_volumes", {
+    id, tenant_id: DEFAULT_TEST_TENANT_ID, description_id: d.id, reference_code: code, kind: "volume_run",
+    state: "received", masters_backend: "b2", masters_endpoint: TEST_DELIVERY_ENDPOINT, masters_bucket: TEST_MASTERS_BUCKET,
+    masters_prefix: `${ROOT}${code}/`, expected_count: 1, recipe_scope_description_id: d.id, created_at: clock, updated_at: clock,
+  });
+  return id;
+}
+
+/** A closed or open pipeline run of `kind`, whose token expires at `expiresAt`. */
+async function seedRun(id: string, kind: "volume_run" | "preserve_volume", expiresAt: number, closed = false) {
+  await insertRow("pipeline_runs", {
+    id, tenant_id: DEFAULT_TEST_TENANT_ID, federation_id: DEFAULT_TEST_FEDERATION_ID,
+    user_id: kind === "volume_run" ? deciderId : null, kind, purpose: kind === "volume_run" ? "wave" : null,
+    status: closed ? "completed" : "dispatched", runner_image: `ghcr.io/test/runner@sha256:${digest("image")}`, script_version: "v1.6.0",
+    arch: "x64", max_review_frac: 1, spec_key: `specs/${id}.json`, spec_sha256: digest(`spec ${id}`), spec_url_expires_at: expiresAt - 1,
+    chunk_count: 1, volume_count: 1, volumes_reported: 0, callback_token_hash: digest(`token ${id}`), token_expires_at: expiresAt,
+    token_revoked_at: closed ? clock : null, created_at: clock,
+  });
+}
+
+/**
+ * A version 2 whose full run reported `second_copy_failed`, reported `age` ms ago, of an object whose Dropbox
+ * copy holds v1 under `Old Root`: not the federation's root, so its copy retry is declined.
+ */
+async function seedStrandedCopy(n: number, age: number) {
+  const volumeId = await anotherVolume(`co-ahr-not-s${String(n).padStart(3, "0")}`);
+  const deliveryId = crypto.randomUUID();
+  await insertRow("capture_deliveries", {
+    tenant_id: DEFAULT_TEST_TENANT_ID, id: deliveryId, route: "file", scanner_id: null, reference_code: `s${n}`, pipeline_volume_id: volumeId,
+    body_sha256: digest(`body ${deliveryId}`), state: "registered", problems: "[]", answer_status: 200, answer_body: "{}", records: "[]",
+    openings: 0, rejected_records: 0, received_at: clock, seq: ++seq, preservation_considered_at: clock, preservation_considered_reason: "seeded",
+    preservation_considered_revision: 0,
+  });
+  const runId = `stranded-${n}`;
+  await seedRun(runId, "preserve_volume", clock + 1000, true);
+  const ocflId = `co-ahr/stranded-${n}`;
+  const objectId = `object-stranded-${n}`;
+  await env.DB.prepare(
+    "INSERT INTO preservation_objects (id, federation_id, tenant_id, ocfl_id, reference_code, unit_kind, head_version, inventory_sha256, created_at, updated_at) " +
+      "VALUES (?, ?, ?, ?, ?, 'tomo', 2, ?, ?, ?)",
+  ).bind(objectId, DEFAULT_TEST_FEDERATION_ID, DEFAULT_TEST_TENANT_ID, ocflId, `s${n}`, digest(`inventory ${n}`), clock, clock).run();
+  for (const v of [1, 2]) {
+    await env.DB.prepare(
+      "INSERT INTO preservation_versions (tenant_id, object_id, number, created, message, user_name, file_count, byte_count, inventory_sha256, recorded_at) " +
+        "VALUES (?, ?, ?, '2026-07-20T00:00:00Z', 'Seeded', 'Neogranadina', 1, 10, ?, ?)",
+    ).bind(DEFAULT_TEST_TENANT_ID, objectId, v, digest(`inventory ${n} v${v}`), clock).run();
+  }
+  await env.DB.prepare(
+    "INSERT INTO preservation_copies (id, tenant_id, object_id, location_type, locator, role, state, head_version_seen, created_at, updated_at) " +
+      "VALUES (?, ?, ?, 'dropbox', ?, 'offsite', 'present', 1, ?, ?)",
+  ).bind(`copy-stranded-${n}`, DEFAULT_TEST_TENANT_ID, objectId, `Old Root/${ocflId}/`, clock, clock).run();
+  await insertRow("preservation_intake_runs", {
+    tenant_id: DEFAULT_TEST_TENANT_ID, run_id: runId, federation_id: DEFAULT_TEST_FEDERATION_ID, pipeline_volume_id: volumeId,
+    delivery_id: deliveryId, ocfl_id: ocflId, version: 2, copy_only: 0, attempt: 1, qc_revision: 0, spec_sha256: digest(`spec ${runId}`),
+    masters_set_sha256: digest(`masters ${n}`), expect: "{}", status: "second_copy_failed", reported_at: clock - age, created_at: clock - age,
+  });
+}
+
+describe("copy retries the tick cannot start", () => {
+  it("declines a retry whose earlier version is not at the federation's current Dropbox root", async () => {
+    await registeredObject();
+    await env.DB.prepare(
+      "INSERT INTO preservation_copies (id, tenant_id, object_id, location_type, locator, role, state, head_version_seen, created_at, updated_at) " +
+        "VALUES ('copy-dbx', ?, 'object-cli', 'dropbox', ?, 'offsite', 'present', 1, ?, ?)",
+    ).bind(DEFAULT_TEST_TENANT_ID, `Test Root/${OCFL_ID}/`, clock, clock).run();
+    await deliver([{ record: 1, name: "p1" }]);
+    await runPreservationIntakeTick(deps());
+    const v2 = await specOf((await runs())[0].id);
+    expect((await post(v2, secondCopyFailed(v2))).status).toBe(200);
+    expect(await first("SELECT status FROM preservation_intake_runs")).toEqual({ status: "second_copy_failed" });
+    await env.DB.prepare("UPDATE federations SET preservation_second_copy_root = 'Moved Root' WHERE id = ?").bind(DEFAULT_TEST_FEDERATION_ID).run();
+    clock += COPY_RETRY_GAPS_MS[0];
+    const counts = await runPreservationIntakeTick(deps());
+    expect([counts.copyRetries, counts.declined]).toEqual([0, 1]);
+    expect(await count("pipeline_runs")).toBe(1);
+  });
+
+  it("do not hold back a later retry, however many come before it", async () => {
+    for (let n = 0; n < INTAKE_CANDIDATE_PAGE + 1; n++) await seedStrandedCopy(n, 1_000_000 - n);
+    await deliver([{ record: 1, name: "p1" }]);
+    await runPreservationIntakeTick(deps());
+    const spec = await specOf((await runs()).find((r) => !r.id.startsWith("stranded-"))!.id);
+    expect((await post(spec, secondCopyFailed(spec))).status).toBe(200);
+    clock += COPY_RETRY_GAPS_MS[0];
+    expect((await runPreservationIntakeTick(deps())).copyRetries).toBe(1);
+  });
+});
+
+describe("the tick's share of starts", () => {
+  it("starts a waiting copy retry before new runs take every slot, within the same cap", async () => {
+    await deliver([{ record: 1, name: "p1" }]);
+    await runPreservationIntakeTick(deps());
+    const spec = await specOf((await runs())[0].id);
+    expect((await post(spec, secondCopyFailed(spec))).status).toBe(200);
+    for (let n = 0; n < INTAKE_STARTS_PER_TICK; n++) {
+      const code = `co-ahr-not-q${String(n).padStart(3, "0")}`;
+      await deliver([{ record: 1, name: `q${n}` }], { volume: await anotherVolume(code), code });
+    }
+    clock += COPY_RETRY_GAPS_MS[0];
+    const counts = await runPreservationIntakeTick(deps());
+    expect([counts.copyRetries, counts.started]).toEqual([1, INTAKE_STARTS_PER_TICK - 1]);
+  });
+
+  it("closes only preservation runs whose token expired, and leaves other kinds to their own schedule", async () => {
+    await seedRun("media-run", "volume_run", clock - 1);
+    await seedRun("preserve-run", "preserve_volume", clock - 1);
+    await runPreservationIntakeTick(deps());
+    expect(await all("SELECT id, token_revoked_at IS NOT NULL AS closed FROM pipeline_runs ORDER BY id")).toEqual([
+      { id: "media-run", closed: 0 }, { id: "preserve-run", closed: 1 },
+    ]);
   });
 });
 

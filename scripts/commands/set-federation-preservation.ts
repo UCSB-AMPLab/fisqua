@@ -34,11 +34,14 @@
  * namespace is refused unless the second copy's type, recorded or given
  * in the same run, is dropbox, and a change of type away from dropbox
  * needs the namespace cleared in the same run. The registry names a copy
- * by its location type and locator, not by its namespace, so a
- * namespace is not set, changed or cleared while the federation has any
- * Dropbox copy registered (in any state): those rows and their checks
- * would then stand for a folder in another namespace. The write is
- * guarded on there being none.
+ * by its location type and locator, not by its namespace, and intake
+ * copies each later version onto the one before at the same destination,
+ * so neither the namespace nor the second copy's root is set, changed
+ * or cleared while the federation has any Dropbox copy registered (in
+ * any state): those rows and their checks would then stand for a folder
+ * in another namespace, and a later version would go to a root that
+ * lacks the versions before it. The write is guarded on there being
+ * none.
  *
  * The copy policy (`preservation_policy`, read by
  * `app/lib/preservation/policy.ts`) is set with `--min-copies <n>` (the
@@ -401,16 +404,22 @@ export async function runSetFederationPreservation(
   }
 
   const NAMESPACE: Column = "preservation_second_copy_root_namespace";
+  const ROOT: Column = "preservation_second_copy_root";
   const namespaceChanges = (wanted.get(NAMESPACE) ?? null) !== current(NAMESPACE);
+  const rootChanges = (wanted.get(ROOT) ?? null) !== current(ROOT);
+  // The Dropbox destination: its root and its namespace.
+  const destinationChanges = namespaceChanges || rootChanges;
   const dropboxCopiesSql =
     `SELECT c.id FROM preservation_copies c JOIN preservation_objects o ON o.id = c.object_id ` +
     `WHERE o.federation_id = ${escapeSql(id)} AND c.location_type = 'dropbox'`;
-  if (namespaceChanges) {
+  if (destinationChanges) {
     const [copy] = await providers.rows(`${dropboxCopiesSql} LIMIT 1`);
     if (copy) {
+      const what = [rootChanges ? "root" : null, namespaceChanges ? "root namespace" : null].filter(Boolean).join(" and ");
       throw new ProvisionStop(
         `The federation ${options.federation} has Dropbox copies registered; the registry names a copy by its ` +
-          "location type and locator, not its namespace, so the Dropbox root namespace is not changed while any is registered",
+          `location type and locator, not its namespace, and a later version is copied onto the one before at the same ` +
+          `destination, so the Dropbox ${what} is not changed while any is registered`,
       );
     }
   }
@@ -467,8 +476,8 @@ export async function runSetFederationPreservation(
   // string is matched as an empty string.
   const guard = [
     ...[...COLUMNS, "preservation_policy"].map((c) => `${c} IS ${escapeSql(row[c] ?? null)}`),
-    // A Dropbox copy registered after the read stops a namespace change as one found by it does.
-    ...(namespaceChanges ? [`NOT EXISTS (${dropboxCopiesSql})`] : []),
+    // A Dropbox copy registered after the read stops a change of root or namespace as one found by it does.
+    ...(destinationChanges ? [`NOT EXISTS (${dropboxCopiesSql})`] : []),
   ].join(" AND ");
   const written = await providers.rows(
     `UPDATE federations SET ${set} WHERE id = ${escapeSql(id)} AND ${guard} RETURNING id`,

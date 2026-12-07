@@ -30,8 +30,23 @@
  *     fails; an
  *     inventory or a listing that cannot
  *     be read, a sidecar that does not match, and a version's inventory
- *     that is not the registered one, fail;
- *   - an interrupted hashsum records `partial`, never a pass;
+ *     that is not the registered one, fail; a registered root inventory
+ *     that is not valid, or not sha256, fails incomplete, so
+ *     `--not-checked-since` checks it again; a file of the structure whose
+ *     first read failed and that the hashsum read is `partial`, never
+ *     `UNREAD`;
+ *   - a sha256 digest of the fixity block of the root inventory, or of an
+ *     earlier version's inventory, that does not match the file fails
+ *     (E093), one that matches passes, a digest of another algorithm the
+ *     parser recognises leaves the check `partial`, and a block of one it
+ *     does not recognise, null included, is ignored;
+ *   - a file of the structure whose first read failed, and whose hash the
+ *     pass finds unlike its known digest, fails;
+ *   - an interrupted hashsum records `partial`, never a pass; a file
+ *     hashed again on its own whose attempt times out, is refused or is
+ *     stopped, or a run interrupted between attempts, ends the retries
+ *     with that failure's class recorded; a path holding `403` does not
+ *     make a failed read a refusal;
  *   - the object changing between the first reads and the hash pass is
  *     `diverged`, never a pass: a declaration changed before the pass, a
  *     sidecar added or a file removed after the listing, an inventory
@@ -72,7 +87,7 @@
  * @version v0.11.0
  */
 import { describe, it, expect } from "vitest";
-import { readFileSync, mkdtempSync, rmSync, writeFileSync, readdirSync, statSync, utimesSync } from "node:fs";
+import { appendFileSync, readFileSync, mkdtempSync, rmSync, writeFileSync, readdirSync, statSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -565,7 +580,7 @@ describe("check apply", () => {
 describe("files the hashsum could not read", () => {
   const DROPBOX_ERROR = "rclone hashsum co-test/co-test-t002/ failed (exit 1): ERROR : v1/content/x.jpg: failed to open file: unexpected error occurred";
   /** The local store, whose hashsum leaves out the first content file, and whose hashFile fails the first `refusals` times. */
-  function refusing(root: string, refusals: number, error = DROPBOX_ERROR) {
+  function refusing(root: string, refusals: number, error = DROPBOX_ERROR, fileError = "rclone hashsum failed (exit 1): unexpected error occurred") {
     const local = localBagStore(root, `b2:${BUCKET}`);
     const attempts: string[] = [];
     const store: BagStore = {
@@ -578,7 +593,7 @@ describe("files the hashsum could not read", () => {
       },
       async hashFile(key) {
         attempts.push(key);
-        if (attempts.length <= refusals) throw new Error("rclone hashsum failed (exit 1): unexpected error occurred");
+        if (attempts.length <= refusals) throw new Error(fileError);
         return local.hashFile(key);
       },
     };
@@ -630,6 +645,68 @@ describe("files the hashsum could not read", () => {
       expect(attempts).toEqual([]);
       rmSync(fx.root, { recursive: true, force: true });
     }
+  });
+
+  for (const [label, fileError, cls] of [
+    ["a timeout", "rclone hashsum failed: i/o timeout", "timeout"],
+    ["a refusal", "rclone hashsum failed: 403 Forbidden", "refused"],
+    ["a stop", "rclone hashsum failed (exit 130): interrupted", "interrupted"],
+  ] as const) {
+    it(`stops hashing again at ${label} of a file, and records it as ${cls}`, async () => {
+      const db = database();
+      const fx = await storageRoot([T2]);
+      register(db, fx);
+      const { store, attempts } = refusing(fx.root, 99, DROPBOX_ERROR, fileError);
+      const waits: number[] = [];
+      await check(db, { apply: true, store, waits });
+      expect(attempts).toHaveLength(1);
+      expect(waits).toEqual([]);
+      expect(eventOf(db, T2)).toMatchObject({ result: "partial" });
+      expect(detailOf(db, T2)).toMatchObject({ complete: false, retried: 0, error: cls, errors: { [cls]: 1 } });
+      rmSync(fx.root, { recursive: true, force: true });
+    });
+  }
+
+  it("stops hashing again when the run is interrupted during a wait, and records it as interrupted", async () => {
+    const db = database();
+    const fx = await storageRoot([T2]);
+    register(db, fx);
+    const { store, attempts } = refusing(fx.root, 99);
+    const waits: number[] = [];
+    await check(db, { apply: true, store, waits, interrupted: () => waits.length > 0 });
+    expect(attempts).toHaveLength(1);
+    expect(waits).toEqual([RETRY_DELAYS_MS[0]]);
+    expect(eventOf(db, T2)).toMatchObject({ result: "partial" });
+    expect(detailOf(db, T2)).toMatchObject({ complete: false, retried: 0, error: "interrupted", errors: { interrupted: 1 } });
+    rmSync(fx.root, { recursive: true, force: true });
+  });
+
+  it("classifies a failed read by rclone's error, not by a path that holds 403", async () => {
+    const db = database();
+    const fx = await storageRoot([]);
+    const id = "co-test/co-test-403";
+    fx.objects.set(id, await writeObject(fx.root, id, [{ "captures/403.tif": "four oh three", "captures/timeout.tif": "other" }]));
+    register(db, fx);
+    const local = localBagStore(fx.root, `b2:${BUCKET}`);
+    const attempts: string[] = [];
+    const store: BagStore = {
+      ...local,
+      async hashsum(dir, o) {
+        const full = await local.hashsum(dir, o);
+        full.hashes.delete("v1/content/captures/403.tif");
+        return { hashes: full.hashes, complete: false, error: `rclone hashsum ${dir} failed (exit 1): ERROR : v1/content/captures/403.tif: unexpected error occurred` };
+      },
+      async hashFile(key) {
+        attempts.push(key);
+        if (attempts.length === 1) throw new Error(`rclone hashsum ${key} failed (exit 1): ERROR : ${key}: unexpected error occurred`);
+        return local.hashFile(key);
+      },
+    };
+    await check(db, { apply: true, store });
+    expect(attempts).toHaveLength(2);
+    expect(eventOf(db, id)).toMatchObject({ result: "pass" });
+    expect(detailOf(db, id)).toMatchObject({ complete: true, retried: 1, error: null });
+    rmSync(fx.root, { recursive: true, force: true });
   });
 
   it("does not hash again when more than RETRY_LIMIT files are left", async () => {
@@ -823,6 +900,160 @@ describe("the root inventory", () => {
     await check(db, { apply: true, root: fx.root });
     expect(eventOf(db, T1)).toMatchObject({ result: "fail" });
     expect(detailOf(db, T1).first.differing).toEqual(["v1/inventory.json"]);
+    rmSync(fx.root, { recursive: true, force: true });
+  });
+
+  for (const [label, text] of [
+    ["that does not parse", "{ not an inventory\n"],
+    ["whose digest algorithm is not sha256", null],
+  ] as const) {
+    it(`a registered root inventory ${label} fails incomplete, and --not-checked-since checks it again`, async () => {
+      const db = database();
+      const fx = await storageRoot([T3]);
+      const o = fx.objects.get(T3)!;
+      const body = text ?? `${JSON.stringify({ ...JSON.parse(o.inventoryText), digestAlgorithm: "sha512" }, null, 2)}\n`;
+      o.inventorySha256.set(1, rewriteRootInventory(fx.root, o.objectPath, body));
+      register(db, fx);
+      await check(db, { apply: true, root: fx.root });
+      expect(eventOf(db, T3)).toMatchObject({ result: "fail" });
+      expect(detailOf(db, T3)).toMatchObject({ inventory: "matches the registry", complete: false });
+      expect(detailOf(db, T3).incomplete.some((r: string) => /the content was not hashed/.test(r))).toBe(true);
+      const resumed = await check(db, { root: fx.root, args: ["--not-checked-since", new Date(NOW).toISOString()], now: NOW + 60_000 });
+      expect(resumed.report.copies.map((c) => c.object)).toEqual([T3]);
+      rmSync(fx.root, { recursive: true, force: true });
+    });
+  }
+
+  for (const [label, file] of [
+    ["the root sidecar", "/inventory.json.sha256"],
+    ["a version's inventory", "/v1/inventory.json"],
+    ["a version's sidecar", "/v1/inventory.json.sha256"],
+    ["the object declaration", "/0=ocfl_object_1.1"],
+  ] as const) {
+    it(`${label} that cannot be read at first, and that the hashsum reads, is partial, not a fail`, async () => {
+      const db = database();
+      const fx = await storageRoot([T3]);
+      register(db, fx);
+      const local = localBagStore(fx.root, `b2:${BUCKET}`);
+      let refused = 0;
+      const store: BagStore = {
+        ...local,
+        async cat(key) {
+          if (key.endsWith(file) && refused++ === 0) throw new Error("rclone cat failed (exit 1): unexpected error occurred");
+          return local.cat(key);
+        },
+      };
+      await check(db, { apply: true, store });
+      expect(refused).toBeGreaterThan(0);
+      expect(eventOf(db, T3)).toMatchObject({ result: "partial" });
+      const detail = detailOf(db, T3);
+      expect(codesOf(detail)).not.toContain("UNREAD");
+      expect(detail).toMatchObject({ complete: false, error: "unreadable", problemCount: 0 });
+      rmSync(fx.root, { recursive: true, force: true });
+    });
+  }
+
+  for (const [label, file, change, code] of [
+    ["a version's inventory", "/v1/inventory.json", (dir: string) => appendFileSync(path.join(dir, "v1/inventory.json"), " "), "REGISTRY-VERSION"],
+    ["the object declaration", "/0=ocfl_object_1.1", (dir: string) => writeFileSync(path.join(dir, "0=ocfl_object_1.1"), "ocfl_object_9.9\n"), "E007"],
+  ] as const) {
+    it(`${label} that cannot be read at first, and that the hashsum finds unlike its known digest, fails`, async () => {
+      const db = database();
+      const fx = await storageRoot([T1]);
+      register(db, fx);
+      change(path.join(fx.root, fx.objects.get(T1)!.objectPath));
+      const local = localBagStore(fx.root, `b2:${BUCKET}`);
+      const store: BagStore = {
+        ...local,
+        async cat(key) {
+          if (key.endsWith(file)) throw new Error("rclone cat failed (exit 1): unexpected error occurred");
+          return local.cat(key);
+        },
+      };
+      await check(db, { apply: true, store });
+      expect(eventOf(db, T1)).toMatchObject({ result: "fail" });
+      const detail = detailOf(db, T1);
+      expect(codesOf(detail)).toContain(code);
+      expect(codesOf(detail)).not.toContain("UNREAD");
+      expect(detail.first.differing).toContain(file.slice(1));
+      rmSync(fx.root, { recursive: true, force: true });
+    });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// The inventory's fixity block
+// ---------------------------------------------------------------------------
+
+describe("the inventory's fixity block", () => {
+  /** T3 with `fixity` (built from the content path and its true SHA-256) in its root and v1 inventories, registered so. */
+  async function withFixity(fixity: (contentPath: string, digest: string) => Record<string, Record<string, string[]>>) {
+    const db = database();
+    const fx = await storageRoot([T3]);
+    const o = fx.objects.get(T3)!;
+    const inv = JSON.parse(o.inventoryText);
+    const [[digest, [contentPath]]] = Object.entries(inv.manifest) as Array<[string, string[]]>;
+    const text = `${JSON.stringify({ ...inv, fixity: fixity(contentPath, digest) }, null, 2)}\n`;
+    rewriteRootInventory(fx.root, `${o.objectPath}/v1`, text);
+    o.inventorySha256.set(1, rewriteRootInventory(fx.root, o.objectPath, text));
+    register(db, fx);
+    return { db, fx, contentPath };
+  }
+
+  it("a sha256 fixity digest that does not match the file fails, as a manifest digest would", async () => {
+    const { db, fx, contentPath } = await withFixity((p) => ({ sha256: { ["a".repeat(64)]: [p] } }));
+    await check(db, { apply: true, root: fx.root });
+    expect(eventOf(db, T3)).toMatchObject({ result: "fail" });
+    const detail = detailOf(db, T3);
+    expect(codesOf(detail)).toContain("E093");
+    expect(detail.first.differing).toEqual([contentPath]);
+    expect(seenOf(db, b2CopyId(T3))).toBeNull();
+    rmSync(fx.root, { recursive: true, force: true });
+  });
+
+  it("a sha256 fixity digest that matches passes", async () => {
+    const { db, fx } = await withFixity((p, d) => ({ sha256: { [d]: [p] } }));
+    await check(db, { apply: true, root: fx.root });
+    expect(eventOf(db, T3)).toMatchObject({ result: "pass" });
+    rmSync(fx.root, { recursive: true, force: true });
+  });
+
+  it("a sha256 fixity digest of an earlier version's inventory that does not match the file fails, though the head's has none", async () => {
+    const db = database();
+    const fx = await storageRoot([T1]);
+    const o = fx.objects.get(T1)!;
+    const v1 = path.join(fx.root, o.objectPath, "v1");
+    const inv = JSON.parse(readFileSync(path.join(v1, "inventory.json"), "utf8"));
+    const [contentPath] = Object.values(inv.manifest as Record<string, string[]>)[0];
+    const text = `${JSON.stringify({ ...inv, fixity: { sha256: { ["a".repeat(64)]: [contentPath] } } }, null, 2)}\n`;
+    o.inventorySha256.set(1, rewriteRootInventory(fx.root, `${o.objectPath}/v1`, text));
+    register(db, fx);
+    await check(db, { apply: true, root: fx.root });
+    expect(eventOf(db, T1)).toMatchObject({ result: "fail" });
+    const detail = detailOf(db, T1);
+    expect(codesOf(detail)).toContain("E093");
+    expect(detail.first.differing).toEqual([contentPath]);
+    rmSync(fx.root, { recursive: true, force: true });
+  });
+
+  it("a fixity block of an algorithm the parser does not recognise is ignored, null included", async () => {
+    for (const extra of [null, { abc: ["v1/content/x"] }]) {
+      const { db, fx } = await withFixity((p, d) => ({ sha256: { [d]: [p] }, crc99: extra as unknown as Record<string, string[]> }));
+      const run = await check(db, { apply: true, root: fx.root });
+      expect(run.error).toBeNull();
+      expect(eventOf(db, T3)).toMatchObject({ result: "pass" });
+      rmSync(fx.root, { recursive: true, force: true });
+    }
+  });
+
+  it("a fixity digest of an algorithm the check does not compute is partial, never a pass", async () => {
+    const { db, fx } = await withFixity((p, d) => ({ sha256: { [d]: [p] }, md5: { ["b".repeat(32)]: [p] } }));
+    await check(db, { apply: true, root: fx.root });
+    expect(eventOf(db, T3)).toMatchObject({ result: "partial" });
+    const detail = detailOf(db, T3);
+    expect(detail.complete).toBe(false);
+    expect(detail.incomplete.some((r: string) => /md5/.test(r))).toBe(true);
+    expect(seenOf(db, b2CopyId(T3))).toBeNull();
     rmSync(fx.root, { recursive: true, force: true });
   });
 });

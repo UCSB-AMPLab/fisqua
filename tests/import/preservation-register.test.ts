@@ -23,7 +23,9 @@
  *   - the storage root and the location are refused unless they are as
  *     Fisqua's are;
  *   - an object is refused for each fault of its inventory, its sidecar,
- *     its listing, its versions' inventories, its id and its path;
+ *     its listing, its versions' inventories (a manifest that leaves out
+ *     a file of the version's content directory among them), its id and
+ *     its path;
  *   - a registered object whose head grew records the new versions; one
  *     whose earlier version changed, or whose head went backwards, is
  *     refused;
@@ -804,6 +806,20 @@ describe("refused objects", () => {
       });
     });
     expect(swapped).toMatch(/v1\/inventory\.json gives .* to a digest the root inventory does not/);
+  });
+
+  it("an earlier inventory whose manifest leaves out a file of that version's content directory", async () => {
+    // A second file of v1 with the same bytes as the first: the root and head inventories list both under one
+    // digest, and v1's own lists only the first.
+    const reason = await refusedWith(async (root, dir) => {
+      await writeObject(root, N1, [V1, V2]);
+      const twin = "v1/content/captures/img-0001-twin.tif";
+      writeFileSync(path.join(dir, twin), "image one");
+      for (const file of ["inventory.json", "v2/inventory.json"]) {
+        editInventory(path.join(dir, file), (inv) => { inv.manifest[sha256("image one")].push(twin); });
+      }
+    });
+    expect(reason).toMatch(/v1\/inventory\.json does not list v1\/content\/captures\/img-0001-twin\.tif/);
   });
 
   it("an object root inside another", async () => {

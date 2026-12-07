@@ -13,7 +13,8 @@
  *     variable of the operator's environment reaches rclone, the dump
  *     and log ones among them: only the remote's three are set;
  *   - a failed call's message carries neither the key id nor the key,
- *     even when rclone's stderr repeats them;
+ *     even when rclone's stderr repeats them, and names the signal that
+ *     stopped rclone when it has no exit status;
  *   - output that is not the JSON rclone gives is a failed call, named as
  *     such, never a language error;
  *   - the three operations: the folders under a prefix, a folder's
@@ -55,6 +56,7 @@ import {
   readDropboxRootNamespace,
   type RcloneExec,
 } from "../../scripts/lib/preservation-cli/rclone";
+import { readErrorClass } from "../../scripts/lib/preservation-cli/check";
 
 const KEY_ID = "test-key-id-0001";
 const KEY = "test-application-key-secret";
@@ -212,6 +214,26 @@ describe("hashsum", () => {
     expect(result.error).toContain("data/b.tif");
     expect(result.error).not.toContain(KEY);
   });
+  it("names the signal that stopped rclone, so the failure reads as a stop", async () => {
+    const f = fakes({});
+    const store = rcloneBagStore("test-bucket", {
+      keychain: f.keychain,
+      baseEnv: BASE_ENV,
+      exec: () => {
+        throw Object.assign(new Error("Command failed"), { status: null, signal: "SIGKILL", stdout: Buffer.from(""), stderr: Buffer.from("") });
+      },
+    });
+    const message = await store.hashFile("co-ahr/obj-a/v1/content/0001.jpg").then(() => "", (err: Error) => err.message);
+    expect(message).toMatch(/signal SIGKILL/);
+    expect(readErrorClass(message)).toBe("interrupted");
+  });
+
+  it("classes a failure with a signal as a stop before any word of rclone's stderr", () => {
+    expect(readErrorClass("rclone hashsum co-ahr/obj-a/ failed (signal SIGINT): ERROR : v1/content/a.tif: i/o timeout")).toBe("interrupted");
+    expect(readErrorClass("rclone cat co-ahr/obj-a/inventory.json failed (signal SIGTERM): 403 Forbidden")).toBe("interrupted");
+    expect(readErrorClass("rclone cat co-ahr/obj-a/inventory.json failed (exit 1): 403 Forbidden")).toBe("refused");
+  });
+
   it("hashes one object on its own", async () => {
     const f = fakes({});
     const H = "c".repeat(64);

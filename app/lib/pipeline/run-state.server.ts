@@ -30,7 +30,9 @@
  * chunk report that meets an expired token), every expired open run of
  * one tenant (a start-run request, before it reads any hold), or every
  * expired open run of every tenant (the scheduled sweep, which runs with
- * no tenant). All three use the same `SET` clause.
+ * no tenant), optionally of the given kinds only (preservation intake
+ * closes its own runs and leaves the others to the sweep). All three use
+ * the same `SET` clause.
  *
  * `closeRunIfChunksDone` closes an open run once none of its dispatch
  * chunks is pending, dispatched or failed. A pending, dispatched or
@@ -43,12 +45,13 @@
  * Both closing functions return a builder statement, so a caller can
  * run it on its own or put it inside a batch.
  *
- * @version v0.8.0
+ * @version v0.11.0
  */
 
-import { and, eq, isNull, lte, sql, type SQL } from "drizzle-orm";
+import { and, eq, inArray, isNull, lte, sql, type SQL } from "drizzle-orm";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import { pipelineRuns } from "../../db/schema";
+import type { PipelineLedgerRunKind } from "../validation/enums";
 
 /** The hold predicate over a run aliased `r`. */
 export function runHoldsVolumesSql(now: number): SQL {
@@ -62,7 +65,7 @@ export function runHoldsVolumesSql(now: number): SQL {
 export type ExpireRunScope =
   | { runId: string; tenantId: string }
   | { tenantId: string; runId?: undefined }
-  | { allTenants: true };
+  | { allTenants: true; kinds?: readonly PipelineLedgerRunKind[] };
 
 // The close-at-expiry assignments, shared by every scope.
 function expirySet(now: number) {
@@ -78,11 +81,13 @@ function expirySet(now: number) {
 export function expireRun(db: DrizzleD1Database<any>, scope: ExpireRunScope, now: number) {
   if ("allTenants" in scope) {
     // The scheduled sweep runs with no tenant: every tenant's expired
-    // open runs close here.
+    // open runs close here, of the kinds given or of every kind.
+    const sweepConditions: SQL[] = [isNull(pipelineRuns.tokenRevokedAt), lte(pipelineRuns.tokenExpiresAt, now)];
+    if (scope.kinds !== undefined) sweepConditions.push(inArray(pipelineRuns.kind, [...scope.kinds]));
     return db
       .update(pipelineRuns)
       .set(expirySet(now))
-      .where(and(isNull(pipelineRuns.tokenRevokedAt), lte(pipelineRuns.tokenExpiresAt, now)));
+      .where(and(...sweepConditions));
   }
   const conditions: SQL[] = [
     eq(pipelineRuns.tenantId, scope.tenantId),
@@ -117,4 +122,4 @@ export function closeRunIfChunksDone(
     .where(and(...conditions));
 }
 
-// @version v0.8.0
+// @version v0.11.0

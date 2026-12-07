@@ -18,7 +18,9 @@
  * file or the network; the caller hands in the bytes.
  *
  * `isDigest(alg, value)` holds for lowercase hex of the algorithm's
- * length, the form Fisqua writes.
+ * length, the form Fisqua writes. `computesDigest(alg)` holds for the
+ * algorithms `digestHex` computes; `blake2b-512`, in the spec's table,
+ * is not one of them.
  *
  * @version v0.11.0
  */
@@ -42,6 +44,11 @@ const SUBTLE_NAME: Record<Exclude<DigestAlgorithm, "md5">, string> = {
   sha256: "SHA-256",
   sha512: "SHA-512",
 };
+
+/** Whether `digestHex` computes the algorithm: md5 and the SHA family, not every algorithm the spec's table names. */
+export function computesDigest(alg: string): alg is DigestAlgorithm {
+  return alg === "md5" || Object.hasOwn(SUBTLE_NAME, alg);
+}
 
 export function isDigest(alg: string, value: string): boolean {
   const length = DIGEST_HEX_LENGTH[alg];

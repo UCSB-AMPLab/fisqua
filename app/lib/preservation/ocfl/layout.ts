@@ -39,8 +39,9 @@
  * parameter definitions count them. Both fallbacks digest the id itself,
  * as the fallback's definition says ("from initial identifier"). The
  * `=` escape takes hex digits only, as the procedure says. A fallback
- * path longer than `maxPathnameLen`, or parameters out of range, are
- * refused with an error.
+ * path longer than `maxPathnameLen`, parameters out of range, or a
+ * `fallbackDigestAlgorithm` that `digestHex` does not compute (md5,
+ * sha1, sha256 and sha512 are computed), are refused with an error.
  *
  * `ocflLayoutJson()` is the storage root's `ocfl_layout.json` (OCFL 1.1
  * §4.1: `extension` and `description`), and `layoutConfigJson(params)`
@@ -51,7 +52,7 @@
  * @version v0.11.0
  */
 
-import { DIGEST_HEX_LENGTH, digestHex, type DigestAlgorithm } from "./digest";
+import { DIGEST_HEX_LENGTH, computesDigest, digestHex, type DigestAlgorithm } from "./digest";
 
 export const DIRECT_CLEAN_EXTENSION = "0011-direct-clean-path-layout";
 export const OCFL_LAYOUT_FILE = "ocfl_layout.json";
@@ -103,7 +104,10 @@ function resolve(params: Partial<DirectCleanParams>): DirectCleanParams {
     throw new Error("numberOfFallbackTuples must be a non-negative integer");
   }
   const digestLength = DIGEST_HEX_LENGTH[p.fallbackDigestAlgorithm];
-  if (digestLength === undefined) throw new Error(`unsupported fallbackDigestAlgorithm ${p.fallbackDigestAlgorithm}`);
+  // An algorithm `digestHex` cannot compute is refused here, not when the first long id needs the fallback.
+  if (digestLength === undefined || !computesDigest(p.fallbackDigestAlgorithm)) {
+    throw new Error(`unsupported fallbackDigestAlgorithm ${p.fallbackDigestAlgorithm}`);
+  }
   if (p.numberOfFallbackTuples * p.fallbackTupleSize >= digestLength) {
     throw new Error("numberOfFallbackTuples times fallbackTupleSize must be less than the digest's length");
   }

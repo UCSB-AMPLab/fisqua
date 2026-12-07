@@ -61,8 +61,8 @@
  * among them): for B2 only the remote's three are set, for Dropbox none.
  * A listing whose output does not parse as rclone's JSON is a failed
  * call ("returned output that could not be read"), like any other.
- * A failed call reports the operation, the exit status and the tail of
- * rclone's stderr with the B2 key id and key replaced by `[redacted]`,
+ * A failed call reports the operation, the exit status (or the signal
+ * that stopped rclone) and the tail of rclone's stderr with the B2 key id and key replaced by `[redacted]`,
  * never the message of the exec, which may repeat the command line.
  *
  * `localBagStore` is the same interface over a folder on the local
@@ -230,12 +230,13 @@ export class RcloneFailure extends Error {
 }
 
 function failureOf(operation: string, err: unknown, secrets: string[]): RcloneFailure {
-  const e = err as { status?: unknown; stderr?: unknown; stdout?: unknown };
+  const e = err as { status?: unknown; signal?: unknown; stderr?: unknown; stdout?: unknown };
   const stdout = e.stdout instanceof Uint8Array ? Buffer.from(e.stdout).toString("utf8") : typeof e.stdout === "string" ? e.stdout : "";
   let stderr = e.stderr instanceof Uint8Array ? Buffer.from(e.stderr).toString("utf8") : typeof e.stderr === "string" ? e.stderr : "";
   // The secrets are replaced before the tail is cut, so no part of one is left.
   for (const secret of secrets) if (secret) stderr = stderr.split(secret).join("[redacted]");
-  const status = typeof e.status === "number" ? ` (exit ${e.status})` : "";
+  // A process stopped by a signal has no exit status; the signal names the stop.
+  const status = typeof e.status === "number" ? ` (exit ${e.status})` : typeof e.signal === "string" ? ` (signal ${e.signal})` : "";
   return new RcloneFailure(`rclone ${operation} failed${status}: ${stderr.trim().slice(-500) || "no output on stderr"}`, stdout);
 }
 
