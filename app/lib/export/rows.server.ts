@@ -54,7 +54,7 @@
  * export's fonds step reads its repositories here too, so every Dublin
  * Core file carries the same line.
  *
- * @version v0.9.0
+ * @version v0.11.0
  */
 
 import { and, asc, eq, inArray } from "drizzle-orm";
@@ -101,6 +101,10 @@ export interface ScopedLink {
   linkHonorific: string | null;
   linkFunction: string | null;
   linkNameAsRecorded: string | null;
+  /** How certain it is that the description belongs to the linked record; null when the source states it. */
+  linkAttributionCertainty: string | null;
+  /** How a relation between two people is known; null for a stated relation, a document link or a place link. */
+  linkRelationCertainty: string | null;
 }
 
 /** A repository as the EAD and Dublin Core builders read it. */
@@ -400,6 +404,8 @@ export async function readEntityLinks(
         honorific: descriptionEntities.honorific,
         fn: officeSql(),
         nameAsRecorded: descriptionEntities.nameAsRecorded,
+        attributionCertainty: descriptionEntities.attributionCertainty,
+        relationCertainty: descriptionEntities.relationCertainty,
       })
       .from(descriptionEntities)
       .innerJoin(descriptions, eq(descriptions.id, descriptionEntities.descriptionId))
@@ -427,6 +433,8 @@ export async function readEntityLinks(
         linkHonorific: row.honorific,
         linkFunction: row.fn,
         linkNameAsRecorded: row.nameAsRecorded,
+        linkAttributionCertainty: row.attributionCertainty,
+        linkRelationCertainty: row.relationCertainty,
       });
     }
   }
@@ -450,6 +458,7 @@ export async function readPlaceLinks(
         role: descriptionPlaces.role,
         roleNote: descriptionPlaces.roleNote,
         roleRaw: descriptionPlaces.roleRaw,
+        attributionCertainty: descriptionPlaces.attributionCertainty,
       })
       .from(descriptionPlaces)
       .innerJoin(descriptions, eq(descriptions.id, descriptionPlaces.descriptionId))
@@ -478,6 +487,8 @@ export async function readPlaceLinks(
         linkHonorific: null,
         linkFunction: null,
         linkNameAsRecorded: null,
+        linkAttributionCertainty: row.attributionCertainty,
+        linkRelationCertainty: null,
       });
     }
   }
@@ -500,4 +511,4 @@ function sortLinks(rows: ScopedLink[]): ScopedLink[] {
   });
 }
 
-/* @version v0.9.0 */
+/* @version v0.11.0 */

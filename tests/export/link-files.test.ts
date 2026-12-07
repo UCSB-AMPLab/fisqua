@@ -37,7 +37,11 @@
  * of scope, and resolved when the two sides are read on different pages;
  * and the three relation fields on entities.json.
  *
- * @version v0.10.0
+ * `attribution_certainty` is on every row of both files: the stored
+ * value, or null when the source states the link, never the empty
+ * string, and independent of `relation_certainty`.
+ *
+ * @version v0.11.0
  */
 
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
@@ -229,6 +233,7 @@ const ENTITY_LINK_KEYS = [
   "attributes",
   "related_to",
   "relation_certainty",
+  "attribution_certainty",
 ];
 
 /** The fields a link that is not a relation side, with nothing recorded, carries after `role_raw`. */
@@ -240,6 +245,7 @@ const PLAIN_LINK = {
   attributes: {},
   related_to: null,
   relation_certainty: null,
+  attribution_certainty: null,
 };
 const PLACE_LINK_KEYS = [
   "reference_code",
@@ -250,6 +256,7 @@ const PLACE_LINK_KEYS = [
   "place_code",
   "place_label",
   "role",
+  "attribution_certainty",
 ];
 
 /**
@@ -383,7 +390,8 @@ async function linkPlace(
   db: Db,
   descriptionId: string,
   placeId: string,
-  role: (typeof schema.descriptionPlaces.$inferInsert)["role"]
+  role: (typeof schema.descriptionPlaces.$inferInsert)["role"],
+  extra: Partial<typeof schema.descriptionPlaces.$inferInsert> = {}
 ) {
   await db.insert(schema.descriptionPlaces).values({
     id: id(),
@@ -391,6 +399,7 @@ async function linkPlace(
     placeId,
     role,
     createdAt: now,
+    ...extra,
   });
 }
 
@@ -563,6 +572,7 @@ describe("link files export", () => {
         place_code: "nl-mab94",
         place_label: "Almaguer",
         role: "subject",
+        attribution_certainty: null,
       },
       {
         reference_code: "co-cihjml-acc-00002",
@@ -573,6 +583,7 @@ describe("link files export", () => {
         place_code: "nl-mab94",
         place_label: "Almaguer",
         role: "sent_from",
+        attribution_certainty: null,
       },
     ]);
 
@@ -581,6 +592,41 @@ describe("link files export", () => {
       ["place_code", "reference_code"],
       ["place_code", "reference_code", "title", "date_expression", "repository_code", "role"]
     );
+  });
+
+  it("writes attribution_certainty on every link of both files, null when the source states the link", async () => {
+    const repo = await seedRepo(db, DEFAULT_TEST_TENANT_ID, "co-test");
+    const d = await seedDescription(db, DEFAULT_TEST_TENANT_ID, repo, "co-test-001");
+    const stated = await seedEntity(db, DEFAULT_TEST_FEDERATION_ID, "ne-stated");
+    const probable = await seedEntity(db, DEFAULT_TEST_FEDERATION_ID, "ne-probable");
+    const possible = await seedEntity(db, DEFAULT_TEST_FEDERATION_ID, "ne-possible");
+    await linkEntity(db, d, stated, "sender");
+    await linkEntity(db, d, probable, "sender", null, { attributionCertainty: "probable", relationCertainty: "doubtful" });
+    await linkEntity(db, d, possible, "sender", null, { attributionCertainty: "possible" });
+    const p1 = await seedPlace(db, DEFAULT_TEST_FEDERATION_ID, "nl-stated", "Stated");
+    const p2 = await seedPlace(db, DEFAULT_TEST_FEDERATION_ID, "nl-probable", "Probable");
+    const p3 = await seedPlace(db, DEFAULT_TEST_FEDERATION_ID, "nl-possible", "Possible");
+    await linkPlace(db, d, p1, "created");
+    await linkPlace(db, d, p2, "created", { attributionCertainty: "probable" });
+    await linkPlace(db, d, p3, "created", { attributionCertainty: "possible" });
+
+    await runToEnd(exportEntityLinks, db, storage);
+    await runToEnd(exportPlaceLinks, db, storage);
+    const entityRows = JSON.parse(storage.text("neogranadina/entity_links.json")!) as Array<Record<string, unknown>>;
+    const placeRows = JSON.parse(storage.text("neogranadina/place_links.json")!) as Array<Record<string, unknown>>;
+    for (const row of entityRows) expect(Object.keys(row)).toEqual(ENTITY_LINK_KEYS);
+    for (const row of placeRows) expect(Object.keys(row)).toEqual(PLACE_LINK_KEYS);
+    expect(entityRows.map((r) => [r.entity_code, r.attribution_certainty, r.relation_certainty])).toEqual([
+      ["ne-possible", "possible", null],
+      ["ne-probable", "probable", "doubtful"],
+      ["ne-stated", null, null],
+    ]);
+    expect(placeRows.map((r) => [r.place_code, r.attribution_certainty])).toEqual([
+      ["nl-possible", "possible"],
+      ["nl-probable", "probable"],
+      ["nl-stated", null],
+    ]);
+    for (const row of [...entityRows, ...placeRows]) expect(row.attribution_certainty).not.toBe("");
   });
 
   it("names only entities and places that entities.json and places.json export", async () => {
@@ -1039,6 +1085,7 @@ describe("relations in entity_links.json", () => {
         attributes: { office: "alcalde ordinario", residence: "vecino de Rionegro" },
         related_to: "ne-wwwww",
         relation_certainty: null,
+        attribution_certainty: null,
       },
       { ...base, entity_code: "ne-hhhhh", role: "spouse", role_raw: "otorgante", ...PLAIN_LINK },
     ];
@@ -1175,4 +1222,4 @@ describe("relations in entity_links.json", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.11.0

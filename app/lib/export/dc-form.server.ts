@@ -4,8 +4,8 @@
  * This module deals with taking a resolved export scope through the
  * fifteen-element crosswalk and handing back either structured records
  * (which the JSON emitter serialises) or a spreadsheet (which this
- * module writes itself). It is the half of ruling 1 that touches the
- * database; `dc/crosswalk.ts` is the half that is pure.
+ * module writes itself). It is the half of the Dublin Core form that
+ * touches the database; `dc/crosswalk.ts` is the half that is pure.
  *
  * THE READING IS ALWAYS `workspace-export`. A workspace export's
  * `dc:description` merges scope and content with the biographical note,
@@ -34,9 +34,11 @@
  * authority record"; `dc:creator` carries a NAME, not a relationship
  * with a role and a sequence. Rather than lose the links or invent an
  * element for them, they are emitted in the same link columns every
- * other format uses, and the file says so with its `rowType`.
+ * other format uses, and the file says so with its `rowType`. Those
+ * columns include both certainties a link holds, its attribution
+ * certainty and, on a relation side, its relation certainty.
  *
- * @version v0.7.0
+ * @version v0.11.0
  */
 
 import { csvCell, LINK_COLUMNS, ROW_TYPE_COLUMN } from "./canonical-csv.server";
@@ -236,4 +238,4 @@ export async function emitDcCsv(
 /** The fifteen element names, for a caller building its own header row. */
 export { DC_COLUMNS, DC_ELEMENTS };
 
-/* @version v0.7.0 */
+/* @version v0.11.0 */

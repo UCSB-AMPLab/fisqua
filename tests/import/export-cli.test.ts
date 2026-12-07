@@ -46,7 +46,7 @@
  *   - the files: headers exactly those of the 9 and 14 November files,
  *     and the values formatted as they were.
  *
- * @version v0.10.0
+ * @version v0.11.0
  */
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { DatabaseSync } from "node:sqlite";
@@ -118,9 +118,9 @@ CREATE TABLE places (id TEXT PRIMARY KEY, federation_id TEXT NOT NULL, tenant_id
   coordinate_precision TEXT, merged_into TEXT, tgn_id TEXT, hgis_id TEXT, whg_id TEXT, fclass TEXT, legacy_ids TEXT NOT NULL DEFAULT '[]');
 CREATE TABLE description_entities (id TEXT PRIMARY KEY, description_id TEXT NOT NULL, entity_id TEXT NOT NULL, role TEXT NOT NULL,
   role_note TEXT, role_raw TEXT, sequence INTEGER NOT NULL DEFAULT 0, honorific TEXT, name_as_recorded TEXT,
-  related_to TEXT REFERENCES description_entities(id) ON DELETE NO ACTION, relation_certainty TEXT, attributes TEXT NOT NULL DEFAULT '{}');
+  related_to TEXT REFERENCES description_entities(id) ON DELETE NO ACTION, relation_certainty TEXT, attributes TEXT NOT NULL DEFAULT '{}', attribution_certainty TEXT CHECK (attribution_certainty IS NULL OR attribution_certainty IN ('probable','possible')));
 CREATE TABLE description_places (id TEXT PRIMARY KEY, description_id TEXT NOT NULL, place_id TEXT NOT NULL, role TEXT NOT NULL,
-  role_note TEXT, role_raw TEXT);
+  role_note TEXT, role_raw TEXT, attribution_certainty TEXT CHECK (attribution_certainty IS NULL OR attribution_certainty IN ('probable','possible')));
 `;
 
 const FED = "fed-1";
@@ -1238,4 +1238,4 @@ await exportD1("production", undefined, ${JSON.stringify(wrangler)}, {
   }, 300_000); // CI runners run this up to ten times slower than a workstation.
 });
 
-// @version v0.10.0
+// @version v0.11.0
