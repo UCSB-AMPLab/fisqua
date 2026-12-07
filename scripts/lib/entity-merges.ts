@@ -727,9 +727,10 @@ export function buildEntityStatements(
     };
     const holds = heldLinks(linksByEntity.get(s.id) ?? []);
     const ownLinks = new Map((linksByEntity.get(s.id) ?? []).map((l) => [heldKey(l), l]));
-    // Each link the survivor holds, as the file leaves it so far: a drop
-    // gives it the less certain attribution certainty of the two.
-    const keptContent = new Map([...byId(linksByEntity.get(s.id) ?? []), ...repoints.after]);
+    // Each link the survivor holds, as the file leaves it so far (its
+    // repoint applied): a drop gives it the less certain attribution
+    // certainty of the two.
+    const keptContent = byId((linksByEntity.get(s.id) ?? []).map((l) => repoints.after.get(l.id) ?? l));
     const scope = eq(entities.federationId, s.federationId);
     let held = functionsOf(s.id);
     for (const { row, loser } of g.pairs) {

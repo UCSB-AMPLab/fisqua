@@ -12,8 +12,11 @@
  * offers the link's current code when the list does not.
  *
  * A new link and an edit each set the link's attribution certainty
- * (`AttributionCertaintySelect`), and a link marked probable or possible
- * shows the qualifier next to the place's name.
+ * (`AttributionCertaintySelect`); an edit sends it only when the person
+ * changed it from the value read when the editor opened
+ * (`certaintyEditField`), not from links reloaded since. A link
+ * marked probable or possible shows the qualifier next to the place's
+ * name.
  *
  * @version v0.11.0
  */
@@ -23,7 +26,13 @@ import { useFetcher } from "react-router";
 import { useTranslation } from "react-i18next";
 import { Pencil, X, Plus } from "lucide-react";
 import { SearchPopover } from "./search-popover";
-import { AttributionCertaintyQualifier, AttributionCertaintySelect } from "./attribution-certainty";
+import {
+  AttributionCertaintyQualifier,
+  AttributionCertaintySelect,
+  certaintyEditField,
+  startCertaintyEdit,
+  type CertaintyEdit,
+} from "./attribution-certainty";
 import { placeRoleLabel, withCurrentOption, type RolePickers } from "~/lib/role-options";
 
 export interface DescriptionPlaceLink {
@@ -71,7 +80,8 @@ export function PlaceLinker({
   const [addCertainty, setAddCertainty] = useState("");
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editRole, setEditRole] = useState("");
-  const [editCertainty, setEditCertainty] = useState("");
+  // The certainty read when the editor opened, and the draft.
+  const [editCertainty, setEditCertainty] = useState<CertaintyEdit>(startCertaintyEdit(null));
   const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
 
   const existingPlaceIds = links.map((l) => l.placeId);
@@ -106,7 +116,7 @@ export function PlaceLinker({
   function startEdit(link: DescriptionPlaceLink) {
     setEditingId(link.id);
     setEditRole(link.role);
-    setEditCertainty(link.attributionCertainty ?? "");
+    setEditCertainty(startCertaintyEdit(link.attributionCertainty));
   }
 
   function handleSaveEdit() {
@@ -116,7 +126,7 @@ export function PlaceLinker({
         _action: "update_place_link",
         linkId: editingId,
         role: editRole,
-        attributionCertainty: editCertainty,
+        ...certaintyEditField(editCertainty),
       },
       { method: "post" }
     );
@@ -157,8 +167,8 @@ export function PlaceLinker({
                     ))}
                   </select>
                   <AttributionCertaintySelect
-                    value={editCertainty}
-                    onChange={setEditCertainty}
+                    value={editCertainty.draft}
+                    onChange={(draft) => setEditCertainty({ ...editCertainty, draft })}
                     className="rounded border border-stone-200 px-2 py-1 text-sm"
                   />
                   <button

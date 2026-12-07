@@ -1,5 +1,5 @@
 /**
- * Tests — attribution certainty shown on a link
+ * Tests — attribution certainty shown on a link, and sent by its forms
  *
  * This suite renders the surfaces that show a description's links and
  * pins that a link marked `probable` or `possible` shows the qualifier,
@@ -8,6 +8,13 @@
  *   - the record page's entity and place linkers, next to the name;
  *   - the entity and place pages' linked-descriptions worklist, before
  *     the row's role chip.
+ *
+ * It also pins what the link forms send: an edit sends the certainty
+ * only when the person changed it from the value read when the editor
+ * opened, so a save that left it alone keeps what is stored, even after
+ * the page reloads its links; the entity and place pages' new
+ * link sends the certainty chosen, from the same labelled select the
+ * edit dialog shows.
  *
  * Every value here is a test value.
  *
@@ -24,6 +31,13 @@ import { EntityLinker } from "../../app/components/descriptions/entity-linker";
 import { PlaceLinker } from "../../app/components/descriptions/place-linker";
 import { LinkedDescriptionsWorklist, type WorklistLink } from "../../app/components/admin/linked-descriptions-worklist";
 import { NO_ROLE_PICKERS } from "../../app/lib/role-options";
+import {
+  AttributionCertaintyField,
+  certaintyEditField,
+  changedCertaintyField,
+  startCertaintyEdit,
+} from "../../app/components/descriptions/attribution-certainty";
+import { linkDescriptionFields } from "../../app/components/admin/link-description-dialog";
 
 async function html(element: React.ReactElement, lng = "en"): Promise<string> {
   const inst = i18next.createInstance();
@@ -73,6 +87,41 @@ describe("attribution certainty in the linked-descriptions worklist", () => {
       roleLabel: (r: string) => r, placeRoleLabel: (r: string) => r, t: ((k: string) => k) as any, ta: (k: string) => k,
     } as any));
     expect(marks(out)).toEqual([["probable", "attribution_probable"], ["possible", "attribution_possible"]]);
+  });
+});
+
+describe("the certainty a link form sends", () => {
+  it("an edit sends the certainty only when it changed from the value read", () => {
+    expect(changedCertaintyField(null, "")).toEqual({});
+    expect(changedCertaintyField(undefined, "")).toEqual({});
+    expect(changedCertaintyField("probable", "probable")).toEqual({});
+    expect(changedCertaintyField(null, "possible")).toEqual({ attributionCertainty: "possible" });
+    expect(changedCertaintyField("probable", "")).toEqual({ attributionCertainty: "" });
+  });
+
+  it("an inline edit compares with the certainty read when it opened, whatever the link shows later", () => {
+    // Opened on a probable link; another person then makes it possible and the page reloads its links.
+    const edit = startCertaintyEdit("probable");
+    expect(certaintyEditField(edit)).toEqual({});
+    expect(certaintyEditField({ ...edit, draft: "possible" })).toEqual({ attributionCertainty: "possible" });
+    expect(certaintyEditField({ ...edit, draft: "" })).toEqual({ attributionCertainty: "" });
+    expect(certaintyEditField(startCertaintyEdit(null))).toEqual({});
+  });
+
+  it("a new link from an entity or place page sends the certainty chosen", () => {
+    expect(linkDescriptionFields({ descriptionId: "d1", role: "creator", attributionCertainty: "probable" })).toEqual({
+      _action: "link_description", descriptionId: "d1", role: "creator", attributionCertainty: "probable",
+    });
+    expect(linkDescriptionFields({ descriptionId: "d1", role: "creator", attributionCertainty: "" }).attributionCertainty).toBe("");
+  });
+
+  it("the link dialogs' certainty select offers stated, probable and possible under its label", async () => {
+    const out = await html(React.createElement(AttributionCertaintyField, {
+      id: "test-certainty", value: "possible", onChange: () => {}, t: ((k: string) => k) as any,
+    }));
+    expect(out).toContain('<label for="test-certainty"');
+    expect(out).toContain("attribution_certainty_label");
+    expect([...out.matchAll(/<option value="([a-z]*)"/g)].map((m) => m[1])).toEqual(["", "probable", "possible"]);
   });
 });
 

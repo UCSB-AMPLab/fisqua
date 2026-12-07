@@ -8,9 +8,12 @@
  *
  * The role select offers `roleOptions`, the federation's approved roles
  * for the record type, in order, each with its label, and starts on the
- * first of them.
+ * first of them. The attribution certainty select, the edit dialog's
+ * (`AttributionCertaintyField`), starts on "stated in the source", and
+ * the new link is written with the certainty chosen
+ * (`linkDescriptionFields`, the form the dialog sends).
  *
- * @version v0.9.0
+ * @version v0.11.0
  */
 
 import { useState, useEffect, useRef } from "react";
@@ -18,6 +21,12 @@ import { useFetcher } from "react-router";
 import { Search } from "lucide-react";
 import type { TFunction } from "i18next";
 import type { RoleOption } from "~/lib/role-options";
+import { AttributionCertaintyField } from "~/components/descriptions/attribution-certainty";
+
+/** The form a new link sends: the description, the role, and the certainty (the empty string for stated). */
+export function linkDescriptionFields(link: { descriptionId: string; role: string; attributionCertainty: string }): Record<string, string> {
+  return { _action: "link_description", descriptionId: link.descriptionId, role: link.role, attributionCertainty: link.attributionCertainty };
+}
 
 interface SearchResult {
   id: string;
@@ -49,6 +58,7 @@ export function LinkDescriptionDialog({
   const [selectedDescription, setSelectedDescription] = useState<SearchResult | null>(null);
   const firstRole = roleOptions[0]?.value ?? "";
   const [selectedRole, setSelectedRole] = useState<string>(firstRole);
+  const [attributionCertainty, setAttributionCertainty] = useState("");
 
   // Reset state when dialog opens/closes
   useEffect(() => {
@@ -56,6 +66,7 @@ export function LinkDescriptionDialog({
       setSearchQuery("");
       setSelectedDescription(null);
       setSelectedRole(firstRole);
+      setAttributionCertainty("");
     }
   }, [isOpen, firstRole]);
 
@@ -114,11 +125,7 @@ export function LinkDescriptionDialog({
   function handleLink() {
     if (!selectedDescription) return;
     linkFetcher.submit(
-      {
-        _action: "link_description",
-        descriptionId: selectedDescription.id,
-        role: selectedRole,
-      },
+      linkDescriptionFields({ descriptionId: selectedDescription.id, role: selectedRole, attributionCertainty }),
       { method: "post" }
     );
   }
@@ -207,6 +214,13 @@ export function LinkDescriptionDialog({
                 ))}
               </select>
             </div>
+
+            <AttributionCertaintyField
+              id="link-description-attribution-certainty"
+              value={attributionCertainty}
+              onChange={setAttributionCertainty}
+              t={t}
+            />
           </div>
         )}
 
@@ -240,4 +254,4 @@ export function LinkDescriptionDialog({
   );
 }
 
-/* @version v0.9.0 */
+/* @version v0.11.0 */

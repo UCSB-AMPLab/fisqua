@@ -12,9 +12,13 @@
  * refusal the action gives because of that relation under its own
  * message (`link_error_<code>`).
  *
- * The attribution certainty select sets how certain it is that the
- * description belongs to the linked record (`attributionCertainty`):
- * stated in the source (sent as the empty string), probable or possible.
+ * The attribution certainty select (`AttributionCertaintyField`) sets
+ * how certain it is that the description belongs to the linked record
+ * (`attributionCertainty`): stated in the source (sent as the empty
+ * string), probable or possible. The save sends it only when the person
+ * changed it from the value read when the dialog opened, or when it
+ * took new values (`changedCertaintyField`), so a save that left it
+ * alone keeps what is stored.
  *
  * The role select offers `roleOptions`, the federation's approved roles
  * for the record type with their labels; the caller adds the link's
@@ -28,7 +32,7 @@ import { useFetcher } from "react-router";
 import type { TFunction } from "i18next";
 import { isRelationRefusal } from "~/lib/relation-as-read";
 import type { RoleOption } from "~/lib/role-options";
-import { ATTRIBUTION_CERTAINTIES } from "~/lib/validation/enums";
+import { AttributionCertaintyField, changedCertaintyField } from "~/components/descriptions/attribution-certainty";
 
 interface EditDescriptionLinkDialogProps {
   isOpen: boolean;
@@ -66,6 +70,8 @@ export function EditDescriptionLinkDialog({
   const [role, setRole] = useState(currentValues.role);
   const [roleNote, setRoleNote] = useState(currentValues.roleNote ?? "");
   const [attributionCertainty, setAttributionCertainty] = useState(currentValues.attributionCertainty ?? "");
+  // The certainty read when the dialog opened, which the save compares the draft with.
+  const [certaintyRead, setCertaintyRead] = useState(currentValues.attributionCertainty ?? "");
   const [sequence, setSequence] = useState(currentValues.sequence ?? 0);
   const [honorific, setHonorific] = useState(currentValues.honorific ?? "");
   const [fn, setFn] = useState(currentValues.function ?? "");
@@ -79,6 +85,7 @@ export function EditDescriptionLinkDialog({
       setRole(currentValues.role);
       setRoleNote(currentValues.roleNote ?? "");
       setAttributionCertainty(currentValues.attributionCertainty ?? "");
+      setCertaintyRead(currentValues.attributionCertainty ?? "");
       setSequence(currentValues.sequence ?? 0);
       setHonorific(currentValues.honorific ?? "");
       setFn(currentValues.function ?? "");
@@ -124,7 +131,7 @@ export function EditDescriptionLinkDialog({
       linkId,
       role,
       roleNote,
-      attributionCertainty,
+      ...changedCertaintyField(certaintyRead, attributionCertainty),
     };
     if (relationAsRead) Object.assign(data, relationAsRead);
     if (showEntityFields) {
@@ -189,24 +196,12 @@ export function EditDescriptionLinkDialog({
           </div>
 
           {/* Attribution certainty */}
-          <div>
-            <label htmlFor="edit-link-attribution-certainty" className="mb-1 block text-xs font-medium text-indigo">
-              {t("attribution_certainty_label")}
-            </label>
-            <select
-              id="edit-link-attribution-certainty"
-              value={attributionCertainty}
-              onChange={(e) => setAttributionCertainty(e.target.value)}
-              className="w-full rounded-lg border border-stone-200 px-3 py-2 text-sm text-stone-700 focus:border-indigo focus:outline-none focus:ring-1 focus:ring-indigo"
-            >
-              <option value="">{t("attribution_stated")}</option>
-              {ATTRIBUTION_CERTAINTIES.map((c) => (
-                <option key={c} value={c}>
-                  {t(`attribution_${c}`)}
-                </option>
-              ))}
-            </select>
-          </div>
+          <AttributionCertaintyField
+            id="edit-link-attribution-certainty"
+            value={attributionCertainty}
+            onChange={setAttributionCertainty}
+            t={t}
+          />
 
           {/* Entity-specific fields */}
           {showEntityFields && (
