@@ -3,7 +3,7 @@
  *
  * This suite pins `scripts/commands/set-federation-preservation.ts`. The
  * database is an in-memory SQLite with a stand-in `federations` table, to
- * which the real migration 0130 is applied. Nothing here reaches D1 or a
+ * which the real migrations 0130 and 0144 are applied. Nothing here reaches D1 or a
  * shell: every statement goes through the injected row reader, which the
  * suite records.
  *
@@ -21,12 +21,28 @@
  *     prefix, recorded or given; a second-copy type needs its root;
  *   - a bucket or secret prefix another federation records is refused;
  *   - an unknown federation stops the command;
+ *   - the copy policy: `--min-copies`, `--min-location-types` and a
+ *     `--policy-file` of cadences are merged over the stored policy, or
+ *     the default, so setting one field keeps the rest; each field it
+ *     changes is shown old and new on a dry run, and the whole policy is
+ *     written in the same guarded UPDATE; a policy that does not validate
+ *     is refused before anything is read, one the stored policy makes
+ *     invalid before anything is written, and a key-like value in the
+ *     file is refused unprinted;
+ *   - the Dropbox root namespace: `--dropbox-root-namespace` takes 1 to 20
+ *     digits, is shown on a dry run and written on `--apply`, and is
+ *     refused unless the second copy's type is dropbox;
+ *     `--clear-dropbox-root-namespace` clears it, not together with the
+ *     flag that sets it, and a change of type away from dropbox needs it;
+ *     a namespace is not set, changed or cleared while the federation has
+ *     a Dropbox copy registered, in any state, also one registered after
+ *     the read, and B2 copies or another federation's do not stop it;
  *   - the arguments: `--federation`, `--target staging|production`, and
  *     `--confirm-production` for `--apply` against production.
  *
  * Every value here is a test value.
  *
- * @version v0.10.0
+ * @version v0.11.0
  */
 import { describe, it, expect } from "vitest";
 import { readFileSync } from "node:fs";
@@ -38,9 +54,14 @@ import {
   runSetFederationPreservation,
   type SetPreservationOptions,
 } from "../../scripts/commands/set-federation-preservation";
+import { DEFAULT_PRESERVATION_POLICY } from "../../app/lib/preservation/policy";
 
 const migration = readFileSync(
   fileURLToPath(new URL("../../drizzle/0130_preservation_registry.sql", import.meta.url)),
+  "utf8",
+);
+const namespaceMigration = readFileSync(
+  fileURLToPath(new URL("../../drizzle/0144_federation_dropbox_root_namespace.sql", import.meta.url)),
   "utf8",
 );
 
@@ -48,6 +69,11 @@ function setup() {
   const db = new DatabaseSync(":memory:");
   db.exec("CREATE TABLE federations (id TEXT PRIMARY KEY NOT NULL, slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL)");
   db.exec(migration.split("--> statement-breakpoint").join("\n"));
+  db.exec(namespaceMigration);
+  // Stand-ins for the registry's objects and copies (migration 0141's, which replace 0130's), the columns the command reads.
+  db.exec("DROP TABLE IF EXISTS preservation_copies");
+  db.exec("CREATE TABLE preservation_objects (id TEXT PRIMARY KEY NOT NULL, federation_id TEXT NOT NULL)");
+  db.exec("CREATE TABLE preservation_copies (id TEXT PRIMARY KEY NOT NULL, object_id TEXT NOT NULL, location_type TEXT NOT NULL, state TEXT NOT NULL)");
   db.prepare("INSERT INTO federations (id, slug, name) VALUES (?, ?, ?), (?, ?, ?)").run(
     "fed-1", "testfed", "Test federation",
     "fed-2", "otherfed", "Other federation",
@@ -83,7 +109,7 @@ const FULL = [
   "--bucket", "test-preservation",
   "--endpoint", "https://s3.us-west-000.backblazeb2.test.example",
   "--second-copy-type", "dropbox",
-  "--second-copy-root", "/Test Copia seguridad",
+  "--second-copy-root", "Test Copia seguridad",
   "--secret-prefix", "PRESERVATION_TESTFED",
 ];
 
@@ -102,7 +128,7 @@ describe("set-federation-preservation", () => {
     expect(out).toContain("preservation_bucket: (none) -> test-preservation");
     expect(out).toContain("preservation_endpoint: (none) -> https://s3.us-west-000.backblazeb2.test.example");
     expect(out).toContain("preservation_second_copy_type: (none) -> dropbox");
-    expect(out).toContain("preservation_second_copy_root: (none) -> /Test Copia seguridad");
+    expect(out).toContain("preservation_second_copy_root: (none) -> Test Copia seguridad");
     expect(out).toContain("preservation_secret_prefix: (none) -> PRESERVATION_TESTFED");
     expect(out).toMatch(/Dry run: nothing was written/);
   });
@@ -116,7 +142,7 @@ describe("set-federation-preservation", () => {
       preservation_bucket: "test-preservation",
       preservation_endpoint: "https://s3.us-west-000.backblazeb2.test.example",
       preservation_second_copy_type: "dropbox",
-      preservation_second_copy_root: "/Test Copia seguridad",
+      preservation_second_copy_root: "Test Copia seguridad",
       preservation_secret_prefix: "PRESERVATION_TESTFED",
       preservation_policy: null,
     });
@@ -218,10 +244,10 @@ describe("set-federation-preservation", () => {
     const secrets = [
       ["--bucket", "0012a3b4c5d6e7f80000000001"],
       ["--secret-prefix", "AKIAABCDEFGHIJKLMNOP"],
-      ["--second-copy-root", "/sl.AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"],
-      ["--second-copy-root", "/K001aBcDeFgHiJkLmNoPqRsTuVwXyZ01234"],
+      ["--second-copy-root", "sl.AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"],
+      ["--second-copy-root", "K001aBcDeFgHiJkLmNoPqRsTuVwXyZ01234"],
       ["--endpoint", "https://keyid:secretvalue@s3.test.example"],
-      ["--second-copy-root", "/x -----BEGIN PRIVATE KEY-----"],
+      ["--second-copy-root", "x -----BEGIN PRIVATE KEY-----"],
     ];
     for (const [flag, value] of secrets) {
       const argv = ["--federation", "testfed", "--target", "staging", flag, value];
@@ -246,8 +272,8 @@ describe("set-federation-preservation", () => {
       "zasqua-preservation",
       "ampl-preservation",
       "https://s3.us-west-004.backblazeb2.com",
-      "/Imagenes/Copia seguridad AHR",
-      "/AMPL/Copia seguridad SBMAL",
+      "Archivos Comunes/Imagenes/Preservación",
+      "Preservación staging",
       "FEDERATION_NEOGRANADINA_PRESERVATION",
       "PRESERVATION_AMPL",
     ]) {
@@ -265,6 +291,10 @@ describe("set-federation-preservation", () => {
     expect(() => parseArgs([...base, "--secret-prefix", "lower_case"])).toThrow(/secret prefix/);
     expect(() => parseArgs([...base, "--second-copy-type", "gdrive"])).toThrow(/second-copy-type/);
     expect(() => parseArgs([...base, "--second-copy-root", "  "])).toThrow(/second-copy-root/);
+    for (const root of ["/Archivos Comunes/Imagenes/Preservación", "Preservación/", "a/../b", "a\\b", "a//b"]) {
+      expect(() => parseArgs([...base, "--second-copy-root", root]), root).toThrow(/relative path/);
+    }
+    expect(parseArgs([...base, "--second-copy-root", "Archivos Comunes/Imagenes/Preservación"])).toBeTruthy();
     expect(() => parseArgs([...base, "--enable", "--disable"])).toThrow(/--enable or --disable/);
   });
 
@@ -325,4 +355,225 @@ describe("set-federation-preservation", () => {
   });
 });
 
-// @version v0.10.0
+describe("set-federation-preservation: the copy policy", () => {
+  const base = ["--federation", "testfed", "--target", "staging"];
+  const stored = (t: ReturnType<typeof setup>) => {
+    const v = t.row().preservation_policy;
+    return v === null ? null : JSON.parse(String(v));
+  };
+  const files = (map: Record<string, string>) => (p: string) => {
+    if (!(p in map)) throw new Error(`ENOENT: ${p}`);
+    return map[p];
+  };
+
+  it("shows each policy field it would change, old and new, on a dry run, and writes nothing", async () => {
+    const t = setup();
+    await runSetFederationPreservation(parseArgs([...base, "--min-copies", "2", "--min-location-types", "2"]), t.providers, t.log);
+    for (const s of t.statements) expect(s).toMatch(/^\s*SELECT/i);
+    const out = t.lines.join("\n");
+    expect(out).toContain("preservation_policy.minCopies: 3 -> 2");
+    expect(out).not.toContain("minLocationTypes");
+    expect(out).toMatch(/Dry run: nothing was written/);
+    expect(stored(t)).toBeNull();
+  });
+
+  it("writes the whole policy, the stored one or the default with the change, in the guarded UPDATE", async () => {
+    const t = setup();
+    await runSetFederationPreservation(parseArgs([...base, "--min-copies", "2", "--min-location-types", "2", "--apply"]), t.providers, t.log);
+    expect(stored(t)).toEqual({ ...DEFAULT_PRESERVATION_POLICY, minCopies: 2, minLocationTypes: 2 });
+    expect(t.row()).toMatchObject({ preservation_enabled: 0, preservation_bucket: null });
+    const update = t.statements.find((s) => /^\s*UPDATE/i.test(s))!;
+    expect(update).toMatch(/preservation_policy IS NULL/);
+    t.lines.length = 0;
+    await runSetFederationPreservation(parseArgs([...base, "--min-copies", "2", "--apply"]), t.providers, t.log);
+    expect(t.lines.join("\n")).toMatch(/No change/);
+  });
+
+  it("keeps the rest of the stored policy: the cadences of a policy file stay when only minCopies is set", async () => {
+    const t = setup();
+    const readFile = files({ "policy.json": JSON.stringify({ cadenceDays: { local: 30 }, locationCadenceDays: { dropbox: 60, nas: 14 } }) });
+    await runSetFederationPreservation(parseArgs([...base, "--policy-file", "policy.json", "--apply"], readFile), t.providers, t.log);
+    expect(stored(t)).toEqual({
+      ...DEFAULT_PRESERVATION_POLICY,
+      cadenceDays: { ...DEFAULT_PRESERVATION_POLICY.cadenceDays, local: 30 },
+      locationCadenceDays: { dropbox: 60, nas: 14 },
+    });
+    await runSetFederationPreservation(parseArgs([...base, "--min-copies", "4", "--apply"]), t.providers, t.log);
+    expect(stored(t)).toMatchObject({ minCopies: 4, cadenceDays: { local: 30 }, locationCadenceDays: { dropbox: 60, nas: 14 } });
+    // The flags win over the file.
+    const both = parseArgs([...base, "--policy-file", "p.json", "--min-copies", "5"], files({ "p.json": '{"minCopies": 2}' }));
+    expect(both.policy).toMatchObject({ minCopies: 5 });
+  });
+
+  it("refuses a policy that does not validate before anything is read", () => {
+    const refused: Array<[string[], Record<string, string>, RegExp]> = [
+      [["--min-copies", "0"], {}, /minCopies/],
+      [["--min-copies", "two"], {}, /--min-copies takes a whole number/],
+      [["--min-copies", "2.5"], {}, /--min-copies takes a whole number/],
+      [["--min-copies", "2", "--min-location-types", "3"], {}, /minLocationTypes/],
+      [["--policy-file", "p.json"], { "p.json": '{"minCopies": 2, "copies": 2}' }, /copies/],
+      [["--policy-file", "p.json"], { "p.json": '{"locationCadenceDays": {"dropbox": 200}}' }, /dropbox|179/i],
+      [["--policy-file", "p.json"], { "p.json": "{not json" }, /p\.json is not JSON/],
+      [["--policy-file", "p.json"], { "p.json": "[2]" }, /p\.json must hold a JSON object/],
+    ];
+    for (const [args, map, reason] of refused) {
+      expect(() => parseArgs([...base, ...args], files(map)), args.join(" ")).toThrow(reason);
+    }
+  });
+
+  it("refuses a policy that the stored one makes invalid, after the read and before any write", async () => {
+    const t = setup();
+    t.db.prepare("UPDATE federations SET preservation_policy = ? WHERE id = 'fed-1'")
+      .run(JSON.stringify({ ...DEFAULT_PRESERVATION_POLICY, minCopies: 3, minLocationTypes: 3 }));
+    await expect(runSetFederationPreservation(parseArgs([...base, "--min-copies", "2", "--apply"]), t.providers, t.log))
+      .rejects.toThrow(/minLocationTypes/);
+    for (const s of t.statements) expect(s).toMatch(/^\s*SELECT/i);
+  });
+
+  it("refuses a key-like value given to a count flag without printing it", () => {
+    const key = "AKIA1234567890ABCDEF";
+    for (const flag of ["--min-copies", "--min-location-types"]) {
+      let message = "";
+      try {
+        parseArgs([...base, flag, key]);
+      } catch (e) {
+        message = String((e as Error).message);
+      }
+      expect(message).toMatch(/looks like a key or secret/);
+      expect(message).not.toContain(key);
+    }
+  });
+
+  it("refuses a key-like value in any argument before using it, without printing it", () => {
+    const key = "AKIA1234567890ABCDEF";
+    for (const args of [
+      ["--federation", key, "--target", "staging", "--disable"],
+      ["--federation", "testfed", "--target", "staging", "--disable", key],
+      ["--federation", "testfed", "--target", "staging", "--policy-file", key],
+    ]) {
+      let message = "";
+      try {
+        parseArgs(args, () => {
+          throw new Error(`ENOENT: ${key}`);
+        });
+      } catch (e) {
+        message = String((e as Error).message);
+      }
+      expect(message).toMatch(/looks like a key or secret/);
+      expect(message).not.toContain(key);
+    }
+  });
+
+  it("refuses a key-like value in the policy file without printing it", () => {
+    const key = "K001abcdefghijklmnopqrstuvwxyzABC";
+    const readFile = files({ "p.json": JSON.stringify({ minCopies: key }) });
+    let message = "";
+    try {
+      parseArgs([...base, "--policy-file", "p.json"], readFile);
+    } catch (err) {
+      message = (err as Error).message;
+    }
+    expect(message).toMatch(/key or secret/);
+    expect(message).not.toContain(key);
+  });
+
+  it("stops without writing when the stored policy changed after it was read", async () => {
+    const t = setup();
+    t.setBeforeWrite(() => t.db.exec(`UPDATE federations SET preservation_policy = '${JSON.stringify({ ...DEFAULT_PRESERVATION_POLICY, minCopies: 5 })}' WHERE id = 'fed-1'`));
+    await expect(runSetFederationPreservation(parseArgs([...base, "--min-copies", "2", "--apply"]), t.providers, t.log))
+      .rejects.toThrow(/changed after it was read/);
+    expect(stored(t)).toMatchObject({ minCopies: 5 });
+  });
+
+  it("takes the policy flags as something to set", () => {
+    expect(parseArgs([...base, "--min-copies", "2"]).policy).toEqual({ minCopies: 2 });
+    expect(() => parseArgs([...base, "--min-copies", "2", "--apply", "--target", "production"])).toThrow(/--confirm-production/);
+  });
+});
+
+describe("set-federation-preservation: the Dropbox root namespace", () => {
+  const base = ["--federation", "testfed", "--target", "staging"];
+
+  it("shows the namespace on a dry run and writes it on --apply", async () => {
+    const t = setup();
+    await runSetFederationPreservation(options([...FULL, "--dropbox-root-namespace", "1234567890"]), t.providers, t.log);
+    expect(t.lines.join("\n")).toContain("preservation_second_copy_root_namespace: (none) -> 1234567890");
+    expect(t.row().preservation_second_copy_root_namespace).toBeNull();
+    await runSetFederationPreservation(options([...FULL, "--dropbox-root-namespace", "1234567890", "--apply"]), t.providers, t.log);
+    expect(t.row().preservation_second_copy_root_namespace).toBe("1234567890");
+  });
+
+  it("sets the namespace alone against a recorded Dropbox second copy", async () => {
+    const t = setup();
+    await runSetFederationPreservation(options([...FULL, "--apply"]), t.providers, t.log);
+    await runSetFederationPreservation(options([...base, "--dropbox-root-namespace", "42", "--apply"]), t.providers, t.log);
+    expect(t.row()).toMatchObject({ preservation_second_copy_type: "dropbox", preservation_second_copy_root_namespace: "42" });
+  });
+
+  it("refuses a namespace that is not 1 to 20 digits", () => {
+    for (const bad of ["abc", "12a4", "-1", "1.5", "123456789012345678901"]) {
+      expect(() => parseArgs([...base, "--dropbox-root-namespace", bad])).toThrow(/namespace id, 1 to 20 digits/);
+    }
+    expect(parseArgs([...base, "--dropbox-root-namespace", "12345678901234567890"]).values)
+      .toEqual({ preservation_second_copy_root_namespace: "12345678901234567890" });
+  });
+
+  it("refuses a namespace unless the second copy is on Dropbox", async () => {
+    const none = setup();
+    await expect(runSetFederationPreservation(options([...base, "--dropbox-root-namespace", "42"]), none.providers, none.log))
+      .rejects.toThrow(/second copy of type dropbox/);
+    const b2 = setup();
+    await expect(runSetFederationPreservation(
+      options([...base, "--second-copy-type", "b2", "--second-copy-root", "Test root", "--dropbox-root-namespace", "42"]),
+      b2.providers, b2.log,
+    )).rejects.toThrow(/second copy of type dropbox/);
+  });
+
+  it("clears the namespace, and needs it cleared to change the type away from dropbox", async () => {
+    const t = setup();
+    await runSetFederationPreservation(options([...FULL, "--dropbox-root-namespace", "42", "--apply"]), t.providers, t.log);
+    await expect(runSetFederationPreservation(options([...base, "--second-copy-type", "nas", "--apply"]), t.providers, t.log))
+      .rejects.toThrow(/clear-dropbox-root-namespace/);
+    expect(t.row().preservation_second_copy_root_namespace).toBe("42");
+    t.lines.length = 0;
+    await runSetFederationPreservation(options([...base, "--clear-dropbox-root-namespace", "--apply"]), t.providers, t.log);
+    expect(t.lines.join("\n")).toContain("preservation_second_copy_root_namespace: 42 -> (none)");
+    expect(t.row().preservation_second_copy_root_namespace).toBeNull();
+  });
+
+  it("refuses a namespace change while the federation has a Dropbox copy, in any state", async () => {
+    const t = setup();
+    await runSetFederationPreservation(options([...FULL, "--apply"]), t.providers, t.log);
+    t.db.exec("INSERT INTO preservation_objects VALUES ('obj-1', 'fed-1'), ('obj-2', 'fed-2')");
+    t.db.exec("INSERT INTO preservation_copies VALUES ('c-1', 'obj-1', 'b2', 'present'), ('c-2', 'obj-2', 'dropbox', 'present')");
+    // Only B2 copies here, and another federation's Dropbox copy: allowed.
+    await runSetFederationPreservation(options([...base, "--dropbox-root-namespace", "42", "--apply"]), t.providers, t.log);
+    expect(t.row().preservation_second_copy_root_namespace).toBe("42");
+    t.db.exec("INSERT INTO preservation_copies VALUES ('c-3', 'obj-1', 'dropbox', 'retired')");
+    for (const argv of [["--dropbox-root-namespace", "43"], ["--clear-dropbox-root-namespace"]]) {
+      await expect(runSetFederationPreservation(options([...base, ...argv, "--apply"]), t.providers, t.log))
+        .rejects.toThrow(/has Dropbox copies registered/);
+    }
+    expect(t.row().preservation_second_copy_root_namespace).toBe("42");
+    // Another column may still change.
+    await runSetFederationPreservation(options([...base, "--min-copies", "2", "--apply"]), t.providers, t.log);
+  });
+
+  it("refuses setting a namespace when the Dropbox copy is registered after the read", async () => {
+    const t = setup();
+    await runSetFederationPreservation(options([...FULL, "--apply"]), t.providers, t.log);
+    t.db.exec("INSERT INTO preservation_objects VALUES ('obj-1', 'fed-1')");
+    t.setBeforeWrite(() => t.db.exec("INSERT INTO preservation_copies VALUES ('c-1', 'obj-1', 'dropbox', 'present')"));
+    await expect(runSetFederationPreservation(options([...base, "--dropbox-root-namespace", "42", "--apply"]), t.providers, t.log))
+      .rejects.toThrow(/changed after it was read/);
+    expect(t.row().preservation_second_copy_root_namespace).toBeNull();
+  });
+
+  it("refuses both namespace flags together", () => {
+    expect(() => parseArgs([...base, "--dropbox-root-namespace", "42", "--clear-dropbox-root-namespace"]))
+      .toThrow(/not both/);
+    expect(parseArgs([...base, "--clear-dropbox-root-namespace"]).clearRootNamespace).toBe(true);
+  });
+});
+
+// @version v0.11.0
