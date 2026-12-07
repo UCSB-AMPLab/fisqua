@@ -43,7 +43,7 @@
  *
  * Every value here is a test value.
  *
- * @version v0.10.0
+ * @version v0.11.0
  */
 import { describe, it, expect } from "vitest";
 import { DatabaseSync } from "node:sqlite";
@@ -88,9 +88,9 @@ CREATE TABLE changelog (id TEXT PRIMARY KEY, record_id TEXT NOT NULL, record_typ
   diff TEXT NOT NULL, run_id TEXT, kind TEXT NOT NULL DEFAULT 'update', created_at INTEGER NOT NULL, acted_as TEXT, decision_id TEXT, task_id TEXT, reviewed_by TEXT);
 CREATE TABLE description_entities (id TEXT PRIMARY KEY, description_id TEXT NOT NULL REFERENCES descriptions(id) ON DELETE CASCADE, entity_id TEXT,
   role TEXT NOT NULL DEFAULT 'creator', role_note TEXT, role_raw TEXT, sequence INTEGER NOT NULL DEFAULT 0, honorific TEXT, name_as_recorded TEXT,
-  created_at INTEGER NOT NULL DEFAULT 0, related_to TEXT, relation_certainty TEXT, attributes TEXT NOT NULL DEFAULT '{}');
+  created_at INTEGER NOT NULL DEFAULT 0, related_to TEXT, relation_certainty TEXT, attributes TEXT NOT NULL DEFAULT '{}', attribution_certainty TEXT CHECK (attribution_certainty IS NULL OR attribution_certainty IN ('probable','possible')));
 CREATE TABLE description_places (id TEXT PRIMARY KEY, description_id TEXT NOT NULL REFERENCES descriptions(id) ON DELETE CASCADE, place_id TEXT,
-  role TEXT NOT NULL DEFAULT 'mentioned', role_note TEXT, role_raw TEXT, created_at INTEGER NOT NULL DEFAULT 0);
+  role TEXT NOT NULL DEFAULT 'mentioned', role_note TEXT, role_raw TEXT, created_at INTEGER NOT NULL DEFAULT 0, attribution_certainty TEXT CHECK (attribution_certainty IS NULL OR attribution_certainty IN ('probable','possible')));
 CREATE TABLE pipeline_volumes (id TEXT PRIMARY KEY, description_id TEXT REFERENCES descriptions(id) ON DELETE RESTRICT,
   recipe_scope_description_id TEXT REFERENCES descriptions(id) ON DELETE RESTRICT);
 CREATE TABLE pipeline_recipe_declarations (id TEXT PRIMARY KEY, scope_description_id TEXT REFERENCES descriptions(id) ON DELETE RESTRICT);
@@ -740,8 +740,9 @@ describe("delete-description", () => {
     expect(JSON.parse(rows[0].diff)).toEqual({
       id: "de-1", descriptionId: D2.id, entityId: "e-1", role: "witness", roleNote: null, roleRaw: null, sequence: 2, honorific: null,
       nameAsRecorded: null, createdAt: 5, relatedTo: null, relationCertainty: null, attributes: '{"office":"Alcalde"}',
+      attributionCertainty: null,
     });
-    expect(JSON.parse(rows[1].diff)).toEqual({ id: "dp-1", descriptionId: D2.id, placeId: "p-1", role: "venue", roleNote: null, roleRaw: null, createdAt: 6 });
+    expect(JSON.parse(rows[1].diff)).toEqual({ id: "dp-1", descriptionId: D2.id, placeId: "p-1", role: "venue", roleNote: null, roleRaw: null, createdAt: 6, attributionCertainty: null });
     for (const r of rows) expect(r).toMatchObject({ record_type: "description", user_id: rows[2].user_id, run_id: null, created_at: NOW, acted_as: rows[2].acted_as });
     expect(rows[0].id).not.toBe(rows[1].id);
     // Run again: the record is gone, so no link is read and no row is written.
@@ -1010,4 +1011,4 @@ describe("the guards a second review asked for", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.11.0

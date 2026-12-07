@@ -6,7 +6,7 @@
  * primary call-to-action. Places follow the Linked Places conventions
  * the rest of the entities surface uses.
  *
- * @version v0.7.0
+ * @version v0.11.0
  */
 export default {
   // Page
@@ -172,6 +172,12 @@ export default {
   remove_link_confirm: "Remove this link?",
   duplicate_link_error: "This description is already linked with this role",
   role_note_label: "Role note",
+  // Attribution certainty of a link: how certain it is that the description
+  // belongs to the linked person or place
+  attribution_certainty_label: "Attribution certainty",
+  attribution_stated: "Stated in the source",
+  attribution_probable: "Probable",
+  attribution_possible: "Possible",
 
   // Place roles
   role_created: "Created",

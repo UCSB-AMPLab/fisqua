@@ -76,7 +76,7 @@
  *
  * Survivor and loser take the actor as `updated_by` (migration 0137).
  *
- * @version v0.10.0
+ * @version v0.11.0
  */
 
 import { and, eq } from "drizzle-orm";
@@ -86,6 +86,7 @@ import { decodeAndParseCsv } from "../../app/lib/import/csv";
 import { composeJournalEntry } from "../../app/lib/stewardship.server";
 import type { ChangelogActedAs } from "../../app/db/schema";
 import {
+  byId,
   composeLinkMoves,
   composeMergeStatements,
   heldKey,
@@ -615,11 +616,20 @@ export function buildStatements(
     };
     const holds = heldLinks(linksByPlace.get(s.id) ?? []);
     const ownLinks = new Map((linksByPlace.get(s.id) ?? []).map((l) => [heldKey(l), l]));
+    // Each link the survivor holds, as the file leaves it so far: a drop
+    // gives it the less certain attribution certainty of the two.
+    const keptContent = byId(linksByPlace.get(s.id) ?? []);
     const scope = eq(places.federationId, s.federationId);
     for (const { row, loser } of g.pairs) {
       const links = linksByPlace.get(loser.id) ?? [];
-      const linkPlan = composeLinkMoves(db, "place", s.id, links, holds, opts.userId, opts.now, new Map(), opts.actedAs ?? null);
-      for (const l of links) if (!holds.has(heldKey(l))) holds.set(heldKey(l), l.id);
+      const linkPlan = composeLinkMoves(db, "place", s.id, links, holds, opts.userId, opts.now, new Map(), opts.actedAs ?? null, null, keptContent);
+      for (const l of links) {
+        if (!holds.has(heldKey(l))) {
+          holds.set(heldKey(l), l.id);
+          keptContent.set(l.id, { ...l, placeId: s.id });
+        }
+      }
+      for (const [id, after] of linkPlan.keptAfter ?? []) keptContent.set(id, after);
       movedLinks += linkPlan.movedLinks;
       movedInto.set(s.id, (movedInto.get(s.id) ?? 0) + linkPlan.movedLinks);
       droppedLinks += linkPlan.droppedLinks.length;
@@ -739,8 +749,8 @@ export function buildStatements(
   const guarded = [...losers.flatMap((l) => linksByPlace.get(l.id) ?? []), ...reliedOn.values()];
   appendAll(before, matchingGuards(
     "description_places",
-    ["id", "place_id", "description_id", "role", "role_note", "role_raw", "created_at"],
-    guarded.map((l) => [l.id, l.placeId, l.descriptionId, l.role, l.roleNote, l.roleRaw, l.createdAt]),
+    ["id", "place_id", "description_id", "role", "role_note", "role_raw", "created_at", "attribution_certainty"],
+    guarded.map((l) => [l.id, l.placeId, l.descriptionId, l.role, l.roleNote, l.roleRaw, l.createdAt, l.attributionCertainty ?? null]),
     "a link has changed since it was read",
   ));
   appendAll(after, matchingGuards(
@@ -792,4 +802,4 @@ export function buildStatements(
   };
 }
 
-// @version v0.10.0
+// @version v0.11.0

@@ -11,10 +11,36 @@
  * the federation's `entity_role` or `place_role` list, checked when the
  * link is written (`app/lib/link-roles.server.ts`), not a constant here.
  *
- * @version v0.9.0
+ * Both links carry `attributionCertainty` (migration 0143): null when the
+ * source states the link, otherwise one of `ATTRIBUTION_CERTAINTIES`. A
+ * form sends it as `attributionCertainty`, the empty string for null;
+ * `attributionCertaintyFromForm` reads it, and a form that sends no such
+ * field leaves the stored value as it is.
+ *
+ * @version v0.11.0
  */
 import { z } from "zod/v4";
-import { CERTAINTY_LEVELS } from "./enums";
+import { ATTRIBUTION_CERTAINTIES, CERTAINTY_LEVELS, type AttributionCertainty } from "./enums";
+
+/** A link's attribution certainty as stored: null when the source states the link. */
+export const attributionCertaintySchema = z.enum(ATTRIBUTION_CERTAINTIES).nullable();
+
+/**
+ * The `attributionCertainty` field of a link form: `undefined` when the
+ * form sends no such field (the stored value is kept), null for the
+ * empty string (the source states the link), or the value. Any other
+ * value is refused.
+ */
+export function attributionCertaintyFromForm(
+  formData: FormData,
+): { ok: true; value: AttributionCertainty | null | undefined } | { ok: false } {
+  const raw = formData.get("attributionCertainty");
+  if (raw === null) return { ok: true, value: undefined };
+  const v = String(raw).trim();
+  if (v === "") return { ok: true, value: null };
+  const parsed = z.enum(ATTRIBUTION_CERTAINTIES).safeParse(v);
+  return parsed.success ? { ok: true, value: parsed.data } : { ok: false };
+}
 
 // --- DescriptionEntity ---
 
@@ -28,6 +54,7 @@ export const descriptionEntitySchema = z.object({
   honorific: z.string().max(100).optional(), // documentary styling
   function: z.string().max(300).optional(), // documentary styling
   nameAsRecorded: z.string().max(500).optional(), // documentary styling
+  attributionCertainty: attributionCertaintySchema.optional(),
   createdAt: z.number().int(),
 });
 
@@ -50,6 +77,7 @@ export const descriptionPlaceSchema = z.object({
   placeId: z.string().uuid(),
   role: z.string().trim().min(1),
   roleNote: z.string().optional(),
+  attributionCertainty: attributionCertaintySchema.optional(),
   createdAt: z.number().int(),
 });
 
@@ -101,4 +129,4 @@ export const updateEntityFunctionSchema = entityFunctionSchema
 
 export const importEntityFunctionSchema = entityFunctionSchema;
 
-// @version v0.9.0
+// @version v0.11.0

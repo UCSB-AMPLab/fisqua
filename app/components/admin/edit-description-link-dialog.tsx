@@ -12,11 +12,15 @@
  * refusal the action gives because of that relation under its own
  * message (`link_error_<code>`).
  *
+ * The attribution certainty select sets how certain it is that the
+ * description belongs to the linked record (`attributionCertainty`):
+ * stated in the source (sent as the empty string), probable or possible.
+ *
  * The role select offers `roleOptions`, the federation's approved roles
  * for the record type with their labels; the caller adds the link's
  * current code when the list does not offer it.
  *
- * @version v0.9.0
+ * @version v0.11.0
  */
 
 import { useState, useEffect, useRef } from "react";
@@ -24,6 +28,7 @@ import { useFetcher } from "react-router";
 import type { TFunction } from "i18next";
 import { isRelationRefusal } from "~/lib/relation-as-read";
 import type { RoleOption } from "~/lib/role-options";
+import { ATTRIBUTION_CERTAINTIES } from "~/lib/validation/enums";
 
 interface EditDescriptionLinkDialogProps {
   isOpen: boolean;
@@ -32,6 +37,7 @@ interface EditDescriptionLinkDialogProps {
   currentValues: {
     role: string;
     roleNote: string | null;
+    attributionCertainty?: string | null;
     sequence?: number;
     honorific?: string | null;
     function?: string | null;
@@ -59,6 +65,7 @@ export function EditDescriptionLinkDialog({
 
   const [role, setRole] = useState(currentValues.role);
   const [roleNote, setRoleNote] = useState(currentValues.roleNote ?? "");
+  const [attributionCertainty, setAttributionCertainty] = useState(currentValues.attributionCertainty ?? "");
   const [sequence, setSequence] = useState(currentValues.sequence ?? 0);
   const [honorific, setHonorific] = useState(currentValues.honorific ?? "");
   const [fn, setFn] = useState(currentValues.function ?? "");
@@ -71,6 +78,7 @@ export function EditDescriptionLinkDialog({
     if (isOpen) {
       setRole(currentValues.role);
       setRoleNote(currentValues.roleNote ?? "");
+      setAttributionCertainty(currentValues.attributionCertainty ?? "");
       setSequence(currentValues.sequence ?? 0);
       setHonorific(currentValues.honorific ?? "");
       setFn(currentValues.function ?? "");
@@ -116,6 +124,7 @@ export function EditDescriptionLinkDialog({
       linkId,
       role,
       roleNote,
+      attributionCertainty,
     };
     if (relationAsRead) Object.assign(data, relationAsRead);
     if (showEntityFields) {
@@ -177,6 +186,26 @@ export function EditDescriptionLinkDialog({
               onChange={(e) => setRoleNote(e.target.value)}
               className="w-full rounded-lg border border-stone-200 px-3 py-2 text-sm text-stone-700 focus:border-indigo focus:outline-none focus:ring-1 focus:ring-indigo"
             />
+          </div>
+
+          {/* Attribution certainty */}
+          <div>
+            <label htmlFor="edit-link-attribution-certainty" className="mb-1 block text-xs font-medium text-indigo">
+              {t("attribution_certainty_label")}
+            </label>
+            <select
+              id="edit-link-attribution-certainty"
+              value={attributionCertainty}
+              onChange={(e) => setAttributionCertainty(e.target.value)}
+              className="w-full rounded-lg border border-stone-200 px-3 py-2 text-sm text-stone-700 focus:border-indigo focus:outline-none focus:ring-1 focus:ring-indigo"
+            >
+              <option value="">{t("attribution_stated")}</option>
+              {ATTRIBUTION_CERTAINTIES.map((c) => (
+                <option key={c} value={c}>
+                  {t(`attribution_${c}`)}
+                </option>
+              ))}
+            </select>
           </div>
 
           {/* Entity-specific fields */}
@@ -260,4 +289,4 @@ export function EditDescriptionLinkDialog({
   );
 }
 
-/* @version v0.9.0 */
+/* @version v0.11.0 */

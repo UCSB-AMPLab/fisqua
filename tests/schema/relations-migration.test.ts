@@ -24,7 +24,7 @@
  *
  * Every value here is a test value.
  *
- * @version v0.10.0
+ * @version v0.11.0
  */
 import { describe, it, expect, beforeAll } from "vitest";
 import { env } from "cloudflare:test";
@@ -138,6 +138,12 @@ describe("migration 0125 under D1", () => {
     await run("CREATE INDEX entities_name_key_idx ON entities(federation_id, name_key)");
     // 0137's entity statements; its place statements leave places as they are.
     for (const statement of migrationStatements("0137_authority_authors.sql").filter((q) => /\bentities\b/.test(q))) await run(statement);
+    // attribution_certainty arrived with 0143, after 0125: the rebuilt
+    // table takes it as 0143 adds it, so the column order is the mirror's.
+    await run(
+      "ALTER TABLE description_entities ADD COLUMN attribution_certainty TEXT " +
+        "CHECK (attribution_certainty IS NULL OR attribution_certainty IN ('probable','possible'))",
+    );
   });
 
   it("moves the link's function into attributes.office", async () => {
@@ -189,4 +195,4 @@ describe("migration 0125 under D1", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.11.0

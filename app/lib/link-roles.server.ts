@@ -47,7 +47,7 @@
  *
  * A caller that writes nothing answers with its page's generic refusal.
  *
- * @version v0.10.0
+ * @version v0.11.0
  */
 import { sql, type SQL } from "drizzle-orm";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
@@ -55,6 +55,7 @@ import type { SQLiteColumn } from "drizzle-orm/sqlite-core";
 import type { BatchItem } from "drizzle-orm/batch";
 import { eq, getTableColumns } from "drizzle-orm";
 import { descriptionEntities, descriptionPlaces } from "../db/schema";
+import type { AttributionCertainty } from "./validation/enums";
 import { composeStoredLinkJournal, type LinkJournal } from "./stewardship.server";
 
 export type LinkRoleList = "entity_role" | "place_role";
@@ -91,6 +92,7 @@ export interface EntityLinkRow {
   honorific?: string | null;
   nameAsRecorded?: string | null;
   attributes?: string;
+  attributionCertainty?: AttributionCertainty | null;
   createdAt: number;
 }
 
@@ -101,6 +103,7 @@ export interface PlaceLinkRow {
   role: string;
   roleNote?: string | null;
   roleRaw?: string | null;
+  attributionCertainty?: AttributionCertainty | null;
   createdAt: number;
 }
 
@@ -145,6 +148,7 @@ export async function insertEntityLink(
     relatedTo: sql`NULL`,
     relationCertainty: sql`NULL`,
     attributes: sql`${row.attributes ?? "{}"}`,
+    attributionCertainty: sql`${row.attributionCertainty ?? null}`,
   });
   const [rows] = await db.batch([
     db
@@ -171,6 +175,7 @@ export async function insertPlaceLink(
     roleNote: sql`${row.roleNote ?? null}`,
     roleRaw: sql`${row.roleRaw ?? null}`,
     createdAt: sql`${row.createdAt}`,
+    attributionCertainty: sql`${row.attributionCertainty ?? null}`,
   });
   const [rows] = await db.batch([
     db
@@ -207,6 +212,7 @@ export function entityLinkInsertOrFail(
       honorific: row.honorific ?? null,
       nameAsRecorded: row.nameAsRecorded ?? null,
       attributes: row.attributes ?? "{}",
+      attributionCertainty: row.attributionCertainty ?? null,
       createdAt: row.createdAt,
     })
     .onConflictDoNothing();
@@ -232,6 +238,7 @@ export function placeLinkInsertOrFail(
       role: approvedCodeSql(federationId, "place_role", row.role) as unknown as (typeof descriptionPlaces.$inferInsert)["role"],
       roleNote: row.roleNote ?? null,
       roleRaw: row.roleRaw ?? null,
+      attributionCertainty: row.attributionCertainty ?? null,
       createdAt: row.createdAt,
     })
     .onConflictDoNothing();
@@ -250,4 +257,4 @@ export function isRefusedLinkRole(err: unknown): boolean {
   return false;
 }
 
-// @version v0.10.0
+// @version v0.11.0

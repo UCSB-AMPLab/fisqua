@@ -144,13 +144,14 @@
  * actor (migration 0137); neither diff carries it, as neither carries
  * `updatedAt`.
  *
- * @version v0.10.0
+ * @version v0.11.0
  */
 
 import { and, eq, inArray, sql } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
 import type { SQL } from "drizzle-orm";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
+import type { SQLiteColumn } from "drizzle-orm/sqlite-core";
 import {
   descriptionEntities,
   descriptionPlaces,
@@ -162,6 +163,7 @@ import {
 } from "../db/schema";
 import type { AuthorityRecordType } from "./authority-ownership.server";
 import { logAuthorityOperation } from "./authority-operations.server";
+import { isAttributionCertainty, lessCertainAttribution, type AttributionCertainty } from "./validation/enums";
 import {
   entitiesAsReadGuard,
   entitiesStillAsRead,
@@ -311,6 +313,8 @@ export interface LinkPlan {
   deferForeignKeys?: boolean;
   /** With `guarded`: how many statements at the head of `statements` are drop guards, which must precede any repoint. */
   leadingGuards?: number;
+  /** Each kept link whose attribution certainty the plan changes, by id, with its content after. */
+  keptAfter?: Map<string, JunctionRow>;
   /**
    * The entity links the plan deletes and the ids of the links read that
    * name one of them, for `incomingReferencesAsReadGuard`; absent when the
@@ -427,6 +431,24 @@ export function heldKey(link: { descriptionId: string; role: string | null; rela
  * reorder) is in both and the chain ends at the stored row. `current`
  * is then not used.
  *
+ * A dropped link's attribution certainty is not lost: before the dropped
+ * link is deleted, the kept link is given the less certain of the two
+ * values (`lessCertainAttribution`: null, the source states the link,
+ * then `probable`, then `possible`). With `guarded`, `composeLinkDrop`
+ * writes that change from the two stored links. Without it (the command
+ * line's merges), `keptLinks` holds the kept links' content, by id, as
+ * the batch leaves it before this call (the caller layers any repoint or
+ * earlier move over the content read), and the UPDATE takes the less
+ * certain of the value stored when the batch runs and the dropped
+ * link's, so a write made in between is never made more certain. A change is journaled as
+ * a repoint is, an `unlink` of the kept link's content before and a
+ * `link` of its content after, and the content after is returned in
+ * `keptAfter` for a caller that composes further moves onto the same
+ * kept link. A dropped link that carries a certainty and whose kept
+ * link's content is not given is refused, so no caller drops the value
+ * by leaving `keptLinks` out. A moved link keeps its certainty: only
+ * the record it names changes.
+ *
  * Every statement it plans is followed by the journal row that records
  * it (module header): a dropped link is one `unlink`, a repointed link
  * is an `unlink` of the old content plus a `link` of the new. They ride
@@ -444,10 +466,12 @@ export function composeLinkMoves(
   current: ReadonlyMap<string, JunctionRow> = new Map(),
   actedAs: ChangelogActedAs | null = null,
   guarded: { loserId: string } | null = null,
+  keptLinks: ReadonlyMap<string, JunctionRow> = new Map(),
 ): LinkPlan {
   const statements: any[] = [];
   const droppedLinks: unknown[] = [];
   const repointed: LinkPlan["repointed"] = [];
+  const keptAfter = new Map<string, JunctionRow>();
   const kept: KeptLink[] = [];
   const guards: any[] = [];
   // Drops of links that name each other in a cycle go together, last.
@@ -477,6 +501,38 @@ export function composeLinkMoves(
         else statements.push(...composeLinkDrop(db, { junction: recordType, kept: k, withGuard: false }, { userId, now, actedAs }));
         if (recordType === "entity") repointed.push({ droppedId: link.id, keptId: keptId! });
         continue;
+      }
+      const dropped = attributionOf(snapshot);
+      if (dropped !== null && keptId) {
+        const keptRow = keptAfter.get(keptId) ?? keptLinks.get(keptId);
+        if (!keptRow) throw new Error(`link ${link.id} carries an attribution certainty and the content of kept link ${keptId} was not read`);
+        const was = attributionOf(keptRow);
+        const next = lessCertainAttribution(was, dropped);
+        if (next !== was) {
+          const after = { ...keptRow, attributionCertainty: next };
+          keptAfter.set(keptId, after);
+          statements.push(
+            keptAttributionUpdate(db, recordType, keptId, dropped),
+            composeJournalEntry(db, {
+              recordId: keptRow.descriptionId,
+              recordType: "description",
+              userId,
+              actedAs,
+              kind: "unlink",
+              diff: unlinkDiff(keptRow),
+              now,
+            }),
+            composeJournalEntry(db, {
+              recordId: keptRow.descriptionId,
+              recordType: "description",
+              userId,
+              actedAs,
+              kind: "link",
+              diff: linkDiff(after),
+              now,
+            }),
+          );
+        }
       }
       statements.push(
         db.delete(junction).where(eq(junction.id, link.id)),
@@ -531,9 +587,45 @@ export function composeLinkMoves(
     droppedLinks,
     movedLinks,
     repointed,
+    keptAfter,
     ...(guarded ? { kept, leadingGuards: guards.length } : {}),
     ...(cycleDrops.length > 0 ? { deferForeignKeys: true } : {}),
   };
+}
+
+/** A link's stored attribution certainty, or null when it has none or holds no known value. */
+function attributionOf(link: Record<string, unknown>): AttributionCertainty | null {
+  const v = link.attributionCertainty;
+  return isAttributionCertainty(v) ? v : null;
+}
+
+/**
+ * The less certain of the value `column` stores when the statement runs
+ * and `value`: `possible` outright, or `probable` unless `possible` is
+ * stored.
+ */
+function lessCertainThanStoredSql(column: SQLiteColumn, value: AttributionCertainty): SQL {
+  if (value === "possible") return sql`'possible'`;
+  return sql`CASE WHEN ${column} = 'possible' THEN 'possible' ELSE 'probable' END`;
+}
+
+/**
+ * The UPDATE that gives a kept link the less certain of its stored
+ * attribution certainty and `dropped`, the value of the link a merge
+ * drops in its place, as read. `composeLinkMoves` writes it for the
+ * command line's merges.
+ */
+export function keptAttributionUpdate(
+  db: DrizzleD1Database<any>,
+  recordType: AuthorityRecordType,
+  keptId: string,
+  dropped: AttributionCertainty,
+) {
+  const junction = recordType === "place" ? descriptionPlaces : descriptionEntities;
+  return db
+    .update(junction as typeof descriptionPlaces)
+    .set({ attributionCertainty: lessCertainThanStoredSql(junction.attributionCertainty, dropped) as unknown as AttributionCertainty })
+    .where(eq(junction.id, keptId));
 }
 
 /**
@@ -735,6 +827,11 @@ export async function linksNaming(db: DrizzleD1Database<any>, ids: readonly stri
   return out;
 }
 
+/** Links by id, as `composeLinkMoves` takes the kept links' content. */
+export function byId(links: ReadonlyArray<Record<string, unknown> & { id: string }>): Map<string, JunctionRow> {
+  return new Map(links.map((l) => [l.id, l as JunctionRow]));
+}
+
 /** Each link's held key mapped to its id, the first link holding a key keeping it. */
 export function heldLinks(links: ReadonlyArray<{ id: string; descriptionId: string; role: string | null; relatedTo?: unknown }>): Map<string, string> {
   const out = new Map<string, string>();
@@ -783,11 +880,7 @@ async function planLinkMoves(
         )
         .all(),
       db
-        .select({
-          id: descriptionPlaces.id,
-          descriptionId: descriptionPlaces.descriptionId,
-          role: descriptionPlaces.role,
-        })
+        .select()
         .from(descriptionPlaces)
         .where(
           and(
@@ -814,12 +907,7 @@ async function planLinkMoves(
       )
       .all(),
     db
-      .select({
-        id: descriptionEntities.id,
-        descriptionId: descriptionEntities.descriptionId,
-        role: descriptionEntities.role,
-        relatedTo: descriptionEntities.relatedTo,
-      })
+      .select()
       .from(descriptionEntities)
       .where(
         and(
@@ -1284,4 +1372,4 @@ export async function rulePairMerge(
   };
 }
 
-// @version v0.10.0
+// @version v0.11.0

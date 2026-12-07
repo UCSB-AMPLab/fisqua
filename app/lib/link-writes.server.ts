@@ -34,6 +34,8 @@
  *     place and the dropped link both still hold the key read (else the
  *     batch fails and the merge
  *     answers the conflict; `keptLinksHold` tells that failure apart),
+ *     the kept link's attribution certainty raised to the dropped link's
+ *     when the dropped link's is less certain (`composeKeptCertainty`),
  *     an `unlink` row and the DELETE.
  *     Each row is read from the stored link at its point in the batch,
  *     so a repoint of the same link earlier in the batch and the move
@@ -42,7 +44,7 @@
  *
  * Hand edits carry no run, so every row's `run_id` is NULL.
  *
- * @version v0.10.0
+ * @version v0.11.0
  */
 import { and, eq, sql, type SQL } from "drizzle-orm";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
@@ -219,17 +221,54 @@ export function composeLinkDrop(
 ): BatchItem<"sqlite">[] {
   const where = pointsAt(l.junction, l.kept.donorId, l.kept.donorRecordId);
   const guard = l.withGuard === false ? [] : [composeKeptGuard(db, l.junction, l.kept)];
+  const certainty = composeKeptCertainty(db, l.junction, l.kept, journal);
   if (l.junction === "entity") {
     return [
       ...guard,
+      ...certainty,
       composeStoredLinkJournal(db, { ...journal, junction: "entity", where, kind: "unlink" }),
       db.delete(descriptionEntities).where(where),
     ];
   }
   return [
     ...guard,
+    ...certainty,
     composeStoredLinkJournal(db, { ...journal, junction: "place", where, kind: "unlink" }),
     db.delete(descriptionPlaces).where(where),
+  ];
+}
+
+/** An attribution certainty's rank: NULL (the source states the link) 0, `probable` 1, `possible` 2. */
+const certaintyRank = (value: SQL): SQL => sql`(CASE ${value} WHEN 'possible' THEN 2 WHEN 'probable' THEN 1 ELSE 0 END)`;
+
+/**
+ * The items, for the caller's batch before the drop, that give `kept`
+ * the attribution certainty of the link dropped for it when that one is
+ * less certain (migration 0143): an `unlink` row with the kept link's
+ * content before, the UPDATE, and a `link` row with its content after,
+ * written only when the `unlink` row was. Both values are read from the
+ * stored rows at that point in the batch, and the three items do nothing
+ * when the kept link is already as uncertain or more.
+ */
+export function composeKeptCertainty(
+  db: DrizzleD1Database<any>,
+  junction: LinkJunction,
+  kept: KeptLink,
+  journal: LinkJournal,
+): BatchItem<"sqlite">[] {
+  const table = junction === "entity" ? descriptionEntities : descriptionPlaces;
+  const donor =
+    junction === "entity"
+      ? sql`(SELECT donor.attribution_certainty FROM description_entities AS donor WHERE donor.id = ${kept.donorId} AND donor.entity_id = ${kept.donorRecordId})`
+      : sql`(SELECT donor.attribution_certainty FROM description_places AS donor WHERE donor.id = ${kept.donorId} AND donor.place_id = ${kept.donorRecordId})`;
+  const raises = and(eq(table.id, kept.id), sql`${certaintyRank(donor)} > ${certaintyRank(sql`${table.attributionCertainty}`)}`)!;
+  const before = crypto.randomUUID();
+  return [
+    composeStoredLinkJournal(db, { ...journal, junction, where: raises, kind: "unlink", id: before }),
+    junction === "entity"
+      ? db.update(descriptionEntities).set({ attributionCertainty: donor as never }).where(raises)
+      : db.update(descriptionPlaces).set({ attributionCertainty: donor as never }).where(raises),
+    composeStoredLinkJournal(db, { ...journal, junction, where: eq(table.id, kept.id), kind: "link", id: crypto.randomUUID(), onlyIfJournal: before }),
   ];
 }
 
@@ -287,7 +326,9 @@ export function dependencyOrder<T extends { id: string; relatedTo?: unknown }>(l
  * another still names it. Each link's `unlink` row is written first,
  * read from the link as stored, so it records the real before-image;
  * then the links are deleted together, only while each still points at
- * the record it leaves. The batch must open with `deferForeignKeys`, so
+ * the record it leaves. Before them, each kept link takes its dropped
+ * link's attribution certainty when that one is less certain
+ * (`composeKeptCertainty`). The batch must open with `deferForeignKeys`, so
  * the foreign key on `related_to` is checked when the batch commits,
  * once every member of the cycle is gone, not at each delete.
  */
@@ -297,6 +338,7 @@ export function composeCycleDrops(db: DrizzleD1Database<any>, kept: readonly Kep
   const records = sql`(SELECT value FROM json_each(${JSON.stringify(kept.map((k) => k.donorRecordId))}))`;
   const dropped = sql`${descriptionEntities.id} IN ${ids} AND ${descriptionEntities.entityId} IN ${records}`;
   return [
+    ...kept.flatMap((k) => composeKeptCertainty(db, "entity", k, journal)),
     composeStoredLinkJournal(db, { ...journal, junction: "entity", where: dropped, kind: "unlink" }),
     db.delete(descriptionEntities).where(dropped),
   ];
@@ -323,4 +365,4 @@ export function isGuardRefusal(err: unknown): boolean {
   return /malformed JSON/i.test(text(err));
 }
 
-// @version v0.10.0
+// @version v0.11.0

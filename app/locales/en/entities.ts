@@ -6,7 +6,7 @@
  * primary call-to-action. Entities follow ISAAR(CPF), so the labels
  * stay close to the standard's preferred phrasing.
  *
- * @version v0.9.0
+ * @version v0.11.0
  */
 export default {
   // Page
@@ -188,6 +188,12 @@ export default {
   link_error_relation_changed_remove:
     "This link became part of a relation after you opened the page. Nothing was removed. Reload the page to see the link as it is now.",
   role_note_label: "Role note",
+  // Attribution certainty of a link: how certain it is that the description
+  // belongs to the linked person or place
+  attribution_certainty_label: "Attribution certainty",
+  attribution_stated: "Stated in the source",
+  attribution_probable: "Probable",
+  attribution_possible: "Possible",
   sequence_label: "Sequence",
   honorific_label: "Honorific",
   function_label: "Function",
@@ -232,4 +238,4 @@ export default {
   sectionLod: "Linked open data",
 } as const;
 
-// @version v0.9.0
+// @version v0.11.0

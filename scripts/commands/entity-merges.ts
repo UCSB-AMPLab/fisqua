@@ -66,7 +66,7 @@
  *   npx tsx scripts/commands/entity-merges.ts --target staging --tenant neogranadina \
  *     --list .import/authority-review/entity-merges-final.csv
  *
- * @version v0.9.0
+ * @version v0.11.0
  */
 
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -174,6 +174,7 @@ function readLinks(target: Target, tenantId: string, entityIds: string[]): Map<s
           createdAt: v("created_at") as number,
           relatedTo: v("related_to") as string | null,
           relationCertainty: v("relation_certainty") as string | null,
+          attributionCertainty: v("attribution_certainty") as string | null,
         };
         const l = out.get(link.entityId as string);
         if (l) l.push(link);
@@ -473,4 +474,4 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   });
 }
 
-// @version v0.9.0
+// @version v0.11.0

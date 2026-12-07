@@ -64,6 +64,11 @@
  * its cards list them, for the evidence panel, and shows a refusal for
  * the evidence as a sentence above the comparison.
  *
+ * When the merge drops a link, the survivor's link in its place is given
+ * the less certain of the two attribution certainties
+ * (`composeKeptCertainty`, through `composeLinkDrop`), in the same
+ * batch, before the drop.
+ *
  * Every update this page makes for a person stamps `updatedBy` with that
  * person (migration 0137); the stamp is attribution, not content, and is
  * left out of the journal diff.
@@ -79,7 +84,7 @@
  * names another before the link it names), so a drop never meets the
  * foreign key on `related_to`, whatever order the form gives.
  *
- * @version v0.10.0
+ * @version v0.11.0
  */
 
 import { useTranslation } from "react-i18next";
@@ -726,4 +731,4 @@ export default function EntityMergeWorkbench({
   );
 }
 
-/* @version v0.10.0 */
+/* @version v0.11.0 */

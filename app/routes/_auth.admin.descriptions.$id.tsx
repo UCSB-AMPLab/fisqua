@@ -108,7 +108,7 @@
  * that lost the race leaves no row. The publish toggle does the same
  * with its change of `isPublished`, and stamps `updatedBy`.
  *
- * @version v0.10.0
+ * @version v0.11.0
  */
 
 import { useState, useEffect } from "react";
@@ -273,6 +273,7 @@ export async function loader({ params, context }: Route.LoaderArgs) {
       honorific: descriptionEntities.honorific,
       function: officeSql(),
       nameAsRecorded: descriptionEntities.nameAsRecorded,
+      attributionCertainty: descriptionEntities.attributionCertainty,
       createdAt: descriptionEntities.createdAt,
       entityDisplayName: entities.displayName,
       entityCode: entities.entityCode,
@@ -296,6 +297,7 @@ export async function loader({ params, context }: Route.LoaderArgs) {
       placeId: descriptionPlaces.placeId,
       role: descriptionPlaces.role,
       roleNote: descriptionPlaces.roleNote,
+      attributionCertainty: descriptionPlaces.attributionCertainty,
       createdAt: descriptionPlaces.createdAt,
       placeLabel: places.label,
       placeCode: places.placeCode,
@@ -416,6 +418,7 @@ export async function action({ params, request, context }: Route.ActionArgs) {
     PLACE_ROLES,
   } = await import("~/lib/validation/enums");
   const { z } = await import("zod/v4");
+  const { attributionCertaintyFromForm } = await import("~/lib/validation/junctions");
   const { descriptionValidatorFor } = await import(
     "~/lib/standards/validator-factory"
   );
@@ -927,6 +930,8 @@ export async function action({ params, request, context }: Route.ActionArgs) {
       if (!parsed.success) {
         return { ok: false as const, errors: parsed.error.flatten().fieldErrors };
       }
+      const entityCertainty = attributionCertaintyFromForm(formData);
+      if (!entityCertainty.ok) return { ok: false as const, error: "generic" as const };
       // The link is made on this page's description, to an entity this
       // tenant can see (shared, or its own).
       if (parsed.data.descriptionId !== id) throw notFound();
@@ -957,6 +962,7 @@ export async function action({ params, request, context }: Route.ActionArgs) {
           honorific: parsed.data.honorific ?? null,
           attributes: attributesJson(parsed.data.function),
           nameAsRecorded: parsed.data.nameAsRecorded ?? null,
+          attributionCertainty: entityCertainty.value ?? null,
           createdAt: linkedAt,
         }, { userId: user.id, now: linkedAt });
         if (!written) return { ok: false as const, error: "generic" };
@@ -989,6 +995,8 @@ export async function action({ params, request, context }: Route.ActionArgs) {
       if (!parsed.success) {
         return { ok: false as const, errors: parsed.error.flatten().fieldErrors };
       }
+      const entityLinkCertainty = attributionCertaintyFromForm(formData);
+      if (!entityLinkCertainty.ok) return { ok: false as const, error: "generic" as const };
       const entityLinkHere = and(
         eq(descriptionEntities.id, parsed.data.linkId),
         eq(descriptionEntities.descriptionId, id),
@@ -1014,6 +1022,7 @@ export async function action({ params, request, context }: Route.ActionArgs) {
         honorific: parsed.data.honorific ?? null,
         attributes: withOfficeSql(parsed.data.function),
         nameAsRecorded: parsed.data.nameAsRecorded ?? null,
+        ...(entityLinkCertainty.value === undefined ? {} : { attributionCertainty: entityLinkCertainty.value }),
       }, { userId: user.id, now: Date.now() });
       if (!updated) {
         const refusal = await relationRefusal(db, parsed.data.linkId, entityLinkHere, asRead, "save");
@@ -1119,6 +1128,8 @@ export async function action({ params, request, context }: Route.ActionArgs) {
       if (!parsed.success) {
         return { ok: false as const, errors: parsed.error.flatten().fieldErrors };
       }
+      const placeCertainty = attributionCertaintyFromForm(formData);
+      if (!placeCertainty.ok) return { ok: false as const, error: "generic" as const };
       // The link is made on this page's description, to a place this
       // tenant can see (shared, or its own).
       if (parsed.data.descriptionId !== id) throw notFound();
@@ -1141,6 +1152,7 @@ export async function action({ params, request, context }: Route.ActionArgs) {
           descriptionId: parsed.data.descriptionId,
           placeId: parsed.data.placeId,
           role: parsed.data.role,
+          attributionCertainty: placeCertainty.value ?? null,
           createdAt: linkedAt,
         }, { userId: user.id, now: linkedAt });
         if (!written) return { ok: false as const, error: "generic" };
@@ -1166,6 +1178,8 @@ export async function action({ params, request, context }: Route.ActionArgs) {
       if (!parsed.success) {
         return { ok: false as const, errors: parsed.error.flatten().fieldErrors };
       }
+      const placeLinkCertainty = attributionCertaintyFromForm(formData);
+      if (!placeLinkCertainty.ok) return { ok: false as const, error: "generic" as const };
       const placeLinkHere = and(
         eq(descriptionPlaces.id, parsed.data.linkId),
         eq(descriptionPlaces.descriptionId, id),
@@ -1182,7 +1196,10 @@ export async function action({ params, request, context }: Route.ActionArgs) {
         db,
         parsed.data.linkId,
         and(placeLinkHere, roleKeptOrApprovedSql(descriptionPlaces.role, tenant.federationId, "place_role", parsed.data.role))!,
-        { role: parsed.data.role as (typeof PLACE_ROLES)[number] },
+        {
+          role: parsed.data.role as (typeof PLACE_ROLES)[number],
+          ...(placeLinkCertainty.value === undefined ? {} : { attributionCertainty: placeLinkCertainty.value }),
+        },
         { userId: user.id, now: Date.now() },
       );
       if (!placeUpdated) return { ok: false as const, error: "generic" };
@@ -1584,4 +1601,4 @@ export default function DescriptionDetailPage({
   );
 }
 
-// @version v0.10.0
+// @version v0.11.0

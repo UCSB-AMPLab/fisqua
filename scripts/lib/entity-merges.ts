@@ -98,7 +98,7 @@
  *
  * Survivor and loser take the actor as `updated_by` (migration 0137).
  *
- * @version v0.10.0
+ * @version v0.11.0
  */
 
 import { and, eq } from "drizzle-orm";
@@ -109,6 +109,7 @@ import { decodeAndParseCsv } from "../../app/lib/import/csv";
 import { composeJournalEntry } from "../../app/lib/stewardship.server";
 import type { ChangelogActedAs } from "../../app/db/schema";
 import {
+  byId,
   composeLinkMoves,
   composeMergeStatements,
   composeRepoints,
@@ -162,7 +163,7 @@ export const ENTITY_GUARDED_COLUMNS = [
 /** Every column of a `description_entities` row, as the journal records it. */
 export const LINK_COLUMNS = [
   "id", "description_id", "entity_id", "role", "role_note", "role_raw", "sequence", "honorific", "attributes",
-  "name_as_recorded", "created_at", "related_to", "relation_certainty",
+  "name_as_recorded", "created_at", "related_to", "relation_certainty", "attribution_certainty",
 ] as const;
 
 const ID_COLUMNS = [
@@ -532,13 +533,14 @@ export function junctionRowOf(v: (column: string) => unknown): JunctionRow {
     id: String(v("id")), descriptionId: String(v("description_id")), entityId: String(v("entity_id")), role: v("role") as string,
     roleNote: v("role_note"), roleRaw: v("role_raw"), sequence: v("sequence"), honorific: v("honorific"), attributes: v("attributes"),
     nameAsRecorded: v("name_as_recorded"), createdAt: v("created_at"), relatedTo: v("related_to"), relationCertainty: v("relation_certainty"),
+    attributionCertainty: v("attribution_certainty"),
   };
 }
 
 /** A link row's values in `LINK_COLUMNS` order. */
 const linkValues = (l: JunctionRow) => [
   l.id, l.descriptionId, l.entityId, l.role, l.roleNote, l.roleRaw, l.sequence, l.honorific, l.attributes,
-  l.nameAsRecorded, l.createdAt, l.relatedTo, l.relationCertainty,
+  l.nameAsRecorded, l.createdAt, l.relatedTo, l.relationCertainty, l.attributionCertainty ?? null,
 ];
 
 /**
@@ -693,10 +695,18 @@ export function buildEntityStatements(
   const repointed: Array<{ droppedId: string; keptId: string }> = [];
   for (const g of plan.groups) {
     const holds = heldLinks(linksByEntity.get(g.survivor.id) ?? []);
+    const keptContent = byId(linksByEntity.get(g.survivor.id) ?? []);
     for (const { loser } of g.pairs) {
       const links = linksByEntity.get(loser.id) ?? [];
-      appendAll(repointed, composeLinkMoves(db, "entity", g.survivor.id, links, holds, opts.userId, opts.now).repointed);
-      for (const l of links) if (!holds.has(heldKey(l))) holds.set(heldKey(l), l.id);
+      const decided = composeLinkMoves(db, "entity", g.survivor.id, links, holds, opts.userId, opts.now, new Map(), null, null, keptContent);
+      appendAll(repointed, decided.repointed);
+      for (const l of links) {
+        if (!holds.has(heldKey(l))) {
+          holds.set(heldKey(l), l.id);
+          keptContent.set(l.id, { ...l, entityId: g.survivor.id });
+        }
+      }
+      for (const [id, after] of decided.keptAfter ?? []) keptContent.set(id, after);
     }
   }
   const pointing = opts.pointing ?? new Map<string, JunctionRow[]>();
@@ -717,12 +727,21 @@ export function buildEntityStatements(
     };
     const holds = heldLinks(linksByEntity.get(s.id) ?? []);
     const ownLinks = new Map((linksByEntity.get(s.id) ?? []).map((l) => [heldKey(l), l]));
+    // Each link the survivor holds, as the file leaves it so far: a drop
+    // gives it the less certain attribution certainty of the two.
+    const keptContent = new Map([...byId(linksByEntity.get(s.id) ?? []), ...repoints.after]);
     const scope = eq(entities.federationId, s.federationId);
     let held = functionsOf(s.id);
     for (const { row, loser } of g.pairs) {
       const links = linksByEntity.get(loser.id) ?? [];
-      const linkPlan = composeLinkMoves(db, "entity", s.id, links, holds, opts.userId, opts.now, repoints.after, opts.actedAs ?? null);
-      for (const l of links) if (!holds.has(heldKey(l))) holds.set(heldKey(l), l.id);
+      const linkPlan = composeLinkMoves(db, "entity", s.id, links, holds, opts.userId, opts.now, repoints.after, opts.actedAs ?? null, null, keptContent);
+      for (const l of links) {
+        if (!holds.has(heldKey(l))) {
+          holds.set(heldKey(l), l.id);
+          keptContent.set(l.id, { ...(repoints.after.get(l.id) ?? l), entityId: s.id });
+        }
+      }
+      for (const [id, after] of linkPlan.keptAfter ?? []) keptContent.set(id, after);
       movedLinks += linkPlan.movedLinks;
       movedInto.set(s.id, (movedInto.get(s.id) ?? 0) + linkPlan.movedLinks);
       droppedLinks += linkPlan.droppedLinks.length;
@@ -907,4 +926,4 @@ export function buildEntityStatements(
 }
 
 
-// @version v0.10.0
+// @version v0.11.0

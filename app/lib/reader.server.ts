@@ -92,7 +92,7 @@
  * repository), and its `childCount` is replaced by the count of
  * published children.
  *
- * @version v0.10.0
+ * @version v0.11.0
  */
 
 import { redirect } from "react-router";
@@ -436,6 +436,8 @@ export interface ReaderEntityLink {
   honorific: string | null;
   function: string | null;
   nameAsRecorded: string | null;
+  /** How certain it is that the record belongs to the person: null when the source states it. */
+  attributionCertainty: string | null;
   createdAt: number;
   entityDisplayName: string;
   entityCode: string | null;
@@ -450,6 +452,8 @@ export interface ReaderPlaceLink {
   placeId: string;
   role: string;
   roleNote: string | null;
+  /** How certain it is that the record belongs to the place: null when the source states it. */
+  attributionCertainty: string | null;
   createdAt: number;
   placeLabel: string;
   placeCode: string | null;
@@ -539,6 +543,7 @@ export async function loadPublishedRecord(
         honorific: descriptionEntities.honorific,
         function: officeSql(),
         nameAsRecorded: descriptionEntities.nameAsRecorded,
+        attributionCertainty: descriptionEntities.attributionCertainty,
         createdAt: descriptionEntities.createdAt,
         entityDisplayName: entities.displayName,
         entityCode: entities.entityCode,
@@ -564,6 +569,7 @@ export async function loadPublishedRecord(
         placeId: descriptionPlaces.placeId,
         role: descriptionPlaces.role,
         roleNote: descriptionPlaces.roleNote,
+        attributionCertainty: descriptionPlaces.attributionCertainty,
         createdAt: descriptionPlaces.createdAt,
         placeLabel: places.label,
         placeCode: places.placeCode,
@@ -620,4 +626,4 @@ export function readerHiddenColumns(): string[] {
   return [...NEVER_RENDERED].filter((column) => column !== "repositoryId");
 }
 
-// @version v0.10.0
+// @version v0.11.0

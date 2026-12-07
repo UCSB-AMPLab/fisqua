@@ -47,7 +47,7 @@
  *   ... --target staging --apply
  *   ... --target production --apply --confirm-production
  *
- * @version v0.9.0
+ * @version v0.11.0
  */
 
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -133,7 +133,7 @@ function readLinks(target: Target, tenantId: string, placeIds: string[]): Map<st
     for (;;) {
       const page = query<Record<string, unknown>>(
         target,
-        `SELECT id, description_id, place_id, ${typed(["role", "role_note", "role_raw", "created_at"])} FROM description_places ` +
+        `SELECT id, description_id, place_id, ${typed(["role", "role_note", "role_raw", "created_at", "attribution_certainty"])} FROM description_places ` +
           `WHERE place_id IN (${list}) AND ${inTenantDescriptions(tenantId)} ` +
           `AND id > ${escapeSql(last)} ORDER BY id LIMIT ${PAGE}`,
       );
@@ -146,6 +146,7 @@ function readLinks(target: Target, tenantId: string, placeIds: string[]): Map<st
           roleNote: storedValue(r, "role_note") as string | null,
           roleRaw: storedValue(r, "role_raw") as string | null,
           createdAt: storedValue(r, "created_at") as number,
+          attributionCertainty: storedValue(r, "attribution_certainty") as string | null,
         };
         const l = out.get(link.placeId as string);
         if (l) l.push(link);
@@ -384,4 +385,4 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   });
 }
 
-// @version v0.9.0
+// @version v0.11.0
