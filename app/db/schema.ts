@@ -62,12 +62,17 @@
  * to keep the OAuth narrative pure and the role-based impersonation
  * columns clean.
  *
- * Sixth, the preservation registry (migrations 0130 and 0133), federation-scoped:
- * `preservationUnits` (the units a collection's bags are built around),
- * `preservationBags` (one row per BagIt bag), `preservationCopies` (one
- * row per copy of a bag at a location) and `preservationEvents`, the
- * append-only ledger of what happened to them, fixity checks among them.
+ * Sixth, the preservation registry (migrations 0130 and 0141), federation-scoped
+ * and shaped by OCFL: `preservationObjects` (one OCFL object per
+ * catalogue unit), `preservationVersions` (one row per version of an
+ * object, one per capture round), `preservationCopies` (one row per copy
+ * of an object at a location) and `preservationEvents`, the append-only
+ * ledger of what happened to them, fixity checks among them.
  * The capability, destination and policy are columns on `federations`.
+ * Intake (migration 0142) adds `preservationIntakeRuns`, one row per
+ * preservation run of a capture volume, `preservationVolumeHolders`, the
+ * run that holds each volume, and `preservationCopyRetryRequests`, the
+ * operator's requests to retry the second copy of an object's version.
  *
  * Seventh, `changelog.decisionId` (migration 0131), for the ruling a
  * change file carries out. 0131 also stored cataloguing queries in
@@ -109,7 +114,7 @@
  * left in the database for migration purity and should be treated as
  * legacy for any future schema work.
  *
- * @version v0.10.0
+ * @version v0.11.0
  */
 
 import { sql } from "drizzle-orm";
@@ -130,6 +135,7 @@ import {
   ENTITY_TYPES,
   CERTAINTY_LEVELS,
   RELATION_CERTAINTIES,
+  ATTRIBUTION_CERTAINTIES,
   PLACE_TYPES,
   ENTITY_ROLES,
   PLACE_ROLES,
@@ -442,6 +448,10 @@ export const federations = sqliteTable(
       enum: ["dropbox", "b2", "nas", "other"],
     }),
     preservationSecondCopyRoot: text("preservation_second_copy_root"),
+    // The Dropbox namespace the second copy's root lies in (migration
+    // 0144): the id of a team's root namespace, digits only, for a root
+    // inside a team folder; NULL for the personal space.
+    preservationSecondCopyRootNamespace: text("preservation_second_copy_root_namespace"),
     preservationSecretPrefix: text("preservation_secret_prefix"),
     preservationPolicy: text("preservation_policy"),
   },
@@ -1579,6 +1589,11 @@ export const descriptionEntities = sqliteTable(
     relatedTo: text("related_to").references((): AnySQLiteColumn => descriptionEntities.id, { onDelete: "no action" }),
     relationCertainty: text("relation_certainty", { enum: [...RELATION_CERTAINTIES] }),
     attributes: text("attributes").notNull().default("{}"),
+    // How certain it is that the record belongs to this person
+    // (migration 0143): null when the source states the link, otherwise
+    // `probable` or `possible`. Not `relationCertainty`, which is how a
+    // relation between two people is known.
+    attributionCertainty: text("attribution_certainty", { enum: [...ATTRIBUTION_CERTAINTIES] }),
   },
   (table) => [
     index("de_desc_idx").on(table.descriptionId),
@@ -1688,6 +1703,10 @@ export const descriptionPlaces = sqliteTable(
     // `role`. Nullable, no CHECK — see `drizzle/0040_role_raw.sql`.
     roleRaw: text("role_raw"),
     createdAt: integer("created_at").notNull(),
+    // How certain it is that the record belongs to this place
+    // (migration 0143): null when the source states the link, otherwise
+    // `probable` or `possible`.
+    attributionCertainty: text("attribution_certainty", { enum: [...ATTRIBUTION_CERTAINTIES] }),
   },
   (table) => [
     index("dp_desc_idx").on(table.descriptionId),
@@ -2788,10 +2807,10 @@ export const pipelineRuns = sqliteTable(
     federationId: text("federation_id").references(() => federations.id, {
       onDelete: "restrict",
     }),
-    /** Who started the run; null only for a review run a delivery started (0102). */
+    /** Who started the run; null only for a review run a delivery started (0102) or a preservation run (0142). */
     userId: text("user_id").references(() => users.id, { onDelete: "restrict" }),
     kind: text("kind", { enum: [...PIPELINE_LEDGER_RUN_KINDS] }).notNull(),
-    /** Sample or wave; null exactly for a review run (0102). */
+    /** Sample or wave; null exactly for a review run (0102) and a preservation run (0142). */
     purpose: text("purpose", { enum: [...PIPELINE_RUN_PURPOSES] }),
     regeneratesRunId: text("regenerates_run_id"),
     status: text("status", { enum: [...PIPELINE_RUN_STATUSES] })
@@ -3315,6 +3334,16 @@ export const captureDeliveries = sqliteTable(
     calibrationStatus: text("calibration_status", { enum: ["present", "skipped"] }),
     /** Why the shots were skipped, as the unit gave it; only with `skipped` (0128). */
     calibrationSkippedReason: text("calibration_skipped_reason"),
+    /**
+     * When the preservation tick found nothing to preserve for the
+     * delivery, in ms (0142): its masters already in the object's head, or
+     * a fault of its own. Later ticks leave it out.
+     */
+    preservationConsideredAt: integer("preservation_considered_at"),
+    /** Why the tick found nothing to preserve (0142): `unchanged`, or the refusal's code. */
+    preservationConsideredReason: text("preservation_considered_reason"),
+    /** The revision of the delivery's capture QC set when it was considered (0142); a later revision makes it eligible again. */
+    preservationConsideredRevision: integer("preservation_considered_revision"),
   },
   (table) => [
     primaryKey({ columns: [table.tenantId, table.id] }),
@@ -3741,15 +3770,17 @@ export const duplicateCandidates = sqliteTable(
 );
 
 // ---------------------------------------------------------------------------
-// Preservation registry (migration 0130), federation-scoped. The `enum:`
-// hints mirror the SQL CHECKs in the migration, which Drizzle does not
-// model; nor does it model the append-only triggers on
-// `preservation_events`. Timestamps are epoch milliseconds.
+// Preservation registry (migrations 0130 and 0141), federation-scoped and
+// shaped by OCFL objects and versions. The `enum:` hints mirror the SQL
+// CHECKs in the migration, which Drizzle does not model; nor does it
+// model the append-only triggers on `preservation_events` or the
+// composite foreign keys, which carry the workspace (`tenant_id`) in
+// every key within the registry and live in migration 0141.
+// Timestamps are epoch milliseconds.
 // ---------------------------------------------------------------------------
 
-export const PRESERVATION_STAGES = ["captures", "publications", "document", "issues", "ocr"] as const;
-export const PRESERVATION_PAYLOAD_LAYOUTS = ["captures", "captures-by-pass", "base-corrections"] as const;
-export const PRESERVATION_BAG_STATES = ["current", "superseded"] as const;
+export const PRESERVATION_OBJECT_STATES = ["active", "withdrawn"] as const;
+export const PRESERVATION_DIGEST_ALGORITHMS = ["sha256"] as const;
 export const PRESERVATION_LOCATION_TYPES = [
   "b2",
   "dropbox",
@@ -3761,36 +3792,41 @@ export const PRESERVATION_LOCATION_TYPES = [
 ] as const;
 export const PRESERVATION_COPY_ROLES = ["canonical", "offsite", "local", "offline"] as const;
 export const PRESERVATION_OBJECT_LOCKS = ["none", "compliance"] as const;
-export const PRESERVATION_COPY_STATES = ["present", "missing", "decommissioned"] as const;
+export const PRESERVATION_COPY_STATES = ["present", "missing", "retired"] as const;
 export const PRESERVATION_EVENT_KINDS = [
-  "registered",
-  "bag-created",
+  "object-registered",
+  "version-added",
   "copy-added",
+  "copy-missing",
+  "copy-retired",
   "fixity-check",
-  "transfer",
-  "superseded",
-  "decommissioned",
+  "object-withdrawn",
 ] as const;
 export const PRESERVATION_EVENT_RESULTS = ["pass", "fail", "partial"] as const;
 export const PRESERVATION_EVENT_METHODS = [
+  "ocfl-validate",
   "bagit-full",
   "manifest-compare",
   "payload-oxum",
   "rclone-check",
   "md5-crosscheck",
 ] as const;
-export const PRESERVATION_EVENT_ORIGINS = ["run", "imported"] as const;
+export const PRESERVATION_EVENT_ORIGINS = ["run", "imported", "operator"] as const;
 export const PRESERVATION_SECOND_COPY_TYPES = ["dropbox", "b2", "nas", "other"] as const;
+/** The form of a Dropbox root namespace id (migration 0144): 1 to 20 digits. */
+export const DROPBOX_ROOT_NAMESPACE_PATTERN = /^[0-9]{1,20}$/;
 
-// One row per unit a collection's bags are built around. `unitKind` is
-// free text (box, volume, fonds-volume, year, issue-range, issue,
-// signature-range, tomo, ...). `referenceCode` is the unit's Fisqua
-// reference code, unique within its workspace of the federation
-// (migration 0133), so a code may recur in another workspace; `descriptionId` links the
-// catalogued description and is cleared when that description is
-// deleted. `tenantId` attributes the unit to a workspace.
-export const preservationUnits = sqliteTable(
-  "preservation_units",
+// One row per OCFL object, one object per catalogue unit. `ocflId` is
+// `<collection prefix>/<reference code>`, unique in the federation, and
+// also the object's path under the storage layout. `referenceCode` is
+// unique within the workspace (`tenantId`) of the federation.
+// `descriptionId` links the description, at most one object per
+// description in a workspace, and is cleared when that description is
+// deleted. `headVersion` and `inventorySha256` describe the head
+// inventory. An object is never deleted; one taken out of preservation
+// is `withdrawn`.
+export const preservationObjects = sqliteTable(
+  "preservation_objects",
   {
     id: text("id").primaryKey(),
     federationId: text("federation_id")
@@ -3799,88 +3835,116 @@ export const preservationUnits = sqliteTable(
     tenantId: text("tenant_id")
       .notNull()
       .references(() => tenants.id, { onDelete: "restrict" }),
+    ocflId: text("ocfl_id").notNull(),
     referenceCode: text("reference_code").notNull(),
-    unitKind: text("unit_kind").notNull(),
     descriptionId: text("description_id").references(() => descriptions.id, { onDelete: "set null" }),
-    title: text("title"),
-    dates: text("dates"),
+    unitKind: text("unit_kind").notNull(),
     preservationScope: integer("preservation_scope", { mode: "boolean" }).notNull().default(true),
     publicationScope: integer("publication_scope", { mode: "boolean" }).notNull().default(false),
+    headVersion: integer("head_version").notNull(),
+    digestAlgorithm: text("digest_algorithm", { enum: PRESERVATION_DIGEST_ALGORITHMS }).notNull().default("sha256"),
+    inventorySha256: text("inventory_sha256").notNull(),
+    state: text("state", { enum: PRESERVATION_OBJECT_STATES }).notNull().default("active"),
     createdAt: integer("created_at").notNull(),
     updatedAt: integer("updated_at").notNull(),
   },
   (table) => [
-    uniqueIndex("preservation_units_reference_idx").on(table.federationId, table.tenantId, table.referenceCode),
-    index("preservation_units_tenant_idx").on(table.tenantId),
-    index("preservation_units_description_idx").on(table.descriptionId),
+    uniqueIndex("preservation_objects_ocfl_id_idx").on(table.federationId, table.ocflId),
+    uniqueIndex("preservation_objects_reference_idx").on(table.federationId, table.tenantId, table.referenceCode),
+    uniqueIndex("preservation_objects_description_idx")
+      .on(table.descriptionId, table.tenantId)
+      .where(sql`description_id IS NOT NULL`),
+    uniqueIndex("preservation_objects_tenant_key_idx").on(table.tenantId, table.id),
+    uniqueIndex("preservation_objects_federation_key_idx").on(table.federationId, table.tenantId, table.id),
+    index("preservation_objects_federation_id_idx").on(table.federationId, table.id),
   ],
 );
 
-// One row per BagIt bag. `unitId` is null for a collection-level bag.
-// A unit may hold more than one current captures bag (an earlier capture
-// generation, named in `generation`, beside the main one). A corrected
-// bag names the bag it replaces in `supersedesBagId`; the self-reference
-// omits `.references()` as the other tree columns do, and the FK lives
-// in the migration. `bagInfo` is the whole `bag-info.txt` as a JSON
-// object.
-export const preservationBags = sqliteTable(
-  "preservation_bags",
+// One row per version of an object, keyed by object and `number` (1,
+// 2, ...). `created`, `message`, `userName` and `userAddress` are the
+// inventory's values for the version. `fileCount` and `byteCount` count
+// the version's state. `deliveryId`, with `tenantId`, names the capture
+// delivery the version came from (a composite foreign key in 0141).
+export const preservationVersions = sqliteTable(
+  "preservation_versions",
   {
-    id: text("id").primaryKey(),
-    federationId: text("federation_id")
+    tenantId: text("tenant_id")
       .notNull()
-      .references(() => federations.id, { onDelete: "restrict" }),
-    unitId: text("unit_id").references(() => preservationUnits.id, { onDelete: "restrict" }),
-    bagIdentifier: text("bag_identifier").notNull(),
-    stage: text("stage", { enum: PRESERVATION_STAGES }).notNull(),
-    payloadLayout: text("payload_layout", { enum: PRESERVATION_PAYLOAD_LAYOUTS }).notNull(),
-    generation: text("generation"),
-    payloadOxum: text("payload_oxum"),
-    manifestSha256: text("manifest_sha256"),
-    tagmanifestSha256: text("tagmanifest_sha256"),
-    bagInfo: text("bag_info"),
-    baggingDate: text("bagging_date"),
-    supersedesBagId: text("supersedes_bag_id"),
-    state: text("state", { enum: PRESERVATION_BAG_STATES }).notNull().default("current"),
-    createdAt: integer("created_at").notNull(),
-    updatedAt: integer("updated_at").notNull(),
+      .references(() => tenants.id, { onDelete: "restrict" }),
+    /** With `tenantId`, the object's key (a composite foreign key in 0141). */
+    objectId: text("object_id").notNull(),
+    number: integer("number").notNull(),
+    created: text("created").notNull(),
+    message: text("message").notNull(),
+    userName: text("user_name"),
+    userAddress: text("user_address"),
+    fileCount: integer("file_count").notNull(),
+    byteCount: integer("byte_count").notNull(),
+    deliveryId: text("delivery_id"),
+    inventorySha256: text("inventory_sha256").notNull(),
+    recordedAt: integer("recorded_at").notNull(),
   },
   (table) => [
-    uniqueIndex("preservation_bags_identifier_idx").on(table.federationId, table.bagIdentifier),
-    index("preservation_bags_unit_idx").on(table.unitId),
-    index("preservation_bags_supersedes_idx").on(table.supersedesBagId),
+    primaryKey({ columns: [table.objectId, table.number] }),
+    uniqueIndex("preservation_versions_tenant_key_idx").on(table.tenantId, table.objectId, table.number),
+    index("preservation_versions_delivery_idx")
+      .on(table.tenantId, table.deliveryId)
+      .where(sql`delivery_id IS NOT NULL`),
   ],
 );
 
-// One row per copy of a bag at a location: a bucket and key prefix, a
-// Dropbox path, a NAS path or a media label in `locator`.
+// One row per copy of an object at a location: a bucket and key prefix,
+// a Dropbox path, a NAS path or a media label in `locator`.
+// `headVersionSeen` is the head version the copy last verified, null
+// until one is. A copy is never deleted; one no longer kept is `retired`.
+// The four `lastCheck*` columns hold the copy's latest full fixity check
+// as the ledger's `latestCheckOf` chooses it (its event id, result,
+// `occurred_at` and `recorded_at`), all null until one is recorded; the
+// writers keep them with `recordLatestCheckSql`
+// (`app/lib/preservation/copy-status-sql.ts`) in the batch that inserts
+// the check.
 export const preservationCopies = sqliteTable(
   "preservation_copies",
   {
     id: text("id").primaryKey(),
-    bagId: text("bag_id")
+    tenantId: text("tenant_id")
       .notNull()
-      .references(() => preservationBags.id, { onDelete: "restrict" }),
+      .references(() => tenants.id, { onDelete: "restrict" }),
+    /** With `tenantId`, the object's key (a composite foreign key in 0141). */
+    objectId: text("object_id").notNull(),
     locationType: text("location_type", { enum: PRESERVATION_LOCATION_TYPES }).notNull(),
     locator: text("locator").notNull(),
     role: text("role", { enum: PRESERVATION_COPY_ROLES }).notNull(),
     objectLock: text("object_lock", { enum: PRESERVATION_OBJECT_LOCKS }).notNull().default("none"),
     retainUntil: integer("retain_until"),
     state: text("state", { enum: PRESERVATION_COPY_STATES }).notNull().default("present"),
+    headVersionSeen: integer("head_version_seen"),
     createdAt: integer("created_at").notNull(),
     updatedAt: integer("updated_at").notNull(),
+    lastCheckEventId: text("last_check_event_id"),
+    lastCheckResult: text("last_check_result", { enum: PRESERVATION_EVENT_RESULTS }),
+    lastCheckAt: integer("last_check_at"),
+    lastCheckRecordedAt: integer("last_check_recorded_at"),
   },
-  (table) => [uniqueIndex("preservation_copies_location_idx").on(table.bagId, table.locationType, table.locator)],
+  (table) => [
+    uniqueIndex("preservation_copies_location_idx").on(table.objectId, table.locationType, table.locator),
+    uniqueIndex("preservation_copies_tenant_key_idx").on(table.tenantId, table.objectId, table.id),
+    index("preservation_copies_status_idx").on(
+      table.objectId, table.state, table.lastCheckResult, table.lastCheckAt, table.locationType, table.role, table.headVersionSeen,
+    ),
+  ],
 );
 
 // The append-only ledger (BEFORE UPDATE / BEFORE DELETE triggers RAISE
 // ABORT, and a BEFORE INSERT trigger refuses an id already present). The
 // table is WITHOUT ROWID in the migration, which Drizzle does not model;
-// queries are unaffected. `bagId` and `copyId` carry no FK, so an event outlives the bag
-// or copy it names. `origin` is `run` for an event Fisqua ran and
-// `imported` for one taken from records, whose document or file is named
-// in `source`. `occurredAt` is when it happened, `recordedAt` when the
-// row was written.
+// queries are unaffected. An event names its object, and the version and
+// copy it concerns when it concerns one, by keys that carry the
+// workspace, so it can name only a version or copy of its own object.
+// `origin` is `run` for an event Fisqua ran, `imported` for one taken
+// from records, whose document or file is named in `source`, and
+// `operator` for one an operator recorded by hand. `occurredAt` is when
+// it happened, `recordedAt` when the row was written.
 export const preservationEvents = sqliteTable(
   "preservation_events",
   {
@@ -3888,7 +3952,11 @@ export const preservationEvents = sqliteTable(
     federationId: text("federation_id")
       .notNull()
       .references(() => federations.id, { onDelete: "restrict" }),
-    bagId: text("bag_id").notNull(),
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "restrict" }),
+    objectId: text("object_id").notNull(),
+    version: integer("version"),
     copyId: text("copy_id"),
     kind: text("kind", { enum: PRESERVATION_EVENT_KINDS }).notNull(),
     result: text("result", { enum: PRESERVATION_EVENT_RESULTS }),
@@ -3901,9 +3969,9 @@ export const preservationEvents = sqliteTable(
     recordedAt: integer("recorded_at").notNull(),
   },
   (table) => [
-    index("preservation_events_bag_idx").on(table.bagId, table.occurredAt),
-    index("preservation_events_copy_idx").on(table.copyId, table.occurredAt),
-    index("preservation_events_federation_idx").on(table.federationId),
+    index("preservation_events_object_idx").on(table.objectId, table.occurredAt),
+    index("preservation_events_copy_idx").on(table.copyId, table.kind, table.occurredAt),
+    index("preservation_events_federation_order_idx").on(table.federationId, table.occurredAt, table.id),
   ],
 );
 
@@ -4010,4 +4078,108 @@ export const taskEvents = sqliteTable(
   (table) => [index("task_events_task_idx").on(table.taskId, table.createdAt)],
 );
 
-// @version v0.10.0
+// One row per preservation run (migration 0142): the capture volume and
+// delivery it preserves, the federation, the OCFL id of the object and
+// the version the run writes (for a copy-only run, the version whose
+// second copy it makes), whether it only writes the second copy and which
+// attempt it is, the SHA-256 of its spec and of the round's master
+// SHA-256s, what the runner's report must match (`expect`, JSON), what
+// the report said, and when. A run whose canonical copy failed part-way
+// is `needs_review` until an operator records it cleared (`clearedAt`,
+// `clearedBy`). A later version whose second copy failed while the
+// registry held no Dropbox copy of the version before it is
+// `second_copy_waiting`, and spends no copy retry until one is held.
+export const PRESERVATION_INTAKE_STATUSES = ["dispatched", "dispatch_unknown", "done", "second_copy_failed", "second_copy_waiting", "failed", "needs_review", "aborted"] as const;
+export const preservationIntakeRuns = sqliteTable(
+  "preservation_intake_runs",
+  {
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "restrict" }),
+    runId: text("run_id")
+      .notNull()
+      .references(() => pipelineRuns.id, { onDelete: "restrict" }),
+    federationId: text("federation_id")
+      .notNull()
+      .references(() => federations.id, { onDelete: "restrict" }),
+    pipelineVolumeId: text("pipeline_volume_id")
+      .notNull()
+      .references(() => pipelineVolumes.id, { onDelete: "restrict" }),
+    /** With `tenantId`, the delivery's key (a composite foreign key in 0142). */
+    deliveryId: text("delivery_id").notNull(),
+    ocflId: text("ocfl_id").notNull(),
+    version: integer("version").notNull(),
+    copyOnly: integer("copy_only", { mode: "boolean" }).notNull().default(false),
+    attempt: integer("attempt").notNull().default(1),
+    /** The revision of the delivery's capture QC set the run started from; 0 for none. */
+    qcRevision: integer("qc_revision").notNull().default(0),
+    specSha256: text("spec_sha256").notNull(),
+    mastersSetSha256: text("masters_set_sha256").notNull(),
+    expect: text("expect").notNull(),
+    status: text("status", { enum: PRESERVATION_INTAKE_STATUSES }).notNull().default("dispatched"),
+    claimId: text("claim_id"),
+    idempotencyKey: text("idempotency_key"),
+    bodySha256: text("body_sha256"),
+    storedResponse: text("stored_response"),
+    error: text("error"),
+    reportedAt: integer("reported_at"),
+    /** The report's warnings, a JSON array of strings; they change nothing registered. */
+    warnings: text("warnings"),
+    /** When an operator cleared a run held for review, and who (a user id); only on `needs_review`. */
+    clearedAt: integer("cleared_at"),
+    clearedBy: text("cleared_by"),
+    createdAt: integer("created_at").notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.tenantId, table.runId] }),
+    index("preservation_intake_runs_volume_idx").on(table.tenantId, table.pipelineVolumeId, table.createdAt),
+    index("preservation_intake_runs_delivery_idx").on(table.tenantId, table.deliveryId, table.createdAt),
+    index("preservation_intake_runs_object_idx").on(table.federationId, table.ocflId, table.version, table.createdAt),
+    index("preservation_intake_runs_status_idx").on(table.status, table.createdAt),
+  ],
+);
+
+// One row per capture volume that has had a preservation run (migration
+// 0142): the run that holds the volume, the one that claimed it last.
+// The claim batch sets it; only the holder's report is taken.
+export const preservationVolumeHolders = sqliteTable(
+  "preservation_volume_holders",
+  {
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "restrict" }),
+    pipelineVolumeId: text("pipeline_volume_id")
+      .notNull()
+      .references(() => pipelineVolumes.id, { onDelete: "restrict" }),
+    /** With `tenantId`, the holding intake run's key (a composite foreign key in 0142). */
+    runId: text("run_id").notNull(),
+    claimedAt: integer("claimed_at").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.tenantId, table.pipelineVolumeId] })],
+);
+
+// One row per operator request to retry the second copy of an object's
+// version (migration 0142, `fisqua preservation retry-copy`); `actor` is
+// the user's id. The object and version keys carry the workspace and the
+// federation. A request starts the version's copy attempts again.
+export const preservationCopyRetryRequests = sqliteTable(
+  "preservation_copy_retry_requests",
+  {
+    id: text("id").primaryKey(),
+    federationId: text("federation_id")
+      .notNull()
+      .references(() => federations.id, { onDelete: "restrict" }),
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "restrict" }),
+    /** With `federationId` and `tenantId`, the object's key (a composite foreign key in 0142). */
+    objectId: text("object_id").notNull(),
+    /** With `tenantId` and `objectId`, the version's key (a composite foreign key in 0142). */
+    version: integer("version").notNull(),
+    actor: text("actor").notNull(),
+    requestedAt: integer("requested_at").notNull(),
+  },
+  (table) => [index("preservation_copy_retry_requests_object_idx").on(table.objectId, table.version, table.requestedAt)],
+);
+
+// @version v0.11.0

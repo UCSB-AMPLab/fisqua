@@ -46,23 +46,34 @@
  *                 duplicate candidates; it takes no file and needs
  *                 `--confirm-production` against production
  *                 (`scripts/lib/duplicates-cli/`);
- *   preservation  two verbs: `register`, which records the BagIt bags under
- *                 a prefix of the federation's preservation bucket in the
- *                 registry, read from each bag's own tag files: a unit per
- *                 reference code, a bag, a canonical copy and a
- *                 `registered` event each, and one imported fixity check
- *                 per row of a reviewed checks file, acting as a platform
- *                 admin, an admin of the federation's lead workspace or a
- *                 steward of the federation;
- *                 and `check`, which downloads and hashes the selected
- *                 copies of registered bags at one location (`--bag`,
- *                 `--prefix` or `--due`) on this machine, compares them
- *                 with their manifests, and records one `fixity-check`
- *                 event per copy, each written as soon as its bag is
- *                 checked; both take `plan` and `apply` as below, except
+ *   preservation  four verbs: `register`, which records the OCFL objects of
+ *                 the federation's preservation bucket (one collection
+ *                 with `--prefix`, one object with `--object`) in the
+ *                 registry, each checked against OCFL 1.1 and Fisqua's
+ *                 policy: an object, a row per version, a canonical copy
+ *                 and the `object-registered` and `copy-added` events, the
+ *                 new versions of an object whose head grew, and one
+ *                 imported fixity check per row of a reviewed checks file;
+ *                 with `--location dropbox:<root>`, the Dropbox copies of
+ *                 objects already registered, each verified against the
+ *                 registry's inventory of the version it holds; all
+ *                 acting as a platform admin, an admin of the federation's
+ *                 lead workspace or a steward of the federation;
+ *                 `check`, which downloads and hashes the selected
+ *                 copies of registered OCFL objects at one location (all
+ *                 of them, `--object` or `--prefix`) on this machine,
+ *                 checks each against its inventory and the registry,
+ *                 and records one `fixity-check` event per copy, each
+ *                 written as soon as that copy is checked; both take `plan` and `apply` as below, except
  *                 that their plans write no SQL file, and before an apply
- *                 they print the database's bookmark
- *                 (`scripts/lib/preservation-cli/`).
+ *                 they print the database's bookmark; `retry-copy`, which
+ *                 records a request to retry the failed second copy of an
+ *                 object's head version, starting its copy-only attempts
+ *                 again; and `intake-cleared`, which records a
+ *                 preservation run held for review (its canonical copy
+ *                 failed part-way) as dealt with, so the volume's
+ *                 preservation runs may start again; both plan and apply
+ *                 as `register` does (`scripts/lib/preservation-cli/`).
  *
  * `export` has no plan or apply: it only reads, one SELECT at a time, at
  * least 1 s apart, checking the sign-in page every 20 statements, waiting
@@ -82,12 +93,14 @@
  * only in the environment of each call, its key read from the operator's
  * Keychain (service `fisqua-ops`) each time; `preservation check` reads a
  * `dropbox:` location through the Dropbox remote of the operator's own
- * rclone config (`dropbox`, or `--dropbox-remote`). Their reports and SQL
+ * rclone config (`dropbox`, or `--dropbox-remote`), as `preservation
+ * register` does, in the Dropbox root namespace the federation records
+ * when it records one. Their reports and SQL
  * files are named as below, `.import/preservation-register_...` and
  * `.import/preservation-check_<target>_<stamp>-<suffix>`, the check's SQL
- * one file per bag (`-NNNN.sql`). The bookmark is `wrangler d1
+ * one file per copy (`-NNNN.sql`). The bookmark is `wrangler d1
  * time-travel info`'s; an apply to production stops without one. The
- * first Ctrl-C stops a check once the bag in flight is recorded.
+ * first Ctrl-C stops a check once the copy in flight is recorded.
  *
  * `publish` has no plan or apply either. `publish start` checks what
  * `POST /api/publish` checks, inserts the run with the API's own
@@ -153,8 +166,8 @@
  * For `preservation register` and `preservation check` of B2, the Keychain
  * entries `fisqua-ops` / `B2_APPLICATION_KEY_ID` and `B2_APPLICATION_KEY`
  * (a key that can list and read the preservation bucket), and `rclone` on
- * the PATH; for `preservation check` of Dropbox, a Dropbox remote in the
- * operator's rclone config.
+ * the PATH; for `preservation register` and `preservation check` of
+ * Dropbox, a Dropbox remote in the operator's rclone config.
  *
  * Usage:
  *   npx tsx scripts/fisqua.ts authorities plan <file> --target staging --tenant <slug> --actor-email <email>
@@ -181,16 +194,22 @@
  *   npx tsx scripts/fisqua.ts duplicates rebuild --target staging [--batch 2000]
  *   npx tsx scripts/fisqua.ts duplicates rebuild --target production --confirm-production
  *   npx tsx scripts/fisqua.ts preservation register plan --target staging --federation <slug> \
- *     --location b2:<bucket> --prefix co-ahr/ --actor-email <email> --unit-kind <kind> [--collection-bags <file>] \
+ *     --location b2:<bucket> [--prefix co-ahrb/] [--object <ocfl id>] --actor-email <email> --unit-kind <kind> \
  *     [--checks <file>]
  *   npx tsx scripts/fisqua.ts preservation register apply --target production ... --confirm-production
+ *   npx tsx scripts/fisqua.ts preservation register plan --target staging --federation <slug> \
+ *     --location "dropbox:<second copy root>" [--dropbox-remote <name>] [--prefix co-ahrb/] [--object <ocfl id>] --actor-email <email>
  *   npx tsx scripts/fisqua.ts preservation check plan --target staging --federation <slug> --actor-email <email> \
- *     --location b2:<bucket> --method bagit-full --due [--workers N]
+ *     --location b2:<bucket> [--object <ocfl id> ...] [--workers N]
  *   npx tsx scripts/fisqua.ts preservation check apply --target production --federation <slug> --actor-email <email> \
- *     --location dropbox:<root> [--dropbox-remote <name>] --method manifest-compare --prefix co-ahr/ \
+ *     --location dropbox:<root> [--dropbox-remote <name>] --prefix co-ahr/ \
  *     [--not-checked-since <date>] --confirm-production
+ *   npx tsx scripts/fisqua.ts preservation retry-copy plan --target production --federation <slug> --object <ocfl id> \
+ *     --actor-email <email>
+ *   npx tsx scripts/fisqua.ts preservation intake-cleared apply --target production --federation <slug> --volume <code> \
+ *     --actor-email <email> --confirm-production
  *
- * @version v0.10.0
+ * @version v0.11.0
  */
 
 import { execFileSync } from "node:child_process";
@@ -226,16 +245,31 @@ import {
   parseDescriptionsArgs,
   runDescriptions,
 } from "./lib/descriptions-cli/run";
-import { rcloneBagStore, rcloneConfigFile, rcloneDropboxStore } from "./lib/preservation-cli/rclone";
+import {
+  DEFAULT_DROPBOX_REMOTE,
+  rcloneBagStore,
+  rcloneConfigFile,
+  rcloneDropboxStore,
+  readDropboxRootNamespace,
+} from "./lib/preservation-cli/rclone";
 import {
   exitCodeOf as preservationCheckExitCodeOf,
   parseCheckArgs,
   runPreservationCheck,
 } from "./lib/preservation-cli/check";
 import {
+  exitCodeOf as preservationRetryCopyExitCodeOf,
+  parseRetryCopyArgs,
+  runPreservationRetryCopy,
+} from "./lib/preservation-cli/retry-copy";
+import {
+  exitCodeOf as preservationIntakeClearedExitCodeOf,
+  parseIntakeClearedArgs,
+  runPreservationIntakeCleared,
+} from "./lib/preservation-cli/intake-cleared";
+import {
   exitCodeOf as preservationExitCodeOf,
   parseChecksFile,
-  parseCollectionBags,
   parseRegisterArgs,
   runPreservationRegister,
 } from "./lib/preservation-cli/register";
@@ -406,8 +440,8 @@ function d1Bookmark(target: "staging" | "production"): string | null {
 
 /**
  * `fisqua preservation check plan|apply ...`. The first Ctrl-C stops the
- * run once the bag in flight is recorded (its rclone, stopped by the same
- * Ctrl-C, makes that check partial); a second one exits at once.
+ * run once the copy in flight is recorded (its rclone, stopped by the same
+ * Ctrl-C, makes that check partial or failed); a second one exits at once.
  */
 async function preservationCheck(argv: string[], log: (line: string) => void): Promise<void> {
   const args = parseCheckArgs(argv);
@@ -415,40 +449,63 @@ async function preservationCheck(argv: string[], log: (line: string) => void): P
   const gate = new InterruptGate();
   process.on("SIGINT", () => {
     if (gate.press() === "exit") process.exit(130);
-    log("\nCtrl-C: stopping once the bag in flight is recorded. Ctrl-C again exits at once.");
+    log("\nCtrl-C: stopping once the copy in flight is recorded. Ctrl-C again exits at once.");
   });
   const location = args.location;
+  const providers = providersFor(args);
+  // A root inside a team folder is read in the namespace the federation records.
   const store = location.type === "b2"
     ? rcloneBagStore(location.bucket)
-    : rcloneDropboxStore(location.root, { remote: location.remote, configFile: rcloneConfigFile() });
+    : rcloneDropboxStore(location.root, {
+      remote: location.remote,
+      configFile: rcloneConfigFile(),
+      rootNamespace: await readDropboxRootNamespace(providers.rows, args.federation),
+    });
   const report = await runPreservationCheck(
     args,
-    { ...providersFor(args), store, bookmark: () => d1Bookmark(args.target), interrupted: () => gate.interrupted() },
+    { ...providers, store, bookmark: () => d1Bookmark(args.target), interrupted: () => gate.interrupted() },
     log,
   );
-  if (!apply && report.outcome === "dry run") log("\nPlan only: no bag was read and nothing was written to D1. Run `preservation check apply` to check.");
+  if (!apply && report.outcome === "dry run") log("\nPlan only: no object was read and nothing was written to D1. Run `preservation check apply` to check.");
   process.exitCode = preservationCheckExitCodeOf(report);
 }
 
-/** `fisqua preservation register|check plan|apply ...`. */
+/** `fisqua preservation register|check|retry-copy|intake-cleared plan|apply ...`. */
 async function preservation(argv: string[], log: (line: string) => void): Promise<void> {
   if (argv[1] === "check") {
     await preservationCheck(argv, log);
     return;
   }
+  if (argv[1] === "retry-copy") {
+    const args = parseRetryCopyArgs(argv);
+    const report = await runPreservationRetryCopy(args, { ...providersFor(args), bookmark: () => d1Bookmark(args.target) }, log);
+    if (args.command === "plan" && report.outcome === "dry run") log("\nPlan only: nothing was written to D1. Run `preservation retry-copy apply` to write.");
+    process.exitCode = preservationRetryCopyExitCodeOf(report);
+    return;
+  }
+  if (argv[1] === "intake-cleared") {
+    const args = parseIntakeClearedArgs(argv);
+    const report = await runPreservationIntakeCleared(args, { ...providersFor(args), bookmark: () => d1Bookmark(args.target) }, log);
+    if (args.command === "plan" && report.outcome === "dry run") log("\nPlan only: nothing was written to D1. Run `preservation intake-cleared apply` to write.");
+    process.exitCode = preservationIntakeClearedExitCodeOf(report);
+    return;
+  }
   const args = parseRegisterArgs(argv);
   const apply = args.command === "apply";
+  const providers = providersFor(args);
   const report = await runPreservationRegister(
     args,
+    { checks: args.checksFile ? parseChecksFile(readChangeFile(args.checksFile), path.basename(args.checksFile)) : null },
     {
-      collectionBags: args.collectionBagsFile
-        ? parseCollectionBags(readChangeFile(args.collectionBagsFile), path.basename(args.collectionBagsFile))
-        : [],
-      checks: args.checksFile ? parseChecksFile(readChangeFile(args.checksFile), path.basename(args.checksFile)) : null,
-    },
-    {
-      ...providersFor(args),
-      store: rcloneBagStore(args.location.bucket),
+      ...providers,
+      // A root inside a team folder is read in the namespace the federation records.
+      store: args.location.type === "b2"
+        ? rcloneBagStore(args.location.bucket)
+        : rcloneDropboxStore(args.location.root, {
+          remote: args.location.remote ?? DEFAULT_DROPBOX_REMOTE,
+          configFile: rcloneConfigFile(),
+          rootNamespace: await readDropboxRootNamespace(providers.rows, args.federation),
+        }),
       bookmark: () => d1Bookmark(args.target),
     },
     log,
@@ -545,4 +602,4 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   });
 }
 
-// @version v0.10.0
+// @version v0.11.0

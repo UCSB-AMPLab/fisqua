@@ -13,7 +13,7 @@
  * here so downstream test files share a single import surface for
  * tenant-aware fixtures.
  *
- * @version v0.10.0
+ * @version v0.11.0
  */
 import { env } from "cloudflare:test";
 import { drizzle } from "drizzle-orm/d1";
@@ -180,7 +180,9 @@ export async function applyMigrations() {
       "preservation_second_copy_type TEXT CHECK (preservation_second_copy_type IS NULL OR preservation_second_copy_type IN ('dropbox', 'b2', 'nas', 'other')), " +
       "preservation_second_copy_root TEXT, " +
       "preservation_secret_prefix TEXT, " +
-      "preservation_policy TEXT CHECK (preservation_policy IS NULL OR (json_valid(preservation_policy) AND json_type(preservation_policy) = 'object'))" +
+      "preservation_policy TEXT CHECK (preservation_policy IS NULL OR (json_valid(preservation_policy) AND json_type(preservation_policy) = 'object')), " +
+      // The Dropbox namespace of the second copy's root (migration 0144).
+      "preservation_second_copy_root_namespace TEXT" +
     ")",
   );
   await db.exec("CREATE UNIQUE INDEX IF NOT EXISTS federations_slug_idx ON federations(slug)");
@@ -638,7 +640,7 @@ export async function applyMigrations() {
   // Migration 0125: `function` became `attributes.office`; `related_to`
   // and `relation_certainty` mark a relation side, and the unique index
   // takes `related_to`.
-  await db.exec("CREATE TABLE IF NOT EXISTS description_entities (id TEXT PRIMARY KEY NOT NULL, description_id TEXT NOT NULL REFERENCES descriptions(id) ON DELETE CASCADE, entity_id TEXT NOT NULL REFERENCES entities(id) ON DELETE RESTRICT, role TEXT NOT NULL, role_note TEXT, role_raw TEXT, sequence INTEGER DEFAULT 0 NOT NULL, honorific TEXT, name_as_recorded TEXT, created_at INTEGER NOT NULL, related_to TEXT REFERENCES description_entities(id) ON DELETE NO ACTION, relation_certainty TEXT CHECK (relation_certainty IS NULL OR relation_certainty IN ('doubtful','inferred','derived')), attributes TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(attributes) AND json_type(attributes) = 'object'))");
+  await db.exec("CREATE TABLE IF NOT EXISTS description_entities (id TEXT PRIMARY KEY NOT NULL, description_id TEXT NOT NULL REFERENCES descriptions(id) ON DELETE CASCADE, entity_id TEXT NOT NULL REFERENCES entities(id) ON DELETE RESTRICT, role TEXT NOT NULL, role_note TEXT, role_raw TEXT, sequence INTEGER DEFAULT 0 NOT NULL, honorific TEXT, name_as_recorded TEXT, created_at INTEGER NOT NULL, related_to TEXT REFERENCES description_entities(id) ON DELETE NO ACTION, relation_certainty TEXT CHECK (relation_certainty IS NULL OR relation_certainty IN ('doubtful','inferred','derived')), attributes TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(attributes) AND json_type(attributes) = 'object'), attribution_certainty TEXT CHECK (attribution_certainty IS NULL OR attribution_certainty IN ('probable','possible')))");
   await db.exec("CREATE INDEX IF NOT EXISTS de_desc_idx ON description_entities(description_id)");
   await db.exec("CREATE INDEX IF NOT EXISTS de_entity_role_idx ON description_entities(entity_id, role)");
   await db.exec("CREATE UNIQUE INDEX IF NOT EXISTS de_unique_idx ON description_entities(description_id, entity_id, role, COALESCE(related_to, ''))");
@@ -663,7 +665,8 @@ export async function applyMigrations() {
   await db.exec("CREATE INDEX IF NOT EXISTS duplicate_candidates_id_a_idx ON duplicate_candidates(id_a)");
   await db.exec("CREATE INDEX IF NOT EXISTS duplicate_candidates_id_b_idx ON duplicate_candidates(id_b)");
 
-  await db.exec("CREATE TABLE IF NOT EXISTS description_places (id TEXT PRIMARY KEY NOT NULL, description_id TEXT NOT NULL REFERENCES descriptions(id) ON DELETE CASCADE, place_id TEXT NOT NULL REFERENCES places(id) ON DELETE RESTRICT, role TEXT NOT NULL, role_note TEXT, role_raw TEXT, created_at INTEGER NOT NULL)");
+  // Migration 0143: `attribution_certainty` on both link tables.
+  await db.exec("CREATE TABLE IF NOT EXISTS description_places (id TEXT PRIMARY KEY NOT NULL, description_id TEXT NOT NULL REFERENCES descriptions(id) ON DELETE CASCADE, place_id TEXT NOT NULL REFERENCES places(id) ON DELETE RESTRICT, role TEXT NOT NULL, role_note TEXT, role_raw TEXT, created_at INTEGER NOT NULL, attribution_certainty TEXT CHECK (attribution_certainty IS NULL OR attribution_certainty IN ('probable','possible')))");
   await db.exec("CREATE INDEX IF NOT EXISTS dp_desc_idx ON description_places(description_id)");
   await db.exec("CREATE INDEX IF NOT EXISTS dp_place_role_idx ON description_places(place_id, role)");
   await db.exec("CREATE UNIQUE INDEX IF NOT EXISTS dp_unique_idx ON description_places(description_id, place_id, role)");
@@ -1007,13 +1010,14 @@ export async function applyMigrations() {
     await db.prepare(statement).run();
   }
 
-  // Preservation registry (migration 0130): the federation indexes, the
-  // four tables and the append-only triggers on preservation_events,
-  // statement by statement from the migration.
-  // `tests/schema/preservation-registry-migration.test.ts` checks the
-  // copy against the file. cleanDatabase() drops the triggers, wipes
-  // the events and re-creates them, and wipes copies, bags and units
-  // before descriptions, tenants and federations.
+  // Preservation registry (migrations 0130 and 0141): the federation
+  // indexes, the four tables and the append-only triggers on
+  // preservation_events, statement by statement from the migrations.
+  // `tests/schema/preservation-ocfl-registry-migration.test.ts` checks
+  // the copy against the files. cleanDatabase() drops the triggers,
+  // wipes the events and re-creates them, and wipes copies, versions and
+  // objects before capture deliveries, descriptions, tenants and
+  // federations.
   for (const statement of PRESERVATION_DDL) {
     await db.prepare(statement).run();
   }
@@ -1023,6 +1027,17 @@ export async function applyMigrations() {
   // users they reference. cleanDatabase() drops their triggers, wipes
   // the three tables before those, and re-creates the triggers.
   for (const statement of TASK_ENVELOPE_DDL) {
+    await db.prepare(statement).run();
+  }
+
+  // Preservation intake (migration 0142): the intake runs, the volume
+  // holders and the copy retry requests, which reference runs, volumes,
+  // deliveries, objects and versions, so they come last. cleanDatabase()
+  // wipes all three before the registry and the capture and pipeline
+  // tables. The delivery column of 0142 is in that table's definition
+  // above. `tests/schema/preservation-intake-migration.test.ts` checks
+  // the indexes against the file.
+  for (const statement of PRESERVATION_INTAKE_DDL) {
     await db.prepare(statement).run();
   }
 }
@@ -1157,10 +1172,8 @@ export async function cleanDatabase() {
   }
 
   // preservation_events carries the same append-only triggers (migration
-  // 0130) and the same dance. Its federation FK RESTRICTs federations.
-  // A bag that supersedes another RESTRICTs it, and SQLite checks a
-  // RESTRICT row by row, so the supersede links are cleared before the
-  // tables loop below deletes the bags.
+  // 0141) and the same dance. Its keys RESTRICT objects, versions,
+  // copies, tenants and federations, so it is wiped first.
   await db.exec("DROP TRIGGER IF EXISTS preservation_events_no_update");
   await db.exec("DROP TRIGGER IF EXISTS preservation_events_no_delete");
   await db.exec("DROP TRIGGER IF EXISTS preservation_events_no_replace");
@@ -1168,7 +1181,6 @@ export async function cleanDatabase() {
   for (const statement of PRESERVATION_DDL.filter((s) => s.startsWith("CREATE TRIGGER"))) {
     await db.prepare(statement).run();
   }
-  await db.exec("UPDATE preservation_bags SET supersedes_bag_id = NULL WHERE supersedes_bag_id IS NOT NULL");
 
   // Break the tenants <-> federations circular FK before deleting either:
   // clear tenants.federation_id so federations has no incoming refs, then
@@ -1178,11 +1190,18 @@ export async function cleanDatabase() {
   await db.exec("UPDATE tenants SET federation_id = NULL");
 
   const tables = [
-    // Preservation registry (0130): copies RESTRICT bags, bags RESTRICT
-    // units and federations, units RESTRICT tenants and federations.
+    // Preservation intake (0142): retry requests RESTRICT objects and
+    // versions; volume holders RESTRICT intake runs and volumes; intake
+    // runs RESTRICT runs, volumes, deliveries and federations.
+    "preservation_copy_retry_requests",
+    "preservation_volume_holders",
+    "preservation_intake_runs",
+    // Preservation registry (0141): copies RESTRICT versions and
+    // objects, versions RESTRICT objects and capture deliveries, objects
+    // RESTRICT tenants and federations.
     "preservation_copies",
-    "preservation_bags",
-    "preservation_units",
+    "preservation_versions",
+    "preservation_objects",
     "export_runs",
     "drafts",
     "description_places",
@@ -1645,7 +1664,7 @@ const MEDIA_PIPELINE_DDL: readonly string[] = [
   tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT,
   federation_id TEXT REFERENCES federations(id) ON DELETE RESTRICT,
   user_id TEXT REFERENCES users(id) ON DELETE RESTRICT,
-  kind TEXT NOT NULL CHECK (kind IN ('volume_run','item_pdf','review_run')),
+  kind TEXT NOT NULL CHECK (kind IN ('volume_run','item_pdf','review_run','preserve_volume')),
   purpose TEXT CHECK (purpose IS NULL OR purpose IN ('sample','wave')),
   regenerates_run_id TEXT,
   status TEXT NOT NULL DEFAULT 'pending'
@@ -1674,8 +1693,8 @@ const MEDIA_PIPELINE_DDL: readonly string[] = [
   CHECK ((status IN ('pending','dispatched','running') AND token_revoked_at IS NULL)
       OR (status IN ('completed','error','cancelled') AND token_revoked_at IS NOT NULL)
       OR status = 'halted'),
-  CHECK ((kind = 'review_run') = (purpose IS NULL)),
-  CHECK (kind = 'review_run' OR user_id IS NOT NULL)
+  CHECK ((kind IN ('review_run','preserve_volume')) = (purpose IS NULL)),
+  CHECK (kind IN ('review_run','preserve_volume') OR user_id IS NOT NULL)
 )`,
   "CREATE INDEX IF NOT EXISTS pipeline_runs_tenant_idx ON pipeline_runs (tenant_id, created_at)",
   "CREATE INDEX IF NOT EXISTS pipeline_runs_open_idx ON pipeline_runs (token_revoked_at, token_expires_at)",
@@ -1900,6 +1919,9 @@ const CAPTURE_LINK_DDL: readonly string[] = [
   rejected_records INTEGER NOT NULL DEFAULT 0 CHECK (rejected_records >= 0),
   calibration_status TEXT CHECK (calibration_status IS NULL OR calibration_status IN ('present','skipped')),
   calibration_skipped_reason TEXT CHECK (calibration_skipped_reason IS NULL OR calibration_status = 'skipped'),
+  preservation_considered_at INTEGER,
+  preservation_considered_reason TEXT,
+  preservation_considered_revision INTEGER,
   PRIMARY KEY (tenant_id, id),
   CHECK ((route = 'link') = (scanner_id IS NOT NULL)),
   CHECK ((state = 'superseded') = (superseded_by IS NOT NULL)),
@@ -2163,88 +2185,169 @@ const CAPTURE_QC_DDL: readonly string[] = [
   `CREATE INDEX IF NOT EXISTS capture_pairing_limits_window_idx ON capture_pairing_limits (window_start)`,
 ];
 
+/**
+ * Preservation intake (migration 0142): the intake runs, the volume
+ * holders and the copy retry requests, copied from the file with IF NOT
+ * EXISTS added. The file's other changes (the `pipeline_runs` kind and
+ * the delivery column) are in those tables' definitions above.
+ */
+const PRESERVATION_INTAKE_DDL: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS preservation_intake_runs (
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT,
+  run_id TEXT NOT NULL REFERENCES pipeline_runs(id) ON DELETE RESTRICT,
+  federation_id TEXT NOT NULL REFERENCES federations(id) ON DELETE RESTRICT,
+  pipeline_volume_id TEXT NOT NULL REFERENCES pipeline_volumes(id) ON DELETE RESTRICT,
+  delivery_id TEXT NOT NULL,
+  ocfl_id TEXT NOT NULL,
+  version INTEGER NOT NULL CHECK (version >= 1),
+  copy_only INTEGER NOT NULL DEFAULT 0 CHECK (copy_only IN (0, 1)),
+  attempt INTEGER NOT NULL DEFAULT 1 CHECK (attempt >= 1),
+  qc_revision INTEGER NOT NULL DEFAULT 0 CHECK (qc_revision >= 0),
+  spec_sha256 TEXT NOT NULL CHECK (length(spec_sha256) = 64),
+  masters_set_sha256 TEXT NOT NULL CHECK (length(masters_set_sha256) = 64),
+  expect TEXT NOT NULL CHECK (json_valid(expect) AND json_type(expect) = 'object'),
+  status TEXT NOT NULL DEFAULT 'dispatched'
+    CHECK (status IN ('dispatched','dispatch_unknown','done','second_copy_failed','second_copy_waiting','failed','needs_review','aborted')),
+  claim_id TEXT,
+  idempotency_key TEXT,
+  body_sha256 TEXT,
+  stored_response TEXT,
+  error TEXT CHECK (error IS NULL OR json_valid(error)),
+  reported_at INTEGER,
+  warnings TEXT CHECK (warnings IS NULL OR (json_valid(warnings) AND json_type(warnings) = 'array')),
+  cleared_at INTEGER,
+  cleared_by TEXT,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (tenant_id, run_id),
+  CHECK (cleared_at IS NULL OR status = 'needs_review'),
+  FOREIGN KEY (tenant_id, delivery_id) REFERENCES capture_deliveries(tenant_id, id) ON DELETE RESTRICT
+);`,
+  "CREATE INDEX IF NOT EXISTS preservation_intake_runs_volume_idx ON preservation_intake_runs (tenant_id, pipeline_volume_id, created_at);",
+  "CREATE INDEX IF NOT EXISTS preservation_intake_runs_delivery_idx ON preservation_intake_runs (tenant_id, delivery_id, created_at);",
+  "CREATE INDEX IF NOT EXISTS preservation_intake_runs_object_idx ON preservation_intake_runs (federation_id, ocfl_id, version, created_at);",
+  "CREATE INDEX IF NOT EXISTS preservation_intake_runs_status_idx ON preservation_intake_runs (status, created_at);",
+  `CREATE TABLE IF NOT EXISTS preservation_volume_holders (
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT,
+  pipeline_volume_id TEXT NOT NULL REFERENCES pipeline_volumes(id) ON DELETE RESTRICT,
+  run_id TEXT NOT NULL,
+  claimed_at INTEGER NOT NULL,
+  PRIMARY KEY (tenant_id, pipeline_volume_id),
+  FOREIGN KEY (tenant_id, run_id) REFERENCES preservation_intake_runs(tenant_id, run_id) ON DELETE RESTRICT
+);`,
+  `CREATE TABLE IF NOT EXISTS preservation_copy_retry_requests (
+  id TEXT PRIMARY KEY NOT NULL,
+  federation_id TEXT NOT NULL REFERENCES federations(id) ON DELETE RESTRICT,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT,
+  object_id TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  actor TEXT NOT NULL,
+  requested_at INTEGER NOT NULL,
+  FOREIGN KEY (federation_id, tenant_id, object_id) REFERENCES preservation_objects(federation_id, tenant_id, id) ON DELETE RESTRICT,
+  FOREIGN KEY (tenant_id, object_id, version) REFERENCES preservation_versions(tenant_id, object_id, number) ON DELETE RESTRICT
+);`,
+  "CREATE INDEX IF NOT EXISTS preservation_copy_retry_requests_object_idx ON preservation_copy_retry_requests (object_id, version, requested_at);",
+];
 
 /**
- * Migration 0130's indexes, tables and triggers, copied from the file
- * with IF NOT EXISTS added, with the units' unique index as migration
- * 0133 replaces it. Its ALTER TABLE statements are folded into the
- * federations CREATE above.
+ * The preservation registry: migration 0130's two indexes on
+ * `federations` (its ALTER TABLE statements are folded into the
+ * federations CREATE above) and the OCFL-shaped tables, indexes and
+ * triggers of migration 0141, which replaced 0130's tables, copied from
+ * the file with IF NOT EXISTS added.
  */
 const PRESERVATION_DDL: readonly string[] = [
   `CREATE UNIQUE INDEX IF NOT EXISTS federations_preservation_bucket_idx ON federations(preservation_bucket) WHERE preservation_bucket IS NOT NULL;`,
   `CREATE UNIQUE INDEX IF NOT EXISTS federations_preservation_secret_prefix_idx ON federations(preservation_secret_prefix) WHERE preservation_secret_prefix IS NOT NULL;`,
-  `CREATE TABLE IF NOT EXISTS preservation_units (
+  `CREATE TABLE IF NOT EXISTS preservation_objects (
   id TEXT PRIMARY KEY NOT NULL,
   federation_id TEXT NOT NULL REFERENCES federations(id) ON DELETE RESTRICT,
   tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT,
+  ocfl_id TEXT NOT NULL CHECK (instr(ocfl_id, '/') > 1 AND substr(ocfl_id, -1) <> '/'),
   reference_code TEXT NOT NULL,
-  unit_kind TEXT NOT NULL,
   description_id TEXT REFERENCES descriptions(id) ON DELETE SET NULL,
-  title TEXT,
-  dates TEXT,
+  unit_kind TEXT NOT NULL,
   preservation_scope INTEGER NOT NULL DEFAULT 1 CHECK (preservation_scope IN (0, 1)),
   publication_scope INTEGER NOT NULL DEFAULT 0 CHECK (publication_scope IN (0, 1)),
+  head_version INTEGER NOT NULL CHECK (head_version >= 1),
+  digest_algorithm TEXT NOT NULL DEFAULT 'sha256' CHECK (digest_algorithm IN ('sha256')),
+  inventory_sha256 TEXT NOT NULL CHECK (length(inventory_sha256) = 64 AND inventory_sha256 NOT GLOB '*[^0-9a-f]*'),
+  state TEXT NOT NULL DEFAULT 'active' CHECK (state IN ('active', 'withdrawn')),
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );`,
-  // Migration 0133: a unit's code is unique within its workspace of the federation.
-  `CREATE UNIQUE INDEX IF NOT EXISTS preservation_units_reference_idx ON preservation_units(federation_id, tenant_id, reference_code);`,
-  `CREATE INDEX IF NOT EXISTS preservation_units_tenant_idx ON preservation_units(tenant_id);`,
-  `CREATE INDEX IF NOT EXISTS preservation_units_description_idx ON preservation_units(description_id);`,
-  `CREATE INDEX IF NOT EXISTS preservation_units_federation_id_idx ON preservation_units(federation_id, id);`,
-  `CREATE TABLE IF NOT EXISTS preservation_bags (
-  id TEXT PRIMARY KEY NOT NULL,
-  federation_id TEXT NOT NULL REFERENCES federations(id) ON DELETE RESTRICT,
-  unit_id TEXT REFERENCES preservation_units(id) ON DELETE RESTRICT,
-  bag_identifier TEXT NOT NULL,
-  stage TEXT NOT NULL CHECK (stage IN ('captures', 'publications', 'document', 'issues', 'ocr')),
-  payload_layout TEXT NOT NULL CHECK (payload_layout IN ('captures', 'captures-by-pass', 'base-corrections')),
-  generation TEXT,
-  payload_oxum TEXT,
-  manifest_sha256 TEXT,
-  tagmanifest_sha256 TEXT,
-  bag_info TEXT CHECK (bag_info IS NULL OR (json_valid(bag_info) AND json_type(bag_info) = 'object')),
-  bagging_date TEXT,
-  supersedes_bag_id TEXT REFERENCES preservation_bags(id) ON DELETE RESTRICT,
-  state TEXT NOT NULL DEFAULT 'current' CHECK (state IN ('current', 'superseded')),
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
+  `CREATE UNIQUE INDEX IF NOT EXISTS preservation_objects_ocfl_id_idx ON preservation_objects(federation_id, ocfl_id);`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS preservation_objects_reference_idx ON preservation_objects(federation_id, tenant_id, reference_code);`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS preservation_objects_description_idx ON preservation_objects(description_id, tenant_id) WHERE description_id IS NOT NULL;`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS preservation_objects_tenant_key_idx ON preservation_objects(tenant_id, id);`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS preservation_objects_federation_key_idx ON preservation_objects(federation_id, tenant_id, id);`,
+  `CREATE INDEX IF NOT EXISTS preservation_objects_federation_id_idx ON preservation_objects(federation_id, id);`,
+  `CREATE TABLE IF NOT EXISTS preservation_versions (
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT,
+  object_id TEXT NOT NULL,
+  number INTEGER NOT NULL CHECK (number >= 1),
+  created TEXT NOT NULL,
+  message TEXT NOT NULL,
+  user_name TEXT,
+  user_address TEXT,
+  file_count INTEGER NOT NULL CHECK (file_count >= 0),
+  byte_count INTEGER NOT NULL CHECK (byte_count >= 0),
+  delivery_id TEXT,
+  inventory_sha256 TEXT NOT NULL CHECK (length(inventory_sha256) = 64 AND inventory_sha256 NOT GLOB '*[^0-9a-f]*'),
+  recorded_at INTEGER NOT NULL,
+  PRIMARY KEY (object_id, number),
+  FOREIGN KEY (tenant_id, object_id) REFERENCES preservation_objects(tenant_id, id) ON DELETE RESTRICT,
+  FOREIGN KEY (tenant_id, delivery_id) REFERENCES capture_deliveries(tenant_id, id) ON DELETE RESTRICT
 );`,
-  `CREATE UNIQUE INDEX IF NOT EXISTS preservation_bags_identifier_idx ON preservation_bags(federation_id, bag_identifier);`,
-  `CREATE INDEX IF NOT EXISTS preservation_bags_unit_idx ON preservation_bags(unit_id);`,
-  `CREATE INDEX IF NOT EXISTS preservation_bags_supersedes_idx ON preservation_bags(supersedes_bag_id);`,
-  `CREATE INDEX IF NOT EXISTS preservation_bags_federation_id_idx ON preservation_bags(federation_id, id);`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS preservation_versions_tenant_key_idx ON preservation_versions(tenant_id, object_id, number);`,
+  `CREATE INDEX IF NOT EXISTS preservation_versions_delivery_idx ON preservation_versions(tenant_id, delivery_id) WHERE delivery_id IS NOT NULL;`,
   `CREATE TABLE IF NOT EXISTS preservation_copies (
   id TEXT PRIMARY KEY NOT NULL,
-  bag_id TEXT NOT NULL REFERENCES preservation_bags(id) ON DELETE RESTRICT,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT,
+  object_id TEXT NOT NULL,
   location_type TEXT NOT NULL CHECK (location_type IN ('b2', 'dropbox', 'nas', 'glacier', 'ucsb-storage', 'physical-media', 'other')),
   locator TEXT NOT NULL,
   role TEXT NOT NULL CHECK (role IN ('canonical', 'offsite', 'local', 'offline')),
   object_lock TEXT NOT NULL DEFAULT 'none' CHECK (object_lock IN ('none', 'compliance')),
   retain_until INTEGER,
-  state TEXT NOT NULL DEFAULT 'present' CHECK (state IN ('present', 'missing', 'decommissioned')),
+  state TEXT NOT NULL DEFAULT 'present' CHECK (state IN ('present', 'missing', 'retired')),
+  head_version_seen INTEGER,
   created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
+  updated_at INTEGER NOT NULL,
+  last_check_event_id TEXT,
+  last_check_result TEXT CHECK (last_check_result IS NULL OR last_check_result IN ('pass', 'fail', 'partial')),
+  last_check_at INTEGER,
+  last_check_recorded_at INTEGER,
+  CHECK ((last_check_event_id IS NULL) = (last_check_result IS NULL) AND (last_check_event_id IS NULL) = (last_check_at IS NULL)
+    AND (last_check_event_id IS NULL) = (last_check_recorded_at IS NULL)),
+  FOREIGN KEY (tenant_id, object_id) REFERENCES preservation_objects(tenant_id, id) ON DELETE RESTRICT,
+  FOREIGN KEY (tenant_id, object_id, head_version_seen) REFERENCES preservation_versions(tenant_id, object_id, number) ON DELETE RESTRICT
 );`,
-  `CREATE UNIQUE INDEX IF NOT EXISTS preservation_copies_location_idx ON preservation_copies(bag_id, location_type, locator);`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS preservation_copies_location_idx ON preservation_copies(object_id, location_type, locator);`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS preservation_copies_tenant_key_idx ON preservation_copies(tenant_id, object_id, id);`,
+  `CREATE INDEX IF NOT EXISTS preservation_copies_status_idx ON preservation_copies(object_id, state, last_check_result, last_check_at, location_type, role, head_version_seen);`,
   `CREATE TABLE IF NOT EXISTS preservation_events (
   id TEXT PRIMARY KEY NOT NULL,
   federation_id TEXT NOT NULL REFERENCES federations(id) ON DELETE RESTRICT,
-  bag_id TEXT NOT NULL,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT,
+  object_id TEXT NOT NULL,
+  version INTEGER,
   copy_id TEXT,
-  kind TEXT NOT NULL CHECK (kind IN ('registered', 'bag-created', 'copy-added', 'fixity-check', 'transfer', 'superseded', 'decommissioned')),
+  kind TEXT NOT NULL CHECK (kind IN ('object-registered', 'version-added', 'copy-added', 'copy-missing', 'copy-retired', 'fixity-check', 'object-withdrawn')),
   result TEXT CHECK (result IS NULL OR result IN ('pass', 'fail', 'partial')),
-  method TEXT CHECK (method IS NULL OR method IN ('bagit-full', 'manifest-compare', 'payload-oxum', 'rclone-check', 'md5-crosscheck')),
-  origin TEXT NOT NULL CHECK (origin IN ('run', 'imported')),
+  method TEXT CHECK (method IS NULL OR method IN ('ocfl-validate', 'bagit-full', 'manifest-compare', 'payload-oxum', 'rclone-check', 'md5-crosscheck')),
+  origin TEXT NOT NULL CHECK (origin IN ('run', 'imported', 'operator')),
   source TEXT,
   detail TEXT CHECK (detail IS NULL OR json_valid(detail)),
   actor TEXT,
   occurred_at INTEGER NOT NULL,
-  recorded_at INTEGER NOT NULL
+  recorded_at INTEGER NOT NULL,
+  CHECK (origin <> 'imported' OR source IS NOT NULL),
+  FOREIGN KEY (federation_id, tenant_id, object_id) REFERENCES preservation_objects(federation_id, tenant_id, id) ON DELETE RESTRICT,
+  FOREIGN KEY (tenant_id, object_id, version) REFERENCES preservation_versions(tenant_id, object_id, number) ON DELETE RESTRICT,
+  FOREIGN KEY (tenant_id, object_id, copy_id) REFERENCES preservation_copies(tenant_id, object_id, id) ON DELETE RESTRICT
 ) WITHOUT ROWID;`,
-  `CREATE INDEX IF NOT EXISTS preservation_events_bag_idx ON preservation_events(bag_id, occurred_at);`,
-  `CREATE INDEX IF NOT EXISTS preservation_events_copy_idx ON preservation_events(copy_id, occurred_at);`,
-  `CREATE INDEX IF NOT EXISTS preservation_events_federation_idx ON preservation_events(federation_id);`,
+  `CREATE INDEX IF NOT EXISTS preservation_events_object_idx ON preservation_events(object_id, occurred_at);`,
+  `CREATE INDEX IF NOT EXISTS preservation_events_copy_idx ON preservation_events(copy_id, kind, occurred_at);`,
   `CREATE INDEX IF NOT EXISTS preservation_events_federation_order_idx ON preservation_events(federation_id, occurred_at, id);`,
   `CREATE TRIGGER IF NOT EXISTS preservation_events_no_update
 BEFORE UPDATE ON preservation_events
@@ -2385,4 +2488,4 @@ BEGIN
 END;`,
 ];
 
-// @version v0.10.0
+// @version v0.11.0

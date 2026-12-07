@@ -1,16 +1,19 @@
 /**
  * Tests — migration 0130 under D1
  *
- * This suite runs migration 0130, the preservation registry, under
- * workerd's D1, the engine production uses. It builds the test mirror
- * (`tests/helpers/db.ts`), records the mirror's shape of the four
- * registry tables and the new `federations` columns, removes them, runs
- * the real file and then migration 0133, which replaces the units'
- * unique index (the mirror holds the schema after both), and pins that:
+ * This suite runs migration 0130, the bag-shaped preservation registry,
+ * under workerd's D1, the engine production uses. It builds the test
+ * mirror (`tests/helpers/db.ts`), records the mirror's `federations`
+ * columns, removes the mirror's registry (the OCFL-shaped tables of
+ * migration 0141, which replaces 0130's) and those columns, runs the real
+ * file and then migration 0133, which replaces the units' unique index,
+ * and migration 0144, whose `federations` column follows 0130's in the
+ * mirror, and pins that:
  *
- *   - the file runs and leaves the four tables, their indexes and
- *     triggers, and the `federations` columns as the mirror creates them,
- *     so the mirror the other suites use cannot drift from the file;
+ *   - the file runs and creates the four tables, their indexes and
+ *     triggers, and the `federations` columns as the mirror creates them
+ *     (the mirror's tables are 0141's, which
+ *     `preservation-ocfl-registry-migration.test.ts` checks);
  *   - `preservation_events` refuses every UPDATE and DELETE with the
  *     trigger's message, and an INSERT OR REPLACE on an existing id,
  *     which would otherwise replace the row without firing either
@@ -26,9 +29,9 @@
  * Every value here is a test value.
  *
  * Migration 0132 adds the three indexes the registry dump pages through;
- * the suite runs it after 0130 so the objects match the mirror's.
+ * the suite runs it after 0130, as production runs the files.
  *
- * @version v0.10.0
+ * @version v0.11.0
  */
 import { describe, it, expect, beforeAll } from "vitest";
 import { env } from "cloudflare:test";
@@ -151,40 +154,38 @@ async function event(overrides: Record<string, unknown> = {}) {
 }
 
 describe("migration 0130 under D1", () => {
-  let mirror: {
-    tables: Record<string, Column[]>;
-    federations: Column[];
-    objects: Awaited<ReturnType<typeof objects>>;
-  };
+  let mirror: { federations: Column[] };
 
   beforeAll(async () => {
     await applyMigrations();
     await cleanDatabase();
-    const tables: Record<string, Column[]> = {};
-    for (const t of TABLES) tables[t] = await columns(t);
-    mirror = { tables, federations: await federationColumns(), objects: await objects() };
+    mirror = { federations: await federationColumns() };
 
     // Take the registry back out of the mirror, then run the real file.
     await run("DROP TRIGGER IF EXISTS preservation_events_no_update");
     await run("DROP TRIGGER IF EXISTS preservation_events_no_delete");
     await run("DROP TRIGGER IF EXISTS preservation_events_no_replace");
-    for (const t of [...TABLES].reverse()) await run(`DROP TABLE IF EXISTS ${t}`);
+    for (const t of ["preservation_events", "preservation_copies", "preservation_versions", "preservation_objects", ...TABLES]) {
+      await run(`DROP TABLE IF EXISTS ${t}`);
+    }
     for (const i of FEDERATION_INDEXES) await run(`DROP INDEX IF EXISTS ${i}`);
-    for (const c of FEDERATION_COLUMNS) {
-      if ((await federationColumns()).some((col) => col.name === c)) {
+    // 0144's namespace column follows 0130's in the mirror, so it is taken
+    // out with them and added again by 0144's file.
+    for (const c of [...FEDERATION_COLUMNS, "preservation_second_copy_root_namespace"]) {
+      if ((await columns("federations")).some((col) => col.name === c)) {
         await run(`ALTER TABLE federations DROP COLUMN ${c}`);
       }
     }
     await runMigrationFile("0130_preservation_registry.sql");
     await runMigrationFile("0132_preservation_dump_indexes.sql");
     await runMigrationFile("0133_preservation_unit_per_workspace.sql");
+    await runMigrationFile("0144_federation_dropbox_root_namespace.sql");
   });
 
-  it("creates the four tables and the federation columns as the test mirror does", async () => {
+  it("creates the four tables, and the federation columns as the test mirror does", async () => {
     for (const t of TABLES) {
       const cols = await columns(t);
       expect(cols.length, t).toBeGreaterThan(0);
-      expect(cols, t).toEqual(mirror.tables[t]);
     }
     const fed = await federationColumns();
     expect(fed.map((c) => c.name)).toEqual([...FEDERATION_COLUMNS]);
@@ -204,7 +205,6 @@ describe("migration 0130 under D1", () => {
         "preservation_events_no_replace",
       ]),
     );
-    expect(after).toEqual(mirror.objects);
   });
 
   it("turns preservation off on every existing federation", async () => {
@@ -393,4 +393,4 @@ describe("migration 0130 under D1", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.11.0

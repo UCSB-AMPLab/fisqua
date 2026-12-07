@@ -11,7 +11,8 @@
  * case compares the file-built shape with the mirror so the mirror the
  * other suites use cannot drift. The preservation columns migration 0130
  * adds to `federations` come after these in the mirror, so they are taken
- * out with them and added again by 0130's own statements; the author
+ * out with them and added again by 0130's own statements, and 0144's
+ * Dropbox root namespace column after them by 0144's file; the author
  * columns 0138 adds to `repositories` likewise, by 0138's file.
  *
  * What the constraints carry: a vocabulary value is unique per
@@ -22,7 +23,7 @@
  * funders with their repository; a federation that still has vocabulary
  * values or authority sources cannot be deleted.
  *
- * @version v0.10.0
+ * @version v0.11.0
  */
 import { describe, it, expect, beforeAll } from "vitest";
 import { env } from "cloudflare:test";
@@ -64,6 +65,8 @@ const FEDERATION_COLUMNS_0130 = [
   "preservation_enabled", "preservation_bucket", "preservation_endpoint",
   "preservation_second_copy_type", "preservation_second_copy_root",
   "preservation_secret_prefix", "preservation_policy",
+  // 0144's column follows 0130's in the mirror, and is added again by 0144's file.
+  "preservation_second_copy_root_namespace",
 ];
 const FEDERATION_INDEXES_0130 = ["federations_preservation_bucket_idx", "federations_preservation_secret_prefix_idx"];
 
@@ -256,6 +259,7 @@ describe("migrations 0119, 0120, 0121 and 0122", () => {
         await env.DB.prepare(statement).run();
       }
     }
+    await runMigrationFile("0144_federation_dropbox_root_namespace.sql");
     // 0125 rebuilds vocabulary_values with the relation lists and columns;
     // the mirror holds that shape, so its vocabulary statements run too.
     for (const statement of migrationStatements("0125_relations.sql")) {
@@ -461,4 +465,4 @@ describe("migrations 0119, 0120, 0121 and 0122", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.11.0

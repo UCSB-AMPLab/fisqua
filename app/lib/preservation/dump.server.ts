@@ -3,22 +3,38 @@
  *
  * This module deals with the off-site copy of the preservation registry.
  * Once a day the Worker reads, for each federation with
- * `preservation_enabled`, its units, bags, copies and events, builds one
- * JSON document from them and writes it to an S3-compatible bucket that
+ * `preservation_enabled`, its OCFL objects, their versions, their copies
+ * and the event ledger, builds one JSON document from them and writes it
+ * to an S3-compatible bucket that
  * lies outside the storage the registry describes and outside Object
  * Lock, so old dumps can be rotated. Rotation is a lifecycle rule on the
  * bucket and is not done here.
  *
- * The document is `{ federation, generatedAt, counts, units, bags,
- * copies, events }`. Each row is the stored row with its column names, so
- * `bag_info` and `detail` stay the JSON text they are in D1. Events are in
- * `occurred_at` order, ties broken by id. Copies carry no federation of
- * their own, so they are read for each page of bags by `bag_id`. Reads,
- * federation discovery included, are keyset pages (`DEFAULT_PAGE_SIZE`
- * rows, the last id or time as the cursor), never one unbounded SELECT;
- * the publish export's link files read the same way. Each page's query
- * has an index that matches its ORDER BY (migration 0132). Every
- * federation's dump counts its D1 queries and is stopped, logged and
+ * The document is `{ federation, generatedAt, counts, objects, versions,
+ * copies, events }`, read from `preservation_objects`,
+ * `preservation_versions`, `preservation_copies` and
+ * `preservation_events`. Each row is the stored row with its column
+ * names, so `detail` stays the JSON text it is in D1. Objects are in id
+ * order, versions in object id and number order, copies in id order and
+ * events in `occurred_at` order, ties broken by id. These four tables are
+ * what the registry needs to be rebuilt if D1 is lost. The intake tables
+ * (`preservation_intake_runs`, `preservation_volume_holders`,
+ * `preservation_copy_retry_requests`) are not dumped: they hold the state
+ * of runs in flight (claims, idempotency keys, stored responses) and
+ * pending operator requests, which refer to pipeline rows outside the
+ * registry and are not part of what the registry records about preserved
+ * material. The tables of the earlier bag layout are no longer read.
+ * Versions and copies carry no federation of their own, so each is read
+ * in pages of its own, restricted to the federation's object ids by a subquery. Reads, federation discovery
+ * included, are keyset pages (`DEFAULT_PAGE_SIZE` rows, the last id or
+ * time as the cursor), never one unbounded SELECT; the publish export's
+ * link files read the same way. Each page's query has an index that
+ * matches its ORDER BY (all in migration 0141). The federation's
+ * object ids are rebuilt for each page of versions and copies, so a dump
+ * reads about N × P object-index rows (N objects, P pages); past tens of
+ * thousands of objects per federation, versions and copies should be paged
+ * by a cursor per object.
+ * Every federation's dump counts its D1 queries and is stopped, logged and
  * left out when it would pass `MAX_QUERIES_PER_FEDERATION`; the next
  * federation still goes. One counter also runs across the invocation,
  * discovery included, capped at `MAX_QUERIES_PER_INVOCATION`: when it is
@@ -41,7 +57,7 @@
  * federations still go. `DUMP_CRON` is the daily cron string; the Worker
  * runs `runRegistryDump` on it.
  *
- * @version v0.10.0
+ * @version v0.11.0
  */
 
 import { AwsClient } from "aws4fetch";
@@ -64,9 +80,9 @@ type Row = Record<string, unknown>;
 export interface RegistryDump {
   federation: string;
   generatedAt: string;
-  counts: { units: number; bags: number; copies: number; events: number };
-  units: Row[];
-  bags: Row[];
+  counts: { objects: number; versions: number; copies: number; events: number };
+  objects: Row[];
+  versions: Row[];
   copies: Row[];
   events: Row[];
 }
@@ -119,31 +135,47 @@ export const MAX_QUERIES_PER_FEDERATION = 800;
 export const MAX_QUERIES_PER_INVOCATION = 900;
 
 /**
- * The page queries, each ordered by an index (migration 0132; the copies
- * query reads by `bag_id` through the location index and is sorted by id
- * after reading). Every paged read has a `first` query with no cursor, so
- * no value is assumed to be the lowest (an event may be dated before
- * 1970), and a `next` query that continues after the last row read.
- * Binds: `federations` first (limit), next (after id, limit); `units`,
- * `bags` and `events` first (federation id, limit), and next for `units`
- * and `bags` (federation id, after id, limit) and for `events` (federation
- * id, after `occurred_at`, after id, limit); `copies` (a JSON array of bag
- * ids).
+ * The page queries, each ordered by an index of migration 0141. Versions
+ * and copies carry no federation, so each is read, restricted to the
+ * federation's objects by a subquery, in pages of its own: versions
+ * ordered by (`object_id`, `number`), their primary key, and copies by
+ * (`object_id`, `location_type`, `locator`), their unique location index.
+ * One object with many versions therefore cannot make a single result too
+ * large. Every paged read has a `first` query with no cursor, so no value
+ * is assumed to be the lowest (an event may be dated before 1970), and a `next` query that
+ * continues after the last row read. Binds: `federations` first (limit),
+ * next (after id, limit); `objects` and `events` first (federation id,
+ * limit), next for `objects` (federation id, after id, limit) and for
+ * `events` (federation id, after `occurred_at`, after id, limit); `versions`
+ * next (federation id, after object id, after number, limit) and `copies`
+ * next (federation id, after object id, after location type, after
+ * locator, limit).
  */
 export const DUMP_SQL = {
   federations: {
     first: "SELECT id, slug FROM federations WHERE preservation_enabled = 1 ORDER BY id LIMIT ?",
     next: "SELECT id, slug FROM federations WHERE preservation_enabled = 1 AND id > ? ORDER BY id LIMIT ?",
   },
-  units: {
-    first: "SELECT * FROM preservation_units WHERE federation_id = ? ORDER BY id LIMIT ?",
-    next: "SELECT * FROM preservation_units WHERE federation_id = ? AND id > ? ORDER BY id LIMIT ?",
+  objects: {
+    first: "SELECT * FROM preservation_objects WHERE federation_id = ? ORDER BY id LIMIT ?",
+    next: "SELECT * FROM preservation_objects WHERE federation_id = ? AND id > ? ORDER BY id LIMIT ?",
   },
-  bags: {
-    first: "SELECT * FROM preservation_bags WHERE federation_id = ? ORDER BY id LIMIT ?",
-    next: "SELECT * FROM preservation_bags WHERE federation_id = ? AND id > ? ORDER BY id LIMIT ?",
+  versions: {
+    first:
+      "SELECT * FROM preservation_versions WHERE object_id IN (SELECT id FROM preservation_objects WHERE federation_id = ?) " +
+      "ORDER BY object_id, number LIMIT ?",
+    next:
+      "SELECT * FROM preservation_versions WHERE object_id IN (SELECT id FROM preservation_objects WHERE federation_id = ?) " +
+      "AND (object_id, number) > (?, ?) ORDER BY object_id, number LIMIT ?",
   },
-  copies: "SELECT * FROM preservation_copies WHERE bag_id IN (SELECT value FROM json_each(?))",
+  copies: {
+    first:
+      "SELECT * FROM preservation_copies WHERE object_id IN (SELECT id FROM preservation_objects WHERE federation_id = ?) " +
+      "ORDER BY object_id, location_type, locator LIMIT ?",
+    next:
+      "SELECT * FROM preservation_copies WHERE object_id IN (SELECT id FROM preservation_objects WHERE federation_id = ?) " +
+      "AND (object_id, location_type, locator) > (?, ?, ?) ORDER BY object_id, location_type, locator LIMIT ?",
+  },
   events: {
     first: "SELECT * FROM preservation_events WHERE federation_id = ? ORDER BY occurred_at, id LIMIT ?",
     next:
@@ -207,7 +239,6 @@ export async function buildRegistryDump(
   const keyset = async (
     sql: { first: string; next: string },
     cursorOf: (r: Row) => unknown[],
-    each?: (page: Row[]) => Promise<void>,
   ) => {
     const all: Row[] = [];
     let cursor: unknown[] | null = null;
@@ -218,30 +249,24 @@ export async function buildRegistryDump(
           : db.prepare(sql.next).bind(federation.id, ...cursor, n);
       const page = await budget.all<Row>(stmt);
       all.push(...page);
-      if (page.length > 0 && each) await each(page);
       if (page.length < n) return all;
       cursor = cursorOf(page[page.length - 1]);
     }
   };
 
-  const units = await keyset(DUMP_SQL.units, (r) => [r.id]);
-  // Copies carry no federation of their own: each page of bags brings
-  // the copies of its bags, by the bag_id index.
-  const copies: Row[] = [];
-  const bags = await keyset(DUMP_SQL.bags, (r) => [r.id], async (page) => {
-    copies.push(
-      ...(await budget.all<Row>(db.prepare(DUMP_SQL.copies).bind(JSON.stringify(page.map((b) => b.id))))),
-    );
-  });
-  copies.sort((a, b) => ((a.id as string) < (b.id as string) ? -1 : (a.id as string) > (b.id as string) ? 1 : 0));
+  const objects = await keyset(DUMP_SQL.objects, (r) => [r.id]);
+  const versions = await keyset(DUMP_SQL.versions, (r) => [r.object_id, r.number]);
+  const copies = await keyset(DUMP_SQL.copies, (r) => [r.object_id, r.location_type, r.locator]);
+  // Copies are paged by their unique location and listed by id.
+  copies.sort((a, b) => (a.id as string < (b.id as string) ? -1 : a.id === b.id ? 0 : 1));
   const events = await keyset(DUMP_SQL.events, (r) => [r.occurred_at, r.id]);
 
   return {
     federation: federation.slug,
     generatedAt: new Date(now).toISOString(),
-    counts: { units: units.length, bags: bags.length, copies: copies.length, events: events.length },
-    units,
-    bags,
+    counts: { objects: objects.length, versions: versions.length, copies: copies.length, events: events.length },
+    objects,
+    versions,
     copies,
     events,
   };
@@ -355,7 +380,7 @@ export async function runRegistryDump(
       await put(client, fetchImpl, `${base}/latest.json`, body, sha256);
       out.push({ slug: fed.slug, ok: true, sha256, counts: dump.counts });
       console.log(
-        `registry dump: federation=${fed.slug} units=${dump.counts.units} bags=${dump.counts.bags} ` +
+        `registry dump: federation=${fed.slug} objects=${dump.counts.objects} versions=${dump.counts.versions} ` +
           `copies=${dump.counts.copies} events=${dump.counts.events}`,
       );
     } catch (err) {
@@ -379,4 +404,4 @@ export async function runRegistryDump(
   return { status: "done", federations: out, undumped: 0 };
 }
 
-// @version v0.10.0
+// @version v0.11.0
