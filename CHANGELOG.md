@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-07
+
+### Added
+
+- **Preservation.** Fisqua keeps a registry of the preserved masters of a federation's digitized volumes and records checks that they have not changed. Each catalogue unit is preserved as an object in OCFL 1.1 (Oxford Common File Layout), a standard layout in which every object is a plain folder with its files, an inventory of them and a checksum for each, so anyone can read and check the files without Fisqua. Each capture round of a unit is a version of its object, and an object can have copies in more than one place, such as a B2 bucket and a Dropbox folder.
+- **Registering existing objects.** `fisqua preservation register` reads the inventories of the objects already in a B2 bucket or a Dropbox folder and records the objects, their versions and the copy in that place. It links each object to the description with its reference code.
+- **Fixity checks.** `fisqua preservation check` downloads every file of every version of a copy, compares each checksum with the object's inventory and records the result. With `--not-checked-since`, it skips copies that passed a complete check after that time, so you can resume a run that stopped.
+- **Preservation of new captures.** When capture QC lifts its hold on a volume, Fisqua asks the media pipeline runner to write the volume's captures as the next version of its object, copy that version to the federation's second location and check the copy. Fisqua then registers what the runner reports. If the second copy fails, the object is marked below the copy policy: `fisqua preservation retry-copy` asks for that copy again, and `fisqua preservation intake-cleared` marks a run held for review as dealt with.
+- **Preservation pages.** A federation's preservation steward has a Preservation item, last in the Digitization section of the sidebar. The Preservation page lists the federation's objects and the copy policy; for each object, it gives its copies, when each copy was last checked, and which checks are overdue or failing. Each object has its own page with its versions, its copies with their latest checks, and its history. The steward's dashboard counts the copies that need a fixity check.
+- **Copy policy.** With `set-federation-preservation`, an operator sets a federation's copy policy: how many copies, in how many kinds of location, and how often each kind is checked. The same command records the root namespace of a Dropbox team folder that holds the second copy.
+- **Registry backup.** Each day at 05:00 UTC, Fisqua writes the preservation registry as JSON to a backup bucket.
+- **How certain a link is.** A description's link to a place or a person can record how certain it is: stated by the source (the default), probable (the source marks it with a question mark, as in "[Monterey?]"), or possible. You set the certainty in the link forms. On the record page and in the list of linked descriptions, "Probable" or "Possible" appears before the role. When a merge collapses two links into one, the less certain value is kept. In the authorities change file, `add-place-link`, `update-link` and the new `update-place-link` set the certainty. The certainty is exported as `attribution_certainty` in the Zasqua link files, and as `linkAttributionCertainty` and `linkRelationCertainty` in the CSV, Dublin Core CSV and JSON exports.
+
+### Changed
+
+- **"Volumen" in Spanish.** The Spanish interface says "volumen" for a volume throughout, and the volume and item counts on the lead's dashboard have singular and plural forms.
+- **Media pipeline runner v1.6.0.** Fisqua sends its jobs to runner v1.6.0, which can write preservation versions and reach a Dropbox team folder.
+
 ## [0.10.0] - 2026-11-29
 
 ### Added
