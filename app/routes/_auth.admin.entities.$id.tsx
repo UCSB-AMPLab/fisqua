@@ -110,7 +110,7 @@
  * every field the record had, beside the ledger row, in the batch of
  * the delete and under its condition, so a refused delete leaves none.
  *
- * @version v0.10.0
+ * @version v0.11.0
  */
 
 import { useState, useEffect } from "react";
@@ -408,6 +408,7 @@ export async function loader({ params, request, context }: Route.LoaderArgs) {
       descriptionId: descriptionEntities.descriptionId,
       role: descriptionEntities.role,
       roleNote: descriptionEntities.roleNote,
+      attributionCertainty: descriptionEntities.attributionCertainty,
       sequence: descriptionEntities.sequence,
       honorific: descriptionEntities.honorific,
       function: officeSql(),
@@ -1143,6 +1144,9 @@ export async function action({ params, request, context }: Route.ActionArgs) {
       if (!descriptionId || !role) {
         return { ok: false as const, error: "generic" };
       }
+      const { attributionCertaintyFromForm } = await import("~/lib/validation/junctions");
+      const certainty = attributionCertaintyFromForm(formData);
+      if (!certainty.ok) return { ok: false as const, error: "generic" };
       const description = await db
         .select({ id: descriptions.id })
         .from(descriptions)
@@ -1160,6 +1164,7 @@ export async function action({ params, request, context }: Route.ActionArgs) {
           entityId: id,
           role,
           sequence: 0,
+          attributionCertainty: certainty.value ?? null,
           createdAt: linkedAt,
         }, { userId: user.id, now: linkedAt });
         if (!written) return { ok: false as const, error: "generic" };
@@ -1180,6 +1185,9 @@ export async function action({ params, request, context }: Route.ActionArgs) {
         return { ok: false as const, error: "generic" };
       }
       const roleNote = (formData.get("roleNote") as string)?.trim() || null;
+      const { attributionCertaintyFromForm } = await import("~/lib/validation/junctions");
+      const certainty = attributionCertaintyFromForm(formData);
+      if (!certainty.ok) return { ok: false as const, error: "generic" };
       const sequence = parseInt(formData.get("sequence") as string, 10) || 0;
       const honorific = (formData.get("honorific") as string)?.trim() || null;
       const func = (formData.get("function") as string)?.trim() || null;
@@ -1206,6 +1214,7 @@ export async function action({ params, request, context }: Route.ActionArgs) {
       const roleAllowed = roleKeptOrApprovedSql(descriptionEntities.role, tenant.federationId, "entity_role", role);
       const updated = await updateLinkAsRead(db, linkId, and(linkHere(linkId), roleAllowed), asRead ?? OUTSIDE_RELATIONS, {
         role: role as (typeof ENTITY_ROLES)[number], roleNote, sequence, honorific, attributes: withOfficeSql(func), nameAsRecorded,
+        ...(certainty.value === undefined ? {} : { attributionCertainty: certainty.value }),
       }, { userId: user.id, now: Date.now() });
       if (!updated) {
         const refusal = await relationRefusal(db, linkId, linkHere(linkId), asRead, "save");
@@ -2000,4 +2009,4 @@ function EditMode({
   );
 }
 
-/* @version v0.10.0 */
+/* @version v0.11.0 */

@@ -30,7 +30,7 @@
  * DACS's "Related archival materials" and "Processing information", RAD's
  * "Related groups of records".
  *
- * @version v0.10.0
+ * @version v0.11.0
  */
 export default {
   // Page
@@ -384,6 +384,12 @@ export default {
   honorific_label: "Honorific",
   function_label: "Function",
   name_as_recorded_label: "Name as recorded",
+  // Attribution certainty of a link: how certain it is that the description
+  // belongs to the linked person or place
+  attribution_certainty_label: "Attribution certainty",
+  attribution_stated: "Stated in the source",
+  attribution_probable: "Probable",
+  attribution_possible: "Possible",
   link_confirm: "Confirm",
   link_cancel: "Cancel",
   remove_link_confirm: "Remove link with {{name}}?",
@@ -522,4 +528,4 @@ export default {
   next_page: "Next page",
 } as const;
 
-/* @version v0.10.0 */
+/* @version v0.11.0 */

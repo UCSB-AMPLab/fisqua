@@ -1,7 +1,7 @@
 /**
  * Backfill — SEPARATE reconstruction from per-repo cluster artifacts
  *
- * This module deals with the refuted-merge layer (§10 ruling 2c) that
+ * This module deals with the refuted-merge layer that
  * `audit_log.json` alone cannot deliver: 11,024 of the 11,034 SEPARATE
  * decisions carry EMPTY `entity_ids` — only cluster mention group
  * references (`C00064-G2`). The entity endpoints are recoverable from
@@ -27,7 +27,7 @@
  *     no production UUID.
  * None of these are approximated; they are counted and reported.
  *
- * @version v0.4.2
+ * @version v0.11.0
  */
 
 import * as fs from "node:fs";
@@ -220,4 +220,4 @@ export function emptySeparateStats(): SeparateStats {
   };
 }
 
-// Version: v0.4.2
+// Version: v0.11.0

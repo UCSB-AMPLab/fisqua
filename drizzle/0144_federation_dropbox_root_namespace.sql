@@ -1,0 +1,23 @@
+-- The Dropbox namespace a federation's second copy lives in.
+--
+-- A federation's second copy on Dropbox is named by its root folder
+-- (`preservation_second_copy_root`, migration 0130), a path that rclone
+-- resolves in the personal space of the account whose token it holds.
+-- A root inside a team folder lies outside that space: rclone reaches
+-- it only with its `root_namespace` option set to the id of the team's
+-- root namespace, a string of digits.
+--
+-- This migration adds `preservation_second_copy_root_namespace`, a
+-- nullable TEXT column, to `federations`. NULL means the personal
+-- space. It is set with the operator's `set-federation-preservation`
+-- command, and only for a second copy of type `dropbox`; Fisqua names
+-- it in a preservation run's spec (`second_copy.root_namespace`) and
+-- passes it to rclone in the operator's preservation commands. The
+-- value is an id, not a key.
+--
+-- Every existing row reads NULL. No CHECK: the command checks the form
+-- (1 to 20 digits) before it writes, as it checks the root's. No index:
+-- the column is read with its federation's row only.
+--
+-- Version: v0.11.0
+ALTER TABLE federations ADD COLUMN preservation_second_copy_root_namespace TEXT;

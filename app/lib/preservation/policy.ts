@@ -2,21 +2,22 @@
  * Preservation — the Federation's Policy
  *
  * This module deals with a federation's preservation policy: what the
- * registry counts a bag's copies against, and how often each copy must
- * be checked. The policy is stored as a JSON object in
+ * registry counts an OCFL object's copies against, and how often each
+ * copy must be checked. The policy is stored as a JSON object in
  * `federations.preservation_policy` (migration 0130); a NULL column
- * means the defaults below. The fixity ledger computes a copy's next
- * check from it, and the registry shows a bag below policy when its
- * copies fall short of it.
+ * means the defaults below. The fixity ledger (`./ledger.ts`) computes a
+ * copy's next check from it, and shows an object below policy when its
+ * present copies fall short of it.
  *
- *   - `minCopies` and `minLocationTypes`: how many copies a bag must
+ *   - `minCopies` and `minLocationTypes`: how many copies an object must
  *     have, at how many distinct location types. The default is the
  *     3-2-1 baseline: three copies at two kinds of location, one of them
  *     offsite. The baseline is policy, not schema: a federation meets it
  *     with any mix of the location types the registry takes.
  *   - `canonicalRole`: the copy role the registry treats as canonical.
  *   - `validateAtIngest` and `compareAtTransfer`: a full validation of a
- *     new bag, and a comparison against its manifest at every transfer.
+ *     new object or version, and a comparison against its inventory at
+ *     every transfer.
  *   - `cadenceDays`: the days between checks of a copy, by its role.
  *     Canonical and offsite copies get a full verification every year,
  *     local copies every quarter. Offline copies (deep archive, physical
@@ -32,7 +33,7 @@
  * `readPreservationPolicy` parses the stored column and refuses a value
  * that does not parse, rather than replacing it with the defaults.
  *
- * @version v0.10.0
+ * @version v0.11.0
  */
 
 import { z } from "zod";
@@ -102,4 +103,4 @@ export function readPreservationPolicy(stored: string | null): PreservationPolic
   return PreservationPolicySchema.parse(JSON.parse(stored));
 }
 
-// @version v0.10.0
+// @version v0.11.0

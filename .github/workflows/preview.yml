@@ -4,14 +4,14 @@
 # test` — all three vitest configs: Workers pool, node, import), the
 # TypeScript type-check and the production build. The build is what refuses
 # a route whose client code reaches a server-only module, which neither the
-# tests nor the type-check see. Direct pushes to `main` are gated separately
-# by tests.yml.
+# tests nor the type-check see. tests.yml runs the same suites on `main`
+# once a day, for what reaches `main` without a PR.
 #
 # The job's limit is 60 minutes, as in tests.yml: on a slow runner every
 # test file can take three to four times as long as usual, which a
 # 25-minute limit cut off before the suites ended.
 #
-# @version v0.10.0
+# @version v0.11.0
 
 name: Preview
 

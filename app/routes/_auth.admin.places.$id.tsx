@@ -84,7 +84,7 @@
  * every field the record had, beside the ledger row, in the batch of
  * the delete and under its condition, so a refused delete leaves none.
  *
- * @version v0.10.0
+ * @version v0.11.0
  */
 
 import { useState, useEffect } from "react";
@@ -349,6 +349,7 @@ export async function loader({ params, request, context }: Route.LoaderArgs) {
       descriptionId: descriptionPlaces.descriptionId,
       role: descriptionPlaces.role,
       roleNote: descriptionPlaces.roleNote,
+      attributionCertainty: descriptionPlaces.attributionCertainty,
       descriptionTitle: descriptions.title,
       referenceCode: descriptions.referenceCode,
       descriptionLevel: descriptions.descriptionLevel,
@@ -913,6 +914,9 @@ export async function action({ params, request, context }: Route.ActionArgs) {
       if (!descriptionId || !role) {
         return { ok: false as const, error: "generic" };
       }
+      const { attributionCertaintyFromForm } = await import("~/lib/validation/junctions");
+      const certainty = attributionCertaintyFromForm(formData);
+      if (!certainty.ok) return { ok: false as const, error: "generic" };
       const description = await db
         .select({ id: descriptions.id })
         .from(descriptions)
@@ -929,6 +933,7 @@ export async function action({ params, request, context }: Route.ActionArgs) {
           descriptionId,
           placeId: id,
           role,
+          attributionCertainty: certainty.value ?? null,
           createdAt: linkedAt,
         }, { userId: user.id, now: linkedAt });
         if (!written) return { ok: false as const, error: "generic" };
@@ -949,6 +954,9 @@ export async function action({ params, request, context }: Route.ActionArgs) {
         return { ok: false as const, error: "generic" };
       }
       const roleNote = (formData.get("roleNote") as string)?.trim() || null;
+      const { attributionCertaintyFromForm } = await import("~/lib/validation/junctions");
+      const certainty = attributionCertaintyFromForm(formData);
+      if (!certainty.ok) return { ok: false as const, error: "generic" };
       const link = await db
         .select({ id: descriptionPlaces.id })
         .from(descriptionPlaces)
@@ -963,7 +971,11 @@ export async function action({ params, request, context }: Route.ActionArgs) {
         db,
         linkId,
         and(linkHere(linkId), roleKeptOrApprovedSql(descriptionPlaces.role, tenant.federationId, "place_role", role))!,
-        { role: role as (typeof PLACE_ROLES)[number], roleNote },
+        {
+          role: role as (typeof PLACE_ROLES)[number],
+          roleNote,
+          ...(certainty.value === undefined ? {} : { attributionCertainty: certainty.value }),
+        },
         { userId: user.id, now: Date.now() },
       );
       if (!placeUpdated) return { ok: false as const, error: "generic" };
@@ -1816,4 +1828,4 @@ function EditMode({
   );
 }
 
-/* @version v0.10.0 */
+/* @version v0.11.0 */

@@ -156,13 +156,14 @@
  * `updated_by` (migration 0137); a place it updates or merges takes the
  * actor as `updated_by`, which no diff carries.
  *
- * @version v0.10.0
+ * @version v0.11.0
  */
 
 import { and, eq } from "drizzle-orm";
 import { changelog, places, type ChangelogActedAs } from "../../../app/db/schema";
 import { generateUniqueCode, resolveAuthorityCodePrefix } from "../../../app/lib/codes.server";
 import {
+  byId,
   composeLinkMoves,
   composeMergeStatements,
   heldKey,
@@ -208,7 +209,7 @@ export const PLACE_READ = [
 ] as const;
 
 /** Every column of a `description_places` row, as the merge journals it. */
-export const PLACE_LINK_COLUMNS = ["id", "description_id", "place_id", "role", "role_note", "role_raw", "created_at"] as const;
+export const PLACE_LINK_COLUMNS = ["id", "description_id", "place_id", "role", "role_note", "role_raw", "created_at", "attribution_certainty"] as const;
 
 /** The namespaces of the ids this module makes (`newRecordId`). */
 export const PLACE_NAMESPACES = { place: "authorities-place", journal: "authorities-place-journal" } as const;
@@ -231,7 +232,7 @@ const placeIdentity = (file: string, key: string) => identity("place", file, key
 const createJournalIdentity = (id: string) => identity("create-place", id);
 const updateJournalIdentity = (placeId: string) => identity("update-place", placeId);
 const isPlaceRow = (r: ChangeRow) => (PLACE_OPS as readonly string[]).includes(r.cells.op);
-const isPlaceLinkRow = (r: ChangeRow) => r.cells.op === "move-place-link" || r.cells.op === "drop-place-link";
+const isPlaceLinkRow = (r: ChangeRow) => r.cells.op === "move-place-link" || r.cells.op === "drop-place-link" || r.cells.op === "update-place-link";
 const where = (r: ChangeRow) => `${r.file} line ${r.line}`;
 const stored = (columns: readonly string[]) => (r: Record<string, unknown>): Stored => Object.fromEntries(columns.map((c) => [c, storedValue(r, c)]));
 
@@ -305,7 +306,7 @@ export function placeLinkRowOf(r: Record<string, unknown>): JunctionRow {
   const v = (c: string) => storedValue(r, c);
   return {
     id: String(v("id")), descriptionId: String(v("description_id")), placeId: String(v("place_id")), role: v("role") as string,
-    roleNote: v("role_note"), roleRaw: v("role_raw"), createdAt: v("created_at"),
+    roleNote: v("role_note"), roleRaw: v("role_raw"), createdAt: v("created_at"), attributionCertainty: v("attribution_certainty"),
   };
 }
 
@@ -1179,12 +1180,21 @@ export function buildPlaceStatements(
       mergedInto: null, sources: null, updatedAt: Number(s.updated_at),
     };
     const holds = heldLinks(linksOf(sid));
+    // Each link the survivor holds, as the file leaves it so far: a drop
+    // gives it the less certain attribution certainty of the two.
+    const keptContent = byId(linksOf(sid));
     for (const { row, loser, note } of g.pairs) {
       const lid = text(loser.id);
       out.versions.set(lid, { from: Number(loser.updated_at), to: version(loser) });
       const links = linksOf(lid);
-      const linkPlan = composeLinkMoves(mergeDb, "place", sid, links, holds, opts.userId, opts.now, new Map(), opts.actedAs ?? null);
-      for (const l of links) if (!holds.has(heldKey(l))) holds.set(heldKey(l), l.id);
+      const linkPlan = composeLinkMoves(mergeDb, "place", sid, links, holds, opts.userId, opts.now, new Map(), opts.actedAs ?? null, null, keptContent);
+      for (const l of links) {
+        if (!holds.has(heldKey(l))) {
+          holds.set(heldKey(l), l.id);
+          keptContent.set(l.id, { ...l, placeId: sid });
+        }
+      }
+      for (const [id, after] of linkPlan.keptAfter ?? []) keptContent.set(id, after);
       out.linksMoved += linkPlan.movedLinks;
       out.linksDropped += linkPlan.droppedLinks.length;
       movedInto.set(sid, (movedInto.get(sid) ?? 0) + linkPlan.movedLinks);
@@ -1269,7 +1279,7 @@ export function buildPlaceStatements(
     const n = part.reduce((sum, id) => sum + linksOf(id).length, 0);
     out.before.push(guard(`(SELECT count(*) FROM description_places WHERE place_id IN (${idList(part)}) AND ${own}) = ${n}`, "a merged place's links have changed since they were read"));
   }
-  const values = (l: JunctionRow) => [l.id, l.descriptionId, l.placeId, l.role, l.roleNote, l.roleRaw, l.createdAt];
+  const values = (l: JunctionRow) => [l.id, l.descriptionId, l.placeId, l.role, l.roleNote, l.roleRaw, l.createdAt, l.attributionCertainty ?? null];
   const read = [...new Map(state.mergeRead.flatMap(linksOf).map((l) => [l.id, l])).values()];
   appendAll(out.before, matchingGuards("description_places", PLACE_LINK_COLUMNS, read.map(values),
     "a link of a merged place has changed since it was read"));
@@ -1325,4 +1335,4 @@ export function tenantLinkGuards(table: "description_places" | "description_enti
 /** Whether a row is a place operation. */
 export const isPlaceOp = (op: string) => (PLACE_OPS as readonly string[]).includes(op);
 
-// @version v0.10.0
+// @version v0.11.0

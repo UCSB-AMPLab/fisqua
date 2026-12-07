@@ -25,6 +25,9 @@
  *     (`LinkedDescriptionUnfold`) beneath the row, fetched on demand
  *     (`?card=<junctionId>`), one at a time, cached on re-open.
  *
+ * A link marked probable or possible shows the qualifier before its
+ * role chip, as the record page shows it next to the linked name.
+ *
  * On a superseded record the whole worklist dims and goes inert, and the
  * heading count reads redirected.
  *
@@ -40,7 +43,7 @@
  * pill whose links are all relation sides (`relationSide` on its count). The edit dialog
  * also offers the link's current code when the list does not.
  *
- * @version v0.9.0
+ * @version v0.11.0
  */
 
 import { useState, useEffect } from "react";
@@ -58,12 +61,14 @@ import { LinkedDescriptionUnfold } from "~/components/admin/linked-description-u
 import type { LinkedDescriptionCardData } from "~/lib/authority-linked-context.server";
 import { isRelationRefusal, isRelationSide, relationAsReadFields } from "~/lib/relation-as-read";
 import { withCurrentOption, type RoleOption } from "~/lib/role-options";
+import { isAttributionCertainty } from "~/lib/validation/enums";
 
 export interface WorklistLink {
   id: string;
   descriptionId: string;
   role: string;
   roleNote: string | null;
+  attributionCertainty?: string | null;
   sequence?: number | null;
   honorific?: string | null;
   function?: string | null;
@@ -515,6 +520,11 @@ export function LinkedDescriptionsWorklist({
                     </p>
                   </div>
                   <div className="flex flex-shrink-0 items-center gap-2.5 pt-0.5">
+                    {isAttributionCertainty(link.attributionCertainty) && (
+                      <span className="text-11 italic text-stone-500" data-attribution-certainty={link.attributionCertainty}>
+                        {t(`attribution_${link.attributionCertainty}`)}
+                      </span>
+                    )}
                     <button
                       type="button"
                       aria-label={t("edit_link")}
@@ -616,6 +626,7 @@ export function LinkedDescriptionsWorklist({
           currentValues={{
             role: editLink.role,
             roleNote: editLink.roleNote,
+            attributionCertainty: editLink.attributionCertainty ?? null,
             sequence: editLink.sequence ?? undefined,
             honorific: editLink.honorific,
             function: editLink.function,
@@ -649,4 +660,4 @@ function repoPillClass(active: boolean): string {
   }`;
 }
 
-/* @version v0.9.0 */
+/* @version v0.11.0 */

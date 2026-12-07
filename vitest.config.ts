@@ -27,7 +27,7 @@
  * (notably `svix`, which dangles workerd isolates trying to resolve a
  * missing `mockttp` import).
  *
- * @version v0.10.0
+ * @version v0.11.0
  */
 
 import { defineWorkersConfig } from "@cloudflare/vitest-pool-workers/config";
@@ -72,6 +72,9 @@ export default defineWorkersConfig({
     hookTimeout: 60000,
     poolOptions: {
       workers: {
+        // Without singleWorker the pool starts a workerd runtime for every
+        // test file at once, whatever maxWorkers says: about 490 runtimes
+        // and 20 GB, enough to get a CI runner killed.
         singleWorker: true,
         wrangler: {
           configPath: "./wrangler.jsonc",

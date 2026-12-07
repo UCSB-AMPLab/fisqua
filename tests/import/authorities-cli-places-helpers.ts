@@ -9,7 +9,7 @@
  * a database and applies the SQL file it writes as one unit, as
  * `wrangler d1 execute --file` applies it. Nothing here reaches D1.
  *
- * @version v0.10.0
+ * @version v0.11.0
  */
 import { DatabaseSync } from "node:sqlite";
 import { parseChangeFile } from "../../scripts/lib/authorities-cli/change-file";
@@ -53,10 +53,10 @@ CREATE TABLE description_entities (id TEXT PRIMARY KEY, description_id TEXT NOT 
   role_note TEXT, role_raw TEXT, sequence INTEGER NOT NULL DEFAULT 0, honorific TEXT, name_as_recorded TEXT,
   created_at INTEGER NOT NULL, related_to TEXT REFERENCES description_entities(id) ON DELETE NO ACTION,
   relation_certainty TEXT CHECK (relation_certainty IS NULL OR relation_certainty IN ('doubtful','inferred','derived')),
-  attributes TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(attributes) AND json_type(attributes) = 'object'));
+  attributes TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(attributes) AND json_type(attributes) = 'object'), attribution_certainty TEXT CHECK (attribution_certainty IS NULL OR attribution_certainty IN ('probable','possible')));
 CREATE UNIQUE INDEX de_unique_idx ON description_entities (description_id, entity_id, role, COALESCE(related_to, ''));
 CREATE TABLE description_places (id TEXT PRIMARY KEY, description_id TEXT NOT NULL REFERENCES descriptions(id),
-  place_id TEXT NOT NULL REFERENCES places(id), role TEXT NOT NULL, role_note TEXT, role_raw TEXT, created_at INTEGER NOT NULL);
+  place_id TEXT NOT NULL REFERENCES places(id), role TEXT NOT NULL, role_note TEXT, role_raw TEXT, created_at INTEGER NOT NULL, attribution_certainty TEXT CHECK (attribution_certainty IS NULL OR attribution_certainty IN ('probable','possible')));
 CREATE UNIQUE INDEX dp_unique_idx ON description_places (description_id, place_id, role);
 CREATE TABLE entity_functions (id TEXT PRIMARY KEY, entity_id TEXT NOT NULL, honorific TEXT, function TEXT NOT NULL, date_start TEXT,
   date_end TEXT, date_note TEXT, certainty TEXT DEFAULT 'probable', source TEXT, notes TEXT, created_at INTEGER NOT NULL,
@@ -135,4 +135,4 @@ export async function runFile(
   return { report, applied, written };
 }
 
-// @version v0.10.0
+// @version v0.11.0

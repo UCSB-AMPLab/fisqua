@@ -2,8 +2,7 @@
  * Dublin Core as a FORM — the fifteen-element crosswalk, as data
  *
  * This module deals with the mapping itself, separated from any one
- * serialisation of it. Ruling 1 of the self-service export design says
- * Dublin Core is a FORM and not a FORMAT: it is a crosswalk to fifteen
+ * serialisation of it. Dublin Core is a FORM and not a FORMAT: it is a crosswalk to fifteen
  * elements, and once it is a field set it can leave as XML, as CSV, or
  * as JSON like any other form. The mapping used to live inside
  * `builder.ts`, where it could only ever become XML; it lives here now,
@@ -57,7 +56,7 @@
  * and is a later cut; until it exists, Dublin Core says the little it
  * can honestly say.
  *
- * @version v0.9.0
+ * @version v0.11.0
  */
 
 import { sanitiseRefForKey } from "../xml/escape";
@@ -321,4 +320,4 @@ export function dcRecordAsObject(record: DcRecord): Record<string, string | null
   return out;
 }
 
-/* @version v0.9.0 */
+/* @version v0.11.0 */

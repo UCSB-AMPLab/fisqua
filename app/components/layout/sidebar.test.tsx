@@ -43,11 +43,13 @@
  * and export. Inside it Volumes is for capture workers (those who pass
  * the digitization area, federation stewards and staff grants), and
  * Capture QC and Retakes also for a volume's assigned reviewer;
- * Digitization queue and Scanner, last, are for capture workers.
+ * Digitization queue and Scanner are for capture workers, and
+ * Preservation, the last item, for whoever may open the preservation
+ * pages (`canOpenPreservation`).
  * The cases near the end pin the gate, the roles, the order, the
  * icons and the five sidebar keys in both locales.
  *
- * @version v0.10.0
+ * @version v0.11.0
  */
 
 import { describe, it, expect } from "vitest";
@@ -56,7 +58,7 @@ import type { ReactElement } from "react";
 import { MemoryRouter } from "react-router";
 import { I18nextProvider } from "react-i18next";
 import { createInstance } from "i18next";
-import { BookOpen, Camera, ClipboardCheck, Repeat, ScanLine } from "lucide-react";
+import { Archive, BookOpen, Camera, ClipboardCheck, Repeat, ScanLine } from "lucide-react";
 import en from "../../locales/en/sidebar";
 import es from "../../locales/es/sidebar";
 import {
@@ -463,8 +465,7 @@ describe("getSidebarSections", () => {
   });
 
   it("shows Exports on a tenant with every capability off", () => {
-    // Ruling 2 (re-ruled 2026-08-15): portability is not a product
-    // tier, so no capability flag can take the export surface away.
+    // Portability is not a product tier, so no capability flag can take the export surface away.
     const sections = getSidebarSections(
       makeUser(),
       makeTenant({
@@ -779,6 +780,34 @@ describe("getSidebarSections: Digitization", () => {
     ]);
   });
 
+  it("puts Preservation last in the section, after Scanner, for someone who may open it, and nowhere else", () => {
+    const steward = makeUser({ isAdmin: true, isCaptureWorker: true, canOpenPreservation: true });
+    const sections = getSidebarSections(steward, makeTenant({ digitizationEnabled: true }));
+    const section = sections.find((s) => s.labelKey === "sidebar:digitization");
+    expect(section?.items.slice(-2).map((i) => [i.path, i.labelKey, i.icon])).toEqual([
+      ["/admin/capture/scanner", "sidebar:scanner", Camera],
+      ["/admin/preservation", "sidebar:preservation", Archive],
+    ]);
+    expect(allPaths(getSidebarSections(manager, makeTenant({ digitizationEnabled: true })))).not.toContain("/admin/preservation");
+    expect(paths(sections, "sidebar:import_and_export")).not.toContain("/admin/preservation");
+    expect([en.preservation, es.preservation]).toEqual(["Preservation", "Preservación"]);
+  });
+
+  it("shows the Digitization heading with Preservation alone where the capability is off, for someone who may open it", () => {
+    const steward = makeUser({ isAdmin: true, isCaptureWorker: true, canOpenPreservation: true });
+    const sections = getSidebarSections(steward, makeTenant({ digitizationEnabled: false }));
+    const section = sections.find((s) => s.labelKey === "sidebar:digitization");
+    expect(section?.items.map((i) => [i.path, i.labelKey, i.icon])).toEqual([["/admin/preservation", "sidebar:preservation", Archive]]);
+    expect(allPaths(sections).some((p) => p.startsWith("/admin/capture"))).toBe(false);
+    expect(labels(sections).indexOf("sidebar:digitization")).toBeLessThan(labels(sections).indexOf("sidebar:import_and_export"));
+    expect(labels(getSidebarSections(manager, makeTenant({ digitizationEnabled: false })))).not.toContain("sidebar:digitization");
+  });
+
+  it("gives Preservation alone to a steward who does not work in capture on a tenant with the capability", () => {
+    const sections = getSidebarSections(makeUser({ canOpenPreservation: true }), makeTenant({ digitizationEnabled: true }));
+    expect(paths(sections, "sidebar:digitization")).toEqual(["/admin/preservation"]);
+  });
+
   it("gives an assigned reviewer who manages nothing Capture QC and Retakes", () => {
     const sections = getSidebarSections(makeUser({ isCaptureReviewer: true }), makeTenant({ digitizationEnabled: true }));
     expect(paths(sections, "sidebar:digitization")).toEqual(["/admin/capture/qc", "/admin/capture/retakes"]);
@@ -1034,4 +1063,4 @@ describe("Sidebar: folding sections", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.11.0

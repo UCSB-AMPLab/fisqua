@@ -3,11 +3,14 @@
 # This workflow runs the full test suite (`npm test` — all three vitest
 # configs: Workers pool, node, import) plus the TypeScript type-check.
 #
-# Triggers on every push to `main`: PRs are gated by preview.yml, but
-# a direct push to `main` would otherwise land unverified — this
-# workflow closes that gap. It can also be dispatched manually from
-# the Actions UI or `gh workflow run tests.yml` to verify any branch
-# before opening a PR.
+# It runs every night at 08:00 UTC on `main`, instead of on every push
+# to `main`. Every PR already runs the same suites in preview.yml before
+# it merges, so a run on each merge repeated half an hour of work. The
+# nightly run is a daily check of the latest commit on `main`, for what
+# reaches `main` without a PR; GitHub can start scheduled runs late. It
+# can also be dispatched manually from the Actions UI or
+# `gh workflow run tests.yml --ref <branch>` to verify a branch before
+# opening a PR.
 #
 # Concurrency is keyed by branch ref so a second run on the same
 # branch cancels the in-flight run rather than queueing.
@@ -20,13 +23,13 @@
 # as long, which a 25-minute limit cut off before the Workers suite ended.
 # Bump to `ubicloud-standard-8` if runs on this runner stay slow.
 #
-# @version v0.10.0
+# @version v0.11.0
 
 name: Tests
 
 on:
-  push:
-    branches: [main]
+  schedule:
+    - cron: "0 8 * * *"
   workflow_dispatch:
 
 concurrency:

@@ -36,7 +36,7 @@
  * resolution and multi-row cases in one scope; one of the two children
  * carries the quote/comma/newline title.
  *
- * @version v0.10.0
+ * @version v0.11.0
  */
 import { describe, it, expect, beforeAll } from "vitest";
 import { env } from "cloudflare:test";
@@ -192,7 +192,11 @@ async function seedPlace(values: {
   });
 }
 
-async function seedEntityLink(descriptionId: string, entityId: string): Promise<void> {
+async function seedEntityLink(
+  descriptionId: string,
+  entityId: string,
+  extra: Partial<typeof schema.descriptionEntities.$inferInsert> = {},
+): Promise<void> {
   await db().insert(schema.descriptionEntities).values({
     id: crypto.randomUUID(),
     descriptionId,
@@ -200,16 +204,22 @@ async function seedEntityLink(descriptionId: string, entityId: string): Promise<
     role: "author",
     sequence: 0,
     createdAt: Date.now(),
+    ...extra,
   });
 }
 
-async function seedPlaceLink(descriptionId: string, placeId: string): Promise<void> {
+async function seedPlaceLink(
+  descriptionId: string,
+  placeId: string,
+  extra: Partial<typeof schema.descriptionPlaces.$inferInsert> = {},
+): Promise<void> {
   await db().insert(schema.descriptionPlaces).values({
     id: crypto.randomUUID(),
     descriptionId,
     placeId,
     role: "created",
     createdAt: Date.now(),
+    ...extra,
   });
 }
 
@@ -320,8 +330,8 @@ describe("canonical CSV round trip", () => {
         federationId: tenant.federationId as string,
         displayName: "Lugar Enlazado",
       });
-      await seedEntityLink(plainId, entityId);
-      await seedPlaceLink(plainId, placeId);
+      await seedEntityLink(plainId, entityId, { roleNote: "Test note", attributionCertainty: "probable", relationCertainty: "doubtful" });
+      await seedPlaceLink(plainId, placeId, { attributionCertainty: "possible" });
 
       // The pure layout, over the SAME description members, for the
       // reproduction check below.
@@ -373,6 +383,17 @@ describe("canonical CSV round trip", () => {
         .filter((row) => row[rowTypeIdx] === "description")
         .map((row) => row.slice(1, 1 + descriptionColumns.length));
       expect(descriptionRows).toEqual(pureParsed.rows);
+
+      // Each link row carries both certainties, written as linkRoleNote is:
+      // the stored value, blank for NULL, and blank on a place link for
+      // the relation certainty it cannot hold.
+      const col = (name: string) => parsed.headers.indexOf(name);
+      expect(parsed.headers.slice(-2)).toEqual(["linkAttributionCertainty", "linkRelationCertainty"]);
+      const linkOf = (kind: string) => parsed.rows.find((row) => row[rowTypeIdx] === kind)!;
+      expect([linkOf("entityLink")[col("linkRoleNote")], linkOf("entityLink")[col("linkAttributionCertainty")], linkOf("entityLink")[col("linkRelationCertainty")]])
+        .toEqual(["Test note", "probable", "doubtful"]);
+      expect([linkOf("placeLink")[col("linkRoleNote")], linkOf("placeLink")[col("linkAttributionCertainty")], linkOf("placeLink")[col("linkRelationCertainty")]])
+        .toEqual(["", "possible", ""]);
     });
   });
 });

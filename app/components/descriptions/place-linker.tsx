@@ -11,7 +11,14 @@
  * list, and a code the list does not hold as the code. An edit also
  * offers the link's current code when the list does not.
  *
- * @version v0.9.0
+ * A new link and an edit each set the link's attribution certainty
+ * (`AttributionCertaintySelect`); an edit sends it only when the person
+ * changed it from the value read when the editor opened
+ * (`certaintyEditField`), not from links reloaded since. A link
+ * marked probable or possible shows the qualifier next to the place's
+ * name.
+ *
+ * @version v0.11.0
  */
 
 import { useState } from "react";
@@ -19,6 +26,13 @@ import { useFetcher } from "react-router";
 import { useTranslation } from "react-i18next";
 import { Pencil, X, Plus } from "lucide-react";
 import { SearchPopover } from "./search-popover";
+import {
+  AttributionCertaintyQualifier,
+  AttributionCertaintySelect,
+  certaintyEditField,
+  startCertaintyEdit,
+  type CertaintyEdit,
+} from "./attribution-certainty";
 import { placeRoleLabel, withCurrentOption, type RolePickers } from "~/lib/role-options";
 
 export interface DescriptionPlaceLink {
@@ -27,6 +41,7 @@ export interface DescriptionPlaceLink {
   placeId: string;
   role: string;
   roleNote: string | null;
+  attributionCertainty?: string | null;
   createdAt: number;
   placeLabel: string;
   placeCode: string | null;
@@ -62,8 +77,11 @@ export function PlaceLinker({
     null
   );
   const [addRole, setAddRole] = useState<string>(firstRole);
+  const [addCertainty, setAddCertainty] = useState("");
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editRole, setEditRole] = useState("");
+  // The certainty read when the editor opened, and the draft.
+  const [editCertainty, setEditCertainty] = useState<CertaintyEdit>(startCertaintyEdit(null));
   const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
 
   const existingPlaceIds = links.map((l) => l.placeId);
@@ -81,6 +99,7 @@ export function PlaceLinker({
         descriptionId,
         placeId: selectedPlace.id,
         role: addRole,
+        attributionCertainty: addCertainty,
       },
       { method: "post" }
     );
@@ -91,11 +110,13 @@ export function PlaceLinker({
     setSelectedPlace(null);
     setShowSearch(false);
     setAddRole(firstRole);
+    setAddCertainty("");
   }
 
   function startEdit(link: DescriptionPlaceLink) {
     setEditingId(link.id);
     setEditRole(link.role);
+    setEditCertainty(startCertaintyEdit(link.attributionCertainty));
   }
 
   function handleSaveEdit() {
@@ -105,6 +126,7 @@ export function PlaceLinker({
         _action: "update_place_link",
         linkId: editingId,
         role: editRole,
+        ...certaintyEditField(editCertainty),
       },
       { method: "post" }
     );
@@ -144,6 +166,11 @@ export function PlaceLinker({
                       </option>
                     ))}
                   </select>
+                  <AttributionCertaintySelect
+                    value={editCertainty.draft}
+                    onChange={(draft) => setEditCertainty({ ...editCertainty, draft })}
+                    className="rounded border border-stone-200 px-2 py-1 text-sm"
+                  />
                   <button
                     type="button"
                     onClick={handleSaveEdit}
@@ -165,6 +192,7 @@ export function PlaceLinker({
                   <span className="text-sm text-stone-700">
                     {link.placeLabel}
                   </span>
+                  <AttributionCertaintyQualifier value={link.attributionCertainty} />
                   <span className="rounded bg-indigo-tint px-1.5 py-0.5 text-xs font-medium text-indigo-deep">
                     {labelOf(link)}
                   </span>
@@ -275,6 +303,12 @@ export function PlaceLinker({
               ))}
             </select>
           </div>
+          <div>
+            <label className="mb-1 block text-xs font-medium text-indigo">
+              {t("attribution_certainty_label")}
+            </label>
+            <AttributionCertaintySelect value={addCertainty} onChange={setAddCertainty} />
+          </div>
           <div className="flex gap-2">
             <button
               type="button"
@@ -297,4 +331,4 @@ export function PlaceLinker({
   );
 }
 
-/* @version v0.9.0 */
+/* @version v0.11.0 */

@@ -27,6 +27,13 @@
  * page's own box. It holds no state and shows no results — it is a
  * door, and the search page behind it gates its tabs by area.
  *
+ * Stewards of a federation with the preservation capability get a card
+ * counting the copies that need a fixity check (failing, overdue, never
+ * checked, out of date), failing shown apart in the madder tint, linking
+ * to the federation's preservation page filtered to those copies. It is
+ * one GROUP BY over the federation's copies and renders nothing at
+ * zero.
+ *
  * The empty state on a tenant without the work system links to
  * Descriptions for the records area and to Imports for the imports
  * area. The area rule (`canWorkInArea`, `user-access.server.ts`)
@@ -41,15 +48,17 @@
  * server code. The Admin button does not depend on the work system; New
  * project does.
  *
- * @version v0.10.0
+ * @version v0.11.0
  */
 
 import { useState } from "react";
 import { Form, Link } from "react-router";
 import { useTranslation } from "react-i18next";
 import {
+  Archive,
   ChevronRight,
   ClipboardList,
+  TriangleAlert,
   Search as SearchIcon,
 } from "lucide-react";
 import { tenantContext, userContext, type Tenant } from "../context";
@@ -94,6 +103,7 @@ import { highestProjectRole } from "../lib/workflow";
 import { getLocale } from "../middleware/i18next";
 import { heading, pageMeta, titleLang } from "../lib/page-title";
 import type { PendingDecisionCounts } from "../lib/pending-decisions.server";
+import type { NeedingCheck } from "../lib/preservation/pages";
 
 export function meta(args: Route.MetaArgs) {
   const lang = titleLang(args);
@@ -166,6 +176,20 @@ export async function loader({ context }: Route.LoaderArgs) {
         }))
       : null;
 
+  // Copies that need a fixity check, for the stewards of a federation
+  // with the preservation capability: failing, overdue, never checked
+  // and out of date, one GROUP BY over the federation's copies. Like
+  // the pending decisions, this is not crowdsourcing-module content.
+  const { canOpenPreservation } = await import("../lib/preservation/access.server");
+  const preservationFederation = await canOpenPreservation(db, user, tenant);
+  let preservationChecks: NeedingCheck | null = null;
+  if (preservationFederation?.policy) {
+    const { copiesNeedingCheckOf, readCopyCounts } = await import("../lib/preservation/registry-read.server");
+    preservationChecks = copiesNeedingCheckOf(
+      await readCopyCounts(db, preservationFederation.id, preservationFederation.policy, Date.now()),
+    );
+  }
+
   // The dashboard's project/volume/queue content is crowdsourcing-module
   // data. On a tenant with the work system off there is nothing of it to show —
   // and, critically, none of it may leak in from the user's OTHER
@@ -179,7 +203,7 @@ export async function loader({ context }: Route.LoaderArgs) {
   };
 
   if (!tenant.workSystemEnabled) {
-    return { user, caps, primaryRole: "none" as const, data: null, pendingDecisions, canManageUsers, lang };
+    return { user, caps, primaryRole: "none" as const, data: null, pendingDecisions, preservationChecks, canManageUsers, lang };
   }
 
   // Memberships for role determination — scoped to THIS tenant's
@@ -202,7 +226,7 @@ export async function loader({ context }: Route.LoaderArgs) {
   const primaryRole = user.isAdmin ? "lead" : determinePrimaryRole(memberships);
 
   if (primaryRole === "none") {
-    return { user, caps, primaryRole, data: null, pendingDecisions, canManageUsers, lang };
+    return { user, caps, primaryRole, data: null, pendingDecisions, preservationChecks, canManageUsers, lang };
   }
 
   if (primaryRole === "cataloguer") {
@@ -216,6 +240,7 @@ export async function loader({ context }: Route.LoaderArgs) {
       primaryRole,
       data: { ...segData, descriptionEntries: descData },
       pendingDecisions,
+      preservationChecks,
       canManageUsers,
       lang,
     };
@@ -232,6 +257,7 @@ export async function loader({ context }: Route.LoaderArgs) {
       primaryRole,
       data: { ...segData, descriptionData: descData },
       pendingDecisions,
+      preservationChecks,
       canManageUsers,
       lang,
     };
@@ -244,6 +270,7 @@ export async function loader({ context }: Route.LoaderArgs) {
     primaryRole,
     data: await loadLeadData(db, user.id, user.isAdmin, tenant.id),
     pendingDecisions,
+    preservationChecks,
     canManageUsers,
     lang,
   };
@@ -1164,8 +1191,50 @@ function PendingDecisionsCard({ counts }: { counts: PendingDecisionCounts }) {
   );
 }
 
+/**
+ * The stewards' count of preservation copies that need a fixity check,
+ * in the pending-decisions idiom. Renders nothing when the count is
+ * zero, and each part only when its own count is above zero; the failing
+ * part is shown apart, in the madder tint. The link opens the federation
+ * page filtered to the copies that need a check.
+ */
+export function PreservationChecksCard({ counts }: { counts: NeedingCheck }) {
+  const { t } = useTranslation("dashboard");
+  if (counts.total === 0) return null;
+  const rest = [
+    counts.overdue > 0 ? t("preservation.part_overdue", { count: counts.overdue }) : null,
+    counts.neverChecked > 0 ? t("preservation.part_never_checked", { count: counts.neverChecked }) : null,
+    counts.stale > 0 ? t("preservation.part_stale", { count: counts.stale }) : null,
+  ].filter(Boolean);
+  return (
+    <Link
+      to="/admin/preservation?fixity=needs-check"
+      className="group mt-6 flex items-center gap-4 rounded-lg border border-stone-200 bg-white p-4 transition-shadow hover:border-indigo hover:shadow-sm"
+    >
+      <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-md bg-saffron-tint">
+        <Archive className="h-5 w-5 text-saffron-deep" strokeWidth={1.5} />
+      </span>
+      <span className="min-w-0 flex-1">
+        <span className="block text-sm font-semibold text-stone-900">
+          {t("preservation.need_check", { count: counts.total })}
+        </span>
+        <span className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-sm text-stone-500">
+          {counts.failing > 0 && (
+            <span className="inline-flex items-center gap-1 rounded-full bg-madder-tint px-2 py-px text-13 font-semibold text-madder-deep">
+              <TriangleAlert className="h-3 w-3" strokeWidth={1.75} aria-hidden="true" />
+              {t("preservation.part_failing", { count: counts.failing })}
+            </span>
+          )}
+          {rest.length > 0 && <span>{rest.join(" · ")}</span>}
+        </span>
+      </span>
+      <ChevronRight className="h-5 w-5 shrink-0 text-stone-400 transition-transform group-hover:translate-x-0.5 group-hover:text-indigo" />
+    </Link>
+  );
+}
+
 export default function Dashboard({ loaderData }: Route.ComponentProps) {
-  const { user, caps, primaryRole, data, pendingDecisions, canManageUsers } =
+  const { user, caps, primaryRole, data, pendingDecisions, preservationChecks, canManageUsers } =
     loaderData;
   const { t } = useTranslation("dashboard");
   // Aliased: the search box borrows the search page's own strings so
@@ -1270,6 +1339,8 @@ export default function Dashboard({ loaderData }: Route.ComponentProps) {
       {pendingDecisions && (
         <PendingDecisionsCard counts={pendingDecisions} />
       )}
+
+      {preservationChecks && <PreservationChecksCard counts={preservationChecks} />}
 
       <div className="mt-6">
         {primaryRole === "none" || !data ? (
@@ -1386,4 +1457,4 @@ export default function Dashboard({ loaderData }: Route.ComponentProps) {
   );
 }
 
-// @version v0.10.0
+// @version v0.11.0

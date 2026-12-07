@@ -3,8 +3,8 @@
  *
  * This suite pins `app/lib/preservation/dump.server.ts` and the Worker's
  * scheduled call to it. A federation with `preservation_enabled` is read
- * into one JSON document (`federation`, `generatedAt`, `counts`, `units`,
- * `bags`, `copies`, `events`), the events in `occurred_at` order, whatever
+ * into one JSON document (`federation`, `generatedAt`, `counts`, `objects`,
+ * `versions`, `copies`, `events`), the events in `occurred_at` order, whatever
  * the page size of the reads; a federation without the flag is not read.
  * Each page's query reads through an index that matches its ORDER BY (no
  * temporary sort), federation discovery is paged too, and a federation
@@ -21,10 +21,16 @@
  * fifteen-minute ticks still run their jobs. Staging names the
  * `-staging` bucket of its own in `wrangler.jsonc`, never `zasqua-backups`.
  *
+ * Rows come from the OCFL registry tables (`preservation_objects`,
+ * `preservation_versions`, `preservation_copies` and
+ * `preservation_events`); the intake tables are not read. The scheduled
+ * handler's suite runs with the federation's flag set and no registry
+ * rows.
+ *
  * Requests go through a stub `fetch`; no test makes a network call. Every
  * value here is a test value.
  *
- * @version v0.10.0
+ * @version v0.11.0
  */
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { DUPLICATE_RECHECK_CRON, SWEEP_CRON } from "../../app/lib/scheduled-dispatch";
@@ -37,6 +43,7 @@ import {
   DEFAULT_TEST_FEDERATION_ID,
   DEFAULT_TEST_TENANT_ID,
   SECOND_TEST_FEDERATION_ID,
+  SECOND_TEST_TENANT_ID,
 } from "../helpers/db";
 import {
   DUMP_CRON,
@@ -80,43 +87,46 @@ function stubFetch(status = 200) {
   return { sent, fetchImpl };
 }
 
+const SHA = "a".repeat(64);
+
+async function insertObject(id: string, federationId: string, tenantId: string, code: string, head = 1) {
+  await run(
+    "INSERT INTO preservation_objects (id, federation_id, tenant_id, ocfl_id, reference_code, unit_kind, head_version, inventory_sha256, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'tomo', ?, ?, 1, 1)",
+    id, federationId, tenantId, `co-test/${code}`, code, head, SHA,
+  );
+}
+
 async function seedRegistry() {
   const F = DEFAULT_TEST_FEDERATION_ID;
   const T = DEFAULT_TEST_TENANT_ID;
   await run("UPDATE federations SET preservation_enabled = 1 WHERE id = ?", F);
-  for (const [id, code] of [["u-2", "co-test-t002"], ["u-1", "co-test-t001"]]) {
+  // Inserted out of order: ids do not agree with insertion order.
+  await insertObject("o-2", F, T, "co-test-t002");
+  await insertObject("o-1", F, T, "co-test-t001", 2);
+  await insertObject("o-3", F, T, "co-test-t003");
+  for (const [obj, n] of [["o-1", 2], ["o-3", 1], ["o-1", 1], ["o-2", 1]] as const) {
     await run(
-      "INSERT INTO preservation_units (id, federation_id, tenant_id, reference_code, unit_kind, created_at, updated_at) VALUES (?, ?, ?, ?, 'tomo', 1, 1)",
-      id, F, T, code,
+      "INSERT INTO preservation_versions (tenant_id, object_id, number, created, message, file_count, byte_count, inventory_sha256, recorded_at) VALUES (?, ?, ?, '2026-11-01T00:00:00Z', 'test message', 3, 30, ?, 1)",
+      T, obj, n, SHA,
     );
   }
-  for (const [id, unit, ident] of [
-    ["b-1", "u-1", "co-test-t001-captures"],
-    ["b-2", "u-2", "co-test-t002-captures"],
-    ["b-3", null, "co-test-fondo-notarial"],
-  ]) {
+  for (const [id, obj] of [["c-3", "o-2"], ["c-1", "o-1"], ["c-2", "o-1"], ["c-4", "o-3"]]) {
     await run(
-      "INSERT INTO preservation_bags (id, federation_id, unit_id, bag_identifier, stage, payload_layout, created_at, updated_at) VALUES (?, ?, ?, ?, 'captures', 'captures', 1, 1)",
-      id, F, unit, ident,
-    );
-  }
-  for (const [id, bag] of [["c-1", "b-1"], ["c-2", "b-1"], ["c-3", "b-2"], ["c-4", "b-3"]]) {
-    await run(
-      "INSERT INTO preservation_copies (id, bag_id, location_type, locator, role, created_at, updated_at) VALUES (?, ?, 'b2', ?, 'canonical', 1, 1)",
-      id, bag, `test-preservation/${id}/`,
+      "INSERT INTO preservation_copies (id, tenant_id, object_id, location_type, locator, role, created_at, updated_at) VALUES (?, ?, ?, 'b2', ?, 'canonical', 1, 1)",
+      id, T, obj, `test-preservation/${id}/`,
     );
   }
   // Inserted out of order: ids and times do not agree with each other.
-  for (const [id, bag, at] of [
-    ["e-a", "b-1", 500],
-    ["e-b", "b-2", 100],
-    ["e-c", "b-3", 300],
-    ["e-d", "b-1", 300],
-    ["e-e", "b-2", 200],
+  for (const [id, obj, at] of [
+    ["e-a", "o-1", 500],
+    ["e-b", "o-2", 100],
+    ["e-c", "o-3", 300],
+    ["e-d", "o-1", 300],
+    ["e-e", "o-2", 200],
   ] as const) {
     await run(
-      "INSERT INTO preservation_events (id, federation_id, bag_id, kind, origin, occurred_at, recorded_at) VALUES (?, ?, ?, 'registered', 'run', ?, 1000)",
-      id, F, bag, at,
+      "INSERT INTO preservation_events (id, federation_id, tenant_id, object_id, kind, origin, detail, occurred_at, recorded_at) VALUES (?, ?, ?, ?, 'object-registered', 'run', '{\"k\":1}', ?, 1000)",
+      id, F, T, obj, at,
     );
   }
 }
@@ -129,24 +139,82 @@ beforeEach(async () => {
 });
 
 describe("buildRegistryDump", () => {
-  it("dumps units, bags, copies and events with counts, events in occurred_at order", async () => {
+  it("dumps objects, versions, copies and events with counts, events in occurred_at order", async () => {
     await seedRegistry();
     const dump = await buildRegistryDump(env.DB, { id: DEFAULT_TEST_FEDERATION_ID, slug: "neogranadina" }, NOW);
-    expect(Object.keys(dump)).toEqual(["federation", "generatedAt", "counts", "units", "bags", "copies", "events"]);
+    expect(Object.keys(dump)).toEqual(["federation", "generatedAt", "counts", "objects", "versions", "copies", "events"]);
     expect(dump.federation).toBe("neogranadina");
     expect(dump.generatedAt).toBe("2026-11-28T05:00:00.000Z");
-    expect(dump.counts).toEqual({ units: 2, bags: 3, copies: 4, events: 5 });
-    expect(dump.units.map((u: any) => u.id)).toEqual(["u-1", "u-2"]);
-    expect(dump.bags.map((b: any) => b.id)).toEqual(["b-1", "b-2", "b-3"]);
+    expect(dump.counts).toEqual({ objects: 3, versions: 4, copies: 4, events: 5 });
+    expect(dump.objects.map((o: any) => o.id)).toEqual(["o-1", "o-2", "o-3"]);
+    expect(dump.versions.map((v: any) => [v.object_id, v.number])).toEqual([["o-1", 1], ["o-1", 2], ["o-2", 1], ["o-3", 1]]);
     expect(dump.copies.map((c: any) => c.id)).toEqual(["c-1", "c-2", "c-3", "c-4"]);
     expect(dump.events.map((e: any) => e.id)).toEqual(["e-b", "e-e", "e-c", "e-d", "e-a"]);
+  });
+
+  it("keeps stored column names and leaves JSON text columns as text", async () => {
+    await seedRegistry();
+    const dump = await buildRegistryDump(env.DB, { id: DEFAULT_TEST_FEDERATION_ID, slug: "neogranadina" }, NOW);
+    expect(Object.keys(dump.objects[0])).toEqual(
+      expect.arrayContaining(["id", "federation_id", "tenant_id", "ocfl_id", "reference_code", "head_version", "inventory_sha256", "state"]),
+    );
+    expect(Object.keys(dump.versions[0])).toEqual(
+      expect.arrayContaining(["tenant_id", "object_id", "number", "created", "message", "inventory_sha256"]),
+    );
+    expect(Object.keys(dump.copies[0])).toEqual(
+      expect.arrayContaining(["id", "object_id", "location_type", "locator", "role", "state", "head_version_seen"]),
+    );
+    expect(dump.events[0].detail).toBe('{"k":1}');
+  });
+
+  it("pages versions and copies on their own, whatever the number an object holds", async () => {
+    await seedRegistry();
+    for (let n = 3; n <= 7; n++) {
+      await run(
+        "INSERT INTO preservation_versions (tenant_id, object_id, number, created, message, file_count, byte_count, inventory_sha256, recorded_at) VALUES (?, 'o-1', ?, '2026-11-01T00:00:00Z', 'test message', 3, 30, ?, 1)",
+        DEFAULT_TEST_TENANT_ID, n, SHA,
+      );
+    }
+    const prepared: string[] = [];
+    const watching = new Proxy(env.DB, {
+      get(target, prop) {
+        const v = (target as any)[prop];
+        if (prop !== "prepare") return typeof v === "function" ? v.bind(target) : v;
+        return (sql: string) => { prepared.push(sql); return target.prepare(sql); };
+      },
+    });
+    const fed = { id: DEFAULT_TEST_FEDERATION_ID, slug: "neogranadina" };
+    const whole = await buildRegistryDump(env.DB, fed, NOW);
+    const paged = await buildRegistryDump(watching, fed, NOW, { pageSize: 2 });
+    expect(paged).toEqual(whole);
+    expect(paged.counts.versions).toBe(9);
+    expect(paged.versions.filter((v: any) => v.object_id === "o-1").map((v: any) => v.number)).toEqual([1, 2, 3, 4, 5, 6, 7]);
+    const reads = prepared.filter((q) => /FROM preservation_(versions|copies)/.test(q));
+    expect(reads.length).toBeGreaterThan(0);
+    for (const q of reads) expect(q, q).toMatch(/LIMIT \?/);
+  });
+
+  it("does not read the bag-era tables or the intake tables", async () => {
+    await seedRegistry();
+    const prepared: string[] = [];
+    const watching = new Proxy(env.DB, {
+      get(target, prop) {
+        const v = (target as any)[prop];
+        if (prop !== "prepare") return typeof v === "function" ? v.bind(target) : v;
+        return (sql: string) => { prepared.push(sql); return target.prepare(sql); };
+      },
+    });
+    await buildRegistryDump(watching, { id: DEFAULT_TEST_FEDERATION_ID, slug: "neogranadina" }, NOW);
+    const text = prepared.join("\n");
+    expect(text).not.toMatch(/preservation_(units|bags|intake|volume_holders|copy_retry)/);
+    expect(text).toContain("preservation_objects");
   });
 
   it("includes an event dated before 1970, first, whatever the page size", async () => {
     await seedRegistry();
     await run(
-      "INSERT INTO preservation_events (id, federation_id, bag_id, kind, origin, occurred_at, recorded_at) VALUES ('e-1960', ?, 'b-1', 'fixity-check', 'imported', ?, 1000)",
-      DEFAULT_TEST_FEDERATION_ID, Date.UTC(1960, 5, 1),
+      "INSERT INTO preservation_events (id, federation_id, tenant_id, object_id, kind, origin, source, occurred_at, recorded_at) VALUES ('e-1960', ?, ?, 'o-1', 'fixity-check', 'imported', 'test source', ?, 1000)",
+      DEFAULT_TEST_FEDERATION_ID, DEFAULT_TEST_TENANT_ID, Date.UTC(1960, 5, 1),
     );
     const fed = { id: DEFAULT_TEST_FEDERATION_ID, slug: "neogranadina" };
     for (const options of [{}, { pageSize: 2 }]) {
@@ -167,7 +235,7 @@ describe("buildRegistryDump", () => {
   it("leaves another federation's rows out", async () => {
     await seedRegistry();
     const dump = await buildRegistryDump(env.DB, { id: SECOND_TEST_FEDERATION_ID, slug: "second-tenant" }, NOW);
-    expect(dump.counts).toEqual({ units: 0, bags: 0, copies: 0, events: 0 });
+    expect(dump.counts).toEqual({ objects: 0, versions: 0, copies: 0, events: 0 });
   });
 });
 
@@ -199,7 +267,7 @@ describe("runRegistryDump", () => {
       expect(JSON.stringify([...s.headers])).not.toContain("test-dump-secret-value");
     }
     const body = JSON.parse(sent[0].body);
-    expect(body.counts).toEqual({ units: 2, bags: 3, copies: 4, events: 5 });
+    expect(body.counts).toEqual({ objects: 3, versions: 4, copies: 4, events: 5 });
     expect(result.federations).toEqual([
       { slug: "neogranadina", ok: true, sha256: digest, counts: body.counts },
     ]);
@@ -246,32 +314,33 @@ describe("index use", () => {
 
   it("reads each page through an index with no temporary sort", async () => {
     const plans = {
-      units: await plan(DUMP_SQL.units.first, ["f", 500]),
-      unitsNext: await plan(DUMP_SQL.units.next, ["f", "", 500]),
-      bags: await plan(DUMP_SQL.bags.first, ["f", 500]),
-      bagsNext: await plan(DUMP_SQL.bags.next, ["f", "", 500]),
+      objects: await plan(DUMP_SQL.objects.first, ["f", 500]),
+      objectsNext: await plan(DUMP_SQL.objects.next, ["f", "", 500]),
+      versions: await plan(DUMP_SQL.versions.first, ["f", 500]),
+      versionsNext: await plan(DUMP_SQL.versions.next, ["f", "", 0, 500]),
+      copies: await plan(DUMP_SQL.copies.first, ["f", 500]),
+      copiesNext: await plan(DUMP_SQL.copies.next, ["f", "", "", "", 500]),
       events: await plan(DUMP_SQL.events.first, ["f", 500]),
       eventsNext: await plan(DUMP_SQL.events.next, ["f", 0, "", 500]),
-      copies: await plan(DUMP_SQL.copies, ['["b-1"]']),
       federations: await plan(DUMP_SQL.federations.first, [500]),
       federationsNext: await plan(DUMP_SQL.federations.next, ["", 500]),
     };
     for (const [name, p] of Object.entries(plans)) expect(p, name).not.toContain("TEMP B-TREE");
-    for (const k of ["units", "unitsNext"]) expect(plans[k as "units"], k).toContain("preservation_units_federation_id_idx");
-    for (const k of ["bags", "bagsNext"]) expect(plans[k as "bags"], k).toContain("preservation_bags_federation_id_idx");
+    for (const k of ["objects", "objectsNext"]) expect(plans[k as "objects"], k).toContain("preservation_objects_federation_id_idx");
     for (const k of ["events", "eventsNext"]) expect(plans[k as "events"], k).toContain("preservation_events_federation_order_idx");
-    expect(plans.copies).toContain("preservation_copies_location_idx");
+    for (const k of ["versions", "versionsNext"]) {
+      expect(plans[k as "versions"], k).toMatch(/preservation_versions|autoindex/);
+      expect(plans[k as "versions"], k).not.toContain("SCAN preservation_versions");
+    }
+    for (const k of ["copies", "copiesNext"]) expect(plans[k as "copies"], k).toContain("preservation_copies_location_idx");
   });
 });
 
 describe("the query budget and federation paging", () => {
-  async function seedSecondFederation(bags: number) {
+  async function seedSecondFederation(objects: number) {
     await run("UPDATE federations SET preservation_enabled = 1 WHERE id = ?", SECOND_TEST_FEDERATION_ID);
-    for (let i = 0; i < bags; i++) {
-      await run(
-        "INSERT INTO preservation_bags (id, federation_id, bag_identifier, stage, payload_layout, created_at, updated_at) VALUES (?, ?, ?, 'captures', 'captures', 1, 1)",
-        `sb-${i}`, SECOND_TEST_FEDERATION_ID, `co-second-${i}`,
-      );
+    for (let i = 0; i < objects; i++) {
+      await insertObject(`so-${i}`, SECOND_TEST_FEDERATION_ID, SECOND_TEST_TENANT_ID, `co-second-${i}`);
     }
   }
 
@@ -281,12 +350,13 @@ describe("the query budget and federation paging", () => {
 
   it("stops the federation that passes the budget, logs it, and dumps the others", async () => {
     await seedRegistry();
-    await seedSecondFederation(12);
+    await seedSecondFederation(23);
     const { sent, fetchImpl } = stubFetch();
     const err = vi.spyOn(console, "error").mockImplementation(() => {});
-    // pageSize 1: the first federation (2 units, 3 bags, 5 events) takes 16
-    // queries, which fit in the budget of 24; the second, with 12 bags and
-    // one copy query per bag page, takes 27, which do not.
+    // pageSize 1: the first federation (3 objects, 4 versions, 4 copies, 5
+    // events) takes 4 + 5 + 5 + 6 = 20 queries, which fit in the budget of
+    // 24; the second, with 23 objects and no versions, copies or events,
+    // takes 24 + 1 + 1 + 1 = 27, which do not.
     const result = await runRegistryDump(FULL_ENV, { now: NOW, fetchImpl, pageSize: 1, queryBudget: 24 });
     const bySlug = Object.fromEntries(result.federations.map((f) => [f.slug, f.ok]));
     expect(bySlug["second-tenant"]).toBe(false);
@@ -308,14 +378,12 @@ describe("the query budget and federation paging", () => {
     const ids = (await env.DB.prepare("SELECT id FROM federations ORDER BY id").all<{ id: string }>()).results;
     expect(ids.length).toBe(5);
     for (const { id } of ids) {
-      await run(
-        "INSERT INTO preservation_bags (id, federation_id, bag_identifier, stage, payload_layout, created_at, updated_at) VALUES (?, ?, 'co-test-bag', 'captures', 'captures', 1, 1)",
-        `bag-${id}`, id,
-      );
+      const { tenant_id } = (await env.DB.prepare("SELECT lead_tenant_id AS tenant_id FROM federations WHERE id = ?").bind(id).first<{ tenant_id: string }>())!;
+      await insertObject(`obj-${id}`, id, tenant_id, "co-test-obj");
     }
     const { sent, fetchImpl } = stubFetch();
     const err = vi.spyOn(console, "error").mockImplementation(() => {});
-    // pageSize 1: discovery takes 6 queries and each one-bag federation 5,
+    // pageSize 1: discovery takes 6 queries and each one-object federation 5,
     // so a budget of 17 covers two federations and the third runs out.
     const result = await runRegistryDump(FULL_ENV, { now: NOW, fetchImpl, pageSize: 1, invocationBudget: 17 });
     expect(result.status).toBe("done");
@@ -368,7 +436,7 @@ describe("the query budget and federation paging", () => {
 
 describe("the Worker's scheduled handler", () => {
   it("returns normally on the dump cron with no secret set, and logs the skip", async () => {
-    await seedRegistry();
+    await run("UPDATE federations SET preservation_enabled = 1 WHERE id = ?", DEFAULT_TEST_FEDERATION_ID);
     const worker = (await import("../../workers/app")).default;
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     await worker.scheduled!(
@@ -418,7 +486,7 @@ describe("the Worker's scheduled handler", () => {
         else expect(logged, job).not.toContain(job);
       }
     };
-    await seedRegistry();
+    await run("UPDATE federations SET preservation_enabled = 1 WHERE id = ?", DEFAULT_TEST_FEDERATION_ID);
     const failing = { ...env, DB: { prepare: () => { throw new TypeError("x"); } } };
     // The dump tick, failed and skipped: the dump's own line, no other job.
     const failed = await logsOf(DUMP_CRON, failing);
@@ -440,4 +508,4 @@ describe("the Worker's scheduled handler", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.11.0

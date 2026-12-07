@@ -3,8 +3,7 @@
  *
  * This module deals with rendering a resolved export scope as a
  * print-optimised HTML finding aid: a title-and-identity page, the
- * named descriptive elements, and a container list. Ruling 3 of the
- * self-service export design settles the technology — Workers have no
+ * named descriptive elements, and a container list. Workers have no
  * headless browser, so v1 is HTML the reader's browser prints, not a
  * generated PDF binary. The artifact is stored RENDERED, so opening it
  * again a month later shows the catalogue as it stood on the day the
@@ -101,7 +100,7 @@
  * in Chrome but not in Firefox, which would double the running head on
  * the first sheet everywhere that margin boxes do work.
  *
- * @version v0.8.0
+ * @version v0.11.0
  */
 
 import { and, eq, inArray } from "drizzle-orm";
@@ -124,7 +123,7 @@ import type { ExportEmitInput, ExportEmitter } from "./emitters.server";
 
 /**
  * Description columns the finding aid NEVER renders, whoever exports.
- * Ruling 2's confidentiality rule; see the module header for the
+ * The confidentiality rule; see the module header for the
  * reasoning behind each entry. Subtracted from the element list after
  * it is derived, so a column added to a standard profile cannot slip
  * onto the page.
@@ -1381,4 +1380,4 @@ html,body{margin:0;padding:0;background:#e9e7e3;color:var(--ink)}
 }`;
 }
 
-/* @version v0.8.0 */
+/* @version v0.11.0 */

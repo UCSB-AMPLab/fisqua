@@ -8,7 +8,7 @@
  * (segmented or approved) — so the cataloguer always sees first what
  * needs their hand before they scroll to anything else.
  *
- * @version v0.4.2
+ * @version v0.11.0
  */
 
 import { useTranslation } from "react-i18next";
@@ -88,8 +88,8 @@ export function CataloguerDashboard({ groups }: CataloguerDashboardProps) {
     <div className="space-y-8">
       <VolumeGroup title={t("group.needs_attention")} volumes={groups.needsAttention} />
       <VolumeGroup title={t("group.in_progress")} volumes={groups.inProgress} />
-      <VolumeGroup title={t("group.ready_to_start")} volumes={groups.readyToStart} />
-      <VolumeGroup title={t("group.completed")} volumes={groups.completed} />
+      <VolumeGroup title={t("group.volume.ready_to_start")} volumes={groups.readyToStart} />
+      <VolumeGroup title={t("group.volume.completed")} volumes={groups.completed} />
     </div>
   );
 }

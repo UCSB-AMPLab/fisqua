@@ -78,6 +78,11 @@
  *                `inferred` or `derived`. A blank `a_role`, or the same
  *                record on both sides, is refused.
  *
+ * A link's `attribution_certainty` (a side's under `a_` or `b_`) is
+ * blank for NULL, the source states the link, or `probable` or
+ * `possible`; any other value refuses the row. A place link takes it in
+ * the same column. A "same" link must hold it as well.
+ *
  * Attributes are a JSON object of the row's non-blank attribute columns,
  * in header order, each value as written (NFC, trimmed); `{}` when there
  * are none. Every other text a row writes is NFC and trimmed.
@@ -86,8 +91,9 @@
  * `related_to`) or a place link (description, place, role) that D1
  * holds under another id, written by anything but this file, is "same"
  * when it holds every value the row gives (`role_note`, `role_raw`,
- * `sequence`, `honorific`, `name_as_recorded` and the attributes; a
- * place link's `role_note` alone, since the operation has no `role_raw`
+ * `sequence`, `honorific`, `name_as_recorded`, `attribution_certainty`
+ * and the attributes; a place link's `role_note` and
+ * `attribution_certainty` alone, since the operation has no `role_raw`
  * column and a place link the import made holds one), each by type as
  * well as value: the sequence the integer the row writes, a text column
  * the text it writes, a stored '' or NULL for a blank. Nothing is written for
@@ -142,13 +148,13 @@
  * A record created by the file takes the actor as `created_by` and
  * `updated_by` (migration 0137), and its `create` row's snapshot holds both.
  *
- * @version v0.10.0
+ * @version v0.11.0
  */
 
 import { changelog, descriptionEntities, descriptionPlaces, entities, type ChangelogActedAs } from "../../../app/db/schema";
 import { generateUniqueCode, resolveAuthorityCodePrefix } from "../../../app/lib/codes.server";
 import { createSnapshotDiff, linkDiff } from "../../../app/lib/stewardship.server";
-import { RELATION_CERTAINTIES, type ENTITY_TYPES } from "../../../app/lib/validation/enums";
+import { RELATION_CERTAINTIES, isAttributionCertainty, type AttributionCertainty, type ENTITY_TYPES } from "../../../app/lib/validation/enums";
 import { descriptionEntitySchema } from "../../../app/lib/validation/junctions";
 import { newRecordId, readerDb, recordValuesOf, type RowReader } from "../authority-links";
 import { chunks, composer, guard, idList, matchingGuards, render, storedValue, typed } from "../authority-merges";
@@ -170,9 +176,9 @@ export const DESCRIPTION_READ = ["id", "tenant_id", "reference_code"] as const;
 export const PLACE_READ = ["id", "federation_id", "tenant_id", "place_code", "label", "display_name", "merged_into", "updated_at"] as const;
 export const LINK_READ = [
   "id", "description_id", "entity_id", "role", "role_note", "role_raw", "sequence", "honorific", "name_as_recorded", "related_to",
-  "relation_certainty", "attributes",
+  "relation_certainty", "attributes", "attribution_certainty",
 ] as const;
-export const PLACE_LINK_READ = ["id", "description_id", "place_id", "role", "role_note", "role_raw"] as const;
+export const PLACE_LINK_READ = ["id", "description_id", "place_id", "role", "role_note", "role_raw", "attribution_certainty"] as const;
 
 /** The namespaces of the ids the additions make (`newRecordId`). */
 export const NAMESPACES = {
@@ -477,6 +483,7 @@ export interface LinkValues {
   relatedTo: string | null;
   relationCertainty: string | null;
   attributes: string;
+  attributionCertainty: AttributionCertainty | null;
 }
 
 export interface PlaceLinkValues {
@@ -486,6 +493,7 @@ export interface PlaceLinkValues {
   role: string;
   roleNote: string | null;
   roleRaw: null;
+  attributionCertainty: AttributionCertainty | null;
 }
 
 export interface AdditionPlan {
@@ -544,6 +552,16 @@ function sameAttributes(a: unknown, b: unknown): boolean {
   return canonical(a) === canonical(b);
 }
 
+/**
+ * A row's `attribution_certainty` (or a side's `a_`/`b_` one): blank is
+ * NULL, the source states the link; otherwise one of
+ * `ATTRIBUTION_CERTAINTIES`, or the reason the value is refused.
+ */
+function attributionCertaintyOf(value: string, column: string): AttributionCertainty | null | { bad: string } {
+  if (value === "") return null;
+  return isAttributionCertainty(value) ? value : { bad: `${column} ${JSON.stringify(value)} is not blank, probable or possible` };
+}
+
 /** The text columns of a link in which a stored '' and NULL both mean no value. */
 const EMPTY_AS_NULL = ["role_note", "role_raw", "honorific", "name_as_recorded"];
 
@@ -558,6 +576,7 @@ function linkDiffers(s: Stored, v: LinkValues): string[] {
   const want: Record<string, unknown> = {
     description_id: v.descriptionId, entity_id: v.entityId, role: v.role, role_note: v.roleNote, role_raw: v.roleRaw, sequence: v.sequence,
     honorific: v.honorific, name_as_recorded: v.nameAsRecorded, related_to: v.relatedTo, relation_certainty: v.relationCertainty,
+    attribution_certainty: v.attributionCertainty,
   };
   const integer = (x: unknown) => typeof x === "number" && Number.isInteger(x) && (s.sequence__type === undefined || s.sequence__type === "integer");
   // In the text columns a link may leave empty, a stored TEXT '' is no value, as NULL is.
@@ -695,11 +714,14 @@ export function planAdditions(
     if (sequence !== "" && (!/^\d+$/.test(sequence) || !Number.isSafeInteger(Number(sequence)))) {
       return `${p}sequence ${JSON.stringify(sequence)} is not a whole number from 0 to ${Number.MAX_SAFE_INTEGER}`;
     }
+    const certainty = attributionCertaintyOf(c[`${p}attribution_certainty`] ?? "", `${p}attribution_certainty`);
+    if (typeof certainty === "object" && certainty !== null) return certainty.bad;
     const checked = SIDE_CHECK.safeParse({ honorific: optional(c[`${p}honorific`]) ?? undefined, nameAsRecorded: optional(c[`${p}name_as_recorded`]) ?? undefined });
     if (!checked.success) return checked.error.issues.map((i) => `${p}${i.path[0] === "nameAsRecorded" ? "name_as_recorded" : "honorific"}: ${i.message}`).join("; ");
     return {
       roleNote: optional(c[`${p}role_note`]), roleRaw: optional(c[`${p}role_raw`]), sequence: sequence === "" ? 0 : Number(sequence),
       honorific: optional(c[`${p}honorific`]), nameAsRecorded: optional(c[`${p}name_as_recorded`]), attributes: attributesOf(r, p),
+      attributionCertainty: certainty,
     };
   };
 
@@ -745,7 +767,11 @@ export function planAdditions(
       if (filePlaceLinks.has(key)) { no(`line ${filePlaceLinks.get(key)} makes the same link`); continue; }
       filePlaceLinks.set(key, r.line);
       const linkId = id(key);
-      const values: PlaceLinkValues = { id: linkId, descriptionId: d, placeId, role: c.role, roleNote: optional(c.role_note), roleRaw: null };
+      const placeCertainty = attributionCertaintyOf(c.attribution_certainty ?? "", "attribution_certainty");
+      if (typeof placeCertainty === "object" && placeCertainty !== null) { no(placeCertainty.bad); continue; }
+      const values: PlaceLinkValues = {
+        id: linkId, descriptionId: d, placeId, role: c.role, roleNote: optional(c.role_note), roleRaw: null, attributionCertainty: placeCertainty,
+      };
       const other = state.placeLinks.find((l) => text(l.description_id) === d && text(l.place_id) === placeId && text(l.role) === c.role && text(l.id) !== linkId);
       const journalId = id(journalIdentity(linkId));
       const plan: AdditionPlan = { row: r, status: "place-link", note, links: [], placeLink: values, journal: new Map([[linkId, journalId]]) };
@@ -753,7 +779,10 @@ export function planAdditions(
         // Held under another id: same when it holds the row's note, refused otherwise. The row has no
         // role_raw column, so a role_raw the import stored is not compared.
         const note = storedText(other, "role_note");
-        const differ = note === values.roleNote ? [] : ["role_note"];
+        const differ = [
+          ...(note === values.roleNote ? [] : ["role_note"]),
+          ...((other.attribution_certainty ?? null) === values.attributionCertainty ? [] : ["attribution_certainty"]),
+        ];
         if (differ.length > 0) { no(`${c.description_code} is already linked to ${c.place} as ${c.role} (link ${text(other.id)}), not by this file, with other values in ${differ.join(", ")}`); continue; }
         if (state.placeLinksById.has(linkId) || state.journalFound.has(journalId)) { no(`${c.description_code} holds this place link as ${text(other.id)}, and this file's id for it is in use as well`); continue; }
         statuses.set(r, "same");
@@ -762,7 +791,9 @@ export function planAdditions(
       }
       const there = state.placeLinksById.get(linkId);
       if (there) {
-        const want = { description_id: d, place_id: placeId, role: c.role, role_note: values.roleNote, role_raw: null };
+        const want = {
+          description_id: d, place_id: placeId, role: c.role, role_note: values.roleNote, role_raw: null, attribution_certainty: values.attributionCertainty,
+        };
         const differ = Object.entries(want).filter(([k, w]) => (there[k] ?? null) !== w).map(([k]) => k);
         if (differ.length > 0) { no(`the place link ${linkId} this row makes holds other values in ${differ.join(", ")}`); continue; }
         if (state.journalFound.get(journalId) !== d) { no(`the place link ${linkId} is there, and no changelog row of this file records it`); continue; }
@@ -1040,7 +1071,7 @@ export function buildAdditionStatements(
       linked.push(LINK_READ.map((c) => ({
         id: l.id, description_id: l.descriptionId, entity_id: l.entityId, role: l.role, role_note: l.roleNote, role_raw: l.roleRaw,
         sequence: l.sequence, honorific: l.honorific, name_as_recorded: l.nameAsRecorded, related_to: l.relatedTo,
-        relation_certainty: l.relationCertainty, attributes: l.attributes,
+        relation_certainty: l.relationCertainty, attributes: l.attributes, attribution_certainty: l.attributionCertainty,
       } as Record<string, unknown>)[c]));
     }
   }
@@ -1050,7 +1081,7 @@ export function buildAdditionStatements(
     const content = { ...l, createdAt: opts.now };
     out.writes.push(render(db.insert(descriptionPlaces).values(content as never)));
     out.writes.push(journal(p.journal.get(l.id)!, l.descriptionId, "description", "link", linkDiff(content), p.note, p.row));
-    placeLinked.push([l.id, l.descriptionId, l.placeId, l.role, l.roleNote, null]);
+    placeLinked.push([l.id, l.descriptionId, l.placeId, l.role, l.roleNote, null, l.attributionCertainty]);
     out.placeLinked++;
   }
 
@@ -1072,4 +1103,4 @@ export function buildAdditionStatements(
 /** Whether a row is an addition. */
 export const isAdditionOp = (op: string): op is Op => (ADDITION_OPS as readonly string[]).includes(op);
 
-// @version v0.10.0
+// @version v0.11.0

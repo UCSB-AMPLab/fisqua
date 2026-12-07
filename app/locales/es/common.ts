@@ -8,7 +8,7 @@
  * bare keys like `t("button.save")` resolve here without an explicit
  * prefix.
  *
- * @version v0.9.0
+ * @version v0.11.0
  */
 export default {
   app_name: "Fisqua",
@@ -61,10 +61,10 @@ export default {
     document_count_other: "{{count}} documentos",
     image_count_one: "{{count}} imagen",
     image_count_other: "{{count}} imágenes",
-    volume_count_one: "{{count}} unidad compuesta",
-    volume_count_other: "{{count}} uds.",
-    volume_count_full_one: "{{count}} unidad compuesta",
-    volume_count_full_other: "{{count}} unidades compuestas",
+    volume_count_one: "{{count}} volumen",
+    volume_count_other: "{{count}} volúmenes",
+    volume_count_full_one: "{{count}} volumen",
+    volume_count_full_other: "{{count}} volúmenes",
   },
   error: {
     generic_title: "Algo salió mal",

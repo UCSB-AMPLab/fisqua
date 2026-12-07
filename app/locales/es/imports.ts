@@ -12,7 +12,7 @@
  * accessibility text use the infinitive; the tú imperative is kept for
  * instructional help text.
  *
- * @version v0.10.0
+ * @version v0.11.0
  */
 export default {
   title: "Importaciones",
@@ -514,7 +514,7 @@ export default {
       notRevertable: "Esta ejecución no se puede revertir.",
       notComplete: "Esta ejecución no ha terminado, así que aún no se puede revertir.",
       alreadyReverted: "Esta ejecución ya fue revertida.",
-      hasVolumes: "Las siguientes descripciones tienen unidades compuestas en el área de catalogación: {{codes}}. Retira cada unidad compuesta de los proyectos en que está antes de revertir esta ejecución.",
+      hasVolumes: "Las siguientes descripciones tienen volúmenes en el área de catalogación: {{codes}}. Retira cada volumen de los proyectos en que está antes de revertir esta ejecución.",
       messageRequired: "Escribe un mensaje que describa esta reversión.",
     },
   },
@@ -529,4 +529,4 @@ export default {
   },
 } as const;
 
-/* @version v0.10.0 */
+/* @version v0.11.0 */

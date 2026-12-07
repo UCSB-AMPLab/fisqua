@@ -7,7 +7,7 @@
  * Places, Repositories, Publish, Promote, Collaborative
  * cataloguing).
  *
- * @version v0.9.0
+ * @version v0.11.0
  */
 export default {
   search: "Search",
@@ -39,6 +39,7 @@ export default {
   retakes: "Retakes",
   capture_queue: "Digitization queue",
   scanner: "Scanner",
+  preservation: "Preservation",
   my_settings: "My settings",
   users: "Users",
   no_users: "No users found.",
@@ -63,4 +64,4 @@ export default {
   section_hide: "Hide {{section}}",
 } as const;
 
-// @version v0.9.0
+// @version v0.11.0

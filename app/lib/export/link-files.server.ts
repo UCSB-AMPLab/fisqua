@@ -38,7 +38,13 @@
  * writes null when that entity is one `exportEntities` would not export.
  * No link id reaches the file.
  *
- * @version v0.9.0
+ * Both files carry `attribution_certainty` on every link: null when the
+ * source states the link, otherwise `probable` or `possible` as stored
+ * (migration 0143). It is a different fact from `relation_certainty`,
+ * which only a relation side carries. The key is written on every row
+ * and is never the empty string.
+ *
+ * @version v0.11.0
  */
 
 import {
@@ -141,6 +147,8 @@ export interface ExportEntityLink {
   /** The entity code of the other side's person, or null. Never a link id. */
   related_to: string | null;
   relation_certainty: string | null;
+  /** How certain it is that the record belongs to the person: null when the source states the link. */
+  attribution_certainty: string | null;
 }
 
 /**
@@ -178,6 +186,8 @@ export interface ExportPlaceLink {
   place_code: string;
   place_label: string;
   role: string;
+  /** How certain it is that the record belongs to the place: null when the source states the link. */
+  attribution_certainty: string | null;
 }
 
 /**
@@ -358,7 +368,8 @@ function linkPagePredicate(
  * or "" when none was recorded, `date_expression` "" when the
  * description has none: the shapes the retired backend wrote.
  * `name_as_recorded`, `honorific` and `role_note` follow the rule of
- * `role_raw`; `sequence` and `relation_certainty` are as stored;
+ * `role_raw`; `sequence`, `relation_certainty` and
+ * `attribution_certainty` are as stored, null when NULL;
  * `attributes` is the stored object parsed, and a value that is not an
  * object fails the step with the link's id.
  *
@@ -408,6 +419,7 @@ export async function exportEntityLinks(
         attributes: descriptionEntities.attributes,
         relatedTo: relatedEntity.entityCode,
         relationCertainty: descriptionEntities.relationCertainty,
+        attributionCertainty: descriptionEntities.attributionCertainty,
         linkId: descriptionEntities.id,
       })
       .from(descriptionEntities)
@@ -470,6 +482,7 @@ export async function exportEntityLinks(
           attributes: linkAttributes(r.attributes, r.linkId),
           related_to: r.relatedTo ?? null,
           relation_certainty: r.relationCertainty ?? null,
+          attribution_certainty: r.attributionCertainty ?? null,
         })
       ),
       last: tail
@@ -492,7 +505,8 @@ export async function exportEntityLinks(
  * description is published in a member tenant and whose place
  * `exportPlaces` exports (federation scope, not merged), with a
  * `place_code`. `place_label` is the place's `label`, the same value
- * places.json exports as `label`; `role` is the stored role verbatim.
+ * places.json exports as `label`; `role` is the stored role verbatim;
+ * `attribution_certainty` is as stored, null when NULL.
  *
  * Driven like `exportEntityLinks`. Rows are ordered by member tenant
  * id, then reference_code, place_code, role and link id.
@@ -522,6 +536,7 @@ export async function exportPlaceLinks(
         placeCode: places.placeCode,
         placeLabel: places.label,
         role: descriptionPlaces.role,
+        attributionCertainty: descriptionPlaces.attributionCertainty,
         linkId: descriptionPlaces.id,
       })
       .from(descriptionPlaces)
@@ -557,6 +572,7 @@ export async function exportPlaceLinks(
           place_code: r.placeCode as string,
           place_label: r.placeLabel,
           role: r.role,
+          attribution_certainty: r.attributionCertainty ?? null,
         })
       ),
       last: tail
@@ -590,4 +606,4 @@ export async function abandonLinkExports(
   }
 }
 
-// @version v0.9.0
+// @version v0.11.0

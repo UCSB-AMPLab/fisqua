@@ -134,7 +134,59 @@
  * does not raise it: it writes each language of the attribution that
  * has a line.
  *
- * @version v0.9.0
+ * A preservation run (`preserve_volume`) has a spec of its own,
+ * `preserveVolumeSpecSchema`, outside `runSpecSchema`: the common
+ * fields, with the callback URLs on the per-volume and chunk-complete
+ * routes as for the other kinds, one job and exactly one volume entry.
+ * The entry names the unit (its exact reference code among it), the
+ * OCFL object (`object.id`, its collection prefix, the exact reference
+ * code again, and `object.version`, the version the run writes, `v1`,
+ * `v2`...), the version's message and user (a name, and an address only
+ * when one is given), every master of the capture round (key, SHA-256,
+ * size, its logical path under `captures/`, its state `approved`,
+ * `excluded` or `replaced`, its Captua record and its delivery), the
+ * capture states (`states_tsv`, at `metadata/capture-states.tsv`),
+ * where the version is staged, the canonical bucket with the storage
+ * root as its prefix (`""`, the bucket's root), the second copy on
+ * Dropbox (`<root>/<object id>/`, with `root_namespace` when the
+ * federation records the Dropbox namespace its root lies in, and without
+ * it otherwise) or none, the names of the runner
+ * secrets for both (`<prefix>_B2_KEY_ID`, `<prefix>_B2_APPLICATION_KEY`,
+ * `<prefix>_DROPBOX_TOKEN`), never their values, and the delivery's
+ * capture manifest inline as `capture_manifest_body`, or null. The
+ * version is staged under `staging/` in the run's working prefix, and a
+ * Captua record id is written as a string. `copy_only` marks a run that
+ * only writes the second copy of the object's head version.
+ * `buildPreserveVolumeSpec` writes one from values already read and
+ * ends with `validatePreserveVolumeSpec`, which applies the runner's own
+ * checks, so a spec Fisqua writes is one it accepts: the run id a
+ * lowercase UUID; a logical path relative (no empty, `.` or `..`
+ * segment, no backslash) and without a control character, given once,
+ * not twice but for case, and not a folder of another; a key given once
+ * and without a control character; two masters with one SHA-256 of one
+ * size; states rows that are the files'; the object id
+ * `<collection prefix>/<one segment>` (`object_id`), its reference code
+ * the unit's; no control character in the reference code or the
+ * version's message or user; secret names outside the runner's own and
+ * its reserved prefixes; staging in the working space; a canonical
+ * bucket that is not the masters', staging's, the working space's or the
+ * destination's, and a canonical prefix that is empty or a relative path
+ * ending in one slash; a second-copy path that is its root followed by
+ * the object id; a copy-only run with a second copy.
+ *
+ * `preserveObjectId` gives a reference code's object id and collection
+ * prefix: for a `co-*` code, which normalisation must leave as it is,
+ * the code under its first two segments; otherwise
+ * `<country>-<archive>-<normalised code>` under `<country>-<archive>`,
+ * the normalised code with its diacritics stripped, trimmed, lowercase,
+ * and each run of whitespace one hyphen (`normaliseReferenceCode`). The
+ * id must be printable ASCII (a letter diacritics do not account for,
+ * such as `ß` or `Ø`, refuses the code) and its own path under storage layout extension 0011
+ * (`objectPathFor`, `PRESERVATION_LAYOUT`), as the runner requires, and
+ * the prefix one of lowercase letters, digits and hyphens; otherwise
+ * there is no id.
+ *
+ * @version v0.11.0
  */
 
 import { z } from "zod";
@@ -145,9 +197,11 @@ import type {
   repositories,
   tenants,
 } from "../../db/schema";
+import { DROPBOX_ROOT_NAMESPACE_PATTERN } from "../../db/schema";
 import { pipelineKey } from "./store.server";
 import { runnerKeyStoreName, type PipelineEnvironment } from "./key-store";
 import { hasControlCharacter } from "../capture/manifest";
+import { objectPathFor, PRESERVATION_LAYOUT } from "../preservation/ocfl/layout";
 import {
   PIPELINE_BACKGROUNDS,
   PIPELINE_OUTPUT_CLASSES,
@@ -984,4 +1038,376 @@ export function buildRunSpec(input: BuildRunSpecInput): RunSpec {
   return spec;
 }
 
-// @version v0.9.0
+// ---------------------------------------------------------------------------
+// Preservation runs (`preserve_volume`)
+// ---------------------------------------------------------------------------
+
+/** Where the capture states sit in the object's content. */
+export const PRESERVE_STATES_TAG_FILE = "metadata/capture-states.tsv";
+
+/** The states a master is preserved in. */
+export const PRESERVE_MASTER_STATES = ["approved", "excluded", "replaced"] as const;
+export type PreserveMasterState = (typeof PRESERVE_MASTER_STATES)[number];
+
+/** A preservation run's id: the lowercase UUID Fisqua mints, one segment of its staging folder. */
+const PRESERVE_RUN_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+/** A collection prefix, as the runner's schema has it. */
+export const COLLECTION_PREFIX_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
+/** Secret names the runner keeps for itself. */
+const RESERVED_SECRET_PREFIXES = ["GITHUB_", "ACTIONS_", "RUNNER_", "RCLONE_", "PIPELINE_"];
+
+const storeLocation = z
+  .object({
+    backend: z.literal("b2"),
+    endpoint: z.string().regex(B2_ENDPOINT_PATTERN),
+    bucket: z.string().regex(B2_BUCKET_PATTERN),
+    prefix: z.string(),
+  })
+  .strict();
+
+const preserveFile = z
+  .object({
+    key: z.string().min(1),
+    sha256: z.string().regex(SHA256_PATTERN),
+    bytes: integer.min(0),
+    path: z.string().regex(/^captures\//),
+    state: z.enum(PRESERVE_MASTER_STATES),
+    record: z.string().nullable(),
+    delivery: z.string().min(1),
+  })
+  .strict();
+
+/** The one volume entry of a preservation run's spec (module header). */
+const preserveVolumeEntry = z
+  .object({
+    volume_id: z.string(),
+    copy_only: z.boolean().optional(),
+    unit: z
+      .object({
+        federation_slug: z.string().min(1),
+        tenant_slug: z.string().min(1),
+        reference_code: z.string().min(1),
+        unit_kind: z.string().min(1),
+        title: z.string().nullable(),
+        dates: z.string().nullable(),
+      })
+      .strict(),
+    object: z
+      .object({
+        id: z.string().min(3),
+        collection_prefix: z.string().regex(COLLECTION_PREFIX_PATTERN),
+        reference_code: z.string().min(1),
+        version: z.string().regex(/^v[1-9][0-9]*$/),
+      })
+      .strict(),
+    version: z
+      .object({
+        message: z.string().min(1),
+        user: z.object({ name: z.string().min(1), address: z.string().min(1).optional() }).strict(),
+      })
+      .strict(),
+    masters: z
+      .object({
+        backend: z.literal("b2"),
+        endpoint: z.string().regex(B2_ENDPOINT_PATTERN),
+        bucket: z.string().regex(B2_BUCKET_PATTERN),
+        files: z.array(preserveFile).min(1),
+      })
+      .strict(),
+    states_tag_file: z.literal(PRESERVE_STATES_TAG_FILE),
+    states_tsv: z.string(),
+    capture_manifest_body: jsonObject.nullable(),
+    staging: storeLocation,
+    canonical: storeLocation,
+    second_copy: z
+      .object({
+        type: z.literal("dropbox"),
+        root: z.string().min(1),
+        path: z.string().min(1),
+        root_namespace: z.string().regex(DROPBOX_ROOT_NAMESPACE_PATTERN).nullable().optional(),
+      })
+      .strict()
+      .nullable(),
+    secrets: z
+      .object({
+        canonical_key_id: z.string().regex(/^[A-Z][A-Z0-9_]{0,99}_B2_KEY_ID$/),
+        canonical_key: z.string().regex(/^[A-Z][A-Z0-9_]{0,99}_B2_APPLICATION_KEY$/),
+        dropbox_token: z.string().regex(/^[A-Z][A-Z0-9_]{0,99}_DROPBOX_TOKEN$/).nullable(),
+      })
+      .strict(),
+  })
+  .strict();
+
+/** A preservation run's spec: the common fields, and one volume entry (module header). */
+export const preserveVolumeSpecSchema = z
+  .object({
+    ...specFields,
+    kind: z.literal("preserve_volume"),
+    volumes: z.array(preserveVolumeEntry).length(1),
+  })
+  .strict();
+
+export type PreserveVolumeSpec = z.infer<typeof preserveVolumeSpecSchema>;
+export type PreserveVolumeEntry = PreserveVolumeSpec["volumes"][number];
+export type PreserveVolumeFile = PreserveVolumeEntry["masters"]["files"][number];
+
+/** One row of the capture states: path, state, record, delivery, SHA-256, tab-separated. */
+export function statesTsvOf(files: Pick<PreserveVolumeFile, "path" | "state" | "record" | "delivery" | "sha256">[]): string {
+  return files.map((f) => `${f.path}\t${f.state}\t${f.record ?? ""}\t${f.delivery}\t${f.sha256}\n`).join("");
+}
+
+/** Whether a path is relative: no leading slash, no empty, `.` or `..` segment, no backslash. */
+export const isRelativePath = (p: string) =>
+  !p.includes("\\") && !p.split("/").some((x) => x === "" || x === "." || x === "..");
+
+const sameBucket = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+
+/** The cross-field rules of a preservation spec (module header). */
+export function checkPreserveVolumeSpec(whole: PreserveVolumeSpec): RunSpecProblem[] {
+  const problems: RunSpecProblem[] = [];
+  const spec = whole.volumes[0];
+  const once = new Set<string>();
+  const report = (path: string, rule: string) => {
+    if (once.has(rule)) return;
+    once.add(rule);
+    problems.push({ path, rule });
+  };
+  if (!PRESERVE_RUN_ID_PATTERN.test(whole.run_id)) report("run_id", "run_id_uuid");
+
+  // The files.
+  const paths = new Set<string>();
+  const folded = new Set<string>();
+  const sizes = new Map<string, number>();
+  spec.masters.files.forEach((f, i) => {
+    if (hasControlCharacter(f.path) || hasControlCharacter(f.key)) report(`volumes.0.masters.files.${i}`, "control_character");
+    const segments = f.path.split("/");
+    if (segments[0] !== "captures" || segments.length < 2 || !isRelativePath(f.path)) {
+      report(`volumes.0.masters.files.${i}.path`, "path_under_captures");
+    }
+    if (paths.has(f.path)) report(`volumes.0.masters.files.${i}.path`, "path_unique");
+    if (folded.has(f.path.toLowerCase()) && !paths.has(f.path)) report(`volumes.0.masters.files.${i}.path`, "path_case_unique");
+    const size = sizes.get(f.sha256);
+    if (size !== undefined && size !== f.bytes) report(`volumes.0.masters.files.${i}.bytes`, "sha256_size");
+    sizes.set(f.sha256, f.bytes);
+    paths.add(f.path);
+    folded.add(f.path.toLowerCase());
+  });
+  for (const p of paths) {
+    const segments = p.split("/");
+    for (let k = 1; k < segments.length; k++) {
+      if (paths.has(segments.slice(0, k).join("/"))) report("volumes.0.masters.files", "path_is_folder");
+    }
+  }
+  if (new Set(spec.masters.files.map((f) => f.key)).size !== spec.masters.files.length) report("volumes.0.masters.files", "key_unique");
+  if (whole.jobs.length !== 1 || whole.jobs[0].volume_ids.length !== 1 || whole.jobs[0].volume_ids[0] !== spec.volume_id) {
+    report("jobs", "volume_in_one_job");
+  }
+  if (spec.states_tsv !== statesTsvOf(spec.masters.files)) report("volumes.0.states_tsv", "states_rows");
+
+  // The object and the version.
+  const parts = spec.object.id.split("/");
+  if (parts.length !== 2 || parts[0] !== spec.object.collection_prefix || parts[1] === "" || !isRelativePath(spec.object.id) ||
+    hasControlCharacter(spec.object.id)) {
+    report("volumes.0.object.id", "object_id");
+  }
+  if (spec.object.reference_code !== spec.unit.reference_code) report("volumes.0.object.reference_code", "object_reference_code");
+  if (hasControlCharacter(spec.object.reference_code)) report("volumes.0.object.reference_code", "control_character");
+  const user = spec.version.user;
+  if (hasControlCharacter(spec.version.message) || hasControlCharacter(user.name) || (user.address !== undefined && hasControlCharacter(user.address))) {
+    report("volumes.0.version", "control_character");
+  }
+
+  // The secrets.
+  const names = [spec.secrets.canonical_key_id, spec.secrets.canonical_key, spec.secrets.dropbox_token].filter((n): n is string => n !== null);
+  if (names.some((n) => RESERVED_SECRET_PREFIXES.some((r) => n.startsWith(r)))) report("volumes.0.secrets", "secret_reserved");
+  if (new Set(names).size !== names.length) report("volumes.0.secrets", "secret_unique");
+  if ((spec.second_copy !== null) !== (spec.secrets.dropbox_token !== null)) report("volumes.0.secrets.dropbox_token", "dropbox_secret");
+
+  // The stores.
+  if (spec.staging.bucket !== whole.working.bucket || !spec.staging.prefix.startsWith(whole.working.prefix) ||
+    !spec.staging.prefix.endsWith("/") || !isRelativePath(spec.staging.prefix.slice(0, -1))) {
+    report("volumes.0.staging", "staging_in_working");
+  }
+  const canonical = spec.canonical.bucket;
+  if ([spec.masters.bucket, spec.staging.bucket, whole.working.bucket, whole.destination.tiles_bucket, whole.destination.ocr_bucket]
+    .some((b) => sameBucket(b, canonical))) {
+    report("volumes.0.canonical.bucket", "canonical_bucket_distinct");
+  }
+  if (sameBucket(spec.masters.bucket, spec.staging.bucket)) report("volumes.0.staging.bucket", "staging_bucket_distinct");
+  const prefix = spec.canonical.prefix;
+  if (prefix !== "" && (!prefix.endsWith("/") || !isRelativePath(prefix.slice(0, -1)))) report("volumes.0.canonical.prefix", "canonical_prefix");
+
+  // The second copy.
+  if (spec.copy_only === true && spec.second_copy === null) report("volumes.0.second_copy", "copy_only_needs_second_copy");
+  if (spec.second_copy !== null) {
+    const root = spec.second_copy.root.replace(/\/+$/, "");
+    const path = spec.second_copy.path.replace(/\/$/, "");
+    if (!isRelativePath(root) || hasControlCharacter(root) || path !== `${root}/${spec.object.id}`) {
+      report("volumes.0.second_copy.path", "second_copy_path");
+    }
+  }
+  return problems;
+}
+
+/** Validates a preservation spec: the schema, then the cross-field rules. */
+export function validatePreserveVolumeSpec(x: unknown): PreserveVolumeSpec {
+  const parsed = preserveVolumeSpecSchema.safeParse(x);
+  if (!parsed.success) throw new RunSpecError(issueProblems(parsed.error.issues));
+  const problems = checkPreserveVolumeSpec(parsed.data);
+  if (problems.length > 0) throw new RunSpecError(problems);
+  return parsed.data;
+}
+
+/**
+ * A reference code as an object id writes it: decomposed by
+ * compatibility (Unicode NFKD, so `K` (KELVIN SIGN) is `K` and fullwidth
+ * digits are digits) with its combining marks dropped, so diacritics are
+ * stripped (`é` to `e`, `ñ` to `n`), then trimmed, lowercase, each run of
+ * whitespace one hyphen. The exact code, diacritics included, stays
+ * beside the id. Registration matches descriptions by this same function.
+ */
+export const normaliseReferenceCode = (code: string) =>
+  code.normalize("NFKD").replace(/\p{M}/gu, "").trim().toLowerCase().replace(/\s+/g, "-");
+
+/** Printable ASCII and nothing else: what an object id's segment may hold. */
+const PRINTABLE_ASCII = /^[\x21-\x7e]+$/;
+
+/**
+ * A reference code's object id and collection prefix (module header);
+ * null when the code cannot name an object. `country` and `archive` are
+ * used only for a code that is not `co-*`.
+ */
+export async function preserveObjectId(
+  referenceCode: string,
+  where: { country: string | null; archive: string },
+): Promise<{ id: string; collectionPrefix: string } | null> {
+  const normalised = normaliseReferenceCode(referenceCode);
+  let collectionPrefix: string;
+  let segment: string;
+  if (normalised.startsWith("co-")) {
+    if (normalised !== referenceCode) return null;
+    const segments = normalised.split("-");
+    if (segments.length < 3) return null;
+    collectionPrefix = segments.slice(0, 2).join("-");
+    segment = normalised;
+  } else {
+    if (where.country === null) return null;
+    collectionPrefix = `${where.country}-${where.archive}`;
+    segment = `${collectionPrefix}-${normalised}`;
+  }
+  if (!COLLECTION_PREFIX_PATTERN.test(collectionPrefix)) return null;
+  const id = `${collectionPrefix}/${segment}`;
+  if (segment.includes("/") || !PRINTABLE_ASCII.test(segment)) return null;
+  return (await objectPathFor(id, PRESERVATION_LAYOUT)) === id ? { id, collectionPrefix } : null;
+}
+
+export interface BuildPreserveVolumeSpecInput {
+  runId: string;
+  tenantId: string;
+  environment: PipelineEnvironment;
+  /** Epoch milliseconds. */
+  createdAt: number;
+  runner: { image: string; scriptVersion: string };
+  callback: { origin: string; token: string; tokenExpiresAt: number };
+  /** The common destination block, as a processing run's spec carries it; the runner reads nothing from it here. */
+  destination: { endpoint: string; tilesBucket: string; tilesPrefix: string; imageBaseUrl: string; ocrPrefix: string };
+  working: { endpoint: string; bucket: string };
+  volumeId: string;
+  copyOnly: boolean;
+  unit: PreserveVolumeEntry["unit"];
+  object: PreserveVolumeEntry["object"];
+  version: PreserveVolumeEntry["version"];
+  masters: { endpoint: string; bucket: string; files: PreserveVolumeFile[] };
+  /** The delivery's capture manifest, inline, or null when Fisqua holds none. */
+  captureManifestBody: Record<string, unknown> | null;
+  /** The canonical bucket; the storage root is its root, so its prefix is empty. */
+  canonical: { endpoint: string; bucket: string };
+  /**
+   * The second copy on Dropbox, or null for none. `rootNamespace` is the
+   * federation's `preservation_second_copy_root_namespace`, written as
+   * `second_copy.root_namespace` only when it is set, so a spec without
+   * it stays one an earlier runner accepts.
+   */
+  secondCopy: { root: string; path: string; rootNamespace?: string | null } | null;
+  /** The federation's `preservation_secret_prefix`. */
+  secretPrefix: string;
+}
+
+/** The names of the runner secrets for a federation's preservation keys. */
+export function preservationSecretNames(prefix: string): { canonical_key_id: string; canonical_key: string; dropbox_token: string } {
+  return {
+    canonical_key_id: `${prefix}_B2_KEY_ID`,
+    canonical_key: `${prefix}_B2_APPLICATION_KEY`,
+    dropbox_token: `${prefix}_DROPBOX_TOKEN`,
+  };
+}
+
+/** A preservation run's spec from values already read; validated before it is returned. */
+export function buildPreserveVolumeSpec(input: BuildPreserveVolumeSpecInput): PreserveVolumeSpec {
+  const origin = input.callback.origin.replace(/\/+$/, "");
+  const runBase = `${origin}/api/pipeline/runs/${input.runId}`;
+  const files = [...input.masters.files].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  const names = preservationSecretNames(input.secretPrefix);
+  const working = { backend: "b2" as const, endpoint: input.working.endpoint, bucket: input.working.bucket };
+  const workingPrefix = pipelineKey.workingPrefix(input.tenantId, input.runId);
+  const spec: PreserveVolumeSpec = {
+    spec_version: 1,
+    run_id: input.runId,
+    tenant_id: input.tenantId,
+    kind: "preserve_volume",
+    created_at: new Date(input.createdAt).toISOString(),
+    regenerates_run_id: null,
+    runner: { image: input.runner.image, script_version: input.runner.scriptVersion, arch: "x64" },
+    callback: {
+      url_template: `${runBase}/volumes/{volume_id}/callback`,
+      complete_url: `${runBase}/complete`,
+      token_expires_at: new Date(input.callback.tokenExpiresAt).toISOString(),
+      token: input.callback.token,
+    },
+    max_review_frac: 1,
+    destination: {
+      backend: "b2",
+      endpoint: input.destination.endpoint,
+      tiles_bucket: input.destination.tilesBucket,
+      tiles_prefix: input.destination.tilesPrefix,
+      image_base_url: input.destination.imageBaseUrl,
+      ocr_bucket: input.destination.tilesBucket,
+      ocr_prefix: input.destination.ocrPrefix,
+      credentials_ref: runnerKeyStoreName(input.tenantId, input.environment),
+    },
+    working: { ...working, prefix: workingPrefix },
+    jobs: [{ job_index: 0, volume_ids: [input.volumeId] }],
+    volumes: [
+      {
+        volume_id: input.volumeId,
+        ...(input.copyOnly ? { copy_only: true } : {}),
+        unit: input.unit,
+        object: input.object,
+        version: input.version,
+        masters: { backend: "b2", endpoint: input.masters.endpoint, bucket: input.masters.bucket, files },
+        states_tag_file: PRESERVE_STATES_TAG_FILE,
+        states_tsv: statesTsvOf(files),
+        capture_manifest_body: input.captureManifestBody,
+        staging: { ...working, prefix: `${workingPrefix}staging/` },
+        canonical: { backend: "b2", ...input.canonical, prefix: "" },
+        second_copy:
+          input.secondCopy === null
+            ? null
+            : {
+                type: "dropbox",
+                root: input.secondCopy.root,
+                path: input.secondCopy.path,
+                ...(input.secondCopy.rootNamespace != null ? { root_namespace: input.secondCopy.rootNamespace } : {}),
+              },
+        secrets: {
+          canonical_key_id: names.canonical_key_id,
+          canonical_key: names.canonical_key,
+          dropbox_token: input.secondCopy === null ? null : names.dropbox_token,
+        },
+      },
+    ],
+  };
+  return validatePreserveVolumeSpec(spec);
+}
+
+// @version v0.11.0

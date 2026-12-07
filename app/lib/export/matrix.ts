@@ -46,7 +46,7 @@
  *     standard built for the job and is a LATER CUT — the card shows it
  *     as a proposed aside, and nothing here builds it.
  *
- * @version v0.8.0
+ * @version v0.11.0
  */
 
 import type { Standard } from "../standards/types";
@@ -142,7 +142,7 @@ export interface ExportMatrixContext {
 }
 
 /**
- * The permission tier, stated once (ruling 2 as re-ruled): the PDF
+ * The permission tier, stated once: the PDF
  * finding aid is a rendered, descriptive-fields-only artifact any
  * member may take; CSV, EAD XML and JSON are the bulk machine-readable
  * paths, and those are for the people `mayExportMachineReadable`
@@ -390,4 +390,4 @@ export function exportMatrix(context: ExportMatrixContext): ExportMatrixView {
   };
 }
 
-/* @version v0.8.0 */
+/* @version v0.11.0 */

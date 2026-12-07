@@ -6,7 +6,7 @@
  * primary call-to-action. Places follow the Linked Places conventions
  * the rest of the entities surface uses.
  *
- * @version v0.9.0
+ * @version v0.11.0
  */
 export default {
   // Page
@@ -172,6 +172,12 @@ export default {
   remove_link_confirm: "¿Quitar este vínculo?",
   duplicate_link_error: "Esta descripción ya está vinculada con este rol",
   role_note_label: "Nota del rol",
+  // Certeza de la atribución de un vínculo: qué tan seguro es que la
+  // descripción corresponda a la persona o al lugar vinculado
+  attribution_certainty_label: "Certeza de la atribución",
+  attribution_stated: "Consta en la fuente",
+  attribution_probable: "Probable",
+  attribution_possible: "Posible",
 
   // Place roles
   role_created: "Creado",
@@ -257,4 +263,4 @@ export default {
     "La búsqueda de lugares no está disponible en este momento: marca la ubicación en el mapa o escribe las coordenadas.",
 } as const;
 
-// @version v0.9.0
+// @version v0.11.0

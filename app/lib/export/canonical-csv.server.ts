@@ -76,7 +76,7 @@
  * entities (`readFunctionsTextByEntity`); the `entities.functions`
  * column is not read.
  *
- * @version v0.9.0
+ * @version v0.11.0
  */
 
 import { and, eq, inArray } from "drizzle-orm";
@@ -162,7 +162,11 @@ export const PLACE_COLUMNS = [
 ] as const;
 
 /**
- * Link columns, shared by both link row types. Both sides are named by
+ * Link columns, shared by both link row types. `linkAttributionCertainty`
+ * is how certain it is that the description belongs to the linked record
+ * and `linkRelationCertainty` how a relation between two people is known;
+ * each is the stored value, blank for NULL, and a place link, which
+ * holds no relation, leaves the second blank. Both sides are named by
  * CODE rather than by id: a reference code and an authority code are
  * what a person can read, look up and correct in a spreadsheet, and
  * they are what survives a re-import into a different workspace.
@@ -177,6 +181,8 @@ export const LINK_COLUMNS = [
   "linkHonorific",
   "linkFunction",
   "linkNameAsRecorded",
+  "linkAttributionCertainty",
+  "linkRelationCertainty",
 ] as const;
 
 /** Which blocks a file carries; decides the layout and the headers. */
@@ -589,6 +595,8 @@ async function readEntityLinksByDescription(
         honorific: descriptionEntities.honorific,
         fn: officeSql(),
         nameAsRecorded: descriptionEntities.nameAsRecorded,
+        attributionCertainty: descriptionEntities.attributionCertainty,
+        relationCertainty: descriptionEntities.relationCertainty,
       })
       .from(descriptionEntities)
       .innerJoin(descriptions, eq(descriptions.id, descriptionEntities.descriptionId))
@@ -626,6 +634,8 @@ async function readEntityLinksByAuthority(
         honorific: descriptionEntities.honorific,
         fn: officeSql(),
         nameAsRecorded: descriptionEntities.nameAsRecorded,
+        attributionCertainty: descriptionEntities.attributionCertainty,
+        relationCertainty: descriptionEntities.relationCertainty,
       })
       .from(descriptionEntities)
       .innerJoin(descriptions, eq(descriptions.id, descriptionEntities.descriptionId))
@@ -658,6 +668,7 @@ async function readPlaceLinksByDescription(
         role: descriptionPlaces.role,
         roleNote: descriptionPlaces.roleNote,
         roleRaw: descriptionPlaces.roleRaw,
+        attributionCertainty: descriptionPlaces.attributionCertainty,
       })
       .from(descriptionPlaces)
       .innerJoin(descriptions, eq(descriptions.id, descriptionPlaces.descriptionId))
@@ -690,6 +701,7 @@ async function readPlaceLinksByAuthority(
         role: descriptionPlaces.role,
         roleNote: descriptionPlaces.roleNote,
         roleRaw: descriptionPlaces.roleRaw,
+        attributionCertainty: descriptionPlaces.attributionCertainty,
       })
       .from(descriptionPlaces)
       .innerJoin(descriptions, eq(descriptions.id, descriptionPlaces.descriptionId))
@@ -718,6 +730,8 @@ function entityLinkRow(row: {
   honorific: string | null;
   fn: string | null;
   nameAsRecorded: string | null;
+  attributionCertainty: string | null;
+  relationCertainty: string | null;
 }): Record<string, unknown> {
   return {
     linkDescriptionCode: row.descriptionCode,
@@ -731,6 +745,8 @@ function entityLinkRow(row: {
     linkHonorific: row.honorific,
     linkFunction: row.fn,
     linkNameAsRecorded: row.nameAsRecorded,
+    linkAttributionCertainty: row.attributionCertainty,
+    linkRelationCertainty: row.relationCertainty,
   };
 }
 
@@ -741,6 +757,7 @@ function placeLinkRow(row: {
   role: string;
   roleNote: string | null;
   roleRaw: string | null;
+  attributionCertainty: string | null;
 }): Record<string, unknown> {
   return {
     linkDescriptionCode: row.descriptionCode,
@@ -752,6 +769,8 @@ function placeLinkRow(row: {
     linkHonorific: "",
     linkFunction: "",
     linkNameAsRecorded: "",
+    linkAttributionCertainty: row.attributionCertainty,
+    linkRelationCertainty: "",
   };
 }
 
@@ -773,4 +792,4 @@ function sortLinks(rows: Record<string, unknown>[]): Record<string, unknown>[] {
   });
 }
 
-/* @version v0.9.0 */
+/* @version v0.11.0 */

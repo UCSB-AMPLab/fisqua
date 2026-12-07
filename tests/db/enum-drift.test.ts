@@ -23,7 +23,7 @@
  * (the create route trusts the value and the DB enum is the sole gate),
  * so it was deliberately left out of the hoist.
  *
- * @version v0.9.0
+ * @version v0.11.0
  */
 import { describe, it, expect } from "vitest";
 import {
@@ -53,6 +53,7 @@ import {
   vocabularyValues,
   authoritySources,
   descriptionEntities,
+  descriptionPlaces,
 } from "../../app/db/schema";
 import {
   ENTRY_TYPES,
@@ -101,6 +102,9 @@ import {
   VOCABULARY_LISTS,
   VOCABULARY_STATUSES,
   RELATION_CERTAINTIES,
+  ATTRIBUTION_CERTAINTIES,
+  isAttributionCertainty,
+  lessCertainAttribution,
 } from "../../app/lib/validation/enums";
 
 const sorted = (xs: readonly string[]) => [...xs].sort();
@@ -136,7 +140,7 @@ const CASES: [string, readonly string[], readonly string[], readonly string[]][]
   ["pipelineVolumes.state", pipelineVolumes.state.enumValues, PIPELINE_VOLUME_STATES,
     ["received", "prepared", "ready", "published"]],
   ["pipelineRuns.kind", pipelineRuns.kind.enumValues, PIPELINE_LEDGER_RUN_KINDS,
-    ["volume_run", "item_pdf", "review_run"]],
+    ["volume_run", "item_pdf", "review_run", "preserve_volume"]],
   ["pipelineRuns.purpose", pipelineRuns.purpose.enumValues, PIPELINE_RUN_PURPOSES,
     ["sample", "wave"]],
   ["pipelineRuns.status", pipelineRuns.status.enumValues, PIPELINE_RUN_STATUSES,
@@ -187,6 +191,10 @@ const CASES: [string, readonly string[], readonly string[], readonly string[]][]
       "relation_role", "link_attribute", "gender"]],
   ["descriptionEntities.relationCertainty", descriptionEntities.relationCertainty.enumValues,
     RELATION_CERTAINTIES, ["doubtful", "inferred", "derived"]],
+  ["descriptionEntities.attributionCertainty", descriptionEntities.attributionCertainty.enumValues,
+    ATTRIBUTION_CERTAINTIES, ["probable", "possible"]],
+  ["descriptionPlaces.attributionCertainty", descriptionPlaces.attributionCertainty.enumValues,
+    ATTRIBUTION_CERTAINTIES, ["probable", "possible"]],
   ["vocabularyValues.status", vocabularyValues.status.enumValues, VOCABULARY_STATUSES,
     ["approved", "proposed", "deprecated"]],
   ["authoritySources.status", authoritySources.status.enumValues, VOCABULARY_STATUSES,
@@ -282,4 +290,23 @@ describe("media pipeline vocabularies (constant === checkpoint)", () => {
   });
 });
 
-// @version v0.9.0
+describe("attribution certainty", () => {
+  it("accepts probable and possible only", () => {
+    expect(isAttributionCertainty("probable")).toBe(true);
+    expect(isAttributionCertainty("possible")).toBe(true);
+    for (const bad of [null, undefined, "", "certain", "doubtful", "Probable", 1]) {
+      expect(isAttributionCertainty(bad)).toBe(false);
+    }
+  });
+
+  it("takes the less certain of two values: null, then probable, then possible", () => {
+    expect(lessCertainAttribution(null, null)).toBeNull();
+    expect(lessCertainAttribution(null, "probable")).toBe("probable");
+    expect(lessCertainAttribution("probable", null)).toBe("probable");
+    expect(lessCertainAttribution("probable", "possible")).toBe("possible");
+    expect(lessCertainAttribution("possible", "probable")).toBe("possible");
+    expect(lessCertainAttribution("possible", null)).toBe("possible");
+  });
+});
+
+// @version v0.11.0

@@ -36,7 +36,7 @@
  *     apply under D1's expression depth limit of 100, which every
  *     database here enforces.
  *
- * @version v0.10.0
+ * @version v0.11.0
  */
 import { describe, it, expect } from "vitest";
 import { DatabaseSync } from "node:sqlite";
@@ -147,7 +147,7 @@ CREATE TABLE places (id TEXT PRIMARY KEY, federation_id TEXT NOT NULL, tenant_id
   latitude REAL, longitude REAL, coordinate_precision TEXT, legacy_ids TEXT NOT NULL DEFAULT '[]', created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL, created_by TEXT, updated_by TEXT);
 CREATE TABLE description_places (id TEXT PRIMARY KEY, description_id TEXT NOT NULL, place_id TEXT NOT NULL, role TEXT NOT NULL,
-  role_note TEXT, role_raw TEXT, created_at INTEGER NOT NULL, UNIQUE (description_id, place_id, role));
+  role_note TEXT, role_raw TEXT, created_at INTEGER NOT NULL, attribution_certainty TEXT CHECK (attribution_certainty IS NULL OR attribution_certainty IN ('probable','possible')), UNIQUE (description_id, place_id, role));
 CREATE TABLE changelog (id TEXT PRIMARY KEY, record_id TEXT NOT NULL, record_type TEXT NOT NULL, user_id TEXT NOT NULL,
   note TEXT, diff TEXT NOT NULL, run_id TEXT, kind TEXT NOT NULL DEFAULT 'update', created_at INTEGER NOT NULL, acted_as TEXT, decision_id TEXT, task_id TEXT, reviewed_by TEXT);
 CREATE TABLE authority_operations (id TEXT PRIMARY KEY, federation_id TEXT NOT NULL, record_type TEXT NOT NULL,
@@ -388,6 +388,40 @@ describe("the SQL", () => {
     expect(kinds).toEqual([{ kind: "link", n: 3 }, { kind: "unlink", n: 5 }, { kind: "update", n: 7 }]);
     const relabel = db.prepare(`SELECT diff FROM changelog WHERE record_id = ? AND diff LIKE '%"label"%'`).get(guachipa.id) as any;
     expect(JSON.parse(relabel.diff)).toMatchObject({ label: { old: "Guachipa", new: "Huachipa" }, tgnId: { old: null, new: "1024512" } });
+  });
+
+  it("keeps a moved link's attribution certainty and gives a kept link the less certain one, through a chain", () => {
+    const certain: Record<string, string> = { "dp-2": "possible", "dp-4": "probable", "dp-5": "possible", "dp-6": "probable" };
+    const links = fixtureLinks.map((l) => ({ ...l, attributionCertainty: certain[l.id] ?? null }));
+    const db = database();
+    for (const [id, v] of Object.entries(certain)) db.prepare("UPDATE description_places SET attribution_certainty = ? WHERE id = ?").run(v, id);
+    const built = buildStatements(plan, linksByPlace(links), opts);
+    applyAsOneUnit(db, built.sql);
+    expect(db.prepare("SELECT id, place_id, attribution_certainty FROM description_places ORDER BY id").all()).toEqual([
+      { id: "dp-1", place_id: guachipa.id, attribution_certainty: null },
+      // Guachipa's own link takes Huachipa's dropped value.
+      { id: "dp-3", place_id: guachipa.id, attribution_certainty: "possible" },
+      // Cuchilla's link moved first, then took La Cuchilla's dropped value.
+      { id: "dp-4", place_id: cuchillas.id, attribution_certainty: "possible" },
+      { id: "dp-6", place_id: cuchillas.id, attribution_certainty: "probable" },
+    ]);
+    const journalOf = (id: string) =>
+      (db.prepare("SELECT kind, diff FROM changelog WHERE diff LIKE ? ORDER BY rowid").all(`%"id":"${id}"%`) as any[])
+        .map((r) => [r.kind, JSON.parse(r.diff).placeId, JSON.parse(r.diff).attributionCertainty]);
+    expect(journalOf("dp-3")).toEqual([["unlink", guachipa.id, null], ["link", guachipa.id, "possible"]]);
+    expect(journalOf("dp-4")).toEqual([
+      ["unlink", cuchilla.id, "probable"], ["link", cuchillas.id, "probable"],
+      ["unlink", cuchillas.id, "probable"], ["link", cuchillas.id, "possible"],
+    ]);
+  });
+
+  it("fails the file when a kept link's attribution certainty changed after the read", () => {
+    const links = fixtureLinks.map((l) => ({ ...l, attributionCertainty: l.id === "dp-2" ? "probable" : null }));
+    const db = database();
+    db.prepare("UPDATE description_places SET attribution_certainty = 'probable' WHERE id = 'dp-2'").run();
+    const built = buildStatements(plan, linksByPlace(links), opts);
+    db.prepare("UPDATE description_places SET attribution_certainty = 'possible' WHERE id = 'dp-3'").run();
+    expect(() => applyAsOneUnit(db, built.sql)).toThrow(/malformed JSON/);
   });
 
   it("fails the file when a record changed after it was read", () => {
@@ -688,4 +722,4 @@ describe("who merges, on a member workspace", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.11.0

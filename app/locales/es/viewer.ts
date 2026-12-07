@@ -25,7 +25,7 @@
  * descripción para que el catalogador vea el mismo diálogo en los
  * dos editores. Forma tú (sin voseo).
  *
- * @version v0.10.0
+ * @version v0.11.0
  */
 export default {
   toolbar: {
@@ -41,7 +41,7 @@ export default {
     readonly_tooltip: "Solo lectura — no tienes permisos para crear",
     fit_to_width: "Ajustar al ancho",
     go_to_image: "Ir a imagen",
-    back_to_volumes: "Volver a unidades compuestas",
+    back_to_volumes: "Volver a los volúmenes",
     annotation: "Anotación",
     annotationPoint: "Punto",
     annotationBox: "Recuadro",
@@ -119,9 +119,9 @@ export default {
     delete_with_anchored_remaining:
       "{{count, plural, one {# comentario vinculado a las imágenes permanecerá.} other {# comentarios vinculados a las imágenes permanecerán.}}}",
     readonly: {
-      segmented: "Enviada para revisión",
-      approved: "Esta unidad compuesta ha sido aprobada",
-      not_assigned: "Solo lectura — no tienes asignación en esta unidad compuesta",
+      segmented: "Este volumen se envió a revisión",
+      approved: "Este volumen ya está aprobado",
+      not_assigned: "Solo lectura — no tienes asignado este volumen",
     },
   },
   // Diálogo de comentario obligatorio.
@@ -150,4 +150,4 @@ export default {
   },
 } as const;
 
-/* @version v0.10.0 */
+/* @version v0.11.0 */

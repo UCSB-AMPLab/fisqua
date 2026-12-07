@@ -40,7 +40,7 @@
  *     function row added to or taken from a loser after the read fails
  *     the file.
  *
- * @version v0.10.0
+ * @version v0.11.0
  */
 import { describe, it, expect } from "vitest";
 import { DatabaseSync } from "node:sqlite";
@@ -108,7 +108,7 @@ const index = (list: EntityRow[]) => {
 function link(id: string, entityId: string, descriptionId: string, over: Partial<JunctionRow> = {}): JunctionRow {
   return {
     id, descriptionId, entityId, role: "mentioned", roleNote: null, roleRaw: null, sequence: 0, honorific: null,
-    attributes: "{}", nameAsRecorded: null, createdAt: 1000, relatedTo: null, relationCertainty: null, ...over,
+    attributes: "{}", nameAsRecorded: null, createdAt: 1000, relatedTo: null, relationCertainty: null, attributionCertainty: null, ...over,
   };
 }
 
@@ -155,7 +155,7 @@ CREATE TABLE entities (id TEXT PRIMARY KEY, federation_id TEXT NOT NULL, tenant_
 CREATE TABLE description_entities (id TEXT PRIMARY KEY, description_id TEXT NOT NULL, entity_id TEXT NOT NULL,
   role TEXT NOT NULL, role_note TEXT, role_raw TEXT, sequence INTEGER NOT NULL DEFAULT 0, honorific TEXT,
   name_as_recorded TEXT, created_at INTEGER NOT NULL, related_to TEXT REFERENCES description_entities(id) ON DELETE NO ACTION, relation_certainty TEXT,
-  attributes TEXT NOT NULL DEFAULT '{}');
+  attributes TEXT NOT NULL DEFAULT '{}', attribution_certainty TEXT CHECK (attribution_certainty IS NULL OR attribution_certainty IN ('probable','possible')));
 CREATE UNIQUE INDEX de_unique_idx ON description_entities (description_id, entity_id, role, COALESCE(related_to, ''));
 CREATE TABLE changelog (id TEXT PRIMARY KEY, record_id TEXT NOT NULL, record_type TEXT NOT NULL, user_id TEXT NOT NULL,
   note TEXT, diff TEXT NOT NULL, run_id TEXT, kind TEXT NOT NULL DEFAULT 'update', created_at INTEGER NOT NULL, acted_as TEXT, decision_id TEXT, task_id TEXT, reviewed_by TEXT);
@@ -184,13 +184,13 @@ function seed(db: DatabaseSync, list: EntityRow[], links: JunctionRow[]): void {
   }
   const l = db.prepare(
     "INSERT INTO description_entities (id, description_id, entity_id, role, role_note, role_raw, sequence, honorific, attributes, " +
-      "name_as_recorded, created_at, related_to, relation_certainty) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "name_as_recorded, created_at, related_to, relation_certainty, attribution_certainty) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
   );
   // related_to is set once every link is in: it is a foreign key to the table.
   for (const x of links) {
     l.run(x.id, x.descriptionId, x.entityId as string, x.role, x.roleNote as string | null, x.roleRaw as string | null,
       x.sequence as number, x.honorific as string | null, x.attributes as string, x.nameAsRecorded as string | null,
-      x.createdAt as number, null, x.relationCertainty as string | null);
+      x.createdAt as number, null, x.relationCertainty as string | null, (x.attributionCertainty ?? null) as string | null);
   }
   const r = db.prepare("UPDATE description_entities SET related_to = ? WHERE id = ?");
   for (const x of links) if (x.relatedTo) r.run(x.relatedTo as string, x.id);
@@ -383,6 +383,22 @@ describe("the SQL", () => {
     expect(built.labelChanges).toEqual([
       { survivorCode: escavar.code, old: "Joseph Escavar", new: "Joseph Escovar", sortName: "Joseph Escavar", oldKept: false },
     ]);
+  });
+
+  it("keeps a moved link's attribution certainty and gives a kept link the less certain one", () => {
+    const certain: Record<string, string> = { "de-1": "probable", "de-2": "possible" };
+    const links = fixtureLinks.map((l) => ({ ...l, attributionCertainty: certain[l.id] ?? null }));
+    const db = database(fixtureEntities, links);
+    const built = buildEntityStatements(plan, byEntity(links), opts);
+    applyAsOneUnit(db, built.sql);
+    expect(db.prepare("SELECT id, entity_id, attribution_certainty FROM description_entities WHERE id IN ('de-1', 'de-2', 'de-3') ORDER BY id").all()).toEqual([
+      { id: "de-1", entity_id: escavar.id, attribution_certainty: "probable" },
+      // Escavar's own d2 link takes Escovar's dropped value.
+      { id: "de-3", entity_id: escavar.id, attribution_certainty: "possible" },
+    ]);
+    const journal = (db.prepare("SELECT kind, diff FROM changelog WHERE diff LIKE '%\"id\":\"de-3\"%' ORDER BY rowid").all() as any[])
+      .map((r) => [r.kind, JSON.parse(r.diff).attributionCertainty]);
+    expect(journal).toEqual([["unlink", null], ["link", "possible"]]);
   });
 
   it("journals stored values as the before-images", () => {
@@ -828,4 +844,4 @@ describe("who merges, on a member workspace", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.11.0

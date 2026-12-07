@@ -19,7 +19,7 @@
  * validator (the `test_images` autosave hang). `tests/db/enum-drift.test.ts`
  * pins each schema column's enum against the constant it must equal.
  *
- * @version v0.9.0
+ * @version v0.11.0
  */
 
 // Description levels
@@ -47,6 +47,35 @@ export const CERTAINTY_LEVELS = ["certain", "probable", "possible"] as const;
 // These are Fisqua's own values, not a federation's vocabulary.
 export const RELATION_CERTAINTIES = ["doubtful", "inferred", "derived"] as const;
 export type RelationCertainty = (typeof RELATION_CERTAINTIES)[number];
+
+// How certain it is that a record belongs to the place or person a link
+// names (description_places.attribution_certainty and
+// description_entities.attribution_certainty, migration 0143):
+// `probable`, the source marks the link with a question mark
+// ("[Monterey?]"); `possible`, the source's doubt is weaker. Null means
+// the source states the link. This is not `relation_certainty`, which
+// is how a relation between two people is known. Listed from the least
+// uncertain to the most, the order `lessCertainAttribution` reads.
+export const ATTRIBUTION_CERTAINTIES = ["probable", "possible"] as const;
+export type AttributionCertainty = (typeof ATTRIBUTION_CERTAINTIES)[number];
+
+/** Whether `value` is one of `ATTRIBUTION_CERTAINTIES`. */
+export function isAttributionCertainty(value: unknown): value is AttributionCertainty {
+  return typeof value === "string" && (ATTRIBUTION_CERTAINTIES as readonly string[]).includes(value);
+}
+
+/**
+ * Of two attribution certainties, the less certain: null (the source
+ * states the link) is the most certain, then `probable`, then
+ * `possible`.
+ */
+export function lessCertainAttribution(
+  a: AttributionCertainty | null,
+  b: AttributionCertainty | null,
+): AttributionCertainty | null {
+  const rank = (v: AttributionCertainty | null) => (v === null ? 0 : ATTRIBUTION_CERTAINTIES.indexOf(v) + 1);
+  return rank(b) > rank(a) ? b : a;
+}
 
 // Place types
 export const PLACE_TYPES = [
@@ -237,8 +266,14 @@ export type PipelineRunKind = (typeof PIPELINE_RUN_KINDS)[number];
 export const PIPELINE_REVIEW_RUN_KINDS = ["review_run"] as const;
 export type PipelineReviewRunKind = (typeof PIPELINE_REVIEW_RUN_KINDS)[number];
 
+// The run Fisqua starts by itself when capture QC's hold on a capture
+// volume lifts: it writes the capture round as a version of the volume's OCFL
+// object in the federation's preservation bucket and its second copy
+// (`app/lib/preservation/intake.server.ts`).
+export const PIPELINE_PRESERVE_RUN_KINDS = ["preserve_volume"] as const;
+
 // Every kind the run ledger records.
-export const PIPELINE_LEDGER_RUN_KINDS = [...PIPELINE_RUN_KINDS, ...PIPELINE_REVIEW_RUN_KINDS] as const;
+export const PIPELINE_LEDGER_RUN_KINDS = [...PIPELINE_RUN_KINDS, ...PIPELINE_REVIEW_RUN_KINDS, ...PIPELINE_PRESERVE_RUN_KINDS] as const;
 export type PipelineLedgerRunKind = (typeof PIPELINE_LEDGER_RUN_KINDS)[number];
 
 // A sample run tries a recipe on a few volumes; a wave runs it at scale
@@ -422,4 +457,4 @@ export type CapturePairingState = (typeof CAPTURE_PAIRING_STATES)[number];
 export const CAPTURE_OPERATOR_ROLES = ["admin", "operator"] as const;
 export type CaptureOperatorRole = (typeof CAPTURE_OPERATOR_ROLES)[number];
 
-// @version v0.9.0
+// @version v0.11.0

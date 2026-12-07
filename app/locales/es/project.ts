@@ -6,7 +6,7 @@
  * the general-settings form (name, manifest URL, contact email, role,
  * description, conventions) and the surrounding section labels.
  *
- * @version v0.10.0
+ * @version v0.11.0
  */
 export default {
   settings: {
@@ -60,7 +60,7 @@ export default {
     settings: "Configuración",
     members: "Miembros",
     users: "Usuarios",
-    volumes: "Unidades compuestas",
+    volumes: "Volúmenes",
     assignments: "Asignaciones",
     open_project: "Abrir proyecto",
   },
@@ -68,7 +68,7 @@ export default {
     all_projects: "Todos los proyectos",
   },
   table: {
-    volume: "Unidad compuesta",
+    volume: "Volumen",
     images: "Imágenes",
     cataloguer: "Catalogador",
     reviewer: "Revisor",
@@ -84,14 +84,14 @@ export default {
   team: {
     heading: "Progreso del equipo",
     empty: "Aún no hay miembros asignados.",
-    completed_of: "{{completed}} / {{total}} completadas",
+    completed_of: "{{completed}} / {{total}} completados",
     entries: "documentos",
   },
   empty: {
-    no_volumes: "Aún no hay unidades compuestas en este proyecto.",
+    no_volumes: "Aún no hay volúmenes en este proyecto.",
     no_members: "Aún no hay miembros.",
-    no_volumes_add: "Aún no hay unidades compuestas. Haz clic en “Agregar” para importar unidades compuestas desde manifiestos IIIF.",
-    no_volumes_assigned: "Aún no hay unidades compuestas asignadas.",
+    no_volumes_add: "Aún no hay volúmenes. Haz clic en “Agregar” para importar volúmenes desde manifiestos IIIF.",
+    no_volumes_assigned: "Aún no hay volúmenes asignados.",
     no_projects_title: "Aún no hay proyectos",
     no_projects_body: "Todavía no eres miembro de ningún proyecto. Pídele a un coordinador que te agregue, o crea uno nuevo si tienes permisos.",
     no_projects_cta: "Crear tu primer proyecto",
@@ -99,12 +99,12 @@ export default {
   action_new: "Nuevo proyecto",
   volume_card: {
     first_page_alt: "Primera imagen de {{name}}",
-    delete_confirm: "Eliminar esta unidad compuesta? Esta acción no se puede deshacer.",
+    delete_confirm: "¿Eliminar este volumen? Esta acción no se puede deshacer.",
   },
   heading: {
     create_project: "Crear proyecto",
     back_to_dashboard: "Volver al inicio",
-    volumes: "Unidades compuestas",
+    volumes: "Volúmenes",
     assignments: "Asignaciones",
     members: "Miembros",
     pending_invitations: "Invitaciones pendientes",
@@ -112,10 +112,10 @@ export default {
   },
   volumes: {
     add: "Agregar",
-    add_volumes: "Agregar unidades compuestas",
+    add_volumes: "Agregar volúmenes",
     manifest_urls: "URLs de manifiestos IIIF",
     manifest_placeholder: "Pega URLs de manifiestos IIIF, una por línea",
-    added: "Agregada <strong>{{name}}</strong> ({{count}} imágenes)",
+    added: "Se agregó <strong>{{name}}</strong> ({{count}} imágenes)",
     added_shared: "{{name}} ya estaba en el área de catalogación; ahora también está en este proyecto.",
     expires: "Expira {{date}}",
   },
@@ -131,9 +131,9 @@ export default {
     manifest_invalid_url: "La URL no es válida",
     manifest_fetch_failed: "No se pudo obtener el manifiesto (estado {{status}})",
     manifest_ref_code: "No se pudo leer un código de referencia del manifiesto",
-    manifest_no_description: "Ninguna descripción de este espacio de trabajo tiene el código de referencia {{code}}. Crea primero la descripción y luego agrega la unidad compuesta.",
-    manifest_other_volume: "La descripción {{code}} ya tiene una unidad compuesta, creada a partir de otro manifiesto.",
-    already_in_project: "Esta unidad compuesta ya está en el proyecto.",
+    manifest_no_description: "Ninguna descripción de este espacio de trabajo tiene el código de referencia {{code}}. Crea primero la descripción y luego agrega el volumen.",
+    manifest_other_volume: "La descripción {{code}} ya tiene un volumen, creado a partir de otro manifiesto.",
+    already_in_project: "Este volumen ya está en el proyecto.",
   },
   error: {
     name_required: "El nombre del proyecto es obligatorio.",
@@ -150,15 +150,15 @@ export default {
     member_removed: "Miembro eliminado.",
     unknown_action: "Acción desconocida.",
     at_least_one_url: "Ingresa al menos una URL de manifiesto.",
-    volume_id_required: "Se requiere el ID de la unidad compuesta.",
+    volume_id_required: "Se requiere el ID del volumen.",
     process_manifest_failed: "No se pudo procesar el manifiesto.",
-    delete_failed: "No se pudo eliminar la unidad compuesta.",
+    delete_failed: "No se pudo eliminar el volumen.",
     delete_requires_unstarted:
-      "Solo se pueden eliminar unidades que sigan marcadas como 'sin iniciar'",
+      "Solo se pueden eliminar los volúmenes que sigan en estado “Sin comenzar”.",
   },
   invite: {
     placeholder: "colega@ejemplo.com",
   },
 } as const;
 
-// @version v0.10.0
+// @version v0.11.0

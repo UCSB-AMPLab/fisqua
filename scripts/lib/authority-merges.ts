@@ -32,26 +32,24 @@
  * 100 however many rows are checked, and packs the rows into statements
  * of at most `STATEMENT_BUDGET` bytes. `oversizedStatements` lists any
  * statement of a finished file over that budget, which the commands
- * refuse.
+ * refuse; both come from `./statement-budget.ts` and are given here too.
  *
- * @version v0.9.0
+ * @version v0.11.0
  */
 
 import { runD1, runD1Json } from "./d1-cli";
 import { drizzle, type DrizzleD1Database } from "drizzle-orm/d1";
 import { escapeSql } from "./sql";
 import { guard } from "./cli/guard";
+import { STATEMENT_BUDGET } from "./statement-budget";
 
 export type Target = "local" | "staging" | "production";
 
 /** Rows read per page: no more than a production read may ask for (`PRODUCTION_READ_CAP`). */
 export const PAGE = 1_000;
 
-/**
- * The largest statement the file may hold, in UTF-8 bytes: D1 refuses a
- * statement over 100 KB, and this leaves a margin.
- */
-export const STATEMENT_BUDGET = 50_000;
+// The statement budget lives in `./statement-budget.ts`, which loads without the wrangler subprocess.
+export { STATEMENT_BUDGET, oversizedStatements } from "./statement-budget";
 
 export interface MergeArgs {
   target: Target;
@@ -224,11 +222,4 @@ export function matchingGuards(table: string, columns: readonly string[], rows: 
   return out;
 }
 
-/** Statements of the file over the byte budget, by position. */
-export function oversizedStatements(sql: string[]): Array<{ index: number; bytes: number; head: string }> {
-  return sql
-    .map((text, index) => ({ index, bytes: bytes(text), head: text.slice(0, 120) }))
-    .filter((s) => s.bytes > STATEMENT_BUDGET);
-}
-
-// @version v0.9.0
+// @version v0.11.0

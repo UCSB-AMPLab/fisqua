@@ -21,7 +21,14 @@
  * on the Reader page, which reads no relation, by `relationSide`. An edit also offers the link's current code when the list does
  * not.
  *
- * @version v0.9.0
+ * A new link and an edit each set the link's attribution certainty
+ * (`AttributionCertaintySelect`); an edit sends it only when the person
+ * changed it from the value read when the editor opened
+ * (`certaintyEditField`), not from links reloaded since. A link
+ * marked probable or possible shows the qualifier next to the person's
+ * name.
+ *
+ * @version v0.11.0
  */
 
 import { Fragment, useState } from "react";
@@ -35,6 +42,13 @@ import {
   Plus,
 } from "lucide-react";
 import { SearchPopover } from "./search-popover";
+import {
+  AttributionCertaintyQualifier,
+  AttributionCertaintySelect,
+  certaintyEditField,
+  startCertaintyEdit,
+  type CertaintyEdit,
+} from "./attribution-certainty";
 import {
   entityRoleLabel,
   entityRoleOptions,
@@ -54,6 +68,7 @@ export interface DescriptionEntityLink {
   honorific: string | null;
   function: string | null;
   nameAsRecorded: string | null;
+  attributionCertainty?: string | null;
   createdAt: number;
   entityDisplayName: string;
   entityCode: string | null;
@@ -103,11 +118,14 @@ export function EntityLinker({
   const [addHonorific, setAddHonorific] = useState("");
   const [addFunction, setAddFunction] = useState("");
   const [addNameAsRecorded, setAddNameAsRecorded] = useState("");
+  const [addCertainty, setAddCertainty] = useState("");
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editRole, setEditRole] = useState("");
   const [editHonorific, setEditHonorific] = useState("");
   const [editFunction, setEditFunction] = useState("");
   const [editNameAsRecorded, setEditNameAsRecorded] = useState("");
+  // The certainty read when the editor opened, and the draft.
+  const [editCertainty, setEditCertainty] = useState<CertaintyEdit>(startCertaintyEdit(null));
   const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
 
   const existingEntityIds = links.map((l) => l.entityId);
@@ -130,6 +148,7 @@ export function EntityLinker({
         honorific: addHonorific,
         function: addFunction,
         nameAsRecorded: addNameAsRecorded,
+        attributionCertainty: addCertainty,
       },
       { method: "post" }
     );
@@ -143,6 +162,7 @@ export function EntityLinker({
     setAddHonorific("");
     setAddFunction("");
     setAddNameAsRecorded("");
+    setAddCertainty("");
   }
 
   function startEdit(link: DescriptionEntityLink) {
@@ -151,6 +171,7 @@ export function EntityLinker({
     setEditHonorific(link.honorific ?? "");
     setEditFunction(link.function ?? "");
     setEditNameAsRecorded(link.nameAsRecorded ?? "");
+    setEditCertainty(startCertaintyEdit(link.attributionCertainty));
   }
 
   function handleSaveEdit() {
@@ -165,6 +186,7 @@ export function EntityLinker({
         honorific: editHonorific,
         function: editFunction,
         nameAsRecorded: editNameAsRecorded,
+        ...certaintyEditField(editCertainty),
       },
       { method: "post" }
     );
@@ -278,6 +300,7 @@ export function EntityLinker({
                     placeholder={t("name_as_recorded_label")}
                     className="w-full rounded border border-stone-200 px-2 py-1 text-sm"
                   />
+                  <AttributionCertaintySelect value={editCertainty.draft} onChange={(draft) => setEditCertainty({ ...editCertainty, draft })} />
                   <div className="flex gap-2">
                     <button
                       type="button"
@@ -301,6 +324,7 @@ export function EntityLinker({
                   <span className="text-sm text-stone-700">
                     {link.entityDisplayName}
                   </span>
+                  <AttributionCertaintyQualifier value={link.attributionCertainty} />
                   <span className="rounded bg-indigo-tint px-1.5 py-0.5 text-xs font-medium text-indigo-deep">
                     {labelOf(link)}
                   </span>
@@ -445,6 +469,12 @@ export function EntityLinker({
               className="w-full rounded border border-stone-200 px-2 py-1 text-sm"
             />
           </div>
+          <div>
+            <label className="mb-1 block text-xs font-medium text-indigo">
+              {t("attribution_certainty_label")}
+            </label>
+            <AttributionCertaintySelect value={addCertainty} onChange={setAddCertainty} />
+          </div>
           <div className="flex gap-2">
             <button
               type="button"
@@ -494,4 +524,4 @@ export function RoleGroupOptions({ groups }: { groups: RoleOptionGroup[] }) {
   );
 }
 
-/* @version v0.9.0 */
+/* @version v0.11.0 */

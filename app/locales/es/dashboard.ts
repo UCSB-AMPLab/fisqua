@@ -3,12 +3,13 @@
  *
  * This locale namespace carries the Spanish strings for the
  * authenticated-tree chrome — the primary side-nav (Inicio, Proyectos,
- * Miembros, Mis asignaciones, Todas las unidades compuestas,
+ * Miembros, Mis asignaciones, Todos los volúmenes,
  * Configuración, Cerrar sesión, Administración) and the per-section
  * headings on the dashboard surface, including the admin-only "Pending
- * decisions" card (`pending_decisions`).
+ * decisions" card (`pending_decisions`), and the stewards' count of preservation copies
+ * that need a fixity check (`preservation`).
  *
- * @version v0.9.0
+ * @version v0.11.0
  */
 export default {
   nav: {
@@ -17,7 +18,7 @@ export default {
     members: "Miembros",
     switch_workspace: "Cambiar de espacio de trabajo",
     my_assignments: "Mis asignaciones",
-    all_volumes: "Todas las unidades compuestas",
+    all_volumes: "Todos los volúmenes",
     settings: "Configuración",
     log_out: "Cerrar sesión",
     admin: "Administración",
@@ -69,6 +70,12 @@ export default {
     approved: "Aprobadas",
     projects: "Proyectos",
     team: "Equipo",
+    volume: {
+      ready_to_start: "Listos para comenzar",
+      completed: "Completados",
+      reviewed: "Revisados",
+      approved: "Aprobados",
+    },
     reseg_pending: "Re-segmentación pendiente",
   },
   empty: {
@@ -84,12 +91,12 @@ export default {
     no_projects_assigned: "No tienes proyectos asignados",
     no_projects_assigned_body: "Los proyectos aparecen aquí cuando un administrador o líder te asigne.",
     no_assignments_title: "No tienes asignaciones",
-    no_assignments_body: "Espera a que te asignen una unidad compuesta.",
-    no_volumes_title: "Aún no hay unidades compuestas",
+    no_assignments_body: "Espera a que te asignen un volumen.",
+    no_volumes_title: "Aún no hay volúmenes",
     no_volumes_body: "Agrega un manifiesto IIIF para empezar.",
     no_review_title: "Nada que revisar",
-    no_review_body: "No hay unidades compuestas pendientes de revisión.",
-    no_lead_projects_body: "Crea un proyecto y agrega unidades compuestas para empezar.",
+    no_review_body: "No hay volúmenes pendientes de revisión.",
+    no_lead_projects_body: "Crea un proyecto y agrega volúmenes para empezar.",
     no_description_entries_title: "No tienes entradas asignadas para descripción",
     no_description_entries_body: "Espera a que te asignen entradas para describir.",
     no_description_review_title: "Nada que revisar",
@@ -119,10 +126,21 @@ export default {
     vocabulary_proposals_one: "{{count}} propuesta de vocabulario",
     vocabulary_proposals_other: "{{count}} propuestas de vocabulario",
   },
+  preservation: {
+    need_check_one: "{{count}} copia necesita una verificación de integridad",
+    need_check_other: "{{count}} copias necesitan una verificación de integridad",
+    part_overdue_one: "{{count}} vencida",
+    part_overdue_other: "{{count}} vencidas",
+    part_failing_one: "{{count}} fallida",
+    part_failing_other: "{{count}} fallidas",
+    part_never_checked: "{{count}} sin verificar",
+    part_stale_one: "{{count}} desactualizada",
+    part_stale_other: "{{count}} desactualizadas",
+  },
   by: "por {{name}}",
   unnamed: "Sin nombre",
-  vol_abbr: "uds.",
-  item_abbr: "items",
+  item_count_one: "{{count}} ítem",
+  item_count_other: "{{count}} ítems",
   attention: {
     reseg_flag: "Re-segmentación pendiente en “{{volume}}”",
     unassigned_volumes: "{{volumes}} sin asignar en “{{project}}”",
@@ -132,17 +150,17 @@ export default {
     unnamed_user: "Usuario sin nombre",
     last_active: "Última actividad {{time}}",
     tab_activity: "Actividad reciente",
-    tab_volumes: "Unidades compuestas ({{count}})",
+    tab_volumes: "Volúmenes ({{count}})",
     no_activity: "Aún no hay actividad registrada.",
-    no_volumes: "Aún no hay unidades compuestas asignadas.",
+    no_volumes: "Aún no hay volúmenes asignados.",
     event: {
       login: "Inicio de sesión",
-      volume_opened: "Abrió unidad compuesta",
+      volume_opened: "Volumen abierto",
       status_changed: "Cambio de estado",
       review_submitted: "Revisión enviada",
       assignment_changed: "Asignación modificada",
       status_changed_to: "Cambio de estado a {{to}}",
-      volume_opened_detail: "Abrió unidad compuesta: {{name}}",
+      volume_opened_detail: "Volumen abierto: {{name}}",
       assignment_changed_detail: "Asignación modificada: {{name}}",
       description_status_changed: "Cambio de estado de descripción",
       description_status_changed_to: "Cambio de estado de descripción a {{to}}",
@@ -163,4 +181,4 @@ export default {
   },
 } as const;
 
-// Version: v0.9.0 (2026-04-17) — page-level annotations
+// Version: v0.11.0 (2026-04-17) — page-level annotations

@@ -99,7 +99,7 @@
  * this list is a deliberate decision - each entry must justify why the
  * site does not journal.
  *
- * @version v0.10.0
+ * @version v0.11.0
  */
 import { describe, it, expect } from "vitest";
 
@@ -230,7 +230,7 @@ const ALLOWLIST: ReadonlyArray<AllowlistEntry> = [
   { key: `${S}lib/authorities-cli/additions.ts|insert|descriptionPlaces`, count: 1, reason: "A new place link, journalled as a link row through the function's own journal helper." },
   { key: `${S}lib/authorities-cli/additions.ts|updateRaw|descriptionEntities`, count: 1, reason: "The first side of a new relation named to the second, part of writing the relation its link rows record." },
   { key: `${S}lib/authorities-cli/link-moves.ts|update|descriptionEntities`, count: 2, reason: "A link updated or moved, journalled as unlink and link rows through the function's own journal helper." },
-  { key: `${S}lib/authorities-cli/link-moves.ts|update|descriptionPlaces`, count: 1, reason: "A place link moved, journalled as unlink and link rows through the function's own journal helper." },
+  { key: `${S}lib/authorities-cli/link-moves.ts|update|descriptionPlaces`, count: 2, reason: "A place link moved, or its attribution certainty updated, journalled as unlink and link rows through the function's own journal helper." },
   { key: `${S}lib/authorities-cli/link-moves.ts|delete|descriptionEntities`, count: 1, reason: "A link removed, journalled as an unlink row through the function's own journal helper." },
   { key: `${S}lib/authorities-cli/link-moves.ts|delete|descriptionPlaces`, count: 1, reason: "A place link removed, journalled as an unlink row through the function's own journal helper." },
   { key: `${S}lib/authorities-cli/link-moves.ts|deleteRaw|descriptionEntities`, count: 1, reason: "Both sides of a relation removed in one statement, journalled as an unlink row each through the function's own journal helper." },
@@ -684,4 +684,4 @@ describe("scanner unit tests (synthetic fixtures)", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.11.0

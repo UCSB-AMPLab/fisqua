@@ -27,6 +27,11 @@
  * The loader reads the federation's role lists once (`readRolePickers`),
  * and the cards show its labels for the place roles.
  *
+ * When the merge drops a link, the survivor's link in its place is given
+ * the less certain of the two attribution certainties
+ * (`composeKeptCertainty`, through `composeLinkDrop`), in the same
+ * batch, before the drop.
+ *
  * Every update this page makes for a person stamps `updatedBy` with that
  * person (migration 0137); the stamp is attribution, not content, and is
  * left out of the journal diff.
@@ -41,7 +46,7 @@
  * survivor's folded names when they change, are `update` rows with the
  * steward's note.
  *
- * @version v0.10.0
+ * @version v0.11.0
  */
 
 import { useTranslation } from "react-i18next";
@@ -468,4 +473,4 @@ export default function PlaceMergeWorkbench({ loaderData }: Route.ComponentProps
   );
 }
 
-// @version v0.10.0
+// @version v0.11.0

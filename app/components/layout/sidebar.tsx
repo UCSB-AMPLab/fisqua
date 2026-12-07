@@ -78,11 +78,14 @@
  *     its own grouped section as of the 2026-07-10 module-section
  *     ruling
  *   - `digitizationEnabled` → the `Digitization` section (Volumes,
- *     Capture QC, Retakes, Digitization queue, Scanner), placed after
- *     Authorities; within it Volumes, Digitization queue and Scanner need
- *     `isCaptureWorker`, and Capture QC and
- *     Retakes `isCaptureWorker` or `isCaptureReviewer`, both computed
- *     by the layout loader
+ *     Capture QC, Retakes, Digitization queue, Scanner, Preservation),
+ *     placed after Authorities; within it Volumes, Digitization queue and
+ *     Scanner need `isCaptureWorker`, Capture QC and Retakes
+ *     `isCaptureWorker` or `isCaptureReviewer`, and Preservation, the
+ *     last item, `canOpenPreservation` (a steward of a federation with
+ *     the preservation capability), all three computed by the layout
+ *     loader. Without the capability the section is shown with
+ *     Preservation as its only item to whoever may open it
  *   - `importsEnabled` → the `Imports` ITEM inside the
  *     `Import and export` group (`/admin/imports`). The group itself
  *     is ungated: its other entry, Exports, carries no capability and
@@ -110,7 +113,7 @@
  * the stateless rail; `readFoldedSections`, `writeFoldedSections` and
  * `sectionHoldsPath` are exported for testing.
  *
- * @version v0.10.0
+ * @version v0.11.0
  */
 
 import { useEffect, useState } from "react";
@@ -143,6 +146,7 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Archive,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { PartnerLogos, VersionLink } from "./footer";
@@ -183,6 +187,12 @@ export interface SidebarUser {
   isCaptureWorker: boolean;
   /** Is the assigned capture QC reviewer of at least one of the tenant's volumes. */
   isCaptureReviewer: boolean;
+  /**
+   * May open the read-only preservation pages: a steward of a federation
+   * with the preservation capability. Computed by the layout loader on
+   * every tenant.
+   */
+  canOpenPreservation?: boolean;
   /**
    * What kind of member this is (`memberAccessFrom` in
    * `reader.server`): a Reader with no other role sees only Records, a
@@ -434,9 +444,26 @@ export function getSidebarSections(
         labelKey: "sidebar:scanner",
       });
     }
+    // Preservation is the section's last item, after Scanner: the
+    // federation's OCFL registry, for its stewards only.
+    if (user.canOpenPreservation) {
+      digitizationItems.push({
+        path: "/admin/preservation",
+        icon: Archive,
+        labelKey: "sidebar:preservation",
+      });
+    }
     if (digitizationItems.length > 0) {
       sections.push({ labelKey: "sidebar:digitization", items: digitizationItems });
     }
+  } else if (user.canOpenPreservation) {
+    // Without the digitization capability the section keeps its heading
+    // for Preservation alone: a federation's registry is read by its
+    // stewards whatever the workspace captures.
+    sections.push({
+      labelKey: "sidebar:digitization",
+      items: [{ path: "/admin/preservation", icon: Archive, labelKey: "sidebar:preservation" }],
+    });
   }
 
   // Import and export — the mirror operations, in one group (ruled
@@ -449,7 +476,7 @@ export function getSidebarSections(
   // Imports needs the imports area plus the `imports` capability.
   // Publish needs a super admin and the `publish_pipeline` capability.
   // Exports carries no gate at all:
-  // portability is not a product tier (ruling 2, re-ruled), so no
+  // portability is not a product tier, so no
   // capability can take it away, and it is member-level because the
   // TIER decides what a person is offered on the page rather than
   // whether they may open it — a reader sees the PDF finding aid and
@@ -543,7 +570,7 @@ const SECTION_ROUTE_FAMILIES: Record<string, string[]> = {
     "/admin/vocabularies",
   ],
   "sidebar:authorities": ["/admin/entities", "/admin/places", "/admin/decisions"],
-  "sidebar:digitization": ["/admin/capture", "/admin/media"],
+  "sidebar:digitization": ["/admin/capture", "/admin/media", "/admin/preservation"],
   "sidebar:import_and_export": ["/admin/imports", "/admin/exports", "/admin/publish"],
 };
 
@@ -770,4 +797,4 @@ function SidebarNavItem({
   );
 }
 
-// @version v0.10.0
+// @version v0.11.0

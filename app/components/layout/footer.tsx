@@ -12,10 +12,10 @@
  * each release, alongside `package.json`, and the release's version sweep
  * looks for it here.
  *
- * @version v0.10.0
+ * @version v0.11.0
  */
 
-export const VERSION = "0.10.0";
+export const VERSION = "0.11.0";
 
 export function VersionLink() {
   return (
@@ -37,4 +37,4 @@ export function PartnerLogos() {
   );
 }
 
-// @version v0.10.0
+// @version v0.11.0
