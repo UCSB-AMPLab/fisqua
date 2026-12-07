@@ -33,7 +33,7 @@
  *     contract fails here until the runner's vendored copy is updated
  *     with it.
  *
- * @version v0.9.0
+ * @version v0.11.0
  */
 import { describe, it, expect } from "vitest";
 import schemaText from "../../app/lib/pipeline/run-spec.schema.json?raw";
@@ -59,7 +59,7 @@ function fixture(name: string): unknown {
   return structuredClone(value);
 }
 
-const SCHEMA_SHA256 = "01a5b714a71dbb3da5cd13ac0f5552bd7a913c2eb672082aa9294f91b195407a";
+const SCHEMA_SHA256 = "7b53675918e7dd096e7a60342ce891fb4bcceb8895e4c8d74ced81d611717f98";
 
 // Schema-violation fixtures and the path the error must name (or a
 // path inside it, such as `stages.tile.run`).
@@ -423,4 +423,4 @@ describe("schema file", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.11.0
