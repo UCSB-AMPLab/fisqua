@@ -7,7 +7,7 @@
  * indicators ("hoy", "{{count}}d") that the pipeline table renders
  * for each unit in flight.
  *
- * @version v0.3.0
+ * @version v0.11.0
  */
 export default {
   title: "Pipeline",
@@ -33,6 +33,6 @@ export default {
   sent_back: "Devuelto",
   stage_segmentation: "Segmentación",
   stage_description: "Descripción",
-  empty_segmentation: "Aún no hay unidades compuestas en el flujo de segmentación.",
+  empty_segmentation: "Aún no hay volúmenes en el flujo de segmentación.",
   empty_description: "Aún no hay entradas en el flujo de descripción.",
 } as const;

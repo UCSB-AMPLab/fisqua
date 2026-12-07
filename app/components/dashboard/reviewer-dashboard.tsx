@@ -13,7 +13,7 @@
  * top of the page. Like the other dashboard views, this component is
  * pure render; loaders on the parent route handle the database access.
  *
- * @version v0.8.0
+ * @version v0.11.0
  */
 
 import { useTranslation } from "react-i18next";
@@ -117,10 +117,10 @@ export function ReviewerDashboard({ groups }: ReviewerDashboardProps) {
         volumes={groups.awaitingReview}
         showWaiting
       />
-      <ReviewGroup title={t("group.reviewed")} volumes={groups.reviewed} />
-      <ReviewGroup title={t("group.approved")} volumes={groups.approved} />
+      <ReviewGroup title={t("group.volume.reviewed")} volumes={groups.reviewed} />
+      <ReviewGroup title={t("group.volume.approved")} volumes={groups.approved} />
     </div>
   );
 }
 
-/* @version v0.8.0 */
+/* @version v0.11.0 */

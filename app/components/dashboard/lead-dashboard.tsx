@@ -15,7 +15,7 @@
  * all loaders run on the parent route, which keeps this file safe to
  * mount under SSR without round-tripping the database.
  *
- * @version v0.7.0
+ * @version v0.11.0
  */
 
 import { Link } from "react-router";
@@ -247,8 +247,8 @@ function ProjectCard({ project }: { project: ProjectOverview }) {
                 <div className="flex items-center gap-3 text-xs text-stone-400">
                   <span>
                     {hasDescription && member.entryCount != null
-                      ? `${member.entryCount} ${t("dashboard:item_abbr")}`
-                      : `${member.volumeCount} ${t("dashboard:vol_abbr")}`}
+                      ? t("dashboard:item_count", { count: member.entryCount })
+                      : t("common:domain.volume_count", { count: member.volumeCount })}
                   </span>
                   <span>{relativeTime(member.lastActiveAt)}</span>
                 </div>

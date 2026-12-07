@@ -25,7 +25,7 @@
  * `preferís`, `sabés`, `tenés`, `sos`; siempre `quieres`, `prefieres`,
  * `sabes`, `tienes`, `eres`.
  *
- * @version v0.10.0
+ * @version v0.11.0
  */
 export default {
   // Página
@@ -381,6 +381,12 @@ export default {
   honorific_label: "Honorífico",
   function_label: "Función",
   name_as_recorded_label: "Nombre registrado",
+  // Certeza de la atribución de un vínculo: qué tan seguro es que la
+  // descripción corresponda a la persona o al lugar vinculado
+  attribution_certainty_label: "Certeza de la atribución",
+  attribution_stated: "Consta en la fuente",
+  attribution_probable: "Probable",
+  attribution_possible: "Posible",
   link_confirm: "Confirmar",
   link_cancel: "Cancelar",
   remove_link_confirm: "¿Eliminar vínculo con {{name}}?",
@@ -431,7 +437,7 @@ export default {
   error_delete_blocked:
     "No se puede eliminar porque tiene {{count}} descripciones subordinadas.",
   error_delete_has_volume:
-    "Esta descripción tiene una unidad compuesta en el área de catalogación. Retira la unidad compuesta de los proyectos en que está antes de eliminar la descripción.",
+    "Esta descripción tiene un volumen en el área de catalogación. Retira el volumen de los proyectos en que está antes de eliminar la descripción.",
   error_delete_cascade:
     "Al eliminar esta descripción se eliminarán {{entityCount}} vínculos con entidades y {{placeCount}} vínculos con lugares.",
   error_delete_confirm:
@@ -519,4 +525,4 @@ export default {
   next_page: "Página siguiente",
 } as const;
 
-/* @version v0.10.0 */
+/* @version v0.11.0 */

@@ -6,7 +6,7 @@
  * project sections, and the all/archived project pickers the admin
  * landing page uses.
  *
- * @version v0.9.0
+ * @version v0.11.0
  */
 export default {
   heading: {
@@ -56,12 +56,12 @@ export default {
     show_archived: "Ver archivados",
     new_project: "Nuevo proyecto",
     open_project: "Abrir proyecto",
-    manage_volumes: "Gestionar unidades compuestas",
+    manage_volumes: "Gestionar volúmenes",
   },
   empty: {
     no_users: "Aún no hay usuarios.",
     no_projects: "Aún no hay proyectos. Crea uno para empezar.",
-    no_volumes: "Aún no hay unidades compuestas. Abre el proyecto para agregar.",
+    no_volumes: "Aún no hay volúmenes. Abre el proyecto para agregarlos.",
     no_archived: "No hay proyectos archivados.",
   },
   error: {
@@ -108,4 +108,4 @@ export default {
   },
 } as const;
 
-// @version v0.9.0
+// @version v0.11.0

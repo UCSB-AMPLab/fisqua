@@ -18,7 +18,7 @@
  * changelog labels and children-file total are pinned too, since each
  * follows a printed count.
  *
- * @version v0.9.0
+ * @version v0.11.0
  */
 import { describe, it, expect, beforeAll } from "vitest";
 import i18next from "i18next";
@@ -52,14 +52,14 @@ describe("Spanish pluralisation", () => {
     );
   });
 
-  it("volume_count returns '1 unidad compuesta' for count=1", () => {
+  it("volume_count returns '1 volumen' for count=1", () => {
     expect(i18next.t("domain.volume_count", { count: 1 })).toBe(
-      "1 unidad compuesta",
+      "1 volumen",
     );
   });
 
   it("volume_count uses abbreviated form for count > 1", () => {
-    expect(i18next.t("domain.volume_count", { count: 5 })).toBe("5 uds.");
+    expect(i18next.t("domain.volume_count", { count: 5 })).toBe("5 volúmenes");
   });
 
   it("days_waiting returns correct one/other forms", () => {
@@ -73,10 +73,10 @@ describe("Spanish pluralisation", () => {
 
   it("bulk.selected returns correct one/other forms", () => {
     expect(i18next.t("workflow:bulk.selected", { count: 1 })).toBe(
-      "1 unidad compuesta seleccionada",
+      "1 volumen seleccionado",
     );
     expect(i18next.t("workflow:bulk.selected", { count: 3 })).toBe(
-      "3 uds. seleccionadas",
+      "3 volúmenes seleccionados",
     );
   });
 
