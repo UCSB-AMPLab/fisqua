@@ -1,15 +1,17 @@
 /**
- * Scripts — reading preservation bags where they are stored
+ * Scripts — reading preserved material where it is stored
  *
  * This module deals with the reads the preservation commands make of a
- * bag store, behind one small interface, `BagStore`:
+ * store of preserved material (OCFL objects, and the bags registration
+ * reads), behind one small interface, `BagStore`:
  *
  *   - `listDirectories(prefix)`: the names of the folders directly under
  *     a key prefix (`co-ahr/`, or `""` for the store's root), sorted;
- *   - `listObjects(dir, recursive)`: every object under a folder (or,
+ *   - `listObjects(dir, recursive, { versions })`: every object under a folder (or,
  *     with `recursive` false, only the files at its top level), its path
  *     relative to that folder and its size in bytes, sorted by path;
- *   - `cat(path)`: one object's bytes, for the small tag files of a bag;
+ *   - `cat(path)`: one object's bytes, for the small files read whole:
+ *     an OCFL inventory and its sidecar, a bag's tag files;
  *   - `hashsum(dir, { transfers })`: the SHA-256 of every object under a
  *     folder, each object downloaded and hashed on this machine
  *     (`rclone hashsum sha256 --download`), `transfers` of them at a time.
@@ -21,7 +23,9 @@
  *     would return no hash. A call that fails part way (an object that
  *     cannot be read, a network error, the process stopped) still gives
  *     the hashes rclone printed before it stopped, with `complete` false
- *     and the redacted error.
+ *     and the redacted error;
+ *   - `hashFile(key)`: the SHA-256 of one object, downloaded and hashed
+ *     on this machine the same way, for a file a hashsum could not read.
  *
  * `location` names the store as the commands write it (`b2:<bucket>`,
  * `dropbox:<root>`). Paths are keys within the bucket or the root
@@ -41,7 +45,15 @@
  *     configured in their own rclone config file (`dropbox` by default),
  *     whose path `rclone config file` gives (`rcloneConfigFile`). Every
  *     call passes `--config <that file>` and names the remote; the
- *     module never reads the file, and never prints it or its token.
+ *     module never reads the file, and never prints it or its token. A
+ *     root inside a team folder lies outside the personal space the
+ *     token opens on: with the federation's Dropbox root namespace
+ *     (`preservation_second_copy_root_namespace`, read by
+ *     `readDropboxRootNamespace`), every call also passes
+ *     `--dropbox-root-namespace <id>`, so rclone resolves the root in
+ *     the team's namespace. The id is checked again here (1 to 20
+ *     digits); it names a namespace and is not a secret, so it may be
+ *     an argument. Without it, no namespace argument is passed.
  *
  * For both, no key is ever an argument of a process, written to a file
  * or printed; no call is verbose; and no `RCLONE_*` variable of the
@@ -55,13 +67,13 @@
  *
  * `localBagStore` is the same interface over a folder on the local
  * filesystem that stands for the store's root, for the tests' fixture
- * bags; its `hashsum` reads and hashes each file.
+ * objects and bags; its `hashsum` and `hashFile` read and hash each file.
  *
  * The exec and the Keychain are injected, so the tests see each call's
  * arguments and environment and never reach rclone, the Keychain or the
  * operator's rclone config.
  *
- * @version v0.10.0
+ * @version v0.11.0
  */
 
 import { execFileSync } from "node:child_process";
@@ -69,11 +81,23 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { macKeychainStore, type KeychainStore } from "../keychain";
+import { escapeSql } from "../sql";
+import { DROPBOX_ROOT_NAMESPACE_PATTERN } from "../../../app/db/schema";
 
-/** One object of a bag: its path relative to the bag's folder, and its size. */
+/** One object of the store: its path relative to the folder listed, and its size. */
 export interface BagObject {
   path: string;
   size: number;
+  /** With `versions`: when the object was last written, as the store gives it. */
+  modTime?: string;
+  /** With `versions`, where the store gives one: the backend's id of this version of the object (B2's file id). */
+  id?: string;
+}
+
+/** What a listing gives besides paths and sizes. */
+export interface ListOptions {
+  /** Each object's modification time and, where the backend has one, its id: what tells two writes of one size apart. */
+  versions?: boolean;
 }
 
 /** The SHA-256s a hashsum gave, by path; `complete` is false when it stopped part way. */
@@ -83,18 +107,25 @@ export interface Hashsum {
   error: string | null;
 }
 
-/** The reads the preservation commands make of where bags are stored. */
+/** The reads the preservation commands make of where preserved material is stored. */
 export interface BagStore {
   /** The store as the commands name it, `b2:<bucket>` or `dropbox:<root>`. */
   readonly location: string;
+  /**
+   * The Dropbox root namespace a Dropbox store reads in, or null for the
+   * personal space; absent for any other store.
+   */
+  readonly rootNamespace?: string | null;
   /** The names of the folders directly under `prefix`, sorted. */
   listDirectories(prefix: string): Promise<string[]>;
   /** Every object under the folder `dir` (only its top-level files when `recursive` is false), relative to it, sorted by path. */
-  listObjects(dir: string, recursive?: boolean): Promise<BagObject[]>;
+  listObjects(dir: string, recursive?: boolean, options?: ListOptions): Promise<BagObject[]>;
   /** The bytes of one object. */
   cat(key: string): Promise<Uint8Array>;
   /** The SHA-256 of every object under `dir`, relative to it, each downloaded and hashed here. */
   hashsum(dir: string, options: { transfers: number }): Promise<Hashsum>;
+  /** The SHA-256 of one object, downloaded and hashed here. */
+  hashFile(key: string): Promise<string>;
 }
 
 /** The Keychain service that holds the operator's B2 key. */
@@ -105,7 +136,9 @@ export const OPS_REMOTE = "fisquaops";
 export const DEFAULT_DROPBOX_REMOTE = "dropbox";
 
 /** Which remote a store's calls go through; see the module header. */
-export type RcloneRemote = { kind: "b2" } | { kind: "dropbox"; remote: string; configFile: string };
+export type RcloneRemote =
+  | { kind: "b2" }
+  | { kind: "dropbox"; remote: string; configFile: string; rootNamespace?: string | null };
 
 /** Runs rclone with these arguments and this environment, and returns its stdout. */
 export type RcloneExec = (args: string[], env: Record<string, string | undefined>) => Buffer;
@@ -154,7 +187,39 @@ export function rcloneEnv(
 }
 
 /** The config arguments every call of the remote opens with. */
-const configArgs = (remote: RcloneRemote) => ["--config", remote.kind === "b2" ? "/dev/null" : remote.configFile];
+const configArgs = (remote: RcloneRemote) =>
+  remote.kind === "b2"
+    ? ["--config", "/dev/null"]
+    : [
+        "--config", remote.configFile,
+        ...(remote.rootNamespace != null ? ["--dropbox-root-namespace", checkedRootNamespace(remote.rootNamespace)] : []),
+      ];
+
+/** A Dropbox root namespace id as given, or a stop when it is not 1 to 20 digits. */
+function checkedRootNamespace(id: string): string {
+  if (!DROPBOX_ROOT_NAMESPACE_PATTERN.test(id)) {
+    throw new Error("The Dropbox root namespace must be 1 to 20 digits");
+  }
+  return id;
+}
+
+/**
+ * The Dropbox root namespace the federation records for its second copy,
+ * or null for none (the personal space). A recorded value that is not 1
+ * to 20 digits stops the command.
+ */
+export async function readDropboxRootNamespace(
+  rows: (sql: string) => Promise<Record<string, unknown>[]>,
+  federation: string,
+): Promise<string | null> {
+  const [row] = await rows(
+    `SELECT preservation_second_copy_type, preservation_second_copy_root_namespace FROM federations WHERE slug = ${escapeSql(federation)}`,
+  );
+  if (!row || row.preservation_second_copy_type !== "dropbox") return null;
+  const id = row.preservation_second_copy_root_namespace;
+  if (id === null || id === undefined || id === "") return null;
+  return checkedRootNamespace(String(id));
+}
 
 /** A failed rclone call: the redacted message, and what rclone printed on stdout before it stopped. */
 export class RcloneFailure extends Error {
@@ -237,15 +302,26 @@ function rcloneStore(root: string, remote: RcloneRemote, location: string, optio
   };
   return {
     location,
+    ...(remote.kind === "dropbox" ? { rootNamespace: remote.rootNamespace ?? null } : {}),
     async listDirectories(prefix) {
       const entries = json(`lsjson ${withSlash(prefix)}`, ["lsjson", "--dirs-only", "--no-modtime", "--no-mimetype", target(withSlash(prefix))]);
       return entries.filter((e) => e.IsDir !== false).map((e) => e.Name ?? e.Path).sort();
     },
-    async listObjects(dir, recursive = true) {
+    async listObjects(dir, recursive = true, options = {}) {
       const entries = json(`lsjson ${withSlash(dir)}`, [
-        "lsjson", ...(recursive ? ["-R", "--fast-list"] : []), "--files-only", "--no-modtime", "--no-mimetype", target(withSlash(dir)),
-      ]);
-      return entries.map((e) => ({ path: e.Path, size: Number(e.Size ?? 0) })).sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+        "lsjson", ...(recursive ? ["-R", "--fast-list"] : []), "--files-only", ...(options.versions ? [] : ["--no-modtime"]), "--no-mimetype",
+        target(withSlash(dir)),
+      ]) as Array<{ Path: string; Size?: number; ModTime?: unknown; ID?: unknown }>;
+      return entries
+        .map((e) => {
+          const o: BagObject = { path: e.Path, size: Number(e.Size ?? 0) };
+          if (options.versions) {
+            if (typeof e.ModTime === "string") o.modTime = e.ModTime;
+            if (typeof e.ID === "string" && e.ID !== "") o.id = e.ID;
+          }
+          return o;
+        })
+        .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
     },
     async cat(key) {
       return new Uint8Array(call(`cat ${key}`, ["cat", target(key)]));
@@ -261,6 +337,12 @@ function rcloneStore(root: string, remote: RcloneRemote, location: string, optio
         return { hashes: parseHashsum(err.stdout), complete: false, error: err.message };
       }
     },
+    async hashFile(key) {
+      const out = call(`hashsum ${key}`, ["hashsum", "sha256", "--download", target(key)]).toString("utf8");
+      const [hash] = parseHashsum(out).values();
+      if (!hash) throw new RcloneFailure(`rclone hashsum ${key} gave no hash`, out);
+      return hash;
+    },
   };
 }
 
@@ -272,22 +354,30 @@ export function rcloneBagStore(bucket: string, options: StoreOptions = {}): BagS
 /** A folder of Dropbox read with the operator's configured rclone remote; see the module header. */
 export function rcloneDropboxStore(
   root: string,
-  options: Omit<StoreOptions, "keychain"> & { remote: string; configFile: string },
+  options: Omit<StoreOptions, "keychain"> & { remote: string; configFile: string; rootNamespace?: string | null },
 ): BagStore {
-  const { remote, configFile, ...rest } = options;
-  return rcloneStore(root.replace(/\/+$/, ""), { kind: "dropbox", remote, configFile }, `dropbox:${root.replace(/\/+$/, "")}`, rest);
+  const { remote, configFile, rootNamespace = null, ...rest } = options;
+  if (rootNamespace !== null) checkedRootNamespace(rootNamespace);
+  return rcloneStore(
+    root.replace(/\/+$/, ""),
+    { kind: "dropbox", remote, configFile, rootNamespace },
+    `dropbox:${root.replace(/\/+$/, "")}`,
+    rest,
+  );
 }
 
 /** A folder on the local filesystem that stands for a store's root; see the module header. */
 export function localBagStore(root: string, location: string): BagStore {
-  const walk = (dir: string, rel: string, into: BagObject[], recursive: boolean) => {
+  const walk = (dir: string, rel: string, into: BagObject[], recursive: boolean, versions = false) => {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       const full = path.join(dir, entry.name);
       const key = rel ? `${rel}/${entry.name}` : entry.name;
       if (entry.isDirectory()) {
-        if (recursive) walk(full, key, into, recursive);
+        if (recursive) walk(full, key, into, recursive, versions);
+      } else if (entry.isFile()) {
+        const stat = fs.statSync(full, { bigint: true });
+        into.push(versions ? { path: key, size: Number(stat.size), modTime: String(stat.mtimeNs) } : { path: key, size: Number(stat.size) });
       }
-      else if (entry.isFile()) into.push({ path: key, size: fs.statSync(full).size });
     }
   };
   return {
@@ -297,9 +387,9 @@ export function localBagStore(root: string, location: string): BagStore {
       if (!fs.existsSync(dir)) return [];
       return fs.readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name).sort();
     },
-    async listObjects(dir, recursive = true) {
+    async listObjects(dir, recursive = true, options = {}) {
       const out: BagObject[] = [];
-      walk(path.join(root, dir), "", out, recursive);
+      walk(path.join(root, dir), "", out, recursive, options.versions ?? false);
       return out.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
     },
     async cat(key) {
@@ -312,7 +402,10 @@ export function localBagStore(root: string, location: string): BagStore {
       for (const o of out) hashes.set(o.path, createHash("sha256").update(fs.readFileSync(path.join(root, dir, o.path))).digest("hex"));
       return { hashes, complete: true, error: null };
     },
+    async hashFile(key) {
+      return createHash("sha256").update(fs.readFileSync(path.join(root, key))).digest("hex");
+    },
   };
 }
 
-// @version v0.10.0
+// @version v0.11.0

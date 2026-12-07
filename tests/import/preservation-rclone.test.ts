@@ -17,7 +17,9 @@
  *   - output that is not the JSON rclone gives is a failed call, named as
  *     such, never a language error;
  *   - the three operations: the folders under a prefix, a folder's
- *     objects with their sizes, and one file's bytes;
+ *     objects with their sizes (and, when asked, each one's
+ *     modification time and the backend's id, which rclone gives only
+ *     without `--no-modtime`), and one file's bytes;
  *   - a Keychain entry that is missing stops the call before rclone
  *     starts;
  *   - a hashsum downloads each object (`--download`), as many at a time
@@ -27,14 +29,19 @@
  *   - a Dropbox store passes the operator's rclone config file, given as
  *     a fixture path here, and names the configured remote; it sets and
  *     inherits no `RCLONE_*` variable and never reads the Keychain;
- *     `rclone config file` gives that file's path.
+ *     `rclone config file` gives that file's path; with a Dropbox root
+ *     namespace every call also passes `--dropbox-root-namespace <id>`,
+ *     without one no call does, and an id that is not 1 to 20 digits is
+ *     refused before rclone starts; `readDropboxRootNamespace` gives the
+ *     namespace a federation with a Dropbox second copy records, or
+ *     null.
  *
  * The local store over the fixture bags is the same interface, read
  * from the filesystem.
  *
  * Every value here is a test value.
  *
- * @version v0.10.0
+ * @version v0.11.0
  */
 import { describe, it, expect } from "vitest";
 import { fileURLToPath } from "node:url";
@@ -45,6 +52,7 @@ import {
   rcloneBagStore,
   rcloneConfigFile,
   rcloneDropboxStore,
+  readDropboxRootNamespace,
   type RcloneExec,
 } from "../../scripts/lib/preservation-cli/rclone";
 
@@ -204,6 +212,22 @@ describe("hashsum", () => {
     expect(result.error).toContain("data/b.tif");
     expect(result.error).not.toContain(KEY);
   });
+  it("hashes one object on its own", async () => {
+    const f = fakes({});
+    const H = "c".repeat(64);
+    const store = rcloneBagStore("test-bucket", {
+      keychain: f.keychain,
+      baseEnv: BASE_ENV,
+      exec: (args, env) => {
+        f.calls.push({ args, env });
+        return Buffer.from(`${H}  0001.jpg\n`);
+      },
+    });
+    expect(await store.hashFile("co-ahr/obj-a/v1/content/0001.jpg")).toBe(H);
+    expect(f.calls[0].args).toEqual([
+      "--config", "/dev/null", "hashsum", "sha256", "--download", `${OPS_REMOTE}:test-bucket/co-ahr/obj-a/v1/content/0001.jpg`,
+    ]);
+  });
 });
 
 describe("the Dropbox store", () => {
@@ -236,6 +260,64 @@ describe("the Dropbox store", () => {
     }
     expect(reads).toEqual([]);
     expect(f.reads).toEqual([]);
+  });
+
+  it("passes the root namespace on every call when one is given, and none otherwise", async () => {
+    for (const rootNamespace of ["1234567890", null, undefined]) {
+      const calls: string[][] = [];
+      const store = rcloneDropboxStore("Test team folder/Preservación", {
+        remote: "dropbox",
+        configFile: CONFIG,
+        ...(rootNamespace === undefined ? {} : { rootNamespace }),
+        baseEnv: BASE_ENV,
+        exec: (args) => {
+          calls.push(args);
+          return Buffer.from(args.includes("lsjson") ? "[]" : "");
+        },
+      });
+      await store.listDirectories("");
+      await store.listObjects("co-ahr/obj-a");
+      await store.hashsum("co-ahr/obj-a", { transfers: 1 });
+      await store.cat("co-ahr/obj-a/inventory.json");
+      expect(calls).toHaveLength(4);
+      for (const args of calls) {
+        expect(args.slice(0, 2)).toEqual(["--config", CONFIG]);
+        if (rootNamespace) {
+          expect(args.slice(2, 4)).toEqual(["--dropbox-root-namespace", rootNamespace]);
+          expect(args.filter((a) => a === "--dropbox-root-namespace")).toHaveLength(1);
+        } else {
+          expect(args.some((a) => a.startsWith("--dropbox-root-namespace"))).toBe(false);
+        }
+      }
+    }
+  });
+
+  it("refuses a root namespace that is not 1 to 20 digits before rclone starts", () => {
+    for (const bad of ["abc", "12 34", "123456789012345678901", "--config"]) {
+      expect(() => rcloneDropboxStore("Test root", {
+        remote: "dropbox",
+        configFile: CONFIG,
+        rootNamespace: bad,
+        exec: () => {
+          throw new Error("rclone started");
+        },
+      })).toThrow(/1 to 20 digits/);
+    }
+  });
+
+  it("reads the root namespace a federation with a Dropbox second copy records", async () => {
+    const answer = (row: Record<string, unknown> | null) => {
+      const seen: string[] = [];
+      return { seen, rows: async (sql: string) => (seen.push(sql), row ? [row] : []) };
+    };
+    const set = answer({ preservation_second_copy_type: "dropbox", preservation_second_copy_root_namespace: "42" });
+    expect(await readDropboxRootNamespace(set.rows, "test'fed")).toBe("42");
+    expect(set.seen[0]).toContain("WHERE slug = 'test''fed'");
+    expect(await readDropboxRootNamespace(answer({ preservation_second_copy_type: "dropbox", preservation_second_copy_root_namespace: null }).rows, "testfed")).toBeNull();
+    expect(await readDropboxRootNamespace(answer({ preservation_second_copy_type: "b2", preservation_second_copy_root_namespace: "42" }).rows, "testfed")).toBeNull();
+    expect(await readDropboxRootNamespace(answer(null).rows, "testfed")).toBeNull();
+    await expect(readDropboxRootNamespace(answer({ preservation_second_copy_type: "dropbox", preservation_second_copy_root_namespace: "4x2" }).rows, "testfed"))
+      .rejects.toThrow(/1 to 20 digits/);
   });
 
   it("finds the operator's config file with rclone config file, inheriting no rclone variable", () => {
@@ -272,6 +354,24 @@ describe("the Dropbox store", () => {
 });
 
 describe("the local store", () => {
+  it("lists a folder's objects with their modification times and the backend's ids when asked", async () => {
+    const calls: string[][] = [];
+    const store = rcloneBagStore("test-bucket", {
+      keychain: { read: () => "test-value" },
+      baseEnv: BASE_ENV,
+      exec: (args) => {
+        calls.push(args);
+        return Buffer.from(JSON.stringify([{ Path: "v1/content/a.tif", Size: 12, ModTime: "2026-11-28T12:00:00.123456789Z", ID: "4_z-file-id" }]));
+      },
+    });
+    expect(await store.listObjects("co-test/x", true, { versions: true })).toEqual([
+      { path: "v1/content/a.tif", size: 12, modTime: "2026-11-28T12:00:00.123456789Z", id: "4_z-file-id" },
+    ]);
+    expect(calls[0]).not.toContain("--no-modtime");
+    expect(await store.listObjects("co-test/x")).toEqual([{ path: "v1/content/a.tif", size: 12 }]);
+    expect(calls[1]).toContain("--no-modtime");
+  });
+
   it("reads the fixture bags through the same interface", async () => {
     const store = localBagStore(FIXTURES, "b2:test-bucket");
     expect(await store.listDirectories("co-ahr/")).toEqual([
@@ -293,4 +393,4 @@ describe("the local store", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.11.0
