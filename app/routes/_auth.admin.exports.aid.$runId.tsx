@@ -9,7 +9,7 @@
  * first. Re-rendering on demand would quietly turn a dated document
  * into a live view of a moving catalogue.
  *
- * ANY MEMBER MAY OPEN IT (ruling 2 as re-ruled, 2026-08-15). The finding
+ * ANY MEMBER MAY OPEN IT. The finding
  * aid is the rendered, descriptive-fields-only artifact every member can
  * take; only the machine-readable formats are admin-only, and those go
  * out through the download route rather than this one. So the gate here
@@ -31,7 +31,7 @@
  * the artifact nothing and turns "we escape carefully" into something
  * the browser enforces.
  *
- * @version v0.7.0
+ * @version v0.11.0
  */
 
 import { tenantContext, userContext } from "../context";

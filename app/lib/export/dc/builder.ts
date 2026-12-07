@@ -21,7 +21,7 @@
  * datestamp as input and returns the document as a UTF-8 string.
  *
  * THE MAPPING MOVED OUT; THE DOCUMENT STAYED (v0.7.0). Dublin Core is
- * a FORM rather than a format (self-service export design, ruling 1),
+ * a FORM rather than a format,
  * so the fifteen element assignments now live in `./crosswalk.ts` as
  * data and this builder renders them as the OAI-PMH document it always
  * did. It asks for the `oai-bulk` reading, which is the behaviour this
@@ -38,7 +38,7 @@
  * large fonds a batch of rows at a time; each record depends only on
  * its own row and its repository.
  *
- * @version v0.9.0
+ * @version v0.11.0
  */
 
 import { escapeXml, el } from "../xml/escape";
@@ -216,4 +216,4 @@ function elIndented(tag: string, text: string | null | undefined): string {
   return out.replace(/^    /, "        ");
 }
 
-/* @version v0.9.0 */
+/* @version v0.11.0 */

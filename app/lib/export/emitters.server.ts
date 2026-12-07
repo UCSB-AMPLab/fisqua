@@ -22,14 +22,14 @@
  * still a placeholder — the PDF finding aid — and it names the work
  * that fills it.
  *
- * DUBLIN CORE IS A FORM, WHICH IS WHY IT HAS NO ENTRY (ruling 1). It
+ * DUBLIN CORE IS A FORM, WHICH IS WHY IT HAS NO ENTRY. It
  * reaches bytes through the CSV and JSON entries like every other form,
  * and the only trace of it here is the branch in `csvEmitter` where a
  * form with no standard behind it takes the crosswalk's own serialiser.
  * Giving it a format entry would have made the two axes non-orthogonal
  * at exactly the place the design separates them.
  *
- * @version v0.7.0
+ * @version v0.11.0
  */
 
 import type { DrizzleD1Database } from "drizzle-orm/d1";
@@ -112,8 +112,8 @@ function notBuilt(format: ExportFormat): ExportEmitter {
  * projection goes through the canonical emitter; Dublin Core resolves
  * to no standard because it is a fifteen-element crosswalk with its own
  * field set, and goes through its own — same file, same encoding, a
- * different set of columns. This branch IS ruling 1: the format did not
- * change, the form did.
+ * different set of columns. In this branch the format does not change;
+ * the form does.
  */
 const csvEmitter: ExportEmitter = async (input, ctx) => {
   const standard = standardForForm(input.form, input.ownStandard);
@@ -148,4 +148,4 @@ export const EXPORT_EMITTERS: Record<ExportFormat, ExportEmitter> = {
   pdf: pdfEmitter,
 };
 
-/* @version v0.7.0 */
+/* @version v0.11.0 */
