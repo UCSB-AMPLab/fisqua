@@ -11,12 +11,12 @@
  * are not inherited by a wrangler environment, so this suite checks that
  * the top level says `production` and the staging block says `staging`,
  * and that the names come out as the runner expects. It also pins each
- * deployment's runner by digest and script version: both on v1.6.0.
+ * deployment's runner by digest and script version: both on v1.7.0.
  *
  * The file is JSON with comments, so it is read with TypeScript's
  * config-file parser, which accepts comments and trailing commas.
  *
- * @version v0.11.0
+ * @version v0.11.1
  */
 import { describe, it, expect } from "vitest";
 import { readFileSync } from "node:fs";
@@ -48,18 +48,18 @@ describe("PIPELINE_ENVIRONMENT in wrangler.jsonc", () => {
 describe("the runner pin in wrangler.jsonc", () => {
   const image = (digest: string) => `ghcr.io/ucsb-amplab/fisqua-media-pipeline@sha256:${digest}`;
 
-  it("pins staging to runner v1.6.0 by digest", () => {
+  it("pins staging to runner v1.7.0 by digest", () => {
     expect(config.env?.staging?.vars?.PIPELINE_RUNNER_IMAGE).toBe(
-      image("37113480c96fde22716841b11058b10bf60d2c1fd30a66f3f3fcd2688dcbd7ba"),
+      image("e4b9f63596bab0beaac7317cd7d762e23bf62cd6b903a9c5ba40112cd7196803"),
     );
-    expect(config.env?.staging?.vars?.PIPELINE_SCRIPT_VERSION).toBe("v1.6.0");
+    expect(config.env?.staging?.vars?.PIPELINE_SCRIPT_VERSION).toBe("v1.7.0");
   });
 
-  it("pins production to runner v1.6.0 by digest", () => {
+  it("pins production to runner v1.7.0 by digest", () => {
     expect(config.vars?.PIPELINE_RUNNER_IMAGE).toBe(
-      image("37113480c96fde22716841b11058b10bf60d2c1fd30a66f3f3fcd2688dcbd7ba"),
+      image("e4b9f63596bab0beaac7317cd7d762e23bf62cd6b903a9c5ba40112cd7196803"),
     );
-    expect(config.vars?.PIPELINE_SCRIPT_VERSION).toBe("v1.6.0");
+    expect(config.vars?.PIPELINE_SCRIPT_VERSION).toBe("v1.7.0");
   });
 });
 
@@ -78,4 +78,4 @@ describe("runnerKeyStoreName", () => {
   });
 });
 
-// @version v0.11.0
+// @version v0.11.1
