@@ -14,16 +14,21 @@
  *     is "verified";
  *   - a row read by the plan that changes before the apply refuses the
  *     whole file, and nothing is written;
+ *   - the version asked for is the one the federation's current Dropbox
+ *     destination (its root and namespace) needs next: only present
+ *     Dropbox copies at that root, in that namespace, count, so after the
+ *     root moves a v1 whose full run finished done is asked for, and a
+ *     copy in another namespace at the same path does not count;
  *   - it refuses an object not registered in the federation, a withdrawn
  *     object, an object with a present Dropbox copy at its head, an
- *     object whose head no intake run wrote with a failed or waiting second
- *     copy, and
+ *     object whose head no intake full run reported, a federation with no
+ *     Dropbox second copy, and
  *     an actor who may not write the federation's registry;
  *   - an apply to production needs `--confirm-production`.
  *
  * Every value here is a test value.
  *
- * @version v0.11.0
+ * @version v0.11.1
  */
 import { describe, it, expect } from "vitest";
 import { readFileSync } from "node:fs";
@@ -57,9 +62,12 @@ function database(): DatabaseSync {
     CREATE TABLE capture_deliveries (id TEXT PRIMARY KEY NOT NULL, tenant_id TEXT NOT NULL, UNIQUE (tenant_id, id));
     CREATE TABLE preservation_intake_runs (tenant_id TEXT NOT NULL, run_id TEXT NOT NULL, federation_id TEXT NOT NULL,
       ocfl_id TEXT NOT NULL, version INTEGER NOT NULL, copy_only INTEGER NOT NULL, status TEXT NOT NULL,
-      reported_at INTEGER, created_at INTEGER NOT NULL, PRIMARY KEY (tenant_id, run_id));
+      reported_at INTEGER, created_at INTEGER NOT NULL, expect TEXT NOT NULL DEFAULT '{}', PRIMARY KEY (tenant_id, run_id));
   `);
-  for (const m of ["0130_preservation_registry.sql", "0133_preservation_unit_per_workspace.sql", "0141_preservation_ocfl_registry.sql"]) {
+  for (const m of [
+    "0130_preservation_registry.sql", "0133_preservation_unit_per_workspace.sql", "0141_preservation_ocfl_registry.sql",
+    "0144_federation_dropbox_root_namespace.sql", "0146_preservation_copy_namespace.sql",
+  ]) {
     db.exec(statementsOf(migrationFile(m)).join("\n"));
   }
   for (const s of statementsOf(migrationFile("0142_preservation_intake.sql")).map(uncommented)
@@ -69,7 +77,8 @@ function database(): DatabaseSync {
   db.exec(`
     INSERT INTO tenants (id, slug, federation_id) VALUES ('t-lead', 'lead', 'fed-1'), ('t-other', 'other', NULL);
     INSERT INTO federations (id, slug, name, lead_tenant_id) VALUES ('fed-1', 'testfed', 'Test federation', 't-lead');
-    UPDATE federations SET preservation_enabled = 1, preservation_bucket = 'test-preservation' WHERE id = 'fed-1';
+    UPDATE federations SET preservation_enabled = 1, preservation_bucket = 'test-preservation',
+      preservation_second_copy_type = 'dropbox', preservation_second_copy_root = 'Root' WHERE id = 'fed-1';
     INSERT INTO users (id, email, name, tenant_id, is_admin, is_platform_admin) VALUES
       ('user-steward', 'steward@example.org', 'Steward', 't-lead', 1, 0),
       ('user-nobody', 'nobody@example.org', 'Nobody', 't-other', 0, 0);
@@ -86,6 +95,7 @@ function database(): DatabaseSync {
       ('t-lead', 'run-1', 'fed-1', '${OBJECT}', 2, 0, 'second_copy_failed', 10, 9),
       ('t-lead', 'run-2', 'fed-1', '${OBJECT}', 2, 1, 'second_copy_failed', 20, 20),
       ('t-lead', 'run-3', 'fed-1', '${OBJECT}', 2, 1, 'second_copy_failed', 30, 30);
+    UPDATE preservation_intake_runs SET expect = json_object('second_copy_path', 'Root/${OBJECT}/') WHERE copy_only = 1;
   `);
   return db;
 }
@@ -194,9 +204,46 @@ describe("retry-copy", () => {
     expect((await retry(database(), { email: "nobody@example.org" })).error?.message).toMatch(/may not/);
   });
 
+  it("asks for the version the federation's current destination needs: v1, finished done at the old root, after the root moves", async () => {
+    const db = database();
+    db.exec("UPDATE federations SET preservation_second_copy_root = 'New Root' WHERE id = 'fed-1'");
+    const { report } = await retry(db, { apply: true });
+    expect(report?.outcome).toBe("verified");
+    expect(report?.object).toMatchObject({ version: 1, copies: 2 });
+    expect(requests(db)).toEqual([{ federation_id: "fed-1", tenant_id: "t-lead", object_id: "obj-1", version: 1, actor: "user-steward", requested_at: NOW }]);
+  });
+
+  it("counts a Dropbox copy only in its own namespace", async () => {
+    const db = database();
+    db.exec("UPDATE federations SET preservation_second_copy_root_namespace = '42' WHERE id = 'fed-1'");
+    expect((await retry(db)).report?.object).toMatchObject({ version: 1 });
+    db.exec("UPDATE preservation_copies SET root_namespace = '42' WHERE id = 'copy-2'");
+    expect((await retry(db)).report?.object).toMatchObject({ version: 2 });
+  });
+
+  it("counts the copy attempts at the current destination only", async () => {
+    const db = database();
+    db.exec("UPDATE preservation_intake_runs SET expect = json_object('second_copy_path', 'Old Root/${OBJECT}/') WHERE run_id = 'run-3'");
+    expect((await retry(db)).report?.object).toMatchObject({ version: 2, attempts: 1 });
+    db.exec("UPDATE preservation_intake_runs SET expect = json_object('second_copy_path', 'Root/${OBJECT}/', 'second_copy_root_namespace', '42') WHERE run_id = 'run-2'");
+    expect((await retry(db)).report?.object).toMatchObject({ version: 2, attempts: 0 });
+  });
+
+  it("refuses an object whose Dropbox copy at the current destination was retired", async () => {
+    const db = database();
+    db.exec("UPDATE preservation_copies SET state = 'retired' WHERE id = 'copy-2'");
+    expect((await retry(db)).report?.refusals[0]?.reason).toMatch(/retired/);
+  });
+
+  it("refuses a federation with no Dropbox second copy", async () => {
+    const db = database();
+    db.exec("UPDATE federations SET preservation_second_copy_type = NULL, preservation_second_copy_root = NULL WHERE id = 'fed-1'");
+    expect((await retry(db)).report?.refusals[0]?.reason).toMatch(/no Dropbox second copy/);
+  });
+
   it("needs --confirm-production to apply to production", async () => {
     expect((await retry(database(), { apply: true, target: "production" })).error?.message).toMatch(/--confirm-production/);
   });
 });
 
-// @version v0.11.0
+// @version v0.11.1

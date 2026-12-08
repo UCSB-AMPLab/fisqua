@@ -96,7 +96,12 @@
  * without its declaration and layout files is not a second copy. Each
  * object found is read by `readObject`, as on B2: its root inventory, its
  * sidecar, its versions' inventories and its listing. Its copy is the one
- * at `<root>/<ocfl id>/`, where intake keeps it. It is refused, with the
+ * at `<root>/<ocfl id>/`, where intake keeps it, in the namespace the
+ * store reads in: the copy records that namespace (`root_namespace`,
+ * migration 0146), and a copy at the same path in another namespace is
+ * another copy, whose id (`copyIdOf`) takes the namespace, the personal
+ * space as the empty string, as a part besides the object, the location
+ * type and the locator. It is refused, with the
  * reason and nothing written, when `readObject` refuses it, when it does
  * not lie at that path, when the registry holds no active object of its
  * id, when the registry holds no version of the number its root
@@ -192,7 +197,7 @@
  * `readSetGuard`, `registryId` and `parseOccurredAt` are shared with
  * `./check.ts`, whose writes are guarded the same way.
  *
- * @version v0.11.0
+ * @version v0.11.1
  */
 
 import { createHash } from "node:crypto";
@@ -400,6 +405,20 @@ export function registryId(...parts: Array<string | number>): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
+/**
+ * A new copy's id: from the object, the location type and the locator,
+ * and, for a Dropbox copy, its namespace too, the personal space as the
+ * empty string, so the id names the whole destination and differs from
+ * that of any row registered before copies recorded their namespace. An
+ * existing copy is found by its destination, never by a derived id.
+ * Intake derives the same.
+ */
+export function copyIdOf(objectId: string, locationType: string, locator: string, rootNamespace: string | null): string {
+  return locationType === "dropbox"
+    ? registryId("copy", objectId, locationType, locator, rootNamespace ?? "")
+    : registryId("copy", objectId, locationType, locator);
+}
+
 // ---------------------------------------------------------------------------
 // The read set, the actor and the reads
 // ---------------------------------------------------------------------------
@@ -587,7 +606,7 @@ const OBJECT_COLUMNS =
 const VERSION_COLUMNS =
   "object_id, number, tenant_id, created, message, user_name, user_address, file_count, byte_count, inventory_sha256";
 const VERSION_KEYS = ["object_id", "number"] as const;
-const COPY_COLUMNS = "id, tenant_id, object_id, location_type, locator, role, state, head_version_seen";
+const COPY_COLUMNS = "id, tenant_id, object_id, location_type, locator, root_namespace, role, state, head_version_seen";
 
 interface RegisterState {
   actor: PreservationActor;
@@ -604,6 +623,8 @@ interface RegisterState {
   objectsByCode: Row[];
   versions: Map<string, Row[]>;
   copies: Row[];
+  /** The Dropbox root namespace the store reads in (the federation's), null for the personal space or a B2 store. */
+  rootNamespace: string | null;
   /** The descriptions of the federation's workspaces with the codes read, by code. */
   descriptions: Map<string, Row[]>;
   /** The descriptions registered objects link to, by id, wherever they are. */
@@ -736,6 +757,7 @@ async function readState(
     objectsByCode,
     versions: versionsBy,
     copies,
+    rootNamespace: store.location.startsWith("dropbox:") ? store.rootNamespace ?? null : null,
     descriptions,
     descriptionsById: new Map(linkedRows.map((d) => [String(d.id), d])),
     events: new Set(events.map((e) => String(e.id))),
@@ -872,6 +894,8 @@ interface ObjectPlan {
   /** Why an object registers unlinked, when there is more to say than "no description". */
   note: string | null;
   locator: string;
+  /** The Dropbox root namespace of a Dropbox copy, null for the personal space and for a B2 copy. */
+  rootNamespace: string | null;
   copyId: string;
   /** The head recorded before this run, for an object already registered. */
   headBefore: number | null;
@@ -953,8 +977,8 @@ function planDropboxCopy(root: string, reading: ReadObject, state: RegisterState
   const plan: ObjectPlan = {
     path: reading.path, ocflId, referenceCode: existing ? str(existing.reference_code) : reading.referenceCode, status: "already registered",
     reasons: [...reading.reasons], reading, objectId, tenantId: existing ? str(existing.tenant_id) : null,
-    descriptionId: existing ? str(existing.description_id) : null, note: null, locator,
-    copyId: registryId("copy", objectId, "dropbox", locator), headBefore: existing ? num(existing.head_version) : null,
+    descriptionId: existing ? str(existing.description_id) : null, note: null, locator, rootNamespace: state.rootNamespace,
+    copyId: copyIdOf(objectId, "dropbox", locator, state.rootNamespace), headBefore: existing ? num(existing.head_version) : null,
     headSeenBefore: null, newVersions: [],
   };
   const head = reading.head;
@@ -974,7 +998,9 @@ function planDropboxCopy(root: string, reading: ReadObject, state: RegisterState
           `its Dropbox copy's root inventory (sha256 ${reading.inventorySha256}) is not the registry's v${head} inventory (sha256 ${str(version.inventory_sha256)})`,
         );
       } else {
-        const copy = state.copies.find((c) => String(c.object_id) === objectId && c.location_type === "dropbox" && c.locator === locator);
+        // A copy at the same path in another namespace is another copy.
+        const copy = state.copies.find((c) => String(c.object_id) === objectId && c.location_type === "dropbox" && c.locator === locator &&
+          str(c.root_namespace) === state.rootNamespace);
         if (!copy) plan.status = "add copy";
         else if (copy.state !== "present") plan.reasons.push(`its copy at dropbox:${locator} is ${String(copy.state)}; registering does not revive it`);
         else {
@@ -1005,7 +1031,7 @@ function planRegister(args: RegisterArgs, input: RegisterInput, state: RegisterS
     const locator = `${(args.location as Extract<Location, { type: "b2" }>).bucket}/${reading.path}/`;
     const plan: ObjectPlan = {
       path: reading.path, ocflId, referenceCode: reading.referenceCode, status: "register", reasons: [...reading.reasons], reading,
-      objectId, tenantId: null, descriptionId: null, note: null, locator, copyId: registryId("copy", objectId, "b2", locator),
+      objectId, tenantId: null, descriptionId: null, note: null, locator, rootNamespace: null, copyId: registryId("copy", objectId, "b2", locator),
       headBefore: null, headSeenBefore: null, newVersions: [],
     };
     const code = reading.referenceCode;
@@ -1290,9 +1316,9 @@ function unitsOf(args: RegisterArgs, input: RegisterInput, plan: RegisterPlan, s
     if (o.status === "add copy") {
       unit.statements.push(
         "INSERT INTO preservation_copies (id, tenant_id, object_id, location_type, locator, role, object_lock, retain_until, state, " +
-          "head_version_seen, created_at, updated_at) " +
+          "head_version_seen, created_at, updated_at, root_namespace) " +
           `SELECT ${v(o.copyId)}, ${v(o.tenantId)}, ${v(o.objectId)}, 'dropbox', ${v(o.locator)}, 'offsite', 'none', NULL, 'present', ` +
-          `${head}, ${now}, ${now} ${where};`,
+          `${head}, ${now}, ${now}, ${v(o.rootNamespace)} ${where};`,
       );
       const detail = {
         run: stamp, actorEmail: actor.email, ocflId: o.ocflId, locationType: "dropbox", head: `v${head}`,
@@ -1706,6 +1732,7 @@ async function readBackProblems(
   for (const o of copied) {
     const copy = again.copies.find((x) => String(x.id) === o.copyId);
     if (!copy || String(copy.object_id) !== o.objectId || copy.location_type !== "dropbox" || copy.locator !== o.locator ||
+      str(copy.root_namespace) !== o.rootNamespace ||
       num(copy.head_version_seen) !== o.reading.head || (o.status === "add copy" && copy.role !== "offsite") || copy.state !== "present") {
       problems.push(`the Dropbox copy of ${o.ocflId} does not read back at dropbox:${o.locator}, present, having seen v${o.reading.head}`);
     }
@@ -1882,4 +1909,4 @@ export async function runPreservationRegister(
   return finish();
 }
 
-// @version v0.11.0
+// @version v0.11.1

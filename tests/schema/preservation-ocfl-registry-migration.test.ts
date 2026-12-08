@@ -34,9 +34,12 @@
  *     pages read copies by;
  *   - each CHECK refuses a value outside its list.
  *
+ * Migration 0146, which adds each copy's Dropbox namespace and counts it
+ * in the location index, runs after 0141, since the mirror holds it.
+ *
  * Every value here is a test value.
  *
- * @version v0.11.0
+ * @version v0.11.1
  */
 import { describe, it, expect, beforeAll } from "vitest";
 import { env } from "cloudflare:test";
@@ -252,6 +255,8 @@ describe("migration 0141 under D1", () => {
     federationBefore = await federationRow();
 
     await env.DB.batch(migrationBatch(MIGRATION));
+    // 0146 adds each copy's Dropbox namespace, which the mirror holds.
+    await env.DB.batch(migrationBatch("0146_preservation_copy_namespace.sql"));
   });
 
   it("removes the old tables, leaves the new ones empty, and matches the test mirror", async () => {
@@ -497,4 +502,4 @@ describe("migration 0141 under D1", () => {
   });
 });
 
-// @version v0.11.0
+// @version v0.11.1

@@ -53,7 +53,11 @@
  *     `--dropbox-root-namespace <id>`, so rclone resolves the root in
  *     the team's namespace. The id is checked again here (1 to 20
  *     digits); it names a namespace and is not a secret, so it may be
- *     an argument. Without it, no namespace argument is passed.
+ *     an argument. Without it, every call names the remote with an empty
+ *     `root_namespace` parameter (`dropbox,root_namespace='':<path>`), so
+ *     a namespace set in the operator's remote cannot take the personal
+ *     space's place: rclone ignores an empty `--dropbox-root-namespace`,
+ *     and a parameter in the remote's name overrides its config.
  *
  * For both, no key is ever an argument of a process, written to a file
  * or printed; no call is verbose; and no `RCLONE_*` variable of the
@@ -73,7 +77,7 @@
  * arguments and environment and never reach rclone, the Keychain or the
  * operator's rclone config.
  *
- * @version v0.11.0
+ * @version v0.11.1
  */
 
 import { execFileSync } from "node:child_process";
@@ -278,7 +282,10 @@ interface StoreOptions {
 function rcloneStore(root: string, remote: RcloneRemote, location: string, options: StoreOptions): BagStore {
   const { keychain = macKeychainStore, exec = defaultExec, baseEnv = process.env } = options;
   const remoteName = remote.kind === "b2" ? OPS_REMOTE : remote.remote;
-  const target = (key: string) => `${remoteName}:${root}/${key}`;
+  // Without a namespace, the remote's own `root_namespace`, if its config sets one, must not apply: rclone ignores an
+  // empty `--dropbox-root-namespace`, so the empty value is a parameter of the remote's name, which overrides the config.
+  const remoteRef = remote.kind === "dropbox" && remote.rootNamespace == null ? `${remoteName},root_namespace=''` : remoteName;
+  const target = (key: string) => `${remoteRef}:${root}/${key}`;
   const call = (operation: string, args: string[]): Buffer => {
     const env = rcloneEnvFor(remote, keychain, baseEnv);
     try {
@@ -409,4 +416,4 @@ export function localBagStore(root: string, location: string): BagStore {
   };
 }
 
-// @version v0.11.0
+// @version v0.11.1

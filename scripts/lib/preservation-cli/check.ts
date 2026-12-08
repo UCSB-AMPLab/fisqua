@@ -38,8 +38,10 @@
  * store reads in that namespace (`assertStoreNamespace` in
  * `./register.ts`), and the column is in the read set, so a change to it
  * before the apply stops the write. A copy is
- * at the location when its location type is the location's and its
- * locator starts with the bucket or the root and a slash; the store reads
+ * at the location when its location type is the location's, its
+ * locator starts with the bucket or the root and a slash, and, for a
+ * Dropbox copy, it was registered in the namespace the store reads in
+ * (its `root_namespace`, migration 0146); the store reads
  * the object at the locator's remainder, its folder.
  *
  * The selection is every present copy at the location, or `--object`,
@@ -219,7 +221,7 @@
  * check, the run's stamp and a fresh random id of the run, so no two runs
  * write the same id.
  *
- * @version v0.11.0
+ * @version v0.11.1
  */
 
 import { createHash } from "node:crypto";
@@ -458,7 +460,7 @@ async function readState(
   const root = locatorRoot(args.location);
 
   const OBJECT_COLUMNS = "id, federation_id, tenant_id, ocfl_id, head_version, inventory_sha256, state";
-  const COPY_COLUMNS = "id, tenant_id, object_id, location_type, locator, role, state, head_version_seen";
+  const COPY_COLUMNS = "id, tenant_id, object_id, location_type, locator, root_namespace, role, state, head_version_seen";
   let objects: Row[];
   let copies: Row[];
   const refusals: Refusal[] = [];
@@ -487,7 +489,10 @@ async function readState(
       `SELECT ${OBJECT_COLUMNS} FROM preservation_objects WHERE federation_id = ${fid} AND id IN (${list})`);
   }
   const objectById = new Map(objects.map((o) => [String(o.id), o]));
-  const atLocation = copies.filter((c) => c.location_type === args.location.type && String(c.locator).startsWith(root));
+  // A Dropbox copy is checked only in the namespace it was registered in, which is the one the store reads in.
+  const storeNamespace = args.location.type === "dropbox" ? store.rootNamespace ?? null : null;
+  const atLocation = copies.filter((c) => c.location_type === args.location.type && String(c.locator).startsWith(root) &&
+    str(c.root_namespace) === storeNamespace);
 
   // The objects' versions, in the read set by object and number.
   const versions = await readIn(read("preservation_versions", ["object_id", "number"]), objects.map((o) => String(o.id)), (list) =>
@@ -1353,4 +1358,4 @@ export async function runPreservationCheck(
   return finish();
 }
 
-// @version v0.11.0
+// @version v0.11.1

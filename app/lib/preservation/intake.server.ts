@@ -95,11 +95,35 @@
  * further copy retries in the slots left. Copy retries are read oldest
  * first in pages of `INTAKE_CANDIDATE_PAGE`, each page past the last
  * version read and leaving out the federations declined, up to
- * `INTAKE_CANDIDATE_PAGES` pages, so versions that are declined on every
- * tick never hold back later ones. A copy retry declined for a reason of
- * the federation's (no federation, no Dropbox second copy, or one whose
- * root or namespace is not valid) leaves the federation's other copy
- * retries out of the rest of the tick. The tick first closes the
+ * `INTAKE_CANDIDATE_PAGES` pages. Before the first read, the tick leaves
+ * out every federation whose Dropbox second copy is unset or whose root
+ * or namespace is of the wrong form (`secondCopySettingsOf`), so their
+ * versions never fill a page; the federations left out are bound to each
+ * read as one JSON array (`json_each`), so a read binds the same number
+ * of parameters however many there are. A copy retry declined for a
+ * reason of the federation's (its settings changed since that check, or
+ * it records no secret prefix) leaves the federation's other copy
+ * retries out of the rest of the tick and records nothing. A decline
+ * whose cause is the deployment's records nothing either, so the next
+ * tick tries again with the settings it reads then: a copy-only spec
+ * that does not validate (`copy_spec_invalid`; it adds the callback
+ * origin, the runner, the destination and the Dropbox token's name to a
+ * spec that validates) declines that version alone, and a spec store
+ * that cannot be read at all (`SpecStoreUnavailable`: no `SPEC_BUCKET`
+ * binding, or the store failed to read an object or its body) ends the
+ * tick's copy retries, and only those, since
+ * every one would read the same store. One declined for a reason of the
+ * version's own data (its full run's row in
+ * `pipeline_runs` or its stored spec is gone, or that spec does not
+ * validate, which the spec schema's contract rules out for a spec once
+ * valid) is recorded on the full run's intake row
+ * (`error.copy_retry_declined`, the reason and the time), and the read
+ * leaves the version out until a request for it in
+ * `preservation_copy_retry_requests` is later than that time. A version
+ * the current destination does not need next is never read (below). So
+ * each tick reads past the versions earlier ticks declined, and every
+ * version that can start is reached within a bounded number of ticks.
+ * The tick first closes the
  * preservation runs whose token has expired (`expireRun`, of kind
  * `preserve_volume` only; other runs keep the sweep's schedule). A delivery whose states set
  * the object's head version already records (`unchanged`), or that a
@@ -129,7 +153,10 @@
  * attempts and retry gap allowing another run, and the registry's head
  * being still the one read (or still no object of that id or code), and
  * the delivery's capture QC set still at the revision its decisions were
- * read at (`readIntakeRows` reads the revision first). The intake row
+ * read at (`readIntakeRows` reads the revision first), and the
+ * federation's second copy type, root and namespace still the ones the
+ * spec was built from, so a change between the two dispatches nothing to
+ * a destination the federation no longer names. The intake row
  * records that revision (`qc_revision`), and a considered mark is written
  * only while the set is still at it, so a QC change between the read and
  * the claim or the mark leaves the delivery for the next tick to read
@@ -149,42 +176,67 @@
  * written all or part of the version, so the tick never starts another
  * run by itself.
  *
+ * Dropbox destinations. A Dropbox copy is at a destination of three
+ * parts: the federation's second copy root, the object's path under it
+ * (the copy's locator, `<root>/<object id>/`) and the Dropbox root
+ * namespace the root lies in (the copy's `root_namespace`, migration
+ * 0146; null for the personal space). The same path in two namespaces is
+ * two copies. The federation's current destination is its root and
+ * namespace as they stand.
+ *
  * Waiting second copies. The runner copies only the new version to
  * Dropbox and refuses when the earlier versions are not there. So when a
  * v2 or later reports `second_copy_failed` and the registry holds no
- * present Dropbox copy that verified the version before it, the run is
- * recorded `second_copy_waiting`: its canonical copy is registered as on
- * any `second_copy_failed`, and no copy retry starts or is counted until
- * such a Dropbox copy is registered.
+ * present Dropbox copy at the federation's current destination that
+ * verified the version before it, the run is recorded
+ * `second_copy_waiting`: its canonical copy is registered as on any
+ * `second_copy_failed`, and no copy retry starts or is counted until
+ * such a Dropbox copy is registered there.
  *
  * Copy retries. The object's Dropbox copy advances one version at a
- * time: the version it needs next is one after the highest a present
- * Dropbox copy verified (`head_version_seen`), or v1 when none is
- * registered. A version whose full run reported `second_copy_failed` or
- * `second_copy_waiting`, that the object's Dropbox copy needs next (the
- * head or an earlier version: a head that moved on before an earlier
- * version's retry never strands it), with no intake run of its volume
+ * time, each onto the one before at the same destination: the version it
+ * needs next is one after the highest that a present Dropbox copy at the
+ * federation's current destination verified (`head_version_seen`), or v1
+ * when none is registered there; a copy at another root, or at the same
+ * path in another namespace, does not count, so after the destination
+ * changes it gets v1 first. A Dropbox copy retired at the current
+ * destination was given up on purpose: no copy retry of the object goes
+ * there (the registry never revives a retired copy), and `fisqua
+ * preservation retry-copy` refuses it too; copying the object there
+ * again needs a destination of its own, a new root or namespace. A
+ * version whose full run reported it (`done`,
+ * its second copy at an earlier destination, `second_copy_failed` or
+ * `second_copy_waiting`), that the object's Dropbox copy at the current
+ * destination needs next (the head or an earlier version: a head that
+ * moved on before an earlier version's retry never strands it), with no
+ * intake run of its volume
  * open, gets a `copy_only` run of that version once the gap after its
  * last failure has passed: `COPY_RETRY_GAPS_MS[n]` after
- * the n-th copy attempt, the failed full run being the first failure. At
+ * the n-th copy attempt, the failed full run being the first failure.
+ * Attempts are counted per destination: a copy-only run counts towards
+ * the destination its expectation records (`second_copy_path` and
+ * `second_copy_root_namespace`, the personal space when the namespace is
+ * not recorded), so attempts spent at an earlier destination leave the
+ * current one its own. At
  * most `COPY_RETRY_MAX_ATTEMPTS` copy attempts are made after the latest
  * of the full run's report and the version's last request in
  * `preservation_copy_retry_requests`, which `fisqua preservation
  * retry-copy` writes; a request starts the count again, and the claim of
  * a copy retry counts the attempts and the gap again. The copy-only
  * spec is the full run's spec, read from the spec store, with the new
- * run's id, time, callback and working space, `copy_only: true`, and its
+ * run's id, time, callback and working space, `copy_only: true`, the
+ * Dropbox token's secret name from the federation's secret prefix as it
+ * stands (a full run written with no second copy named none), and its
  * second copy at the federation's Dropbox root and root namespace as they
  * stand when the retry starts (`<root>/<object id>/`, as for a full run;
  * the claim's guard holds those columns, and a federation with no valid
  * second copy declines the retry), which the run's expectation records
- * as its second copy's path. Only Dropbox copies at that path count
- * towards the version it needs: when the version before is registered
- * only under another root, the retry is declined
- * (`earlier_version_not_at_second_copy`), since the runner would refuse
- * it, and a version already there is declined too
- * (`version_at_second_copy`); its
- * `object.version` is the version it copies, which the runner's report
+ * as its second copy's path, with its root namespace
+ * (`second_copy_root_namespace`). The start checks the version needed
+ * next at that path again: when the version before is not there, the
+ * retry is declined (`earlier_version_not_at_second_copy`), since the
+ * runner would refuse it, and a version already there is declined too
+ * (`version_at_second_copy`). Its `object.version` is the version it copies, which the runner's report
  * gives as its head. A report of it sets the Dropbox copy's head seen to
  * that version (registering the copy on the first one), never lowering
  * it, so the next tick copies the version after; a waiting version is
@@ -264,7 +316,24 @@
  * copy-only run that registers nothing included, so such a run is not
  * counted as an ordinary failed attempt. The row
  * is recorded `needs_review`, its error naming both SHA-256s; so is an
- * object of the OCFL id that belongs to another workspace or code. The
+ * object of the OCFL id that belongs to another workspace or code. A
+ * report that lists a Dropbox copy from a run whose Dropbox destination
+ * (the path its expectation records, and the namespace it wrote in) is
+ * not the federation's current one is held for review the same way, 400
+ * with `second_copy_destination_changed`, and registers nothing: checked
+ * before the batch, and again in the batch's first statement, which holds
+ * the row when the destination changed after the check, so the claim and
+ * every write after it do not run. The run's namespace is the one its
+ * expectation records (`second_copy_root_namespace`), or, on a row
+ * written before the expectation kept it, the one its stored spec names;
+ * when neither can be read (no spec, a store that fails to read it or its
+ * body, a spec that does not validate), the report is held
+ * (`second_copy_namespace_unknown`). A report that lists no Dropbox copy
+ * is not held for it. A rerun of a full run whose version is registered
+ * (`second_copy_failed` or `second_copy_waiting`) that reports a Dropbox
+ * copy at a destination the federation no longer names is answered 400
+ * and writes nothing: the row keeps the status that holds the version,
+ * which stays a copy-retry candidate at the current destination. The
  * outcome is decided inside the report's batch: after the registry
  * statements, the row takes its status and stored response only where
  * every row the report registers (`expectedWrites`, as `writtenSql`) is
@@ -283,8 +352,13 @@
  * version, the object's head and inventory SHA-256 moved, only from the
  * version before it, and a description given to an object that has none
  * as for v1. Then the version (the inventory's `created`, message and
- * user, the state's files and bytes, the delivery); each copy, a new one
- * created and an existing one set `present` with the version as the head
+ * user, the state's files and bytes, the delivery); each copy, found by
+ * its location type, locator and, for a Dropbox copy, the run's
+ * namespace, a new one created (a Dropbox copy with that namespace, and
+ * an id that takes the namespace as a part, the personal space as the
+ * empty string, `copyIdOf`, so it differs from the id of any row
+ * registered before copies recorded their namespace) and an
+ * existing one set `present` with the version as the head
  * it saw (never lowered for a present copy; a missing copy, whose
  * contents were lost, is revived at the version copied with a
  * `copy-added` event of its own, and a retired one is never revived); and
@@ -309,7 +383,7 @@
  *
  * Nothing here logs a token, a key or a secret's value.
  *
- * @version v0.11.0
+ * @version v0.11.1
  */
 
 import { and, eq, sql, type SQL } from "drizzle-orm";
@@ -323,6 +397,7 @@ import { isFullCheck } from "./ledger";
 import {
   buildPreserveVolumeSpec,
   isRelativePath,
+  preservationSecretNames,
   preserveObjectId,
   RunSpecError,
   SHA256_PATTERN,
@@ -717,6 +792,11 @@ export interface IntakeExpectation {
   user: { name: string; address?: string };
   canonical_locator: string;
   second_copy_path: string | null;
+  /**
+   * The Dropbox root namespace the run writes its second copy in, null for
+   * the personal space; absent on a row written before it was kept.
+   */
+  second_copy_root_namespace?: string | null;
   copy_only: boolean;
   masters_set_sha256: string;
   /** The round's states set; absent on a row written before it was kept. */
@@ -747,6 +827,7 @@ export function expectationOf(
     user: v.version.user,
     canonical_locator: canonicalLocator(spec),
     second_copy_path: v.second_copy?.path ?? null,
+    second_copy_root_namespace: v.second_copy?.root_namespace ?? null,
     copy_only: v.copy_only === true,
     masters_set_sha256: o.mastersSet,
     states_set_sha256: o.statesSet,
@@ -917,6 +998,57 @@ export function reportIssueOf(
   return null;
 }
 
+/** Whether a report lists a Dropbox copy, which registers a copy at the run's Dropbox destination. */
+const listsDropboxCopy = (body: PreserveCallbackBody) => (body.copies ?? []).some((c) => c.location_type === "dropbox");
+
+/**
+ * The Dropbox root namespace a run wrote its second copy in: the one its
+ * expectation records, or, on a row written before the expectation kept
+ * it, the one its stored spec names (null for the personal space); and
+ * undefined when neither can be read.
+ */
+async function runNamespaceOf(
+  env: CallbackDeps["env"],
+  run: { specKey: string },
+  e: IntakeExpectation,
+): Promise<string | null | undefined> {
+  if (e.second_copy_root_namespace !== undefined) return e.second_copy_root_namespace;
+  const bucket = (env as unknown as { SPEC_BUCKET?: R2Bucket }).SPEC_BUCKET;
+  if (!bucket) return undefined;
+  // A store that fails, in the read or in the body, leaves the namespace unknown, as a spec that is not there does.
+  try {
+    const object = await bucket.get(run.specKey);
+    if (!object) return undefined;
+    const second = validatePreserveVolumeSpec(JSON.parse(await object.text())).volumes[0].second_copy;
+    return second?.root_namespace ?? null;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * A report that lists a Dropbox copy, from a run whose Dropbox destination
+ * (the path its expectation records and the namespace it wrote in) is not
+ * the federation's now, or whose namespace cannot be read: registering it
+ * would make the copy stand for a folder the federation no longer names.
+ * Null when the report lists no Dropbox copy or the destinations agree.
+ * The report's batch holds the same condition (`destinationIsSql`).
+ */
+async function destinationIssueOf(
+  db: DrizzleD1Database<any>,
+  federationId: string,
+  e: IntakeExpectation,
+  rootNamespace: string | null | undefined,
+  body: PreserveCallbackBody,
+): Promise<{ detail: string; fields: string[] } | null> {
+  if (!listsDropboxCopy(body)) return null;
+  if (rootNamespace === undefined) return { detail: "second_copy_namespace_unknown", fields: ["copies"] };
+  const same = e.second_copy_path === null ? null : await db.get<{ ok: number }>(
+    sql`SELECT 1 AS ok WHERE ${destinationIsSql(federationId, e.ocfl_id, e.second_copy_path, rootNamespace)}`,
+  );
+  return same ? null : { detail: "second_copy_destination_changed", fields: ["copies"] };
+}
+
 /** The rules of `reportIssueOf` against the registry, as an SQL condition for the report's batch. */
 function registryConsistentSql(e: IntakeExpectation, body: PreserveCallbackBody, federationId: string): SQL {
   const objects = sql`(SELECT id FROM preservation_objects WHERE federation_id = ${federationId} AND ocfl_id = ${e.ocfl_id})`;
@@ -983,7 +1115,7 @@ export interface RegisteredObject {
   version: { inventorySha256: string } | null;
   /** The object's row of the bucket head the report names, or null when the registry does not hold it. */
   bucketHead: { number: number; inventorySha256: string } | null;
-  copies: Array<{ id: string; locationType: string; locator: string; state: string }>;
+  copies: Array<{ id: string; locationType: string; locator: string; rootNamespace: string | null; state: string }>;
 }
 
 /** The federation's object of `ocflId`, with its version `number` and its copies, or null. */
@@ -1005,14 +1137,34 @@ export async function readRegisteredObject(
   const head = bucketHead === null ? null : await db.get<{ inventorySha256: string }>(
     sql`SELECT inventory_sha256 AS inventorySha256 FROM preservation_versions WHERE object_id = ${object.id} AND number = ${bucketHead}`,
   );
-  const copies = await db.all<{ id: string; locationType: string; locator: string; state: string }>(
-    sql`SELECT id, location_type AS locationType, locator, state FROM preservation_copies WHERE object_id = ${object.id}`,
+  const copies = await db.all<{ id: string; locationType: string; locator: string; rootNamespace: string | null; state: string }>(
+    sql`SELECT id, location_type AS locationType, locator, root_namespace AS rootNamespace, state
+      FROM preservation_copies WHERE object_id = ${object.id}`,
   );
   return {
     ...object, head: Number(object.head), version: version ?? null, copies,
     bucketHead: head && bucketHead !== null ? { number: bucketHead, inventorySha256: head.inventorySha256 } : null,
   };
 }
+
+/** The Dropbox namespace a reported copy lies in: the run's, for a Dropbox copy; none for any other. */
+export const copyNamespaceOf = (e: IntakeExpectation, c: { location_type: string }): string | null =>
+  c.location_type === "dropbox" ? e.second_copy_root_namespace ?? null : null;
+
+/**
+ * A new copy's id, as the registration command derives it: from the
+ * object, the location type and the locator, and, for a Dropbox copy, its
+ * namespace too, the personal space as the empty string. Every new
+ * Dropbox copy's id therefore names its whole destination, and differs
+ * from the id of any row registered before copies recorded their
+ * namespace (derived without that part), so a new copy at the path of
+ * such a row, in any namespace, cannot take its id. A copy already
+ * registered is found by its destination, never by a derived id.
+ */
+export const copyIdOf = (objectId: string, locationType: string, locator: string, rootNamespace: string | null) =>
+  locationType === "dropbox"
+    ? registryId("copy", objectId, locationType, locator, rootNamespace ?? "")
+    : registryId("copy", objectId, locationType, locator);
 
 /** The bucket head a report names, as a number, or null. */
 const bucketHeadOf = (body: PreserveCallbackBody) =>
@@ -1040,8 +1192,9 @@ export async function registrationIds(
 ): Promise<RegistrationIds> {
   const objectId = object?.id ?? (await registryId("object", federationId, e.ocfl_id));
   const copies = body.copies ?? [];
-  const found = copies.map((c) => object?.copies.find((x) => x.locationType === c.location_type && x.locator === c.locator) ?? null);
-  const copyIds = await Promise.all(copies.map(async (c, k) => found[k]?.id ?? (await registryId("copy", objectId, c.location_type, c.locator))));
+  const found = copies.map((c) => object?.copies.find((x) => x.locationType === c.location_type && x.locator === c.locator &&
+    (x.rootNamespace ?? null) === copyNamespaceOf(e, c)) ?? null);
+  const copyIds = await Promise.all(copies.map(async (c, k) => found[k]?.id ?? (await copyIdOf(objectId, c.location_type, c.locator, copyNamespaceOf(e, c)))));
   return { objectId, copyIds, newCopies: found.map((f) => f === null), revivals: found.map((f) => f?.state === "missing") };
 }
 
@@ -1113,10 +1266,11 @@ export async function buildRegistrationStatements(
           rawBatchItem(
             db,
             sql`INSERT INTO preservation_copies (id, tenant_id, object_id, location_type, locator, role, object_lock, retain_until, state,
-                head_version_seen, created_at, updated_at)
-              SELECT ${copyId}, ${tenant}, ${obj}, ${c.location_type}, ${c.locator}, ${c.role}, 'none', NULL, 'present', ${seen}, ${now}, ${now}
+                head_version_seen, created_at, updated_at, root_namespace)
+              SELECT ${copyId}, ${tenant}, ${obj}, ${c.location_type}, ${c.locator}, ${c.role}, 'none', NULL, 'present', ${seen}, ${now}, ${now},
+                ${copyNamespaceOf(e, c)}
               WHERE ${guard} AND NOT EXISTS (SELECT 1 FROM preservation_copies WHERE object_id = ${obj}
-                AND location_type = ${c.location_type} AND locator = ${c.locator})`,
+                AND location_type = ${c.location_type} AND locator = ${c.locator} AND root_namespace IS ${copyNamespaceOf(e, c)})`,
           ),
           event(await registryId("event", obj, "copy-added", copyId), copyId, "copy-added", null, null,
             { ...runDetail, location_type: c.location_type }, at(c),
@@ -1436,11 +1590,19 @@ export async function readObjectHead(
 // The tick
 // ---------------------------------------------------------------------------
 
+/** The spec store cannot be read at all (no binding, or the store failed): a fault of the deployment, not of a spec. */
+export class SpecStoreUnavailable extends Error {
+  constructor(message = "the pipeline spec store cannot be read") {
+    super(message);
+    this.name = "SpecStoreUnavailable";
+  }
+}
+
 export interface IntakeDeps {
   db: DrizzleD1Database<any>;
   env: PipelineDispatchEnv & object;
   specStore: PipelineSpecStore;
-  /** The text of a stored spec, or null when it is not there. */
+  /** The text of a stored spec, or null when the store does not hold it; `SpecStoreUnavailable` when the store cannot be read. */
   readSpec: (key: string) => Promise<string | null>;
   fetchImpl: typeof fetch;
   now: () => number;
@@ -1473,23 +1635,41 @@ const intakeOpenSql = (tenantId: SQL | string, volumeId: SQL | string, now: numb
 const REPORTED_VERSION = sql.raw("('done', 'second_copy_failed', 'second_copy_waiting')");
 
 /**
- * The version the object's Dropbox copy needs next: one after the highest
- * version a present Dropbox copy verified, or 1 when none is registered.
- * Second copies advance one version at a time.
+ * The version the object's Dropbox copy at a destination (`locator`, the
+ * path `<root>/<object id>/`, and `rootNamespace`, null for the personal
+ * space) needs next: one after the highest a present copy there
+ * verified, or v1. Second copies advance one version at a time, each onto
+ * the one before at the same destination.
  */
-const dropboxNextSql = (objectId: SQL | string) =>
+const dropboxNextAtSql = (objectId: SQL | string, locator: SQL | string, rootNamespace: SQL | string | null) =>
   sql`(SELECT COALESCE(MAX(nx.head_version_seen), 0) + 1 FROM preservation_copies nx WHERE nx.object_id = ${objectId}
-    AND nx.location_type = 'dropbox' AND nx.state = 'present')`;
+    AND nx.location_type = 'dropbox' AND nx.state = 'present' AND nx.locator = ${locator} AND nx.root_namespace IS ${rootNamespace})`;
 
-/** The version the object's Dropbox copy at `locator` needs next: one after the highest it verified, or v1. */
-const dropboxNextAtSql = (objectId: SQL | string, locator: string) =>
-  sql`(SELECT COALESCE(MAX(nx.head_version_seen), 0) + 1 FROM preservation_copies nx WHERE nx.object_id = ${objectId}
-    AND nx.location_type = 'dropbox' AND nx.state = 'present' AND nx.locator = ${locator})`;
+/**
+ * The object has a retired Dropbox copy at a destination: a copy deliberately no longer kept there, which no copy
+ * retry writes again (the registry never revives a retired copy).
+ */
+const retiredAtSql = (objectId: SQL | string, locator: SQL | string, rootNamespace: SQL | string | null) =>
+  sql`EXISTS (SELECT 1 FROM preservation_copies rt WHERE rt.object_id = ${objectId} AND rt.location_type = 'dropbox'
+    AND rt.state = 'retired' AND rt.locator = ${locator} AND rt.root_namespace IS ${rootNamespace})`;
 
-/** The registry holds a present Dropbox copy of the object that verified `version`. */
-const dropboxAtSql = (objectId: SQL | string, version: SQL | number) =>
-  sql`EXISTS (SELECT 1 FROM preservation_copies dbx WHERE dbx.object_id = ${objectId} AND dbx.location_type = 'dropbox'
-    AND dbx.state = 'present' AND dbx.head_version_seen = ${version})`;
+/**
+ * The federation's current Dropbox destination is the one a run wrote to:
+ * a Dropbox second copy at `<root>/<object id>/` equal to `path`, in the
+ * namespace `rootNamespace`.
+ */
+const destinationIsSql = (federationId: string, ocflId: string, path: string, rootNamespace: string | null) =>
+  sql`EXISTS (SELECT 1 FROM federations dst WHERE dst.id = ${federationId} AND dst.preservation_second_copy_type = 'dropbox'
+    AND dst.preservation_second_copy_root || '/' || ${ocflId} || '/' = ${path}
+    AND dst.preservation_second_copy_root_namespace IS ${rootNamespace})`;
+
+/** A present Dropbox copy at the federation's current destination verified `version`. */
+const dropboxAtCurrentSql = (federationId: string, objectId: string, ocflId: string, version: number) =>
+  sql`EXISTS (SELECT 1 FROM preservation_copies dbx JOIN federations cur ON cur.id = ${federationId}
+    WHERE dbx.object_id = ${objectId} AND dbx.location_type = 'dropbox' AND dbx.state = 'present' AND dbx.head_version_seen = ${version}
+      AND cur.preservation_second_copy_type = 'dropbox'
+      AND dbx.locator = cur.preservation_second_copy_root || '/' || ${ocflId} || '/'
+      AND dbx.root_namespace IS cur.preservation_second_copy_root_namespace)`;
 
 /** A `failed` report of a canonical copy that failed part-way: a partial version may sit in the object's root. */
 export const needsReview = (body: PreserveCallbackBody) =>
@@ -1539,7 +1719,7 @@ async function readDeliveryCandidates(
   skip: readonly string[],
 ): Promise<DeliveryCandidate[]> {
   const past = after === null ? sql`1` : sql`(d.received_at > ${after.receivedAt} OR (d.received_at = ${after.receivedAt} AND d.id > ${after.id}))`;
-  const outside = skip.length === 0 ? sql`1` : sql`f.id NOT IN ${skip}`;
+  const outside = skip.length === 0 ? sql`1` : sql`f.id NOT IN ${idsOf(skip)}`;
   return db.all<DeliveryCandidate>(
     sql`SELECT d.tenant_id AS tenantId, d.id AS deliveryId, pipeline_volumes.id AS volumeId, f.id AS federationId,
         d.received_at AS receivedAt
@@ -1562,6 +1742,19 @@ async function readDeliveryCandidates(
   );
 }
 
+/**
+ * A copy-only intake row `x` wrote to the destination `path` in the
+ * namespace `rootNamespace`, as its expectation records them (a row whose
+ * expectation does not record a namespace counts as the personal
+ * space's): copy attempts are counted per destination.
+ */
+const attemptAtSql = (path: SQL | string, rootNamespace: SQL | string | null) =>
+  sql`json_extract(x.expect, '$.second_copy_path') = ${path}
+    AND json_extract(x.expect, '$.second_copy_root_namespace') IS ${rootNamespace}`;
+
+/** The federation ids of a JSON array, bound as one parameter whatever their number. */
+const idsOf = (ids: readonly string[]) => sql`(SELECT value FROM json_each(${JSON.stringify(ids)}))`;
+
 interface CopyCandidate {
   tenantId: string;
   fullRunId: string;
@@ -1576,15 +1769,22 @@ interface CopyCandidate {
   qcRevision: number;
   reportedAt: number | null;
   createdAt: number;
+  /** The federation's current Dropbox destination: the object's path under its root, and its namespace. */
+  destPath: string;
+  destNamespace: string | null;
 }
 
 /**
- * One page of versions whose second copy failed, still their object's
- * head, with no present Dropbox copy that verified them, no open run,
+ * One page of versions a full run reported (their second copy done,
+ * failed or waiting) that the object's Dropbox copy at the federation's
+ * current destination (its root and namespace) needs next, with no open run,
  * fewer than `COPY_RETRY_MAX_ATTEMPTS` copy attempts since the full run's
- * report or the version's last request, and the gap after the last of
- * them passed: every condition is in the query, before its limit, so
- * versions whose attempts are spent never fill the page.
+ * report or the version's last request, the gap after the last of them
+ * passed, no retired Dropbox copy at that destination, and no decline of
+ * their own recorded since then: every condition is in the query, before
+ * its limit, so versions whose attempts are spent, or that the current
+ * destination holds or retired, never fill the page. The attempts counted
+ * are those at the current destination (`attemptAtSql`).
  */
 async function readCopyCandidates(
   db: DrizzleD1Database<any>,
@@ -1594,30 +1794,40 @@ async function readCopyCandidates(
 ): Promise<CopyCandidate[]> {
   const past = after === null ? sql`1`
     : sql`(COALESCE(c.reportedAt, c.createdAt) > ${after.at} OR (COALESCE(c.reportedAt, c.createdAt) = ${after.at} AND c.fullRunId > ${after.fullRunId}))`;
-  const outside = skip.length === 0 ? sql`1` : sql`c.federationId NOT IN ${skip}`;
+  const outside = skip.length === 0 ? sql`1` : sql`c.federationId NOT IN ${idsOf(skip)}`;
+  const at = attemptAtSql(sql`c.destPath`, sql`c.destNamespace`);
   const attempts = sql`(SELECT COUNT(*) FROM preservation_intake_runs x WHERE x.federation_id = c.federationId
-    AND x.ocfl_id = c.ocflId AND x.version = c.version AND x.copy_only = 1 AND x.created_at >= c.since)`;
+    AND x.ocfl_id = c.ocflId AND x.version = c.version AND x.copy_only = 1 AND x.created_at >= c.since AND ${at})`;
   const lastAttempt = sql`(SELECT MAX(COALESCE(x.reported_at, x.created_at)) FROM preservation_intake_runs x
-    WHERE x.federation_id = c.federationId AND x.ocfl_id = c.ocflId AND x.version = c.version AND x.copy_only = 1 AND x.created_at >= c.since)`;
+    WHERE x.federation_id = c.federationId AND x.ocfl_id = c.ocflId AND x.version = c.version AND x.copy_only = 1 AND x.created_at >= c.since
+      AND ${at})`;
   const gap = sql`(CASE ${attempts} ${sql.raw(COPY_RETRY_GAPS_MS.map((g, k) => `WHEN ${k} THEN ${g}`).join(" "))}
     ELSE ${sql.raw(String(COPY_RETRY_GAPS_MS[COPY_RETRY_GAPS_MS.length - 1]))} END)`;
   return db.all<CopyCandidate>(
     sql`SELECT c.tenantId, c.fullRunId, c.federationId, c.ocflId, c.version, c.objectId, c.volumeId, c.deliveryId, c.expect,
-        c.mastersSetSha256, c.qcRevision, c.reportedAt, c.createdAt
+        c.mastersSetSha256, c.qcRevision, c.reportedAt, c.createdAt, c.destPath, c.destNamespace
       FROM (SELECT r.tenant_id AS tenantId, r.run_id AS fullRunId, r.federation_id AS federationId, r.ocfl_id AS ocflId,
           r.version AS version, o.id AS objectId, r.pipeline_volume_id AS volumeId, r.delivery_id AS deliveryId, r.expect AS expect,
           r.masters_set_sha256 AS mastersSetSha256, r.qc_revision AS qcRevision, r.reported_at AS reportedAt, r.created_at AS createdAt,
           MAX(COALESCE(r.reported_at, r.created_at),
             COALESCE((SELECT MAX(q.requested_at) FROM preservation_copy_retry_requests q WHERE q.object_id = o.id
-              AND q.version = r.version), 0)) AS since
+              AND q.version = r.version), 0)) AS since,
+          COALESCE(json_extract(r.error, '$.copy_retry_declined.at'), -1) AS declinedAt,
+          f.preservation_second_copy_root || '/' || r.ocfl_id || '/' AS destPath,
+          f.preservation_second_copy_root_namespace AS destNamespace
         FROM preservation_intake_runs r
         JOIN preservation_objects o ON o.federation_id = r.federation_id AND o.ocfl_id = r.ocfl_id AND o.tenant_id = r.tenant_id
           AND o.state = 'active' AND o.head_version >= r.version
         JOIN federations f ON f.id = r.federation_id AND f.preservation_enabled = 1
-        WHERE r.copy_only = 0 AND r.status IN ('second_copy_failed', 'second_copy_waiting')
-          AND ${dropboxNextSql(sql`o.id`)} = r.version
+          AND f.preservation_second_copy_type = 'dropbox' AND COALESCE(f.preservation_second_copy_root, '') <> ''
+        WHERE r.copy_only = 0 AND r.status IN ${REPORTED_VERSION}
+          AND ${dropboxNextAtSql(sql`o.id`, sql`f.preservation_second_copy_root || '/' || r.ocfl_id || '/'`,
+            sql`f.preservation_second_copy_root_namespace`)} = r.version
+          AND NOT ${retiredAtSql(sql`o.id`, sql`f.preservation_second_copy_root || '/' || r.ocfl_id || '/'`,
+            sql`f.preservation_second_copy_root_namespace`)}
           AND NOT ${intakeOpenSql(sql`r.tenant_id`, sql`r.pipeline_volume_id`, now)}) c
       WHERE ${attempts} < ${COPY_RETRY_MAX_ATTEMPTS}
+        AND c.declinedAt < c.since
         AND MAX(c.since, COALESCE(${lastAttempt}, 0)) + ${gap} <= ${now}
         AND ${past} AND ${outside}
       ORDER BY COALESCE(c.reportedAt, c.createdAt), c.fullRunId
@@ -1627,40 +1837,66 @@ async function readCopyCandidates(
 
 /**
  * Whether another copy attempt of the full run's version may start now:
- * fewer than `COPY_RETRY_MAX_ATTEMPTS` copy-only runs since the full
- * run's report or the version's last request, and the gap after the last
- * passed. The claim of a copy retry holds it, so overlapping ticks
+ * fewer than `COPY_RETRY_MAX_ATTEMPTS` copy-only runs at `destination`
+ * since the full run's report or the version's last request, and the gap
+ * after the last passed. The claim of a copy retry holds it, so overlapping ticks
  * cannot start more.
  */
-function copyAttemptsAllowedSql(c: Pick<CopyCandidate, "tenantId" | "fullRunId" | "federationId" | "ocflId" | "version" | "objectId">, now: number): SQL {
+function copyAttemptsAllowedSql(
+  c: Pick<CopyCandidate, "tenantId" | "fullRunId" | "federationId" | "ocflId" | "version" | "objectId">,
+  destination: { path: string; rootNamespace: string | null },
+  now: number,
+): SQL {
+  const at = attemptAtSql(destination.path, destination.rootNamespace);
   const since = sql`MAX((SELECT COALESCE(fr.reported_at, fr.created_at) FROM preservation_intake_runs fr
       WHERE fr.tenant_id = ${c.tenantId} AND fr.run_id = ${c.fullRunId}),
     COALESCE((SELECT MAX(q.requested_at) FROM preservation_copy_retry_requests q WHERE q.object_id = ${c.objectId} AND q.version = ${c.version}), 0))`;
   const attempts = sql`(SELECT COUNT(*) FROM preservation_intake_runs x WHERE x.federation_id = ${c.federationId} AND x.ocfl_id = ${c.ocflId}
-    AND x.version = ${c.version} AND x.copy_only = 1 AND x.created_at >= ${since})`;
+    AND x.version = ${c.version} AND x.copy_only = 1 AND x.created_at >= ${since} AND ${at})`;
   const last = sql`(SELECT MAX(COALESCE(x.reported_at, x.created_at)) FROM preservation_intake_runs x WHERE x.federation_id = ${c.federationId}
-    AND x.ocfl_id = ${c.ocflId} AND x.version = ${c.version} AND x.copy_only = 1 AND x.created_at >= ${since})`;
+    AND x.ocfl_id = ${c.ocflId} AND x.version = ${c.version} AND x.copy_only = 1 AND x.created_at >= ${since} AND ${at})`;
   const gap = sql`(CASE ${attempts} ${sql.raw(COPY_RETRY_GAPS_MS.map((g, k) => `WHEN ${k} THEN ${g}`).join(" "))}
     ELSE ${sql.raw(String(COPY_RETRY_GAPS_MS[COPY_RETRY_GAPS_MS.length - 1]))} END)`;
   return sql`(${attempts} < ${COPY_RETRY_MAX_ATTEMPTS} AND MAX(${since}, COALESCE(${last}, 0)) + ${gap} <= ${now})`;
 }
 
-/** The version's copy attempts since its full run's report or its last request, and when the count's clock last moved. */
+/**
+ * The version's copy attempts at its current destination since its full run's report or its last request, and when
+ * the count's clock last moved.
+ */
 export async function copyAttempts(
   db: DrizzleD1Database<any>,
-  c: Pick<CopyCandidate, "federationId" | "ocflId" | "version" | "objectId" | "reportedAt" | "createdAt">,
+  c: Pick<CopyCandidate, "federationId" | "ocflId" | "version" | "objectId" | "reportedAt" | "createdAt" | "destPath" | "destNamespace">,
 ): Promise<{ attempts: number; since: number; base: number }> {
   const request = await db.get<{ at: number | null }>(
     sql`SELECT MAX(requested_at) AS at FROM preservation_copy_retry_requests WHERE object_id = ${c.objectId} AND version = ${c.version}`,
   );
   const since = Math.max(c.reportedAt ?? c.createdAt, Number(request?.at ?? 0));
   const row = await db.get<{ n: number; last: number | null }>(
-    sql`SELECT COUNT(*) AS n, MAX(COALESCE(reported_at, created_at)) AS last FROM preservation_intake_runs
-      WHERE federation_id = ${c.federationId} AND ocfl_id = ${c.ocflId} AND version = ${c.version} AND copy_only = 1
-        AND created_at >= ${since}`,
+    sql`SELECT COUNT(*) AS n, MAX(COALESCE(x.reported_at, x.created_at)) AS last
+      FROM preservation_intake_runs x
+      WHERE x.federation_id = ${c.federationId} AND x.ocfl_id = ${c.ocflId} AND x.version = ${c.version} AND x.copy_only = 1
+        AND x.created_at >= ${since} AND ${attemptAtSql(c.destPath, c.destNamespace ?? null)}`,
   );
   const attempts = Number(row?.n ?? 0);
   return { attempts, since, base: Math.max(since, Number(row?.last ?? 0)) };
+}
+
+/** The federations with preservation on whose Dropbox second copy is unset or of the wrong form (`secondCopySettingsOf`). */
+async function federationsWithoutValidSecondCopy(db: DrizzleD1Database<any>): Promise<string[]> {
+  const rows = await db.all<{ id: string; type: string | null; root: string | null; ns: string | null }>(
+    sql`SELECT id, preservation_second_copy_type AS type, preservation_second_copy_root AS root,
+        preservation_second_copy_root_namespace AS ns
+      FROM federations WHERE preservation_enabled = 1`,
+  );
+  return rows
+    .filter((f) => {
+      const second = secondCopySettingsOf({
+        preservationSecondCopyType: f.type ?? null, preservationSecondCopyRoot: f.root ?? null, preservationSecondCopyRootNamespace: f.ns ?? null,
+      });
+      return second === null || "refused" in second;
+    })
+    .map((f) => f.id);
 }
 
 /** The tick's step (module header). */
@@ -1679,7 +1915,9 @@ export async function runPreservationIntakeTick(deps: IntakeDeps): Promise<Intak
   await holdUnansweredDispatches(deps.db, now);
 
   const skip = new Set<string>();
-  const copySkip = new Set<string>();
+  // Federations whose Dropbox second copy cannot be written (no root, a root or namespace of the wrong form) start no
+  // copy retry: they are left out of every read of the tick, so their versions never fill a page.
+  const copySkip = new Set<string>(await federationsWithoutValidSecondCopy(deps.db));
   const slotsUsed = () => counts.started + counts.copyRetries;
   // Copy retries, oldest first, paged past every version read and leaving out the federations declined, so
   // versions that stay eligible or are declined never hold back later ones.
@@ -1699,6 +1937,10 @@ export async function runPreservationIntakeTick(deps: IntakeDeps): Promise<Intak
         if (outcome.started) counts.copyRetries++;
         else {
           counts.declined++;
+          if (outcome.deployment) {
+            copiesDone = true;
+            return;
+          }
           if (!outcome.perDelivery) copySkip.add(c.federationId);
         }
       }
@@ -1754,7 +1996,7 @@ async function holdUnansweredDispatches(db: DrizzleD1Database<any>, now: number)
 
 type StartOutcome =
   | { started: true; runId: string }
-  | { started: false; considered: boolean; perDelivery: boolean; reason: string; detail?: Record<string, unknown> };
+  | { started: false; considered: boolean; perDelivery: boolean; deployment?: boolean; reason: string; detail?: Record<string, unknown> };
 
 /** The declines that say something about the delivery alone. */
 const PER_DELIVERY = new Set([
@@ -1935,7 +2177,11 @@ export async function startIntakeRun(deps: IntakeDeps, settings: DispatchSetting
     AND NOT ${intakeOpenSql(c.tenantId, c.volumeId, now)}
     AND NOT ${reportedAtRevisionSql(c.tenantId, c.deliveryId)}
     AND ${attemptsAllowedSql(c.tenantId, c.deliveryId, now)}
-    AND ${headGuard}`;
+    AND ${headGuard}
+    AND EXISTS (SELECT 1 FROM federations WHERE id = ${ctx.federation.id}
+      AND preservation_second_copy_type IS ${ctx.federation.preservationSecondCopyType ?? null}
+      AND preservation_second_copy_root IS ${ctx.federation.preservationSecondCopyRoot ?? null}
+      AND preservation_second_copy_root_namespace IS ${ctx.federation.preservationSecondCopyRootNamespace ?? null})`;
   const claimed = await claimRun(deps, {
     runId, tenantId: c.tenantId, federationId: ctx.federation.id, volumeId: c.volumeId, deliveryId: c.deliveryId,
     ocflId, version, copyOnly: false, attempt: 1, qcRevision: revision, specSha256, mastersSet: set, expect, settings,
@@ -1956,12 +2202,27 @@ export async function startCopyRetry(
   const { db, env } = deps;
   const now = deps.now();
   const decline = (reason: string): StartOutcome => ({ started: false, considered: false, perDelivery: true, reason });
+  // A reason of the version's own data, which no tick can change (its full run or its stored spec is gone, or that
+  // spec does not validate, which the spec schema's contract rules out for any spec once valid): it is recorded on the
+  // full run's row, and later ticks leave the version out until a request for it.
+  const declineVersion = async (reason: string): Promise<StartOutcome> => {
+    await db.run(
+      sql`UPDATE preservation_intake_runs SET error = json_set(COALESCE(error, '{}'), '$.copy_retry_declined',
+          json_object('reason', ${reason}, 'at', ${now}))
+        WHERE tenant_id = ${c.tenantId} AND run_id = ${c.fullRunId} AND copy_only = 0`,
+    );
+    return decline(reason);
+  };
   // A reason of the federation's own: the tick starts no other copy retry of the federation.
   const declineFederation = (reason: string): StartOutcome => ({ started: false, considered: false, perDelivery: false, reason });
-  // The second copy goes where the federation's settings name now, not where the full run named it.
-  const federation = await db.get<{ copyType: string | null; copyRoot: string | null; copyRootNamespace: string | null }>(
+  // A fault of the deployment (the spec store cannot be read): nothing is recorded, and the tick starts no other copy
+  // retry, since every one would read the same store.
+  const declineDeployment = (reason: string): StartOutcome => ({ started: false, considered: false, perDelivery: false, deployment: true, reason });
+  // The second copy goes where the federation's settings name now, not where the full run named it, with the
+  // Dropbox token its secret prefix names now.
+  const federation = await db.get<{ copyType: string | null; copyRoot: string | null; copyRootNamespace: string | null; secretPrefix: string | null }>(
     sql`SELECT preservation_second_copy_type AS copyType, preservation_second_copy_root AS copyRoot,
-        preservation_second_copy_root_namespace AS copyRootNamespace
+        preservation_second_copy_root_namespace AS copyRootNamespace, preservation_secret_prefix AS secretPrefix
       FROM federations WHERE id = ${c.federationId}`,
   );
   if (!federation) return declineFederation("federation_missing");
@@ -1973,6 +2234,7 @@ export async function startCopyRetry(
   const second = secondCopySettingsOf(columns);
   if (second === null) return declineFederation("second_copy_unset");
   if ("refused" in second) return declineFederation(second.refused);
+  if (!federation.secretPrefix) return declineFederation("destination_unset");
   const secondCopy = {
     type: "dropbox" as const,
     root: second.root,
@@ -1981,23 +2243,31 @@ export async function startCopyRetry(
   };
   // The runner copies a version only onto the one before it at the same destination: a version before this one
   // held under another root does not count.
-  const at = await db.get<{ next: number }>(sql`SELECT ${dropboxNextAtSql(c.objectId, secondCopy.path)} AS next`);
+  const at = await db.get<{ next: number }>(sql`SELECT ${dropboxNextAtSql(c.objectId, secondCopy.path, second.rootNamespace)} AS next`);
   const next = Number(at?.next ?? 1);
   if (next < c.version) return decline("earlier_version_not_at_second_copy");
   if (next > c.version) return decline("version_at_second_copy");
+  const retired = await db.get<{ yes: number }>(sql`SELECT 1 AS yes WHERE ${retiredAtSql(c.objectId, secondCopy.path, second.rootNamespace)}`);
+  if (retired) return decline("copy_retired_at_second_copy");
   const full = await db
     .select({ specKey: pipelineRuns.specKey })
     .from(pipelineRuns)
     .where(and(eq(pipelineRuns.id, c.fullRunId), eq(pipelineRuns.tenantId, c.tenantId)))
     .get();
-  if (!full) return decline("full_run_missing");
-  const text = await deps.readSpec(full.specKey);
-  if (text === null) return decline("full_spec_missing");
+  if (!full) return declineVersion("full_run_missing");
+  let text: string | null;
+  try {
+    text = await deps.readSpec(full.specKey);
+  } catch (err) {
+    if (err instanceof SpecStoreUnavailable) return declineDeployment("spec_store_unavailable");
+    throw err;
+  }
+  if (text === null) return declineVersion("full_spec_missing");
   let original: PreserveVolumeSpec;
   try {
     original = validatePreserveVolumeSpec(JSON.parse(text));
   } catch {
-    return decline("full_spec_invalid");
+    return declineVersion("full_spec_invalid");
   }
   const runId = deps.newId();
   const minted = await mintRunToken();
@@ -2021,12 +2291,22 @@ export async function startCopyRetry(
         token: minted.token,
       },
       working: { ...original.working, prefix: workingPrefix },
-      volumes: [{ ...entry, copy_only: true, second_copy: secondCopy, staging: { ...entry.staging, prefix: `${workingPrefix}staging/` } }],
+      volumes: [{
+        ...entry, copy_only: true, second_copy: secondCopy, staging: { ...entry.staging, prefix: `${workingPrefix}staging/` },
+        // A full run written with no second copy named no Dropbox token.
+        secrets: { ...entry.secrets, dropbox_token: preservationSecretNames(federation.secretPrefix).dropbox_token },
+      }],
     });
   } catch {
+    // The copy-only spec adds the deployment's settings (callback origin, runner) and the federation's destination and
+    // secret names to a spec that validates: a refusal is of those, not of the version's data. Nothing is recorded, so
+    // the next tick tries again with the settings it then reads, and the federation's other versions are still tried.
     return decline("copy_spec_invalid");
   }
-  const expect: IntakeExpectation = { ...(JSON.parse(c.expect) as IntakeExpectation), copy_only: true, second_copy_path: secondCopy.path };
+  const expect: IntakeExpectation = {
+    ...(JSON.parse(c.expect) as IntakeExpectation), copy_only: true, second_copy_path: secondCopy.path,
+    second_copy_root_namespace: second.rootNamespace,
+  };
   const specJson = JSON.stringify(spec);
   const specSha256 = await sha256Hex(specJson);
   const guard = sql`EXISTS (SELECT 1 FROM preservation_objects WHERE id = ${c.objectId} AND head_version >= ${c.version} AND state = 'active')
@@ -2034,9 +2314,10 @@ export async function startCopyRetry(
       AND preservation_second_copy_type IS ${columns.preservationSecondCopyType}
       AND preservation_second_copy_root IS ${columns.preservationSecondCopyRoot}
       AND preservation_second_copy_root_namespace IS ${columns.preservationSecondCopyRootNamespace})
-    AND ${dropboxNextAtSql(c.objectId, secondCopy.path)} = ${c.version}
+    AND ${dropboxNextAtSql(c.objectId, secondCopy.path, second.rootNamespace)} = ${c.version}
+    AND NOT ${retiredAtSql(c.objectId, secondCopy.path, second.rootNamespace)}
     AND NOT ${intakeOpenSql(c.tenantId, c.volumeId, now)}
-    AND ${copyAttemptsAllowedSql(c, now)}`;
+    AND ${copyAttemptsAllowedSql(c, { path: secondCopy.path, rootNamespace: second.rootNamespace }, now)}`;
   const claimed = await claimRun(deps, {
     runId, tenantId: c.tenantId, federationId: c.federationId, volumeId: c.volumeId, deliveryId: c.deliveryId,
     ocflId: c.ocflId, version: c.version, copyOnly: true, attempt: attempts + 1, qcRevision: Number(c.qcRevision), specSha256, mastersSet: c.mastersSetSha256, expect,
@@ -2215,7 +2496,17 @@ export function intakeDepsFor(env: PipelineDispatchEnv & PipelineStoreEnv & { DB
     db: drizzle(env.DB),
     env,
     specStore: getPipelineSpecStore(env),
-    readSpec: async (key) => (bucket ? ((await bucket.get(key))?.text() ?? null) : null),
+    // Null only for a spec the store does not hold; a store that cannot be read at all is the deployment's fault.
+    readSpec: async (key) => {
+      if (!bucket) throw new SpecStoreUnavailable("the SPEC_BUCKET binding is missing");
+      // A failure of the read or of the body's read is the store's, never a spec that is not there.
+      try {
+        const object = await bucket.get(key);
+        return object ? await object.text() : null;
+      } catch {
+        throw new SpecStoreUnavailable();
+      }
+    },
     fetchImpl,
     now: () => Date.now(),
     newId: () => crypto.randomUUID(),
@@ -2356,7 +2647,17 @@ export async function handleIntakeCallback(
   const object = registers(expect, body) || body.object || body.version
     ? await readRegisteredObject(db, row.federationId, expect.ocfl_id, expect.version, bucketHeadOf(body))
     : null;
-  const issue = reportIssueOf(expect, body, tenantId, object);
+  // The run's Dropbox namespace, from its expectation or its stored spec, which a copy it registers records.
+  const rootNamespace = await runNamespaceOf(deps.env, run, expect);
+  if (rootNamespace !== undefined) expect.second_copy_root_namespace = rootNamespace;
+  const destinationIssue = await destinationIssueOf(db, row.federationId, expect, rootNamespace, body);
+  // A rerun of a full run whose version is registered, reporting a Dropbox copy at a destination the federation no
+  // longer names: the row keeps the status that holds the version (and keeps it a copy-retry candidate); the report is
+  // answered, and nothing is written.
+  if (rerun && destinationIssue !== null && reportIssueOf(expect, body, tenantId, object) === null) {
+    return invalidBody(destinationIssue.detail);
+  }
+  const issue = reportIssueOf(expect, body, tenantId, object) ?? destinationIssue;
   if (issue === null) {
     const problems = checkCallback(expect, run.id, body);
     if (problems.length > 0) return invalidBody(`disagrees_with_spec: ${problems.join(", ")}`);
@@ -2406,19 +2707,38 @@ export async function handleIntakeCallback(
   // registry does not back.
   const claimed = sql`EXISTS (SELECT 1 FROM preservation_intake_runs WHERE tenant_id = ${tenantId} AND run_id = ${run.id}
     AND claim_id = ${newClaim}) AND ${holds}`;
+  // The federation's Dropbox destination is still the run's, read in the batch itself: a change after the check above
+  // holds the run for review in the batch's first statement, and the claim, and so every write after it, does not run.
+  const destinationOk = listsDropboxCopy(body) && expect.second_copy_path !== null
+    ? destinationIsSql(row.federationId, expect.ocfl_id, expect.second_copy_path, expect.second_copy_root_namespace ?? null)
+    : sql`1`;
+  const heldClaim = `${newClaim}:destination`;
+  const destinationDetail = "second_copy_destination_changed";
+  const destinationError = {
+    class: "registry", stage: "register", fields: ["copies"],
+    message: `the report's copies disagree with the spec or the registry (${destinationDetail})`,
+  };
   const review = needsReview(body);
   const status = review ? "needs_review" : body.status;
   // A later version's second copy waits while the registry holds no Dropbox copy of the version before it.
   const waits = body.status === "second_copy_failed" && !expect.copy_only && expect.version > 1;
   const rowError = body.error ? JSON.stringify(review ? { ...body.error, object_root: expect.canonical_locator } : body.error) : null;
   const statements: BatchItem<"sqlite">[] = [
+    // A rerun's row holds a registered version: it is not held, and the claim below simply does not run.
+    ...(rerun ? [] : [rawBatchItem(
+      db,
+      sql`UPDATE preservation_intake_runs SET status = 'needs_review', claim_id = ${heldClaim}, idempotency_key = ${key},
+          body_sha256 = ${c.bodySha256}, error = ${JSON.stringify(destinationError)}, reported_at = ${now},
+          stored_response = ${JSON.stringify({ error: "invalid_body", detail: destinationDetail, http_status: 400 })}
+        WHERE tenant_id = ${tenantId} AND run_id = ${run.id} AND ${observed} AND ${holds} AND NOT (${destinationOk})`,
+    )]),
     rawBatchItem(
       db,
       sql`UPDATE preservation_intake_runs SET claim_id = ${newClaim}, idempotency_key = ${key},
           body_sha256 = ${c.bodySha256}, stored_response = NULL,
           error = ${rowError}, warnings = ${body.detail ? JSON.stringify(body.detail.warnings) : null}, reported_at = ${now}
         WHERE tenant_id = ${tenantId} AND run_id = ${run.id} AND ${observed}
-          AND ${holds} AND ${registryConsistentSql(expect, body, row.federationId)}`,
+          AND ${holds} AND ${registryConsistentSql(expect, body, row.federationId)} AND ${destinationOk}`,
     ),
     rawBatchItem(
       db,
@@ -2451,7 +2771,8 @@ export async function handleIntakeCallback(
     statements.push(...(await buildRegistrationStatements(db, write, ids)));
     expected = await expectedWrites(expect, body, ids, held, run.id);
     if (waits) {
-      statusSql = sql`(CASE WHEN ${dropboxAtSql(ids.objectId, expect.version - 1)} THEN 'second_copy_failed' ELSE 'second_copy_waiting' END)`;
+      statusSql = sql`(CASE WHEN ${dropboxAtCurrentSql(row.federationId, ids.objectId, expect.ocfl_id, expect.version - 1)}
+        THEN 'second_copy_failed' ELSE 'second_copy_waiting' END)`;
     }
   }
   const written = expected === null ? null : writtenSql(expected);
@@ -2485,6 +2806,11 @@ export async function handleIntakeCallback(
   // 13. Read back: the outcome the batch stored. The registry is read
   // again only to report a disagreement, never to decide the outcome.
   const after = await readIntakeRow(db, run);
+  if (after && after.claimId === heldClaim) return invalidBody(destinationDetail);
+  if (rerun && after && after.claimId === row.claimId && after.status === row.status &&
+    (await destinationIssueOf(db, row.federationId, expect, rootNamespace, body)) !== null) {
+    return invalidBody(destinationDetail);
+  }
   if (after && after.claimId === newClaim) {
     if (after.storedResponse !== null) {
       if (expected !== null && after.status !== "needs_review") {
@@ -2501,4 +2827,4 @@ export async function handleIntakeCallback(
   return lostOrConcurrent();
 }
 
-// @version v0.11.0
+// @version v0.11.1

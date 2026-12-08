@@ -114,7 +114,7 @@
  * left in the database for migration purity and should be treated as
  * legacy for any future schema work.
  *
- * @version v0.11.0
+ * @version v0.11.1
  */
 
 import { sql } from "drizzle-orm";
@@ -3902,7 +3902,11 @@ export const preservationVersions = sqliteTable(
 // `occurred_at` and `recorded_at`), all null until one is recorded; the
 // writers keep them with `recordLatestCheckSql`
 // (`app/lib/preservation/copy-status-sql.ts`) in the batch that inserts
-// the check.
+// the check. `rootNamespace` (migration 0146) is the Dropbox namespace a
+// Dropbox copy lies in, null for the personal space and for any other
+// location; a Dropbox copy's destination is its locator
+// (`<root>/<object id>/`) and that namespace, and the location index
+// counts the namespace, null as one namespace of its own.
 export const preservationCopies = sqliteTable(
   "preservation_copies",
   {
@@ -3921,13 +3925,16 @@ export const preservationCopies = sqliteTable(
     headVersionSeen: integer("head_version_seen"),
     createdAt: integer("created_at").notNull(),
     updatedAt: integer("updated_at").notNull(),
+    rootNamespace: text("root_namespace"),
     lastCheckEventId: text("last_check_event_id"),
     lastCheckResult: text("last_check_result", { enum: PRESERVATION_EVENT_RESULTS }),
     lastCheckAt: integer("last_check_at"),
     lastCheckRecordedAt: integer("last_check_recorded_at"),
   },
   (table) => [
-    uniqueIndex("preservation_copies_location_idx").on(table.objectId, table.locationType, table.locator),
+    uniqueIndex("preservation_copies_location_idx").on(
+      table.objectId, table.locationType, table.locator, sql`COALESCE(${table.rootNamespace}, '')`,
+    ),
     uniqueIndex("preservation_copies_tenant_key_idx").on(table.tenantId, table.objectId, table.id),
     index("preservation_copies_status_idx").on(
       table.objectId, table.state, table.lastCheckResult, table.lastCheckAt, table.locationType, table.role, table.headVersionSeen,
@@ -4182,4 +4189,4 @@ export const preservationCopyRetryRequests = sqliteTable(
   (table) => [index("preservation_copy_retry_requests_object_idx").on(table.objectId, table.version, table.requestedAt)],
 );
 
-// @version v0.11.0
+// @version v0.11.1

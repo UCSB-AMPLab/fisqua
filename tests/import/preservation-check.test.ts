@@ -61,7 +61,8 @@
  *     checked, stale or failing (a partial check among them), so a run
  *     resumed after an interrupted one finishes it;
  *   - a Dropbox copy and a B2 copy are each checked at their own location;
- *     Dropbox is read in the root namespace the federation records, and a
+ *     Dropbox is read in the root namespace the federation records, only
+ *     the Dropbox copies registered in that namespace are checked, and a
  *     namespace changed before the apply aborts the file;
  *   - a run stopped part way keeps what it wrote, and the next run with
  *     `--not-checked-since` checks only the rest, and again any copy
@@ -84,7 +85,7 @@
  *
  * Every value here is a test value.
  *
- * @version v0.11.0
+ * @version v0.11.1
  */
 import { describe, it, expect } from "vitest";
 import { appendFileSync, readFileSync, mkdtempSync, rmSync, writeFileSync, readdirSync, statSync, utimesSync } from "node:fs";
@@ -106,6 +107,7 @@ const migrations = [
   "0133_preservation_unit_per_workspace.sql",
   "0141_preservation_ocfl_registry.sql",
   "0144_federation_dropbox_root_namespace.sql",
+  "0146_preservation_copy_namespace.sql",
 ].map(migrationFile);
 const NOW = 1_795_824_000_000; // 2026-11-28
 const DAY = 86_400_000;
@@ -1093,6 +1095,10 @@ describe("locations", () => {
     const store = (rootNamespace: string | null): BagStore => ({ ...localBagStore(fx.root, location), rootNamespace });
     const personal = await check(db, { location, store: store(null) });
     expect(personal.error?.message).toMatch(/root namespace 42, but the store reads in \(none\)/);
+    // The copy was registered in the personal space: a check in namespace 42 does not read it there.
+    await check(db, { apply: true, location, store: store("42") });
+    expect(runEvents(db)).toHaveLength(0);
+    db.exec(`UPDATE preservation_copies SET root_namespace = '42' WHERE id = '${dbxCopyId(T2)}'`);
     const changed = await check(db, {
       apply: true, location, store: store("42"),
       applyOnly: (statements) => {
@@ -1491,4 +1497,4 @@ describe("check arguments", () => {
   });
 });
 
-// @version v0.11.0
+// @version v0.11.1

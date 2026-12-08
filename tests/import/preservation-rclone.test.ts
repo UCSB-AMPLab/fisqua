@@ -32,8 +32,10 @@
  *     inherits no `RCLONE_*` variable and never reads the Keychain;
  *     `rclone config file` gives that file's path; with a Dropbox root
  *     namespace every call also passes `--dropbox-root-namespace <id>`,
- *     without one no call does, and an id that is not 1 to 20 digits is
- *     refused before rclone starts; `readDropboxRootNamespace` gives the
+ *     and without one every call names the remote with an empty
+ *     `root_namespace` parameter (`dropbox,root_namespace='':`), so a
+ *     namespace in the operator's remote cannot take its place; an id
+ *     that is not 1 to 20 digits is refused before rclone starts; `readDropboxRootNamespace` gives the
  *     namespace a federation with a Dropbox second copy records, or
  *     null.
  *
@@ -42,7 +44,7 @@
  *
  * Every value here is a test value.
  *
- * @version v0.11.0
+ * @version v0.11.1
  */
 import { describe, it, expect } from "vitest";
 import { fileURLToPath } from "node:url";
@@ -275,7 +277,7 @@ describe("the Dropbox store", () => {
     for (const call of f.calls) {
       expect(call.args.slice(0, 2)).toEqual(["--config", CONFIG]);
       expect(call.args.filter((a) => a.startsWith("--config"))).toHaveLength(1);
-      expect(call.args[call.args.length - 1].startsWith("dropbox:Copia seguridad AHR/co-ahr/bag-a")).toBe(true);
+      expect(call.args[call.args.length - 1].startsWith("dropbox,root_namespace='':Copia seguridad AHR/co-ahr/bag-a")).toBe(true);
       expect(call.args.some((a) => /^-v+$/.test(a) || a === "--verbose" || a.startsWith("--dump") || a.startsWith("--log-level"))).toBe(false);
       expect(Object.keys(call.env).filter((k) => k.startsWith("RCLONE_"))).toEqual([]);
       expect(call.env.PATH).toBe("/usr/bin");
@@ -284,7 +286,7 @@ describe("the Dropbox store", () => {
     expect(f.reads).toEqual([]);
   });
 
-  it("passes the root namespace on every call when one is given, and none otherwise", async () => {
+  it("passes the root namespace on every call when one is given, and an empty one otherwise", async () => {
     for (const rootNamespace of ["1234567890", null, undefined]) {
       const calls: string[][] = [];
       const store = rcloneDropboxStore("Test team folder/Preservación", {
@@ -307,8 +309,11 @@ describe("the Dropbox store", () => {
         if (rootNamespace) {
           expect(args.slice(2, 4)).toEqual(["--dropbox-root-namespace", rootNamespace]);
           expect(args.filter((a) => a === "--dropbox-root-namespace")).toHaveLength(1);
+          expect(args.at(-1)!.startsWith("dropbox:Test team folder/Preservación")).toBe(true);
         } else {
+          // rclone ignores an empty `--dropbox-root-namespace`; a parameter of the remote's name overrides its config.
           expect(args.some((a) => a.startsWith("--dropbox-root-namespace"))).toBe(false);
+          expect(args.at(-1)!.startsWith("dropbox,root_namespace='':Test team folder/Preservación")).toBe(true);
         }
       }
     }
@@ -415,4 +420,4 @@ describe("the local store", () => {
   });
 });
 
-// @version v0.11.0
+// @version v0.11.1

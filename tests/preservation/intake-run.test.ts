@@ -28,10 +28,52 @@
  *     attempts stop at the cap, and an operator's request starts them
  *     again; a copy retry that succeeds adds the Dropbox copy at the head;
  *     a copy retry writes to the federation's Dropbox root and namespace
- *     as they stand when it starts, and registers the copy there; one
- *     whose version before is registered only under another root is
- *     declined, and versions declined on every tick never hold back a
- *     later retry;
+ *     as they stand when it starts, and registers the copy there; a
+ *     version whose version before is registered only under another
+ *     root is not started, and after the root moves to an empty folder
+ *     the new root gets v1 first, then v2; versions declined on every
+ *     tick never hold back a later retry, and versions declined for a
+ *     reason of their own (a spec the store does not hold) are left out
+ *     of later ticks, so even more of them than a tick reads never hold
+ *     back a later retry for more than a tick or two, and an operator's
+ *     request for such a version has it tried again;
+ *   - a report that lists a Dropbox copy from a run whose Dropbox root
+ *     namespace is not the federation's now is held for review and
+ *     registers nothing; one from a run in the namespace the federation
+ *     records is taken, and so is a failed second copy, which lists no
+ *     Dropbox copy;
+ *   - a Dropbox copy records its namespace; after the namespace changes
+ *     with the path unchanged, a v2 whose second copy fails waits, v1 is
+ *     copied into the new namespace as another copy at the same path,
+ *     then v2; a v1 whose full run finished done at the old root is
+ *     copied to the new one; a namespace change between the report's
+ *     check and its batch holds the run for review in the batch and
+ *     registers nothing; a root change between building a full run's
+ *     spec and its claim starts nothing, and the next tick writes to the
+ *     new root; a run whose row does not record its namespace is held or
+ *     registered by the namespace its stored spec names;
+ *   - a federation whose Dropbox namespace is of the wrong form is left
+ *     out before any version is read; a copy-only spec that a deployment
+ *     setting makes invalid (an http callback origin) records no decline,
+ *     and the next tick with the setting right starts the retry;
+ *   - a new personal-space copy at the path of a team copy whose id was
+ *     derived without its namespace registers with an id of its own; a
+ *     stale rerun's report at an old destination is refused and leaves
+ *     the row that holds the version, and its copy retry, as they were;
+ *     copy attempts are counted per destination; a retry of a version
+ *     written with no second copy takes the Dropbox token the
+ *     federation's secret prefix names; a version whose copy at the
+ *     current destination was retired gets no retry; a spec store that
+ *     cannot be read records no decline, and one with no binding is
+ *     reported unavailable, not as a missing spec; each query binds a
+ *     fixed number of parameters however many federations are left
+ *     out;
+ *   - a spec store whose `get` or body read fails leaves a legacy row's
+ *     namespace unknown: a report that lists no Dropbox copy is taken and
+ *     registers its canonical copy, one that lists a Dropbox copy is
+ *     held as of an unknown namespace; in the tick, a body read that
+ *     fails stops only the copy retries, records no decline, and a new
+ *     delivery's run still starts;
  *   - a tick starts a waiting copy retry before new runs take every slot,
  *     within the same cap, and closes only preservation runs whose token
  *     expired;
@@ -102,7 +144,7 @@
  *
  * Every value here is a test value.
  *
- * @version v0.11.0
+ * @version v0.11.1
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -134,11 +176,15 @@ import {
   COPY_RETRY_GAPS_MS,
   COPY_RETRY_MAX_ATTEMPTS,
   INTAKE_CANDIDATE_PAGE,
+  INTAKE_CANDIDATE_PAGES,
   INTAKE_MAX_ATTEMPTS,
   INTAKE_STARTS_PER_TICK,
   INTAKE_RETRY_GAPS_MS,
   INTAKE_TOKEN_MS,
+  intakeDepsFor,
+  registryId,
   runPreservationIntakeTick,
+  SpecStoreUnavailable,
   type IntakeDeps,
   type PreserveCallbackBody,
 } from "../../app/lib/preservation/intake.server";
@@ -298,13 +344,13 @@ function reportFor(
     check: { method: "ocfl-validate" as const, result: "pass" as const, occurred_at: new Date(clock).toISOString(), detail },
   };
   const offsite = {
-    location_type: "dropbox" as const, locator: v.second_copy!.path, role: "offsite" as const,
+    location_type: "dropbox" as const, locator: v.second_copy?.path ?? "", role: "offsite" as const,
     check: { method: "ocfl-validate" as const, result: "pass" as const, occurred_at: new Date(clock).toISOString(), detail },
   };
   const copies = opts.copies === "none" ? []
     : opts.copies === "both" ? [canonical, offsite]
     : v.copy_only ? (status === "done" ? [offsite] : [])
-    : status === "done" ? [canonical, offsite] : [canonical];
+    : status === "done" && v.second_copy ? [canonical, offsite] : [canonical];
   return {
     run_id: spec.run_id,
     status,
@@ -332,6 +378,7 @@ async function post(
   token = spec.callback.token,
   key = `${spec.run_id}:report`,
   binding: D1Database = env.DB,
+  envOverrides: Record<string, unknown> = {},
 ) {
   const vid = spec.volumes[0].volume_id;
   const request = new Request(`${ORIGIN}/api/pipeline/runs/${spec.run_id}/volumes/${vid}/callback`, {
@@ -340,12 +387,32 @@ async function post(
     body: JSON.stringify(body),
   });
   const res = await handleVolumeCallback(
-    { db: drizzle(binding), env: testEnv(), reader: { getText: async () => null } as any, waitUntil: () => {}, now: () => clock, newId: () => crypto.randomUUID() },
+    { db: drizzle(binding), env: testEnv(envOverrides), reader: { getText: async () => null } as any, waitUntil: () => {}, now: () => clock, newId: () => crypto.randomUUID() },
     request,
     { runId: spec.run_id, volumeId: vid },
   );
   const text = await res.text();
   return { status: res.status, json: text ? JSON.parse(text) : null };
+}
+
+/** The spec bucket, whose reads fail: `get` itself, or the body's `text()`. Writes reach the real bucket. */
+function failingSpecBucket(fails: "get" | "text"): R2Bucket {
+  return new Proxy(env.SPEC_BUCKET, {
+    get(target, prop) {
+      if (prop === "get") {
+        return async (key: string) => {
+          if (fails === "get") throw new Error("R2 get failed");
+          const object = await target.get(key);
+          if (!object) return null;
+          // The body is drained, so no stream is left open; the object handed back cannot read it.
+          await object.arrayBuffer();
+          return { key, text: async () => { throw new Error("R2 body read failed"); } };
+        };
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
 }
 
 /**
@@ -1220,7 +1287,7 @@ async function seedStrandedCopy(n: number, age: number) {
 }
 
 describe("copy retries the tick cannot start", () => {
-  it("declines a retry whose earlier version is not at the federation's current Dropbox root", async () => {
+  it("starts no retry of a version whose earlier version is not at the federation's current Dropbox root", async () => {
     await registeredObject();
     await env.DB.prepare(
       "INSERT INTO preservation_copies (id, tenant_id, object_id, location_type, locator, role, state, head_version_seen, created_at, updated_at) " +
@@ -1233,8 +1300,9 @@ describe("copy retries the tick cannot start", () => {
     expect(await first("SELECT status FROM preservation_intake_runs")).toEqual({ status: "second_copy_failed" });
     await env.DB.prepare("UPDATE federations SET preservation_second_copy_root = 'Moved Root' WHERE id = ?").bind(DEFAULT_TEST_FEDERATION_ID).run();
     clock += COPY_RETRY_GAPS_MS[0];
+    // The Dropbox copy at the current root needs v1, which no intake run wrote: v2 is not a candidate.
     const counts = await runPreservationIntakeTick(deps());
-    expect([counts.copyRetries, counts.declined]).toEqual([0, 1]);
+    expect([counts.copyRetries, counts.declined]).toEqual([0, 0]);
     expect(await count("pipeline_runs")).toBe(1);
   });
 
@@ -1592,4 +1660,457 @@ describe("who holds the volume", () => {
   });
 });
 
-// @version v0.11.0
+describe("copy retries after the federation's Dropbox root moved", () => {
+  it("copy the versions the current root lacks from v1, though another root holds them", async () => {
+    await deliver([{ record: 1, name: "p1" }]);
+    await runPreservationIntakeTick(deps());
+    const v1 = await specOf((await runs())[0].id);
+    expect((await post(v1, secondCopyFailed(v1))).status).toBe(200);
+    clock += COPY_RETRY_GAPS_MS[0];
+    expect((await runPreservationIntakeTick(deps())).copyRetries).toBe(1);
+    const copyA = await specOf((await runs()).at(-1)!.id);
+    expect((await post(copyA, reportFor(copyA, "done", { inventoryOf: v1.run_id }))).status).toBe(200);
+    // The root moves to an empty folder (a write outside the operator's command, which refuses it while copies are
+    // registered). The new root needs v1, and its attempts are its own, so the next tick copies v1 there.
+    await env.DB.prepare("UPDATE federations SET preservation_second_copy_root = 'Moved Root' WHERE id = ?").bind(DEFAULT_TEST_FEDERATION_ID).run();
+    clock += 60_000;
+    const counts = await runPreservationIntakeTick(deps());
+    expect([counts.copyRetries, counts.declined]).toEqual([1, 0]);
+    const seed = await specOf((await runs()).at(-1)!.id);
+    expect([seed.volumes[0].copy_only, seed.volumes[0].object.version, seed.volumes[0].second_copy?.path])
+      .toEqual([true, "v1", `Moved Root/${OCFL_ID}/`]);
+    expect((await post(seed, reportFor(seed, "done", { inventoryOf: v1.run_id }))).status).toBe(200);
+
+    // v2's second copy then fails at the new root, which holds v1: it does not wait, and its retry goes there.
+    clock += 60_000;
+    await deliver([{ record: 1, name: "p1-r", take: "retake" }]);
+    expect((await runPreservationIntakeTick(deps())).started).toBe(1);
+    const v2 = await specOf((await runs()).at(-1)!.id);
+    expect(v2.volumes[0].second_copy?.path).toBe(`Moved Root/${OCFL_ID}/`);
+    expect((await post(v2, secondCopyFailed(v2))).status).toBe(200);
+    expect(await first("SELECT status FROM preservation_intake_runs WHERE run_id = ?", v2.run_id)).toEqual({ status: "second_copy_failed" });
+    clock += COPY_RETRY_GAPS_MS[0];
+    expect((await runPreservationIntakeTick(deps())).copyRetries).toBe(1);
+    const next = await specOf((await runs()).at(-1)!.id);
+    expect([next.volumes[0].object.version, next.volumes[0].second_copy?.path]).toEqual(["v2", `Moved Root/${OCFL_ID}/`]);
+  });
+});
+
+/**
+ * `n` versions 1 of objects of one volume, each with a full run that reported `second_copy_failed` `age` ms ago
+ * and whose spec the spec store does not hold: each copy retry is declined, every time, for a reason of its own.
+ */
+async function seedUnstartableCopies(n: number, age: number) {
+  const volumeId = await anotherVolume("co-ahr-not-u001");
+  const deliveryId = crypto.randomUUID();
+  await insertRow("capture_deliveries", {
+    tenant_id: DEFAULT_TEST_TENANT_ID, id: deliveryId, route: "file", scanner_id: null, reference_code: "u1", pipeline_volume_id: volumeId,
+    body_sha256: digest(`body ${deliveryId}`), state: "registered", problems: "[]", answer_status: 200, answer_body: "{}", records: "[]",
+    openings: 0, rejected_records: 0, received_at: clock, seq: ++seq, preservation_considered_at: clock, preservation_considered_reason: "seeded",
+    preservation_considered_revision: 0,
+  });
+  const statements: D1PreparedStatement[] = [];
+  for (let k = 0; k < n; k++) {
+    const runId = `unstartable-${k}`;
+    const at = clock - age + k;
+    statements.push(
+      env.DB.prepare(
+        "INSERT INTO pipeline_runs (id, tenant_id, federation_id, user_id, kind, purpose, status, runner_image, script_version, arch, " +
+          "max_review_frac, spec_key, spec_sha256, spec_url_expires_at, chunk_count, volume_count, volumes_reported, callback_token_hash, " +
+          "token_expires_at, token_revoked_at, created_at) VALUES (?, ?, ?, NULL, 'preserve_volume', NULL, 'completed', ?, 'v1.6.0', 'x64', 1, ?, ?, ?, 1, 1, 0, ?, ?, ?, ?)",
+      ).bind(runId, DEFAULT_TEST_TENANT_ID, DEFAULT_TEST_FEDERATION_ID, `ghcr.io/test/runner@sha256:${digest("image")}`, `specs/${runId}.json`,
+        digest(`spec ${runId}`), at, digest(`token ${runId}`), at + 1, at, at),
+      env.DB.prepare(
+        "INSERT INTO preservation_objects (id, federation_id, tenant_id, ocfl_id, reference_code, unit_kind, head_version, inventory_sha256, created_at, updated_at) " +
+          "VALUES (?, ?, ?, ?, ?, 'tomo', 1, ?, ?, ?)",
+      ).bind(`object-unstartable-${k}`, DEFAULT_TEST_FEDERATION_ID, DEFAULT_TEST_TENANT_ID, `co-ahr/unstartable-${k}`, `u-${k}`, digest(`inventory u${k}`), at, at),
+      env.DB.prepare(
+        "INSERT INTO preservation_versions (tenant_id, object_id, number, created, message, user_name, file_count, byte_count, inventory_sha256, recorded_at) " +
+          "VALUES (?, ?, 1, '2026-07-20T00:00:00Z', 'Seeded', 'Neogranadina', 1, 10, ?, ?)",
+      ).bind(DEFAULT_TEST_TENANT_ID, `object-unstartable-${k}`, digest(`inventory u${k}`), at),
+      env.DB.prepare(
+        "INSERT INTO preservation_intake_runs (tenant_id, run_id, federation_id, pipeline_volume_id, delivery_id, ocfl_id, version, copy_only, attempt, " +
+          "qc_revision, spec_sha256, masters_set_sha256, expect, status, reported_at, created_at) " +
+          "VALUES (?, ?, ?, ?, ?, ?, 1, 0, 1, 0, ?, ?, '{}', 'second_copy_failed', ?, ?)",
+      ).bind(DEFAULT_TEST_TENANT_ID, runId, DEFAULT_TEST_FEDERATION_ID, volumeId, deliveryId, `co-ahr/unstartable-${k}`, digest(`spec ${runId}`),
+        digest(`masters u${k}`), at, at),
+    );
+  }
+  for (let k = 0; k < statements.length; k += 90) await env.DB.batch(statements.slice(k, k + 90));
+}
+
+describe("copy retries declined for a reason of their own", () => {
+  it("do not hold back a later retry across ticks, however many come before it", { timeout: 60_000 }, async () => {
+    // More than both of a tick's passes read.
+    const ahead = 2 * INTAKE_CANDIDATE_PAGE * INTAKE_CANDIDATE_PAGES + 1;
+    await seedUnstartableCopies(ahead, 1_000_000_000);
+    await deliver([{ record: 1, name: "p1" }]);
+    expect((await runPreservationIntakeTick(deps())).started).toBe(1);
+    const spec = await specOf((await runs()).find((r) => !r.id.startsWith("unstartable-"))!.id);
+    expect((await post(spec, secondCopyFailed(spec))).status).toBe(200);
+    clock += COPY_RETRY_GAPS_MS[0];
+    let started = 0;
+    for (let tick = 0; tick < 3 && started === 0; tick++) started += (await runPreservationIntakeTick(deps())).copyRetries;
+    expect(started).toBe(1);
+    const retry = await specOf((await runs()).at(-1)!.id);
+    expect([retry.volumes[0].copy_only, retry.volumes[0].object.id]).toEqual([true, OCFL_ID]);
+  });
+
+  it("are tried again after an operator's request for the version", async () => {
+    await seedUnstartableCopies(1, 1_000_000_000);
+    clock += 1;
+    expect((await runPreservationIntakeTick(deps())).declined).toBe(1);
+    clock += 10 * COPY_RETRY_GAPS_MS.at(-1)!;
+    expect((await runPreservationIntakeTick(deps())).declined).toBe(0);
+    await env.DB.prepare(
+      "INSERT INTO preservation_copy_retry_requests (id, federation_id, tenant_id, object_id, version, actor, requested_at) " +
+        "VALUES ('req-u', ?, ?, 'object-unstartable-0', 1, 'test-actor', ?)",
+    ).bind(DEFAULT_TEST_FEDERATION_ID, DEFAULT_TEST_TENANT_ID, clock).run();
+    clock += COPY_RETRY_GAPS_MS[0];
+    expect((await runPreservationIntakeTick(deps())).declined).toBe(1);
+  });
+});
+
+describe("a report of a Dropbox copy after the federation's Dropbox namespace changed", () => {
+  it("is held for review and registers nothing, so no copy stands for a folder in another namespace", async () => {
+    await deliver([{ record: 1, name: "p1" }]);
+    await runPreservationIntakeTick(deps());
+    const v1 = await specOf((await runs())[0].id);
+    expect(v1.volumes[0].second_copy?.root_namespace).toBeUndefined();
+    // The namespace changes while the run is open (a write outside the operator's command, which refuses it then).
+    await env.DB.prepare("UPDATE federations SET preservation_second_copy_root_namespace = '42' WHERE id = ?").bind(DEFAULT_TEST_FEDERATION_ID).run();
+    const res = await post(v1, reportFor(v1));
+    expect(res.status).toBe(400);
+    expect(await first("SELECT status FROM preservation_intake_runs WHERE run_id = ?", v1.run_id)).toEqual({ status: "needs_review" });
+    expect(await count("preservation_copies")).toBe(0);
+  });
+
+  it("is taken when the namespace is the one the run wrote to", async () => {
+    await env.DB.prepare("UPDATE federations SET preservation_second_copy_root_namespace = '42' WHERE id = ?").bind(DEFAULT_TEST_FEDERATION_ID).run();
+    await deliver([{ record: 1, name: "p1" }]);
+    await runPreservationIntakeTick(deps());
+    const v1 = await specOf((await runs())[0].id);
+    expect(v1.volumes[0].second_copy?.root_namespace).toBe("42");
+    expect((await post(v1, reportFor(v1))).status).toBe(200);
+    expect(await first("SELECT locator FROM preservation_copies WHERE location_type = 'dropbox'")).toEqual({ locator: `Test Root/${OCFL_ID}/` });
+  });
+
+  it("a second copy that failed is taken, since it registers no Dropbox copy", async () => {
+    await deliver([{ record: 1, name: "p1" }]);
+    await runPreservationIntakeTick(deps());
+    const v1 = await specOf((await runs())[0].id);
+    await env.DB.prepare("UPDATE federations SET preservation_second_copy_root_namespace = '42' WHERE id = ?").bind(DEFAULT_TEST_FEDERATION_ID).run();
+    expect((await post(v1, secondCopyFailed(v1))).status).toBe(200);
+    expect(await all("SELECT location_type FROM preservation_copies")).toEqual([{ location_type: "b2" }]);
+  });
+});
+
+describe("Dropbox destinations of root and namespace", () => {
+  const setNamespace = (ns: string | null) =>
+    env.DB.prepare("UPDATE federations SET preservation_second_copy_root_namespace = ? WHERE id = ?").bind(ns, DEFAULT_TEST_FEDERATION_ID).run();
+
+  it("records each Dropbox copy's namespace, and copies v1 again into a new namespace at the same path before v2", async () => {
+    await deliver([{ record: 1, name: "p1" }]);
+    await runPreservationIntakeTick(deps());
+    const v1 = await specOf((await runs())[0].id);
+    expect((await post(v1, reportFor(v1))).status).toBe(200);
+    expect(await all("SELECT locator, root_namespace FROM preservation_copies WHERE location_type = 'dropbox'"))
+      .toEqual([{ locator: `Test Root/${OCFL_ID}/`, root_namespace: null }]);
+    // The namespace changes with the path unchanged (a write outside the operator's command, which refuses it while
+    // copies are registered); v2's second copy then fails in the new namespace.
+    await setNamespace("42");
+    clock += 60_000;
+    await deliver([{ record: 1, name: "p1-r", take: "retake" }]);
+    expect((await runPreservationIntakeTick(deps())).started).toBe(1);
+    const v2 = await specOf((await runs()).at(-1)!.id);
+    expect(v2.volumes[0].second_copy).toMatchObject({ path: `Test Root/${OCFL_ID}/`, root_namespace: "42" });
+    expect((await post(v2, secondCopyFailed(v2))).status).toBe(200);
+    // v1 is not at the current destination, so v2 waits.
+    expect(await first("SELECT status FROM preservation_intake_runs WHERE run_id = ?", v2.run_id)).toEqual({ status: "second_copy_waiting" });
+
+    clock += COPY_RETRY_GAPS_MS[0];
+    expect((await runPreservationIntakeTick(deps())).copyRetries).toBe(1);
+    const seed = await specOf((await runs()).at(-1)!.id);
+    expect([seed.volumes[0].copy_only, seed.volumes[0].object.version, seed.volumes[0].second_copy?.root_namespace]).toEqual([true, "v1", "42"]);
+    expect((await post(seed, reportFor(seed, "done", { inventoryOf: v1.run_id, bucketHead: { name: "v2", inventoryOf: v2.run_id } }))).status).toBe(200);
+    expect(await all("SELECT locator, root_namespace, head_version_seen FROM preservation_copies WHERE location_type = 'dropbox' ORDER BY root_namespace"))
+      .toEqual([
+        { locator: `Test Root/${OCFL_ID}/`, root_namespace: null, head_version_seen: 1 },
+        { locator: `Test Root/${OCFL_ID}/`, root_namespace: "42", head_version_seen: 1 },
+      ]);
+
+    clock += COPY_RETRY_GAPS_MS[0];
+    expect((await runPreservationIntakeTick(deps())).copyRetries).toBe(1);
+    const next = await specOf((await runs()).at(-1)!.id);
+    expect([next.volumes[0].object.version, next.volumes[0].second_copy?.root_namespace]).toEqual(["v2", "42"]);
+  });
+
+  it("copies a version whose full run finished done at the old root to the current one", async () => {
+    await deliver([{ record: 1, name: "p1" }]);
+    await runPreservationIntakeTick(deps());
+    const v1 = await specOf((await runs())[0].id);
+    expect((await post(v1, reportFor(v1))).status).toBe(200);
+    await env.DB.prepare("UPDATE federations SET preservation_second_copy_root = 'Moved Root' WHERE id = ?").bind(DEFAULT_TEST_FEDERATION_ID).run();
+    clock += COPY_RETRY_GAPS_MS[0];
+    expect((await runPreservationIntakeTick(deps())).copyRetries).toBe(1);
+    const seed = await specOf((await runs()).at(-1)!.id);
+    expect([seed.volumes[0].copy_only, seed.volumes[0].object.version, seed.volumes[0].second_copy?.path])
+      .toEqual([true, "v1", `Moved Root/${OCFL_ID}/`]);
+    expect((await post(seed, reportFor(seed, "done", { inventoryOf: v1.run_id }))).status).toBe(200);
+    clock += 10 * COPY_RETRY_GAPS_MS.at(-1)!;
+    expect((await runPreservationIntakeTick(deps())).copyRetries).toBe(0);
+  });
+
+  it("holds a report for review in its own batch when the namespace changes after the check, and registers nothing", async () => {
+    await deliver([{ record: 1, name: "p1" }]);
+    await runPreservationIntakeTick(deps());
+    const v1 = await specOf((await runs())[0].id);
+    const binding = claimBeforeBatchD1(async () => {
+      await setNamespace("42");
+    });
+    const res = await post(v1, reportFor(v1), v1.callback.token, `${v1.run_id}:report`, binding);
+    expect([res.status, res.json]).toEqual([400, { error: "invalid_body", detail: "second_copy_destination_changed" }]);
+    expect(await first("SELECT status FROM preservation_intake_runs WHERE run_id = ?", v1.run_id)).toEqual({ status: "needs_review" });
+    expect(await count("preservation_copies")).toBe(0);
+    expect(await count("preservation_objects")).toBe(0);
+    // Its replay gets the same answer.
+    expect((await post(v1, reportFor(v1))).status).toBe(400);
+  });
+
+  it("starts no full run whose spec named a root the federation changed before the claim", async () => {
+    await deliver([{ record: 1, name: "p1" }]);
+    const tick = { ...deps(), db: drizzle(beforeClaimD1(async () => {
+      await env.DB.prepare("UPDATE federations SET preservation_second_copy_root = 'Moved Root' WHERE id = ?").bind(DEFAULT_TEST_FEDERATION_ID).run();
+    })) };
+    expect((await runPreservationIntakeTick(tick)).started).toBe(0);
+    expect(await count("preservation_intake_runs")).toBe(0);
+    expect((await runPreservationIntakeTick(deps())).started).toBe(1);
+    expect((await specOf((await runs())[0].id)).volumes[0].second_copy?.path).toBe(`Moved Root/${OCFL_ID}/`);
+  });
+
+  it("reads the namespace of a run whose row does not record it from the run's stored spec", async () => {
+    await setNamespace("42");
+    await deliver([{ record: 1, name: "p1" }]);
+    await runPreservationIntakeTick(deps());
+    const v1 = await specOf((await runs())[0].id);
+    const unrecorded = async () => env.DB.prepare(
+      "UPDATE preservation_intake_runs SET expect = json_remove(expect, '$.second_copy_root_namespace') WHERE run_id = ?",
+    ).bind(v1.run_id).run();
+    await unrecorded();
+    await setNamespace(null);
+    expect((await post(v1, reportFor(v1))).status).toBe(400);
+    expect(await count("preservation_copies")).toBe(0);
+  });
+
+  it("registers the copy of such a run in the namespace its spec names", async () => {
+    await setNamespace("42");
+    await deliver([{ record: 1, name: "p1" }]);
+    await runPreservationIntakeTick(deps());
+    const v1 = await specOf((await runs())[0].id);
+    await env.DB.prepare(
+      "UPDATE preservation_intake_runs SET expect = json_remove(expect, '$.second_copy_root_namespace') WHERE run_id = ?",
+    ).bind(v1.run_id).run();
+    expect((await post(v1, reportFor(v1))).status).toBe(200);
+    expect(await first("SELECT root_namespace FROM preservation_copies WHERE location_type = 'dropbox'")).toEqual({ root_namespace: "42" });
+  });
+});
+
+describe("federations and deployments a copy retry cannot be written for", () => {
+  it("leave out a federation whose Dropbox namespace is of the wrong form before any version is read", async () => {
+    await deliver([{ record: 1, name: "p1" }]);
+    await runPreservationIntakeTick(deps());
+    const v1 = await specOf((await runs())[0].id);
+    expect((await post(v1, secondCopyFailed(v1))).status).toBe(200);
+    await env.DB.prepare("UPDATE federations SET preservation_second_copy_root_namespace = 'team-42' WHERE id = ?").bind(DEFAULT_TEST_FEDERATION_ID).run();
+    clock += COPY_RETRY_GAPS_MS[0];
+    expect(await runPreservationIntakeTick(deps())).toMatchObject({ copyRetries: 0, declined: 0 });
+  });
+
+  it("retry a version whose copy-only spec a deployment setting refused once the setting is right", async () => {
+    await deliver([{ record: 1, name: "p1" }]);
+    await runPreservationIntakeTick(deps());
+    const v1 = await specOf((await runs())[0].id);
+    expect((await post(v1, secondCopyFailed(v1))).status).toBe(200);
+    clock += COPY_RETRY_GAPS_MS[0];
+    expect(await runPreservationIntakeTick(deps({ PIPELINE_CALLBACK_ORIGIN: "http://fisqua.test" }))).toMatchObject({ copyRetries: 0, declined: 1 });
+    expect((await first<{ e: string | null }>("SELECT json_extract(error, '$.copy_retry_declined') AS e FROM preservation_intake_runs WHERE run_id = ?", v1.run_id)).e)
+      .toBeNull();
+    expect((await runPreservationIntakeTick(deps())).copyRetries).toBe(1);
+  });
+});
+
+describe("copy ids, stale reruns, attempts per destination, tokens and retired copies", () => {
+  const setNamespace = (ns: string | null) =>
+    env.DB.prepare("UPDATE federations SET preservation_second_copy_root_namespace = ? WHERE id = ?").bind(ns, DEFAULT_TEST_FEDERATION_ID).run();
+  const moveRoot = (root: string) =>
+    env.DB.prepare("UPDATE federations SET preservation_second_copy_root = ? WHERE id = ?").bind(root, DEFAULT_TEST_FEDERATION_ID).run();
+
+  it("registers a personal-space copy at the path of a team copy whose id was derived without its namespace", async () => {
+    // A Dropbox copy of v1 registered in a team namespace before copies recorded their namespace: its id has no
+    // namespace part, as the registration command derived it then.
+    await registeredObject();
+    const locator = `Test Root/${OCFL_ID}/`;
+    await env.DB.prepare(
+      "INSERT INTO preservation_copies (id, tenant_id, object_id, location_type, locator, role, state, head_version_seen, created_at, updated_at, root_namespace) " +
+        "VALUES (?, ?, 'object-cli', 'dropbox', ?, 'offsite', 'present', 1, ?, ?, '42')",
+    ).bind(await registryId("copy", "object-cli", "dropbox", locator), DEFAULT_TEST_TENANT_ID, locator, clock, clock).run();
+    // The federation's second copy is now the same path in the personal space.
+    await deliver([{ record: 1, name: "p1" }]);
+    expect((await runPreservationIntakeTick(deps())).started).toBe(1);
+    const v2 = await specOf((await runs())[0].id);
+    expect(v2.volumes[0].second_copy?.root_namespace).toBeUndefined();
+    const res = await post(v2, reportFor(v2));
+    expect([res.status, res.json?.status]).toEqual([200, "done"]);
+    expect(await all("SELECT root_namespace, head_version_seen FROM preservation_copies WHERE location_type = 'dropbox' ORDER BY root_namespace"))
+      .toEqual([{ root_namespace: null, head_version_seen: 2 }, { root_namespace: "42", head_version_seen: 1 }]);
+  });
+
+  it("refuses a stale rerun's report at the old destination without changing the row that holds the version", async () => {
+    await deliver([{ record: 1, name: "p1" }]);
+    await runPreservationIntakeTick(deps());
+    const v1 = await specOf((await runs())[0].id);
+    expect((await post(v1, secondCopyFailed(v1))).status).toBe(200);
+    await moveRoot("Moved Root");
+    const rerun = await post(v1, reportFor(v1), v1.callback.token, `${v1.run_id}:rerun`);
+    expect([rerun.status, rerun.json]).toEqual([400, { error: "invalid_body", detail: "second_copy_destination_changed" }]);
+    expect(await first("SELECT status, cleared_at FROM preservation_intake_runs WHERE run_id = ?", v1.run_id))
+      .toEqual({ status: "second_copy_failed", cleared_at: null });
+    expect(await count("preservation_copies")).toBe(1);
+    clock += COPY_RETRY_GAPS_MS[0];
+    expect((await runPreservationIntakeTick(deps())).copyRetries).toBe(1);
+    expect((await specOf((await runs()).at(-1)!.id)).volumes[0].second_copy?.path).toBe(`Moved Root/${OCFL_ID}/`);
+  });
+
+  it("counts copy attempts per destination, so attempts spent at the old root leave the new one its own", async () => {
+    await deliver([{ record: 1, name: "p1" }]);
+    await runPreservationIntakeTick(deps());
+    const v1 = await specOf((await runs())[0].id);
+    expect((await post(v1, secondCopyFailed(v1))).status).toBe(200);
+    for (let k = 0; k < COPY_RETRY_MAX_ATTEMPTS; k++) {
+      clock += COPY_RETRY_GAPS_MS[k];
+      expect((await runPreservationIntakeTick(deps())).copyRetries).toBe(1);
+      const copy = await specOf((await runs()).at(-1)!.id);
+      const done = k === COPY_RETRY_MAX_ATTEMPTS - 1;
+      expect((await post(copy, done ? reportFor(copy, "done", { inventoryOf: v1.run_id }) : secondCopyFailed(copy, { inventoryOf: v1.run_id }))).status).toBe(200);
+    }
+    await moveRoot("Moved Root");
+    clock += COPY_RETRY_GAPS_MS.at(-1)!;
+    expect((await runPreservationIntakeTick(deps())).copyRetries).toBe(1);
+    expect((await specOf((await runs()).at(-1)!.id)).volumes[0].second_copy?.path).toBe(`Moved Root/${OCFL_ID}/`);
+  });
+
+  it("gives a retry of a version written with no second copy the Dropbox token the federation's secret prefix names", async () => {
+    await env.DB.prepare("UPDATE federations SET preservation_second_copy_type = NULL, preservation_second_copy_root = NULL WHERE id = ?")
+      .bind(DEFAULT_TEST_FEDERATION_ID).run();
+    await deliver([{ record: 1, name: "p1" }]);
+    await runPreservationIntakeTick(deps());
+    const v1 = await specOf((await runs())[0].id);
+    expect([v1.volumes[0].second_copy, v1.volumes[0].secrets.dropbox_token]).toEqual([null, null]);
+    expect((await post(v1, reportFor(v1))).status).toBe(200);
+    await enablePreservation();
+    clock += COPY_RETRY_GAPS_MS[0];
+    expect((await runPreservationIntakeTick(deps())).copyRetries).toBe(1);
+    const seed = await specOf((await runs()).at(-1)!.id);
+    expect(seed.volumes[0].secrets.dropbox_token).toBe(`${SECRET_PREFIX}_DROPBOX_TOKEN`);
+    expect(seed.volumes[0].second_copy?.path).toBe(`Test Root/${OCFL_ID}/`);
+  });
+
+  it("starts no retry of a version whose copy at the current destination was retired", async () => {
+    await deliver([{ record: 1, name: "p1" }]);
+    await runPreservationIntakeTick(deps());
+    const v1 = await specOf((await runs())[0].id);
+    expect((await post(v1, reportFor(v1))).status).toBe(200);
+    await env.DB.prepare("UPDATE preservation_copies SET state = 'retired' WHERE location_type = 'dropbox'").run();
+    clock += COPY_RETRY_GAPS_MS.at(-1)!;
+    expect(await runPreservationIntakeTick(deps())).toMatchObject({ copyRetries: 0, declined: 0 });
+  });
+
+  it("records no decline when the spec store cannot be reached, and retries once it can", async () => {
+    await deliver([{ record: 1, name: "p1" }]);
+    await runPreservationIntakeTick(deps());
+    const v1 = await specOf((await runs())[0].id);
+    expect((await post(v1, secondCopyFailed(v1))).status).toBe(200);
+    clock += COPY_RETRY_GAPS_MS[0];
+    const unbound = { ...deps(), readSpec: async () => { throw new SpecStoreUnavailable(); } };
+    expect((await runPreservationIntakeTick(unbound)).copyRetries).toBe(0);
+    expect((await first<{ e: string | null }>("SELECT json_extract(error, '$.copy_retry_declined') AS e FROM preservation_intake_runs WHERE run_id = ?", v1.run_id)).e)
+      .toBeNull();
+    expect((await runPreservationIntakeTick(deps())).copyRetries).toBe(1);
+  });
+
+  it("reads the spec through a store that reports a missing binding as unavailable, not as a missing spec", async () => {
+    const { SPEC_BUCKET: _bucket, ...unbound } = testEnv();
+    await expect(intakeDepsFor(unbound).readSpec("specs/any.json")).rejects.toBeInstanceOf(SpecStoreUnavailable);
+  });
+
+  it("binds a fixed number of parameters in each query, however many federations the tick leaves out", { timeout: 60_000 }, async () => {
+    const statements: D1PreparedStatement[] = [];
+    for (let n = 0; n < 150; n++) {
+      statements.push(env.DB.prepare("INSERT INTO federations (id, slug, name, lead_tenant_id, created_at, preservation_enabled) VALUES (?, ?, ?, ?, 1, 1)")
+        .bind(`fed-extra-${n}`, `extra-${n}`, `Extra ${n}`, DEFAULT_TEST_TENANT_ID));
+    }
+    for (let k = 0; k < statements.length; k += 50) await env.DB.batch(statements.slice(k, k + 50));
+    await deliver([{ record: 1, name: "p1" }]);
+    let most = 0;
+    const counting = new Proxy(env.DB, {
+      get(target, prop) {
+        if (prop === "prepare") {
+          return (query: string) => new Proxy(target.prepare(query), {
+            get(t, p) {
+              if (p === "bind") return (...values: unknown[]) => { most = Math.max(most, values.length); return t.bind(...values); };
+              const v = Reflect.get(t, p, t);
+              return typeof v === "function" ? v.bind(t) : v;
+            },
+          });
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    expect((await runPreservationIntakeTick({ ...deps(), db: drizzle(counting) })).started).toBe(1);
+    expect(most).toBeLessThan(100);
+  });
+});
+
+describe("a spec store whose reads fail", () => {
+  for (const fails of ["get", "text"] as const) {
+    it(`takes a legacy row's report that lists no Dropbox copy, and registers its canonical copy, when ${fails} fails`, async () => {
+      await deliver([{ record: 1, name: "p1" }]);
+      await runPreservationIntakeTick(deps());
+      const v1 = await specOf((await runs())[0].id);
+      await env.DB.prepare("UPDATE preservation_intake_runs SET expect = json_remove(expect, '$.second_copy_root_namespace') WHERE run_id = ?")
+        .bind(v1.run_id).run();
+      const res = await post(v1, secondCopyFailed(v1), v1.callback.token, `${v1.run_id}:report`, env.DB, { SPEC_BUCKET: failingSpecBucket(fails) });
+      expect(res.status).toBe(200);
+      expect(await all("SELECT location_type FROM preservation_copies")).toEqual([{ location_type: "b2" }]);
+    });
+  }
+
+  it("holds a legacy row's report of a Dropbox copy as of an unknown namespace", async () => {
+    await deliver([{ record: 1, name: "p1" }]);
+    await runPreservationIntakeTick(deps());
+    const v1 = await specOf((await runs())[0].id);
+    await env.DB.prepare("UPDATE preservation_intake_runs SET expect = json_remove(expect, '$.second_copy_root_namespace') WHERE run_id = ?")
+      .bind(v1.run_id).run();
+    const res = await post(v1, reportFor(v1), v1.callback.token, `${v1.run_id}:report`, env.DB, { SPEC_BUCKET: failingSpecBucket("text") });
+    expect([res.status, res.json]).toEqual([400, { error: "invalid_body", detail: "second_copy_namespace_unknown" }]);
+    expect(await count("preservation_copies")).toBe(0);
+  });
+
+  it("stops only the tick's copy retries when a spec's body cannot be read, and records no decline", async () => {
+    await deliver([{ record: 1, name: "p1" }]);
+    await runPreservationIntakeTick(deps());
+    const v1 = await specOf((await runs())[0].id);
+    expect((await post(v1, secondCopyFailed(v1))).status).toBe(200);
+    const code = "co-ahr-not-g001";
+    await deliver([{ record: 1, name: "g1" }], { volume: await anotherVolume(code), code });
+    clock += COPY_RETRY_GAPS_MS[0];
+    const failing = { ...deps(), readSpec: intakeDepsFor(testEnv({ SPEC_BUCKET: failingSpecBucket("text") })).readSpec };
+    await expect(failing.readSpec(pipelineKey.spec(DEFAULT_TEST_TENANT_ID, v1.run_id))).rejects.toBeInstanceOf(SpecStoreUnavailable);
+    expect(await runPreservationIntakeTick(failing)).toMatchObject({ copyRetries: 0, started: 1 });
+    expect((await first<{ e: string | null }>("SELECT json_extract(error, '$.copy_retry_declined') AS e FROM preservation_intake_runs WHERE run_id = ?", v1.run_id)).e)
+      .toBeNull();
+  });
+});
+
+// @version v0.11.1

@@ -13,7 +13,7 @@
  * here so downstream test files share a single import surface for
  * tenant-aware fixtures.
  *
- * @version v0.11.0
+ * @version v0.11.1
  */
 import { env } from "cloudflare:test";
 import { drizzle } from "drizzle-orm/d1";
@@ -2317,12 +2317,15 @@ const PRESERVATION_DDL: readonly string[] = [
   last_check_result TEXT CHECK (last_check_result IS NULL OR last_check_result IN ('pass', 'fail', 'partial')),
   last_check_at INTEGER,
   last_check_recorded_at INTEGER,
+  root_namespace TEXT CHECK (root_namespace IS NULL OR (location_type = 'dropbox' AND length(root_namespace) BETWEEN 1 AND 20
+    AND root_namespace NOT GLOB '*[^0-9]*')),
   CHECK ((last_check_event_id IS NULL) = (last_check_result IS NULL) AND (last_check_event_id IS NULL) = (last_check_at IS NULL)
     AND (last_check_event_id IS NULL) = (last_check_recorded_at IS NULL)),
   FOREIGN KEY (tenant_id, object_id) REFERENCES preservation_objects(tenant_id, id) ON DELETE RESTRICT,
   FOREIGN KEY (tenant_id, object_id, head_version_seen) REFERENCES preservation_versions(tenant_id, object_id, number) ON DELETE RESTRICT
 );`,
-  `CREATE UNIQUE INDEX IF NOT EXISTS preservation_copies_location_idx ON preservation_copies(object_id, location_type, locator);`,
+  // The location index counts the Dropbox namespace (migration 0146).
+  `CREATE UNIQUE INDEX IF NOT EXISTS preservation_copies_location_idx ON preservation_copies(object_id, location_type, locator, COALESCE(root_namespace, ''));`,
   `CREATE UNIQUE INDEX IF NOT EXISTS preservation_copies_tenant_key_idx ON preservation_copies(tenant_id, object_id, id);`,
   `CREATE INDEX IF NOT EXISTS preservation_copies_status_idx ON preservation_copies(object_id, state, last_check_result, last_check_at, location_type, role, head_version_seen);`,
   `CREATE TABLE IF NOT EXISTS preservation_events (
@@ -2488,4 +2491,4 @@ BEGIN
 END;`,
 ];
 
-// @version v0.11.0
+// @version v0.11.1

@@ -33,15 +33,18 @@
  * clears it, so the root is read in the personal space again. A
  * namespace is refused unless the second copy's type, recorded or given
  * in the same run, is dropbox, and a change of type away from dropbox
- * needs the namespace cleared in the same run. The registry names a copy
- * by its location type and locator, not by its namespace, and intake
- * copies each later version onto the one before at the same destination,
- * so neither the namespace nor the second copy's root is set, changed
- * or cleared while the federation has any Dropbox copy registered (in
- * any state): those rows and their checks would then stand for a folder
- * in another namespace, and a later version would go to a root that
- * lacks the versions before it. The write is guarded on there being
- * none.
+ * needs the namespace cleared in the same run. A Dropbox copy records
+ * its locator and its namespace (migration 0146), and intake copies each
+ * later version onto the one before at the same destination, so a new
+ * root or namespace has to receive every version of every object again,
+ * from v1. Neither the namespace nor the second copy's root is therefore
+ * set, changed or cleared while the federation has any Dropbox copy
+ * registered (in any state). Neither they nor the second copy's type
+ * are changed while a preservation run of the federation is open (its callback token neither revoked nor
+ * expired), whatever its status: a full run, a rerun of one whose second
+ * copy failed, or a copy-only retry may still report a Dropbox copy
+ * written under the root and namespace it started with. The write is
+ * guarded on there being neither.
  *
  * The copy policy (`preservation_policy`, read by
  * `app/lib/preservation/policy.ts`) is set with `--min-copies <n>` (the
@@ -81,7 +84,7 @@
  * `--target` picks the database: `staging` (`--env staging`) or
  * `production`.
  *
- * @version v0.11.0
+ * @version v0.11.1
  */
 
 import { readFileSync } from "node:fs";
@@ -144,6 +147,8 @@ export interface SetPreservationOptions {
 export interface SetPreservationProviders {
   /** Runs one statement against the target's D1 and returns its rows. */
   rows: (sql: string) => Promise<Record<string, unknown>[]>;
+  /** The clock a run's token expiry is compared with; `Date.now` unless given. */
+  now?: () => number;
 }
 
 export interface PreservationChange {
@@ -407,19 +412,38 @@ export async function runSetFederationPreservation(
   const ROOT: Column = "preservation_second_copy_root";
   const namespaceChanges = (wanted.get(NAMESPACE) ?? null) !== current(NAMESPACE);
   const rootChanges = (wanted.get(ROOT) ?? null) !== current(ROOT);
-  // The Dropbox destination: its root and its namespace.
+  const typeChanges = (wanted.get("preservation_second_copy_type") ?? null) !== current("preservation_second_copy_type");
+  // The Dropbox destination: its root and its namespace. A change of the second copy's type changes the destination
+  // too, as far as an open run is concerned.
   const destinationChanges = namespaceChanges || rootChanges;
+  const secondCopyChanges = destinationChanges || typeChanges;
   const dropboxCopiesSql =
     `SELECT c.id FROM preservation_copies c JOIN preservation_objects o ON o.id = c.object_id ` +
     `WHERE o.federation_id = ${escapeSql(id)} AND c.location_type = 'dropbox'`;
+  // A preservation run that may still report: its token neither revoked nor expired. Its report would register
+  // a Dropbox copy at the path it wrote to, under the root and namespace it started with.
+  const openRunsSql =
+    `SELECT r.run_id FROM preservation_intake_runs r JOIN pipeline_runs p ON p.id = r.run_id AND p.tenant_id = r.tenant_id ` +
+    `WHERE r.federation_id = ${escapeSql(id)} AND p.token_revoked_at IS NULL AND p.token_expires_at > ${(providers.now ?? Date.now)()}`;
+  if (secondCopyChanges) {
+    const [open] = await providers.rows(`${openRunsSql} LIMIT 1`);
+    if (open) {
+      const what = [typeChanges ? "type" : null, rootChanges ? "root" : null, namespaceChanges ? "root namespace" : null]
+        .filter(Boolean).join(", ");
+      throw new ProvisionStop(
+        `The federation ${options.federation} has a preservation run open; its report would register a Dropbox copy ` +
+          `where it started, so the second copy's ${what} is not changed until every such run has reported or closed`,
+      );
+    }
+  }
   if (destinationChanges) {
     const [copy] = await providers.rows(`${dropboxCopiesSql} LIMIT 1`);
     if (copy) {
       const what = [rootChanges ? "root" : null, namespaceChanges ? "root namespace" : null].filter(Boolean).join(" and ");
       throw new ProvisionStop(
-        `The federation ${options.federation} has Dropbox copies registered; the registry names a copy by its ` +
-          `location type and locator, not its namespace, and a later version is copied onto the one before at the same ` +
-          `destination, so the Dropbox ${what} is not changed while any is registered`,
+        `The federation ${options.federation} has Dropbox copies registered; a later version is copied onto the one ` +
+          `before at the same destination, so a new Dropbox ${what} would have to receive every version again, and it is ` +
+          `not changed while any is registered`,
       );
     }
   }
@@ -476,8 +500,10 @@ export async function runSetFederationPreservation(
   // string is matched as an empty string.
   const guard = [
     ...[...COLUMNS, "preservation_policy"].map((c) => `${c} IS ${escapeSql(row[c] ?? null)}`),
-    // A Dropbox copy registered after the read stops a change of root or namespace as one found by it does.
+    // A Dropbox copy registered, or a preservation run opened, after the read stops a change of root or namespace
+    // as one found by it does.
     ...(destinationChanges ? [`NOT EXISTS (${dropboxCopiesSql})`] : []),
+    ...(secondCopyChanges ? [`NOT EXISTS (${openRunsSql})`] : []),
   ].join(" AND ");
   const written = await providers.rows(
     `UPDATE federations SET ${set} WHERE id = ${escapeSql(id)} AND ${guard} RETURNING id`,
@@ -505,4 +531,4 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   });
 }
 
-// @version v0.11.0
+// @version v0.11.1
