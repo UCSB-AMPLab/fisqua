@@ -28,9 +28,12 @@
  *   - production: `--confirm-production` first, and refused while any
  *     run on production is live;
  *   - `status`: a run of another tenant is not found;
- *   - the summary: the keys written, from the run's record counts.
+ *   - the summary: the keys written, from the run's record counts;
  *
- * @version v0.9.0
+ * The wrangler providers and the production read lock they use are
+ * pinned in `publish-cli-wrangler.test.ts`.
+ *
+ * @version v0.11.1
  */
 
 import { readFileSync } from "node:fs";
@@ -57,7 +60,6 @@ import {
   type PublishStartArgs,
   type PublishStatusArgs,
 } from "../../scripts/lib/publish-cli/run";
-import { publishWrangler } from "../../scripts/lib/publish-cli/wrangler";
 
 type Row = Record<string, unknown>;
 
@@ -650,104 +652,23 @@ describe("publish start: Ctrl-C between the insert and the trigger", () => {
     expect(during).toEqual(["deferred", "deferred", "deferred"]);
     expect(gate.interrupted()).toBe(true);
     expect(gate.press()).toBe("exit");
+    expect(gate.cancels()).toBe(true);
     const fresh = new InterruptGate();
     expect(fresh.interrupted()).toBe(false);
     expect(fresh.press()).toBe("stop");
     expect(fresh.press()).toBe("exit");
   });
-});
 
-describe("the wrangler providers", () => {
-  const cli = "/w/cli.js";
-  const record = () => {
-    const calls: Array<{ command: string; args: string[]; env: Record<string, string | undefined> }> = [];
-    const exec = async (command: string, args: string[], env: Record<string, string | undefined>) => {
-      calls.push({ command, args, env });
-      return '[{"results":[{"a":1}],"success":true,"meta":{"changes":1}}]';
-    };
-    return { calls, exec };
-  };
-
-  it("triggers staging's workflow with the staging environment", async () => {
-    const { calls, exec } = record();
-    await publishWrangler("staging", exec, cli).trigger("publish-export-staging", '{"exportId":"r"}', "r");
-    expect(calls[0].command).toBe(process.execPath);
-    expect(calls[0].args).toEqual([
-      "--no-warnings", "--experimental-vm-modules", cli,
-      "workflows", "trigger", "publish-export-staging", '{"exportId":"r"}', "--id", "r", "--env", "staging",
-    ]);
-  });
-
-  it("triggers production's workflow with no environment", async () => {
-    const { calls, exec } = record();
-    await publishWrangler("production", exec, cli).trigger("publish-export", '{"exportId":"r"}', "r");
-    expect(calls[0].args).toEqual([
-      "--no-warnings", "--experimental-vm-modules", cli, "workflows", "trigger", "publish-export", '{"exportId":"r"}', "--id", "r",
-    ]);
-  });
-
-  it("refuses a workflow that is not the target's", async () => {
-    const { exec } = record();
-    await expect(publishWrangler("production", exec, cli).trigger("publish-export-staging", "{}", "r")).rejects.toThrow(/not production's/);
-  });
-
-  it("describes the instance by name and id, with the staging environment", async () => {
-    const { calls, exec } = record();
-    expect(await publishWrangler("staging", exec, cli).describe("publish-export-staging", "r")).toBe("exists");
-    expect(calls[0].args).toEqual([
-      "--no-warnings", "--experimental-vm-modules", cli,
-      "workflows", "instances", "describe", "publish-export-staging", "r", "--env", "staging",
-    ]);
-  });
-
-  it("reads a describe failure as absent only when wrangler says the instance is not found", async () => {
-    const failing = (stderr: string) => async () => {
-      throw Object.assign(new Error("Command failed"), { stdout: "", stderr });
-    };
-    // What wrangler 4.71.0 prints on staging for an id that does not exist.
-    const notFound =
-      "\n ⛅️ wrangler 4.71.0\n───────────────────\n" +
-      "✘ [ERROR] A request to the Cloudflare API (/accounts/a/workflows/publish-export-staging/instances/00000000-0000-0000-0000-000000000000) failed.\n" +
-      "  workflows.api.error.instance.not_found [code: 10400]\n";
-    const staging = publishWrangler("staging", failing(notFound), cli);
-    expect(await staging.describe("publish-export-staging", "00000000-0000-0000-0000-000000000000")).toBe("absent");
-    const unknown = await publishWrangler("production", failing("✘ [ERROR] fetch failed"), cli).describe("publish-export", "r");
-    expect(unknown).toBe("unknown");
-    // Wording that only resembles it is not an answer.
-    const near = await publishWrangler("production", failing("✘ [ERROR] Instance not found"), cli).describe("publish-export", "r");
-    expect(near).toBe("unknown");
-  });
-
-  it("reads the not-found answer through terminal colour codes", async () => {
-    const coloured =
-      "\u001b[31m✘ \u001b[41;31m[\u001b[41;97mERROR\u001b[41;31m]\u001b[0m \u001b[1mA request to the Cloudflare API failed.\u001b[0m\n" +
-      "  workflows.api.error.instance\u001b[0m.not_found \u001b[2m[code: 10400]\u001b[0m\n";
-    const exec = async () => {
-      throw Object.assign(new Error("Command failed"), { stdout: "", stderr: coloured });
-    };
-    expect(await publishWrangler("staging", exec, cli).describe("publish-export-staging", "r")).toBe("absent");
-    const codeOnly = async () => {
-      throw Object.assign(new Error("Command failed"), { stdout: "", stderr: "\u001b[2m[code: 10400]\u001b[0m" });
-    };
-    expect(await publishWrangler("staging", codeOnly, cli).describe("publish-export-staging", "r")).toBe("absent");
-  });
-
-  it("sends a statement to the target's database and reads its rows and changes", async () => {
-    const { calls, exec } = record();
-    const out = await publishWrangler("staging", exec, cli).d1("SELECT 1");
-    expect(out).toEqual({ results: [{ a: 1 }], changes: 1 });
-    expect(calls[0].args).toEqual([
-      "--no-warnings", "--experimental-vm-modules", cli,
-      "d1", "execute", "fisqua-staging-db", "--env", "staging", "--remote", "--json", "--command", "SELECT 1",
-    ]);
-    expect(calls[0].env.CLOUDFLARE_ENV).toBeUndefined();
-  });
-
-  it("reports wrangler's code on a failure", async () => {
-    const exec = async () => {
-      throw Object.assign(new Error("Command failed"), { stdout: '{"error":{"text":"D1 DB is overloaded","code":7429}}', stderr: "" });
-    };
-    await expect(publishWrangler("production", exec, cli).d1("SELECT 1")).rejects.toThrow(/\[code: 7429\]/);
+  it("lets a press cancel a queued read only outside a hold", async () => {
+    const gate = new InterruptGate();
+    expect(gate.cancels()).toBe(false);
+    let during: boolean | null = null;
+    await gate.hold(async () => {
+      gate.press();
+      during = gate.cancels();
+    });
+    expect(during).toBe(false);
+    expect(gate.cancels()).toBe(true);
   });
 });
 
@@ -765,6 +686,13 @@ describe("publish start: the follow", () => {
       completed_at: NOW + 120_000,
     }),
   ];
+
+  it("stops as interrupted when Ctrl-C ends a read that was waiting for the production read lock", async () => {
+    const h = harness(world({ runRows: steps, runErrors: { 2: "Ctrl-C: the production read was waiting for the read lock and was not sent." }, interruptAfterReads: 2 }));
+    const r = await runPublishStart(startArgs(), h.p);
+    expect(r.outcome).toBe("interrupted");
+    expect(h.runReads()).toBe(2);
+  });
 
   it("reads every 30 s, prints a line only on a change, and stops on a terminal status", async () => {
     const h = harness(world({ runRows: steps }));
@@ -969,4 +897,4 @@ describe("the keys a run wrote", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.11.1

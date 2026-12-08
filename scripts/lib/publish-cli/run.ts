@@ -63,7 +63,10 @@
  * read and every 10 reads after; a page that does not answer 200, or a
  * read refused (a 7429 named as an overload), stops the following and
  * leaves the run alone. Ctrl-C does the same, after the statement in
- * flight; an interrupt before the insert stops with nothing written.
+ * flight; a production read still waiting for the read lock is not sent
+ * (`InterruptGate.cancels`, outside a hold only), and the follow stops as
+ * interrupted. An interrupt before the insert stops with nothing
+ * written.
  * Every stop says how to follow again with `status --follow`.
  *
  * `runPublishStatus` reads the run once, scoped to the tenant, so a run
@@ -76,7 +79,7 @@
  * `perFondsMainKey` (`app/lib/export/pipeline.server.ts`), which a Node
  * script cannot import; keep the two in step.
  *
- * @version v0.9.0
+ * @version v0.11.1
  */
 
 import type { DrizzleD1Database } from "drizzle-orm/d1";
@@ -520,6 +523,8 @@ async function follow(p: PublishProviders, target: Target, runId: string, tenant
       reads++;
       [found] = (await p.d1(runSql(runId, tenantId))).results;
     } catch (err) {
+      // A read that Ctrl-C ended while it waited for the read lock was not sent.
+      if (p.interrupted()) return { row, stop: { outcome: "interrupted", reason: "Ctrl-C" } };
       const message = messageOf(err).slice(0, 400);
       const reason = OVERLOADED.test(message)
         ? `D1 refused the read of the run as overloaded (7429): ${message}`
@@ -854,6 +859,11 @@ export class InterruptGate {
     return this.presses > 0;
   }
 
+  /** Whether a press cancels a statement not yet sent: pressed, and not inside `hold`, whose statements all run. */
+  cancels(): boolean {
+    return this.presses > 0 && this.holding === 0;
+  }
+
   async hold<T>(fn: () => Promise<T>): Promise<T> {
     this.holding++;
     try {
@@ -871,4 +881,4 @@ export function publishExitCode(result: PublishResult): number {
   return 1;
 }
 
-// @version v0.9.0
+// @version v0.11.1
