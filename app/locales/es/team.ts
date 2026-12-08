@@ -21,7 +21,7 @@ export default {
   select_role: "Seleccionar rol",
   assign: "Asignar",
   cancel: "Cancelar",
-  role_lead: "Responsable",
+  role_lead: "Coordinador",
   role_cataloguer: "Catalogador",
   role_reviewer: "Revisor",
   roles_legend: "Roles del proyecto",

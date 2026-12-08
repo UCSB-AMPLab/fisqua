@@ -187,13 +187,14 @@
     // The shared working bucket, made by provision-working-bucket.ts.
     "PIPELINE_WORKING_BUCKET": "fisqua-pipeline-working",
     "PIPELINE_WORKING_S3_ENDPOINT": "https://s3.us-west-001.backblazeb2.com",
-    // The runner pin for new runs: the v1.6.0 tag's build of the runner's
-    // main at f9ad338, which writes each preserved volume as a version of
-    // its OCFL object and reaches a Dropbox team folder through its root
-    // namespace, and the script version that image reports. Staging
-    // pins the same image below.
-    "PIPELINE_RUNNER_IMAGE": "ghcr.io/ucsb-amplab/fisqua-media-pipeline@sha256:37113480c96fde22716841b11058b10bf60d2c1fd30a66f3f3fcd2688dcbd7ba",
-    "PIPELINE_SCRIPT_VERSION": "v1.6.0",
+    // The runner pin for new runs: the v1.7.0 tag's build of the runner's
+    // main at b233e2a, which writes each preserved volume as a version of
+    // its OCFL object, reaches a Dropbox team folder through its root
+    // namespace, and keeps credentials out of its callbacks and logs, and
+    // the script version that image reports. Staging pins the same image
+    // below.
+    "PIPELINE_RUNNER_IMAGE": "ghcr.io/ucsb-amplab/fisqua-media-pipeline@sha256:e4b9f63596bab0beaac7317cd7d762e23bf62cd6b903a9c5ba40112cd7196803",
+    "PIPELINE_SCRIPT_VERSION": "v1.7.0",
     // The registry dump's bucket: outside Object Lock, so old dumps can be
     // rotated, and not the storage the registry describes.
     "PRESERVATION_DUMP_ENDPOINT": "https://s3.us-west-001.backblazeb2.com",
@@ -332,13 +333,14 @@
         // The shared working bucket, made by provision-working-bucket.ts.
         "PIPELINE_WORKING_BUCKET": "fisqua-pipeline-working-staging",
         "PIPELINE_WORKING_S3_ENDPOINT": "https://s3.us-west-001.backblazeb2.com",
-        // The runner pin for new runs: the image by digest (the v1.6.0
-        // tag's build of the runner's main at f9ad338, which writes each
-        // preserved volume as a version of its OCFL object and reaches a
-        // Dropbox team folder through its root namespace) and the script
+        // The runner pin for new runs: the image by digest (the v1.7.0
+        // tag's build of the runner's main at b233e2a, which writes each
+        // preserved volume as a version of its OCFL object, reaches a
+        // Dropbox team folder through its root namespace, and keeps
+        // credentials out of its callbacks and logs) and the script
         // version that image reports. Production pins the same image.
-        "PIPELINE_RUNNER_IMAGE": "ghcr.io/ucsb-amplab/fisqua-media-pipeline@sha256:37113480c96fde22716841b11058b10bf60d2c1fd30a66f3f3fcd2688dcbd7ba",
-        "PIPELINE_SCRIPT_VERSION": "v1.6.0",
+        "PIPELINE_RUNNER_IMAGE": "ghcr.io/ucsb-amplab/fisqua-media-pipeline@sha256:e4b9f63596bab0beaac7317cd7d762e23bf62cd6b903a9c5ba40112cd7196803",
+        "PIPELINE_SCRIPT_VERSION": "v1.7.0",
         // The registry dump goes to a bucket of staging's own.
         "PRESERVATION_DUMP_ENDPOINT": "https://s3.us-west-001.backblazeb2.com",
         "PRESERVATION_DUMP_BUCKET": "zasqua-backups-staging"

@@ -8,10 +8,10 @@
  * `reviewed_by`, no task tables), puts a tenant and a journal row in
  * place with 0063's triggers, runs the file, and pins that:
  *
- *   - the file runs, writes no row, and leaves every table, index and
- *     trigger it touches word for word as the mirror in
- *     `tests/helpers/db.ts` creates it, so the mirror the other suites
- *     use cannot drift from the file;
+ *   - the file runs, writes no row, and, with migration 0145's triggers
+ *     after it, leaves every table, index and trigger it touches word for
+ *     word as the mirror in `tests/helpers/db.ts` creates it, so the
+ *     mirror the other suites use cannot drift from the file;
  *   - a workspace cannot have volunteers without the work system;
  *   - the CHECKs on `tasks` refuse every combination they name, and the
  *     foreign keys refuse a task naming a project, tenant, user or volume
@@ -25,7 +25,7 @@
  *
  * Every value here is a test value.
  *
- * @version v0.10.0
+ * @version v0.11.1
  */
 import { describe, it, expect, beforeAll } from "vitest";
 import { env } from "cloudflare:test";
@@ -97,7 +97,7 @@ describe("migration 0140 under D1", () => {
     if (!mirror.changelog.sql.endsWith(`${CHANGELOG_COLUMNS})`)) throw new Error("The changelog mirror does not end with the task columns");
     await run("DROP TABLE changelog");
     await run(mirror.changelog.sql.replace(CHANGELOG_COLUMNS, ""));
-    for (const d of mirror.changelog.dependents) if (d.name !== "changelog_task_idx") await run(d.sql);
+    for (const d of mirror.changelog.dependents) if (d.name !== "changelog_task_idx" && d.name !== "changelog_no_replace") await run(d.sql);
     // tenants as before 0140: the last column, volunteers_enabled, dropped.
     await run("ALTER TABLE tenants DROP COLUMN volunteers_enabled");
 
@@ -105,6 +105,9 @@ describe("migration 0140 under D1", () => {
     before.tenants = await rows("tenants");
     before.changelog = await rows("changelog");
     await runMigrationFile("0140_task_envelope.sql");
+    // 0145's triggers on changelog and the task tables follow 0140's in
+    // the mirror; the file adds them again.
+    await runMigrationFile("0145_append_only_no_replace.sql");
 
     await createTestRepository({ id: "repo-test" });
     volumeDescId = (await createTestDescription({ repositoryId: "repo-test" })).id;
@@ -252,4 +255,4 @@ describe("migration 0140 under D1", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.11.1

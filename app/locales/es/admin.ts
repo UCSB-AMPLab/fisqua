@@ -94,7 +94,7 @@ export default {
   filter: {
     all: "Todos",
     admin: "Administrador",
-    lead: "Líder",
+    lead: "Coordinador",
     reviewer: "Revisor",
     cataloguer: "Catalogador",
   },

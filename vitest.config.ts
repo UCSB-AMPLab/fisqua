@@ -27,7 +27,7 @@
  * (notably `svix`, which dangles workerd isolates trying to resolve a
  * missing `mockttp` import).
  *
- * @version v0.11.0
+ * @version v0.11.1
  */
 
 import { defineWorkersConfig } from "@cloudflare/vitest-pool-workers/config";

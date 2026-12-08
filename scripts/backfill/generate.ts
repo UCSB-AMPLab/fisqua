@@ -7,11 +7,16 @@
  * anything — `generate` writes files only; `rehearse` (in `backfill.ts`)
  * is the sole thing that touches a database, and only a local copy.
  *
- * Each statement is an `INSERT OR IGNORE … SELECT … CROSS JOIN users`
- * against a `VALUES` list. Two properties fall out of that shape, both
- * required by §10:
- *   - Idempotent — `OR IGNORE` on the deterministic PK means a
- *     re-applied file lands only the missing rows.
+ * Each statement is an `INSERT … SELECT … CROSS JOIN users … WHERE NOT
+ * EXISTS` against a `VALUES` list. Two properties fall out of that shape,
+ * both required by §10:
+ *   - Idempotent — the `WHERE NOT EXISTS` on the deterministic PK means
+ *     a re-applied file lands only the missing rows. The statement has no
+ *     conflict clause: `authority_operations` refuses any insert whose id
+ *     is already there (its append-only trigger, migration 0145), and the
+ *     refusal aborts the whole statement, so rows already in the ledger
+ *     are left out of the SELECT instead. Two rows with the same id in one
+ *     run are reduced to the first before the statements are built.
  *   - No-op when the acting user is absent — the `CROSS JOIN (SELECT id
  *     FROM users WHERE email = 'juan@neogranadina.org')` yields zero rows
  *     if that user does not exist, so the whole file inserts nothing
@@ -30,7 +35,7 @@
  * `deferred-fingerprint/` as JSON (never SQL) with the hand-review
  * evidence file — clearly marked NOT for apply.
  *
- * @version v0.8.0
+ * @version v0.11.1
  */
 
 import * as fs from "node:fs/promises";
@@ -82,12 +87,13 @@ function wrap(tuples: string[]): string {
   // target_id, detail, created_at) — user_id is NOT in the tuple; it is
   // resolved from `users` by the CROSS JOIN and spliced into position.
   return (
-    `INSERT OR IGNORE INTO ${TABLE}\n  (${INSERT_COLUMNS})\n` +
+    `INSERT INTO ${TABLE}\n  (${INSERT_COLUMNS})\n` +
     `SELECT v.column1, v.column2, v.column3, v.column4, ` +
     `v.column5, v.column6, u.id, v.column7, v.column8\n` +
     `FROM (VALUES\n  ${tuples.join(",\n  ")}\n) AS v\n` +
     `CROSS JOIN (SELECT id FROM users WHERE email = ` +
-    `${escapeSql(BACKFILL_USER_EMAIL)}) AS u;`
+    `${escapeSql(BACKFILL_USER_EMAIL)}) AS u\n` +
+    `WHERE NOT EXISTS (SELECT 1 FROM ${TABLE} AS a WHERE a.id = v.column1);`
   );
 }
 
@@ -98,6 +104,11 @@ function wrap(tuples: string[]): string {
  * generator's contract.
  */
 export function generateStatements(rows: AuthorityOperationRow[]): string[] {
+  // The first row of an id wins, as it did under a skip on conflict; a
+  // second one in the same statement would pass the NOT EXISTS and be
+  // refused by the ledger's trigger.
+  const seen = new Set<string>();
+  rows = rows.filter((r) => (seen.has(r.id) ? false : (seen.add(r.id), true)));
   const statements: string[] = [];
   let batch: string[] = [];
   let bytes = 0;
@@ -199,8 +210,8 @@ export async function writeArtefacts(
   // data loss: an identical PK means an identical operation — e.g. a
   // TEMPORAL_SPLIT whose children chain-walk to the same surviving head
   // yields one (parent → head) pair. Deduping here keeps the emitted SQL
-  // minimal and the report counts equal to what `INSERT OR IGNORE`
-  // actually lands, so rehearsal verifies exactly.
+  // minimal and the report counts equal to what the statements
+  // actually land, so rehearsal verifies exactly.
   const seenId = new Set<string>();
   const rows = a.rows.filter((r) => {
     if (seenId.has(r.id)) return false;
@@ -219,7 +230,7 @@ export async function writeArtefacts(
     const name = `authority_operations-${String(fileNum).padStart(3, "0")}.sql`;
     const header =
       `-- Provenance backfill (authorities spec §10) — generated, do NOT hand-edit.\n` +
-      `-- Idempotent (INSERT OR IGNORE on deterministic PKs); no-op if\n` +
+      `-- Idempotent (WHERE NOT EXISTS on deterministic PKs); no-op if\n` +
       `-- ${BACKFILL_USER_EMAIL} is absent. created_at = import-date constant ` +
       `${PHASE_13_CREATED_AT_MS} (2026-04-16Z), never the run date.\n` +
       `-- detail.origin = "${BACKFILL_ORIGIN}".\n\n` +
@@ -395,4 +406,4 @@ export async function writeArtefacts(
   return report;
 }
 
-// Version: v0.8.0
+// Version: v0.11.1

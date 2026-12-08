@@ -10,7 +10,7 @@
  * `authority_operations.id` from a namespaced key string
  * (`resolve:<pipelineEntityId>`, `merge:<pass>:<absorbed>:<head>`, …), so
  * the same decision always hashes to the same PK. Combined with
- * `INSERT OR IGNORE` in the generator, that makes the whole backfill
+ * the generator's `WHERE NOT EXISTS` on the id, that makes the whole backfill
  * idempotent: a partially-applied run can be re-applied and only the
  * missing rows land.
  *
@@ -26,7 +26,7 @@
  * `created_at` is the wall clock at the write site) as clearly as the
  * `detail.origin` marker does.
  *
- * @version v0.9.0
+ * @version v0.11.1
  */
 
 import { createHash } from "node:crypto";
@@ -89,4 +89,4 @@ export function uuidv5(name: string, namespace: string = BACKFILL_NAMESPACE): st
   return bytesToUuid(bytes);
 }
 
-// Version: v0.9.0
+// Version: v0.11.1

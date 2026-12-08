@@ -36,13 +36,18 @@
  *     flag that sets it, and a change of type away from dropbox needs it;
  *     a namespace is not set, changed or cleared while the federation has
  *     a Dropbox copy registered, in any state, also one registered after
- *     the read, and B2 copies or another federation's do not stop it;
+ *     the read, and B2 copies or another federation's do not stop it; nor
+ *     are the second copy's type, the namespace or the root changed
+ *     while a preservation run of
+ *     the federation is open (its token neither revoked nor expired),
+ *     also one opened after the read, and a closed or expired run or
+ *     another federation's does not stop it;
  *   - the arguments: `--federation`, `--target staging|production`, and
  *     `--confirm-production` for `--apply` against production.
  *
  * Every value here is a test value.
  *
- * @version v0.11.0
+ * @version v0.11.1
  */
 import { describe, it, expect } from "vitest";
 import { readFileSync } from "node:fs";
@@ -74,6 +79,9 @@ function setup() {
   db.exec("DROP TABLE IF EXISTS preservation_copies");
   db.exec("CREATE TABLE preservation_objects (id TEXT PRIMARY KEY NOT NULL, federation_id TEXT NOT NULL)");
   db.exec("CREATE TABLE preservation_copies (id TEXT PRIMARY KEY NOT NULL, object_id TEXT NOT NULL, location_type TEXT NOT NULL, state TEXT NOT NULL)");
+  // Stand-ins for the preservation runs (migration 0142's intake rows and their pipeline runs), the columns the command reads.
+  db.exec("CREATE TABLE pipeline_runs (id TEXT PRIMARY KEY NOT NULL, tenant_id TEXT NOT NULL, token_revoked_at INTEGER, token_expires_at INTEGER NOT NULL)");
+  db.exec("CREATE TABLE preservation_intake_runs (tenant_id TEXT NOT NULL, run_id TEXT NOT NULL, federation_id TEXT NOT NULL, PRIMARY KEY (tenant_id, run_id))");
   db.prepare("INSERT INTO federations (id, slug, name) VALUES (?, ?, ?), (?, ?, ?)").run(
     "fed-1", "testfed", "Test federation",
     "fed-2", "otherfed", "Other federation",
@@ -82,6 +90,7 @@ function setup() {
   const lines: string[] = [];
   let beforeWrite: (() => void) | null = null;
   const providers = {
+    now: () => NOW,
     rows: async (sql: string) => {
       statements.push(sql);
       if (!/^\s*SELECT/i.test(sql) && beforeWrite) beforeWrite();
@@ -100,6 +109,14 @@ function setup() {
       beforeWrite = f;
     },
   };
+}
+
+const NOW = Date.UTC(2026, 11, 7, 12, 0, 0);
+
+/** A preservation run of `federation`, open unless its token is revoked or expired. */
+function seedPreservationRun(db: DatabaseSync, id: string, federation: string, o: { revoked?: boolean; expired?: boolean } = {}) {
+  db.prepare("INSERT INTO pipeline_runs VALUES (?, 'tenant-1', ?, ?)").run(id, o.revoked ? NOW - 1 : null, o.expired ? NOW - 1 : NOW + 1000);
+  db.prepare("INSERT INTO preservation_intake_runs VALUES ('tenant-1', ?, ?)").run(id, federation);
 }
 
 const FULL = [
@@ -595,6 +612,43 @@ describe("set-federation-preservation: the Dropbox root namespace", () => {
     expect(t.row().preservation_second_copy_root).toBe("Test Copia seguridad");
   });
 
+  it("refuses a change of the Dropbox root or namespace while a preservation run of the federation is open", async () => {
+    const t = setup();
+    await runSetFederationPreservation(options([...FULL, "--apply"]), t.providers, t.log);
+    // Closed, expired, and another federation's: none stops the change.
+    seedPreservationRun(t.db, "run-closed", "fed-1", { revoked: true });
+    seedPreservationRun(t.db, "run-expired", "fed-1", { expired: true });
+    seedPreservationRun(t.db, "run-other", "fed-2");
+    await runSetFederationPreservation(options([...base, "--dropbox-root-namespace", "42", "--apply"]), t.providers, t.log);
+    expect(t.row().preservation_second_copy_root_namespace).toBe("42");
+    seedPreservationRun(t.db, "run-open", "fed-1");
+    for (const argv of [["--dropbox-root-namespace", "43"], ["--clear-dropbox-root-namespace"], ["--second-copy-root", "Moved Root"]]) {
+      await expect(runSetFederationPreservation(options([...base, ...argv, "--apply"]), t.providers, t.log))
+        .rejects.toThrow(/preservation run open/);
+    }
+    expect(t.row()).toMatchObject({ preservation_second_copy_root_namespace: "42", preservation_second_copy_root: "Test Copia seguridad" });
+    // Another column may still change.
+    await runSetFederationPreservation(options([...base, "--min-copies", "2", "--apply"]), t.providers, t.log);
+  });
+
+  it("refuses a change of the second copy's type alone while a preservation run of the federation is open", async () => {
+    const t = setup();
+    await runSetFederationPreservation(options([...FULL, "--apply"]), t.providers, t.log);
+    seedPreservationRun(t.db, "run-open", "fed-1");
+    await expect(runSetFederationPreservation(options([...base, "--second-copy-type", "nas", "--apply"]), t.providers, t.log))
+      .rejects.toThrow(/preservation run open/);
+    expect(t.row().preservation_second_copy_type).toBe("dropbox");
+  });
+
+  it("refuses a change of the Dropbox namespace when a preservation run opens after the read", async () => {
+    const t = setup();
+    await runSetFederationPreservation(options([...FULL, "--apply"]), t.providers, t.log);
+    t.setBeforeWrite(() => seedPreservationRun(t.db, "run-open", "fed-1"));
+    await expect(runSetFederationPreservation(options([...base, "--dropbox-root-namespace", "42", "--apply"]), t.providers, t.log))
+      .rejects.toThrow(/changed after it was read/);
+    expect(t.row().preservation_second_copy_root_namespace).toBeNull();
+  });
+
   it("refuses both namespace flags together", () => {
     expect(() => parseArgs([...base, "--dropbox-root-namespace", "42", "--clear-dropbox-root-namespace"]))
       .toThrow(/not both/);
@@ -602,4 +656,4 @@ describe("set-federation-preservation: the Dropbox root namespace", () => {
   });
 });
 
-// @version v0.11.0
+// @version v0.11.1

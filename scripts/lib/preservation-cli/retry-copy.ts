@@ -4,8 +4,8 @@
  * This module runs `fisqua preservation retry-copy plan|apply`. Intake
  * (`app/lib/preservation/intake.server.ts`) retries a failed second copy
  * by itself, as copy-only runs of the version the object's Dropbox copy
- * needs next (one after the highest version a present Dropbox copy
- * verified, or v1 when none is registered), up to its attempt limit;
+ * at the federation's current destination needs next, up to its attempt
+ * limit;
  * past that limit a person asks for more with this command. It records
  * one request in `preservation_copy_retry_requests` (migration 0142) for
  * that version, which starts its attempts again: the next scheduled tick
@@ -24,11 +24,24 @@
  * platform admin, an admin of the federation's lead workspace, or a
  * steward of the federation; the request records that user's id.
  *
+ * The version asked for is the one the object's Dropbox copy at the
+ * federation's current destination needs next: one after the highest
+ * that a present Dropbox copy at `<root>/<object id>/`, in the
+ * federation's Dropbox root namespace, verified, or v1. A copy at another
+ * root, or at the same path in another namespace, does not count, so
+ * after the destination changes the request asks for v1 there, as the
+ * scheduler does.
+ *
+ * The copy attempts reported are those at that destination, as intake
+ * counts them (the destination a copy-only run's expectation records).
+ *
  * The object is refused when it is not registered in the federation, is
- * withdrawn, already has a present Dropbox copy that verified its head,
- * or when the version its Dropbox copy needs next was written by no
- * intake full run with a failed or waiting second copy (an object or
- * version registered by the command line has no spec to copy from).
+ * withdrawn, when the federation has no Dropbox second copy, when its
+ * Dropbox copy at that destination is retired (intake does not copy to a
+ * retired copy again) or already verified its head, or when the
+ * version it needs next was reported by no intake full run (done, or
+ * with a failed or waiting second copy; an object or version registered
+ * by the command line has no spec to copy from).
  * `plan` reports the object, its head, the version the Dropbox copy needs
  * next, its present copies and the copy-only attempts of that version
  * since its full run's report or the version's last request, and writes
@@ -44,7 +57,7 @@
  * and exit code 1 otherwise. An apply to production needs
  * `--confirm-production`, checked before anything is read.
  *
- * @version v0.11.0
+ * @version v0.11.1
  */
 
 import {
@@ -160,7 +173,8 @@ export async function runPreservationRetryCopy(
   const set = new ReadSet();
   const read = recording(providers.rows, set);
   const fed = (await read("federations")(
-    "SELECT id, slug, lead_tenant_id, preservation_enabled, preservation_bucket FROM federations " +
+    "SELECT id, slug, lead_tenant_id, preservation_enabled, preservation_bucket, preservation_second_copy_type, " +
+      "preservation_second_copy_root, preservation_second_copy_root_namespace FROM federations " +
       `WHERE slug = ${escapeSql(args.federation)}`,
   ))[0];
   if (!fed) throw stop(`No federation has the slug ${args.federation}`);
@@ -186,34 +200,51 @@ export async function runPreservationRetryCopy(
     const objectId = String(objectRow.id);
     const head = Number(objectRow.head_version);
     const copies = await read("preservation_copies")(
-      "SELECT id, object_id, location_type, locator, role, state, head_version_seen FROM preservation_copies " +
+      "SELECT id, object_id, location_type, locator, root_namespace, role, state, head_version_seen FROM preservation_copies " +
         `WHERE object_id = ${escapeSql(objectId)}`,
     );
     const present = copies.filter((c) => c.state === "present");
-    // The Dropbox copy advances one version at a time: the version it needs next.
-    const seen = present.filter((c) => c.location_type === "dropbox").map((c) => Number(c.head_version_seen ?? 0));
+    // The Dropbox copy at the federation's current destination advances one version at a time: the version it needs
+    // next. A copy at another root, or at the same path in another namespace, does not count.
+    const root = fed.preservation_second_copy_type === "dropbox" ? str(fed.preservation_second_copy_root) : null;
+    const namespace = str(fed.preservation_second_copy_root_namespace);
+    const locator = `${root}/${args.object}/`;
+    const atDestination = (c: Record<string, unknown>) =>
+      c.location_type === "dropbox" && c.locator === locator && str(c.root_namespace) === namespace;
+    const seen = present.filter(atDestination).map((c) => Number(c.head_version_seen ?? 0));
+    // A copy retired there was deliberately given up: intake does not copy to it again, and neither does a request.
+    const retired = copies.some((c) => c.state === "retired" && atDestination(c));
     const target = (seen.length === 0 ? 0 : Math.max(...seen)) + 1;
     // Intake rows are counted, not guarded: a run that reports in between does not change what the request asks.
     const runs = await providers.rows(
-      "SELECT copy_only, status, reported_at, created_at FROM preservation_intake_runs " +
+      "SELECT copy_only, status, reported_at, created_at, json_extract(expect, '$.second_copy_path') AS path, " +
+        "json_extract(expect, '$.second_copy_root_namespace') AS namespace FROM preservation_intake_runs " +
         `WHERE federation_id = ${fid} AND ocfl_id = ${escapeSql(args.object)} AND version = ${target}`,
     );
     const requests = await providers.rows(
       `SELECT requested_at FROM preservation_copy_retry_requests WHERE object_id = ${escapeSql(objectId)} AND version = ${target}`,
     );
-    const failed = runs.filter((r) => Number(r.copy_only) === 0 && (r.status === "second_copy_failed" || r.status === "second_copy_waiting"));
+    // The full run that reported the version: its second copy done (at an earlier destination), failed or waiting.
+    const failed = runs.filter((r) => Number(r.copy_only) === 0 &&
+      (r.status === "done" || r.status === "second_copy_failed" || r.status === "second_copy_waiting"));
     const since = Math.max(
       0,
       ...failed.map((r) => Number(r.reported_at ?? r.created_at)),
       ...requests.map((r) => Number(r.requested_at)),
     );
-    const attempts = runs.filter((r) => Number(r.copy_only) === 1 && Number(r.created_at) >= since).length;
+    // Attempts are counted per destination, as intake counts them.
+    const attempts = runs.filter((r) => Number(r.copy_only) === 1 && Number(r.created_at) >= since &&
+      r.path === locator && str(r.namespace) === namespace).length;
     report.object = { ocflId: args.object, id: objectId, state: str(objectRow.state), head, version: target, copies: present.length, attempts };
     if (objectRow.state !== "active") refusals.push({ ref: args.object, reason: `the object ${args.object} is ${String(objectRow.state)}` });
-    else if (target > head) {
-      refusals.push({ ref: args.object, reason: `the object ${args.object} already has a present Dropbox copy of its head, v${head}` });
+    else if (root === null || root === "") {
+      refusals.push({ ref: args.object, reason: `the federation ${federation.slug} has no Dropbox second copy to copy ${args.object} to` });
+    } else if (retired) {
+      refusals.push({ ref: args.object, reason: `the Dropbox copy of ${args.object} at the federation's Dropbox destination is retired; intake does not copy to it again` });
+    } else if (target > head) {
+      refusals.push({ ref: args.object, reason: `the object ${args.object} already has a present Dropbox copy of its head, v${head}, at the federation's Dropbox destination` });
     } else if (failed.length === 0) {
-      refusals.push({ ref: args.object, reason: `v${target} of ${args.object}, the version its Dropbox copy needs next, was written by no intake run whose second copy failed or waits, so there is no intake run to copy it from` });
+      refusals.push({ ref: args.object, reason: `v${target} of ${args.object}, the version its Dropbox copy needs next, was reported by no intake full run, so there is no intake run to copy it from` });
     } else {
       requestId = registryId("retry-copy", objectId, target, now);
     }
@@ -267,4 +298,4 @@ export async function runPreservationRetryCopy(
   return finish();
 }
 
-// @version v0.11.0
+// @version v0.11.1

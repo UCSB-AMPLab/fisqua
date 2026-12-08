@@ -5,7 +5,8 @@
  * scheduled call to it. A federation with `preservation_enabled` is read
  * into one JSON document (`federation`, `generatedAt`, `counts`, `objects`,
  * `versions`, `copies`, `events`), the events in `occurred_at` order, whatever
- * the page size of the reads; a federation without the flag is not read.
+ * the page size of the reads, two copies at one path in two Dropbox
+ * namespaces included; a federation without the flag is not read.
  * Each page's query reads through an index that matches its ORDER BY (no
  * temporary sort), federation discovery is paged too, and a federation
  * whose dump would pass the query budget is stopped, logged and left out
@@ -30,7 +31,7 @@
  * Requests go through a stub `fetch`; no test makes a network call. Every
  * value here is a test value.
  *
- * @version v0.11.0
+ * @version v0.11.1
  */
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { DUPLICATE_RECHECK_CRON, SWEEP_CRON } from "../../app/lib/scheduled-dispatch";
@@ -194,6 +195,22 @@ describe("buildRegistryDump", () => {
     for (const q of reads) expect(q, q).toMatch(/LIMIT \?/);
   });
 
+  it("pages two copies at one path in two Dropbox namespaces across a page boundary, and skips neither", async () => {
+    await seedRegistry();
+    for (const [id, ns] of [["d-personal", null], ["d-team", "42"]] as const) {
+      await run(
+        "INSERT INTO preservation_copies (id, tenant_id, object_id, location_type, locator, role, created_at, updated_at, root_namespace) VALUES (?, ?, 'o-1', 'dropbox', 'Root/co-test-t001/', 'offsite', 1, 1, ?)",
+        id, DEFAULT_TEST_TENANT_ID, ns,
+      );
+    }
+    const fed = { id: DEFAULT_TEST_FEDERATION_ID, slug: "neogranadina" };
+    for (const pageSize of [1, 2, 3, 4]) {
+      const paged = await buildRegistryDump(env.DB, fed, NOW, { pageSize });
+      expect(paged.copies.map((c: any) => c.id), `page size ${pageSize}`).toEqual(["c-1", "c-2", "c-3", "c-4", "d-personal", "d-team"]);
+      expect(paged.counts.copies).toBe(6);
+    }
+  });
+
   it("does not read the bag-era tables or the intake tables", async () => {
     await seedRegistry();
     const prepared: string[] = [];
@@ -319,7 +336,7 @@ describe("index use", () => {
       versions: await plan(DUMP_SQL.versions.first, ["f", 500]),
       versionsNext: await plan(DUMP_SQL.versions.next, ["f", "", 0, 500]),
       copies: await plan(DUMP_SQL.copies.first, ["f", 500]),
-      copiesNext: await plan(DUMP_SQL.copies.next, ["f", "", "", "", 500]),
+      copiesNext: await plan(DUMP_SQL.copies.next, ["f", "", "", "", "", 500]),
       events: await plan(DUMP_SQL.events.first, ["f", 500]),
       eventsNext: await plan(DUMP_SQL.events.next, ["f", 0, "", 500]),
       federations: await plan(DUMP_SQL.federations.first, [500]),
@@ -508,4 +525,4 @@ describe("the Worker's scheduled handler", () => {
   });
 });
 
-// @version v0.11.0
+// @version v0.11.1

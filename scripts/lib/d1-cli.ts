@@ -105,14 +105,18 @@
  * config sets it. An operator must never set it. The cap holds whatever either says.
  *
  * Readers that make exactly one attempt and so do not go through
- * `runD1`, the export's (`./export-cli/d1.ts`), use the same limits
- * through `guardOf` (the guard in force), `assertProductionReadCap` (the
- * cap, before anything is sent) and `runLockedRead` (one attempt through
- * the helper, waiting while the port is held). `scripts/deploy.mjs`,
+ * `runD1`, the export's (`./export-cli/d1.ts`) and the publish command's
+ * (`./publish-cli/wrangler.ts`), use the same limits through `guardOf`
+ * (the guard in force), `assertProductionReadCap` (the cap, before
+ * anything is sent) and `runLockedRead` (one attempt through the helper,
+ * waiting while the port is held). `runLockedReadAsync` is the same
+ * attempt for a caller that runs its processes without blocking, as the
+ * publish command does: its exec and wait return promises. Both read the
+ * helper's busy and time-limit exits the same way. `scripts/deploy.mjs`,
  * which cannot import this module, runs the helper itself with the same
  * port, time limit, pacing file and gap; a test keeps them equal.
  *
- * @version v0.9.0
+ * @version v0.11.1
  */
 import { execFileSync, type StdioOptions } from "node:child_process";
 import * as fs from "node:fs";
@@ -487,6 +491,47 @@ export function guardOf(option: D1RunOptions["guard"]): ReadGuard | null {
 
 const exitStatus = (err: unknown) => (err as { status?: unknown })?.status;
 
+/** The helper's arguments for one attempt at the read `args`, which start with `"wrangler"`. */
+function helperArgs(g: ReadGuard, args: string[]): string[] {
+  return [
+    PRODUCTION_LOCK_HELPER,
+    String(g.port),
+    String(g.timeoutMs),
+    path.join(g.dir, LAST_NAME),
+    String(g.gapMs),
+    ...g.wrangler,
+    ...args.slice(1),
+  ];
+}
+
+/**
+ * Reads a failed helper run: returns when another process held the port
+ * (saying so once), throws a `D1CommandError` when the helper stopped the
+ * attempt at its time limit, and throws the error itself otherwise.
+ */
+function lockFailure(err: unknown, g: ReadGuard, what: string, log: (line: string) => void, state: { waiting: boolean }): void {
+  const status = exitStatus(err);
+  if (status === LOCK_BUSY_EXIT) {
+    if (!state.waiting) {
+      log(`Another process is reading production D1 (it holds 127.0.0.1:${g.port}); waiting for it to finish.`);
+      state.waiting = true;
+    }
+    return;
+  }
+  if (status === LOCK_TIMEOUT_EXIT) {
+    const text = wranglerFailure(err).text;
+    throw new D1CommandError(
+      `The production read ran past its time limit of ${Math.round(g.timeoutMs / 1000)} s and was stopped; ` +
+        `it is not run again: ${text}\nOn: ${what.slice(0, 300)}`,
+      null,
+      text,
+      1,
+      false,
+    );
+  }
+  throw err;
+}
+
 /**
  * One attempt at a production read through the lock helper, which paces
  * it; waits while another process holds the port.
@@ -501,40 +546,13 @@ function lockedAttempt(
   execOptions: D1ExecOptions,
   state: { waiting: boolean },
 ): string {
-  const helperArgs = [
-    PRODUCTION_LOCK_HELPER,
-    String(g.port),
-    String(g.timeoutMs),
-    path.join(g.dir, LAST_NAME),
-    String(g.gapMs),
-    ...g.wrangler,
-    ...args.slice(1),
-  ];
+  const commandArgs = helperArgs(g, args);
   for (;;) {
     try {
-      return exec(process.execPath, helperArgs, execOptions);
+      return exec(process.execPath, commandArgs, execOptions);
     } catch (err) {
-      const status = exitStatus(err);
-      if (status === LOCK_BUSY_EXIT) {
-        if (!state.waiting) {
-          log(`Another process is reading production D1 (it holds 127.0.0.1:${g.port}); waiting for it to finish.`);
-          state.waiting = true;
-        }
-        wait(LOCK_POLL_MS);
-        continue;
-      }
-      if (status === LOCK_TIMEOUT_EXIT) {
-        const text = wranglerFailure(err).text;
-        throw new D1CommandError(
-          `The production read ran past its time limit of ${Math.round(g.timeoutMs / 1000)} s and was stopped; ` +
-            `it is not run again: ${text}\nOn: ${what.slice(0, 300)}`,
-          null,
-          text,
-          1,
-          false,
-        );
-      }
-      throw err;
+      lockFailure(err, g, what, log, state);
+      wait(LOCK_POLL_MS);
     }
   }
 }
@@ -576,6 +594,52 @@ export function runLockedRead(
   const { exec = defaultExec, wait = sleep, log = (l) => console.error(l), ...execOptions } = options;
   const what = flagValue(args, "--command") ?? args.slice(1).join(" ");
   return lockedAttempt(g, args, what, exec, wait, log, execOptions, { waiting: false });
+}
+
+/** Runs a command without blocking and resolves with its stdout, or rejects as a failed process does (with `status`, `stdout` and `stderr`). */
+export type D1AsyncExec = (command: string, args: string[]) => Promise<string>;
+
+/** Thrown when the caller is interrupted before a queued production read is sent: nothing was sent. */
+export class D1ReadInterrupted extends Error {
+  constructor(what: string) {
+    super(`Ctrl-C: the production read was waiting for the read lock and was not sent.\nOn: ${what.slice(0, 300)}`);
+    this.name = "D1ReadInterrupted";
+  }
+}
+
+/**
+ * `runLockedRead` for a caller that cannot block the thread: one attempt
+ * at a production read under the lock helper, run by `exec`, waiting with
+ * `wait` while another process holds the port, and throwing a
+ * `D1CommandError` when the helper stops the attempt at its time limit.
+ * `interrupted` is asked before each try, the first included: once it
+ * answers true the read is not sent and a `D1ReadInterrupted` is thrown,
+ * so a caller whose `wait` ends early on an interrupt stops waiting at
+ * once. `args` start with `"wrangler"`, which `g.wrangler` stands for.
+ */
+export async function runLockedReadAsync(
+  g: ReadGuard,
+  args: string[],
+  exec: D1AsyncExec,
+  options: { wait?: (ms: number) => Promise<void>; log?: (line: string) => void; interrupted?: () => boolean } = {},
+): Promise<string> {
+  const {
+    wait = (ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)),
+    log = (l) => console.error(l),
+    interrupted = () => false,
+  } = options;
+  const what = flagValue(args, "--command") ?? args.slice(1).join(" ");
+  const commandArgs = helperArgs(g, args);
+  const state = { waiting: false };
+  for (;;) {
+    if (interrupted()) throw new D1ReadInterrupted(what);
+    try {
+      return await exec(process.execPath, commandArgs);
+    } catch (err) {
+      lockFailure(err, g, what, log, state);
+      await wait(LOCK_POLL_MS);
+    }
+  }
 }
 
 /** Runs `wrangler d1 execute` and returns its stdout; see the module header for retries and production limits. */
@@ -660,3 +724,5 @@ export function runD1Json<T>(args: string[], options: D1RunOptions = {}): D1Resu
   if (start < 0) throw new Error(`wrangler produced no JSON output: ${out.slice(0, 200)}`);
   return JSON.parse(out.slice(start)) as D1ResultSet<T>[];
 }
+
+// @version v0.11.1

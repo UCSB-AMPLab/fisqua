@@ -209,7 +209,7 @@
  *   npx tsx scripts/fisqua.ts preservation intake-cleared apply --target production --federation <slug> --volume <code> \
  *     --actor-email <email> --confirm-production
  *
- * @version v0.11.0
+ * @version v0.11.1
  */
 
 import { execFileSync } from "node:child_process";
@@ -333,9 +333,21 @@ function workerVersion(target: ExportTarget): string | null {
  * started, when presses wait for that to return (`InterruptGate`).
  */
 function publishProviders(target: "staging" | "production", log: (line: string) => void): PublishProviders {
-  const wrangler = publishWrangler(target);
   const gate = new InterruptGate();
   let wake: (() => void) | null = null;
+  // One wait for the follow and for a read queued on the production read
+  // lock; a press wakes it, so a queued read is dropped at once.
+  const sleep = (ms: number) =>
+    new Promise<void>((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        wake = null;
+        resolve();
+      };
+      const timer = setTimeout(done, ms);
+      wake = done;
+    });
+  const wrangler = publishWrangler(target, undefined, undefined, { wait: sleep, log, interrupted: () => gate.cancels() });
   process.on("SIGINT", () => {
     const action = gate.press();
     if (action === "exit") process.exit(130);
@@ -355,16 +367,7 @@ function publishProviders(target: "staging" | "production", log: (line: string) 
       const res = await fetch(url, { redirect: "manual", signal: AbortSignal.timeout(30_000) });
       return { status: res.status };
     },
-    sleep: (ms) =>
-      new Promise((resolve) => {
-        const done = () => {
-          clearTimeout(timer);
-          wake = null;
-          resolve();
-        };
-        const timer = setTimeout(done, ms);
-        wake = done;
-      }),
+    sleep,
     interrupted: () => gate.interrupted(),
     now: () => Date.now(),
     newId: () => randomUUID(),
@@ -602,4 +605,4 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   });
 }
 
-// @version v0.11.0
+// @version v0.11.1

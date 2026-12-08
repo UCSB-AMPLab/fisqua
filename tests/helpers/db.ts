@@ -13,7 +13,7 @@
  * here so downstream test files share a single import surface for
  * tenant-aware fixtures.
  *
- * @version v0.11.0
+ * @version v0.11.1
  */
 import { env } from "cloudflare:test";
 import { drizzle } from "drizzle-orm/d1";
@@ -1038,6 +1038,16 @@ export async function applyMigrations() {
   // above. `tests/schema/preservation-intake-migration.test.ts` checks
   // the indexes against the file.
   for (const statement of PRESERVATION_INTAKE_DDL) {
+    await db.prepare(statement).run();
+  }
+
+  // Migration 0145: a BEFORE INSERT trigger on each table whose rows are
+  // kept for good, so INSERT OR REPLACE cannot overwrite a row. Run after
+  // every table it names exists. cleanDatabase() leaves them in place:
+  // a DELETE runs no INSERT trigger.
+  // `tests/schema/append-only-no-replace-migration.test.ts` checks the
+  // copy against the file.
+  for (const statement of APPEND_ONLY_NO_REPLACE_DDL) {
     await db.prepare(statement).run();
   }
 }
@@ -2317,12 +2327,15 @@ const PRESERVATION_DDL: readonly string[] = [
   last_check_result TEXT CHECK (last_check_result IS NULL OR last_check_result IN ('pass', 'fail', 'partial')),
   last_check_at INTEGER,
   last_check_recorded_at INTEGER,
+  root_namespace TEXT CHECK (root_namespace IS NULL OR (location_type = 'dropbox' AND length(root_namespace) BETWEEN 1 AND 20
+    AND root_namespace NOT GLOB '*[^0-9]*')),
   CHECK ((last_check_event_id IS NULL) = (last_check_result IS NULL) AND (last_check_event_id IS NULL) = (last_check_at IS NULL)
     AND (last_check_event_id IS NULL) = (last_check_recorded_at IS NULL)),
   FOREIGN KEY (tenant_id, object_id) REFERENCES preservation_objects(tenant_id, id) ON DELETE RESTRICT,
   FOREIGN KEY (tenant_id, object_id, head_version_seen) REFERENCES preservation_versions(tenant_id, object_id, number) ON DELETE RESTRICT
 );`,
-  `CREATE UNIQUE INDEX IF NOT EXISTS preservation_copies_location_idx ON preservation_copies(object_id, location_type, locator);`,
+  // The location index counts the Dropbox namespace (migration 0146).
+  `CREATE UNIQUE INDEX IF NOT EXISTS preservation_copies_location_idx ON preservation_copies(object_id, location_type, locator, COALESCE(root_namespace, ''));`,
   `CREATE UNIQUE INDEX IF NOT EXISTS preservation_copies_tenant_key_idx ON preservation_copies(tenant_id, object_id, id);`,
   `CREATE INDEX IF NOT EXISTS preservation_copies_status_idx ON preservation_copies(object_id, state, last_check_result, last_check_at, location_type, role, head_version_seen);`,
   `CREATE TABLE IF NOT EXISTS preservation_events (
@@ -2488,4 +2501,50 @@ BEGIN
 END;`,
 ];
 
-// @version v0.11.0
+/**
+ * Migration 0145's triggers, copied from the file word for word: one
+ * BEFORE INSERT trigger per append-only table, refusing an insert whose
+ * primary key is already in the table.
+ * `tests/schema/append-only-no-replace-migration.test.ts` checks the
+ * copy against the file.
+ */
+const APPEND_ONLY_NO_REPLACE_DDL: readonly string[] = [
+  `CREATE TRIGGER IF NOT EXISTS audit_log_no_replace
+BEFORE INSERT ON audit_log
+WHEN EXISTS (SELECT 1 FROM audit_log WHERE id = NEW.id)
+BEGIN
+  SELECT RAISE(ABORT, 'audit_log is append-only');
+END;`,
+  `CREATE TRIGGER IF NOT EXISTS authority_operations_no_replace
+BEFORE INSERT ON authority_operations
+WHEN EXISTS (SELECT 1 FROM authority_operations WHERE id = NEW.id)
+BEGIN
+  SELECT RAISE(ABORT, 'authority_operations is append-only');
+END;`,
+  `CREATE TRIGGER IF NOT EXISTS changelog_no_replace
+BEFORE INSERT ON changelog
+WHEN EXISTS (SELECT 1 FROM changelog WHERE id = NEW.id)
+BEGIN
+  SELECT RAISE(ABORT, 'changelog is append-only');
+END;`,
+  `CREATE TRIGGER IF NOT EXISTS tasks_no_replace
+BEFORE INSERT ON tasks
+WHEN EXISTS (SELECT 1 FROM tasks WHERE id = NEW.id)
+BEGIN
+  SELECT RAISE(ABORT, 'tasks are kept');
+END;`,
+  `CREATE TRIGGER IF NOT EXISTS task_records_no_replace
+BEFORE INSERT ON task_records
+WHEN EXISTS (SELECT 1 FROM task_records WHERE task_id = NEW.task_id AND record_type = NEW.record_type AND record_id = NEW.record_id)
+BEGIN
+  SELECT RAISE(ABORT, 'task_records is append-only');
+END;`,
+  `CREATE TRIGGER IF NOT EXISTS task_events_no_replace
+BEFORE INSERT ON task_events
+WHEN EXISTS (SELECT 1 FROM task_events WHERE id = NEW.id)
+BEGIN
+  SELECT RAISE(ABORT, 'task_events is append-only');
+END;`,
+];
+
+// @version v0.11.1

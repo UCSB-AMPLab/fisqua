@@ -57,7 +57,7 @@
  * federations still go. `DUMP_CRON` is the daily cron string; the Worker
  * runs `runRegistryDump` on it.
  *
- * @version v0.11.0
+ * @version v0.11.1
  */
 
 import { AwsClient } from "aws4fetch";
@@ -139,7 +139,9 @@ export const MAX_QUERIES_PER_INVOCATION = 900;
  * and copies carry no federation, so each is read, restricted to the
  * federation's objects by a subquery, in pages of its own: versions
  * ordered by (`object_id`, `number`), their primary key, and copies by
- * (`object_id`, `location_type`, `locator`), their unique location index.
+ * (`object_id`, `location_type`, `locator`, the Dropbox namespace with
+ * none as the empty string), their unique location index (migration
+ * 0146), so two copies at one path in two namespaces are two keys.
  * One object with many versions therefore cannot make a single result too
  * large. Every paged read has a `first` query with no cursor, so no value
  * is assumed to be the lowest (an event may be dated before 1970), and a `next` query that
@@ -149,7 +151,7 @@ export const MAX_QUERIES_PER_INVOCATION = 900;
  * `events` (federation id, after `occurred_at`, after id, limit); `versions`
  * next (federation id, after object id, after number, limit) and `copies`
  * next (federation id, after object id, after location type, after
- * locator, limit).
+ * locator, after namespace, limit).
  */
 export const DUMP_SQL = {
   federations: {
@@ -171,10 +173,11 @@ export const DUMP_SQL = {
   copies: {
     first:
       "SELECT * FROM preservation_copies WHERE object_id IN (SELECT id FROM preservation_objects WHERE federation_id = ?) " +
-      "ORDER BY object_id, location_type, locator LIMIT ?",
+      "ORDER BY object_id, location_type, locator, COALESCE(root_namespace, '') LIMIT ?",
     next:
       "SELECT * FROM preservation_copies WHERE object_id IN (SELECT id FROM preservation_objects WHERE federation_id = ?) " +
-      "AND (object_id, location_type, locator) > (?, ?, ?) ORDER BY object_id, location_type, locator LIMIT ?",
+      "AND (object_id, location_type, locator, COALESCE(root_namespace, '')) > (?, ?, ?, ?) " +
+      "ORDER BY object_id, location_type, locator, COALESCE(root_namespace, '') LIMIT ?",
   },
   events: {
     first: "SELECT * FROM preservation_events WHERE federation_id = ? ORDER BY occurred_at, id LIMIT ?",
@@ -256,8 +259,8 @@ export async function buildRegistryDump(
 
   const objects = await keyset(DUMP_SQL.objects, (r) => [r.id]);
   const versions = await keyset(DUMP_SQL.versions, (r) => [r.object_id, r.number]);
-  const copies = await keyset(DUMP_SQL.copies, (r) => [r.object_id, r.location_type, r.locator]);
-  // Copies are paged by their unique location and listed by id.
+  const copies = await keyset(DUMP_SQL.copies, (r) => [r.object_id, r.location_type, r.locator, r.root_namespace ?? ""]);
+  // Copies are paged by their unique location (the Dropbox namespace a part of it) and listed by id.
   copies.sort((a, b) => (a.id as string < (b.id as string) ? -1 : a.id === b.id ? 0 : 1));
   const events = await keyset(DUMP_SQL.events, (r) => [r.occurred_at, r.id]);
 
@@ -404,4 +407,4 @@ export async function runRegistryDump(
   return { status: "done", federations: out, undumped: 0 };
 }
 
-// @version v0.11.0
+// @version v0.11.1

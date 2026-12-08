@@ -79,7 +79,7 @@ import { d1Read } from "./d1-limits";
 const migrationFile = (name: string) => readFileSync(fileURLToPath(new URL(`../../drizzle/${name}`, import.meta.url)), "utf8");
 const migrations = [
   "0130_preservation_registry.sql", "0133_preservation_unit_per_workspace.sql", "0141_preservation_ocfl_registry.sql",
-  "0144_federation_dropbox_root_namespace.sql",
+  "0144_federation_dropbox_root_namespace.sql", "0146_preservation_copy_namespace.sql",
 ].map(migrationFile);
 const NOW = 1_795_824_000_000; // 2026-11-28
 const BUCKET = "neogranadina-preservation-staging";
@@ -368,7 +368,7 @@ describe("register plan and apply", () => {
       id: registryId("copy", oid, "b2", `${BUCKET}/${N1}/`), tenant_id: "t-member", object_id: oid, location_type: "b2",
       locator: `${BUCKET}/${N1}/`, role: "canonical", object_lock: "none", retain_until: null, state: "present",
       head_version_seen: 1, created_at: NOW, updated_at: NOW,
-      last_check_event_id: null, last_check_result: null, last_check_at: null, last_check_recorded_at: null,
+      last_check_event_id: null, last_check_result: null, last_check_at: null, last_check_recorded_at: null, root_namespace: null,
     });
     const events = rowsOf(db, "SELECT * FROM preservation_events WHERE object_id = ? ORDER BY kind", oid);
     expect(events.map(({ detail: _detail, ...rest }) => rest)).toEqual([
@@ -1272,6 +1272,39 @@ describe("a Dropbox copy of a registered object", () => {
     db.exec("UPDATE federations SET preservation_second_copy_root_namespace = '42' WHERE id = 'fed-1'");
     expect((await runDropbox(db, dir, { apply: true, rootNamespace: "42" })).report.outcome).toBe("verified");
     expect(dropboxCopies(db).map((c) => c.ocfl_id)).toEqual([N1]);
+  });
+
+  it("registers a personal-space copy at the path of a team copy whose id was derived without its namespace", async () => {
+    const { db } = await registered();
+    const dir = await dropbox([[N1, [V1]]]);
+    // A team copy registered before copies recorded their namespace: migration 0146 gave it the namespace and kept the
+    // id, derived from the object, the location type and the locator alone.
+    const object = rowsOf(db, "SELECT id, tenant_id FROM preservation_objects WHERE ocfl_id = ?", N1)[0] as Record<string, string>;
+    const locator = `${DBX}/${N1}/`;
+    const oldId = registryId("copy", object.id, "dropbox", locator);
+    db.prepare(
+      "INSERT INTO preservation_copies (id, tenant_id, object_id, location_type, locator, role, state, head_version_seen, created_at, updated_at, root_namespace) " +
+        "VALUES (?, ?, ?, 'dropbox', ?, 'offsite', 'present', 1, 1, 1, '42')",
+    ).run(oldId, object.tenant_id, object.id, locator);
+    // The federation's second copy is now the same path in the personal space.
+    db.exec("UPDATE federations SET preservation_second_copy_root_namespace = NULL WHERE id = 'fed-1'");
+    expect((await runDropbox(db, dir, { apply: true })).report.outcome).toBe("verified");
+    expect(rowsOf(db, "SELECT id = ? AS old, root_namespace FROM preservation_copies WHERE location_type = 'dropbox' ORDER BY root_namespace", oldId))
+      .toEqual([{ old: 0, root_namespace: null }, { old: 1, root_namespace: "42" }]);
+  });
+
+  it("records the namespace a Dropbox copy is read in, and takes the same path in another namespace as another copy", async () => {
+    const { db } = await registered();
+    const dir = await dropbox([[N1, [V1]]]);
+    expect((await runDropbox(db, dir, { apply: true })).report.outcome).toBe("verified");
+    db.exec("UPDATE federations SET preservation_second_copy_root_namespace = '42' WHERE id = 'fed-1'");
+    const r = await runDropbox(db, dir, { apply: true, rootNamespace: "42" });
+    expect(r.report.outcome).toBe("verified");
+    expect(rowsOf(db, "SELECT locator, root_namespace, head_version_seen FROM preservation_copies WHERE location_type = 'dropbox' ORDER BY root_namespace"))
+      .toEqual([
+        { locator: `${DBX}/${N1}/`, root_namespace: null, head_version_seen: 1 },
+        { locator: `${DBX}/${N1}/`, root_namespace: "42", head_version_seen: 1 },
+      ]);
   });
 });
 
