@@ -16,9 +16,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - **The lead role in Spanish.** The Spanish interface named a project's lead three ways, "Líder", "Responsable" and "Coordinador", depending on the page. It now says "Coordinador" throughout, and the dashboard's role line reads "Coordinación de N proyectos".
 - **Second copies after a Dropbox destination change.** Each Dropbox copy is now recorded with its root namespace. Copy retries, the check for an earlier version and `fisqua preservation retry-copy` work at the federation's current root and namespace, so a version copied only to an earlier destination is copied again to the current one, and a report for another destination is held for review. Fisqua no longer keeps a retry declined because of a setting once the setting is corrected, and reaches every federation's retries even when another federation's are declined. `set-federation-preservation` refuses a change to the second copy while a preservation run is open.
-- **Interrupted fixity checks.** A check that the operator interrupts is recorded as interrupted, not as a timeout.
-- **Append-only records.** An insert that would replace a row of the audit log, the authority operations ledger, the change log or the task tables is refused.
-- **The publish command's production reads.** The publish command now reads production under the same lock, row cap and pacing as the other commands, and you can cancel a read waiting for the lock with Ctrl-C.
+- **Append-only records.** An insert that reuses the id of an existing row of the audit log, the authority operations ledger, the change log or the task tables is refused.
+- **The publish command's production reads.** The publish command now reads production under the same lock and pacing as the other commands, and you can cancel a read waiting for the lock with Ctrl-C.
 
 Migrations 0145 and 0146 are forward-only.
 
