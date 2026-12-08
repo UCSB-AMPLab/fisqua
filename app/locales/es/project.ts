@@ -146,7 +146,7 @@ export default {
     member_added: "{{email}} agregado al proyecto.",
     roles_updated: "Roles actualizados.",
     role_required: "Se requiere al menos un rol.",
-    cannot_remove_lead: "No se puede eliminar a un coordinador.",
+    cannot_remove_lead: "No se puede eliminar a un coordinador del proyecto.",
     member_removed: "Miembro eliminado.",
     unknown_action: "Acción desconocida.",
     at_least_one_url: "Ingresa al menos una URL de manifiesto.",

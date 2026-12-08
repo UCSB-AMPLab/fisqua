@@ -87,7 +87,7 @@ export default {
   // Comment attribution pills
   pillSystem: "Sistema",
   pill_admin: "Admin",
-  pill_lead: "Líder",
+  pill_lead: "Coordinador",
   pill_reviewer: "Revisor",
   pill_cataloguer: "Catalogador",
   quoteSource: "Citado del catálogo de este espacio de trabajo",

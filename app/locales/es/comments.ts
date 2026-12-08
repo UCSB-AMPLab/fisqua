@@ -20,7 +20,7 @@ export default {
   roles: {
     catalogador: "Catalogador",
     revisor: "Revisor",
-    lead: "Responsable",
+    lead: "Coordinador",
   },
   timestamps: {
     hace_un_momento: "Hace un momento",

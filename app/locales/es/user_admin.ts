@@ -137,7 +137,7 @@ export default {
   role_label: "Rol",
   select_project: "Seleccionar proyecto...",
   select_role: "Seleccionar rol...",
-  role_lead: "Responsable",
+  role_lead: "Coordinador",
   role_reviewer: "Revisor",
   assign: "Asignar",
   remove: "Eliminar",
