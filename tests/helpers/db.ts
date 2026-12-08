@@ -1040,6 +1040,16 @@ export async function applyMigrations() {
   for (const statement of PRESERVATION_INTAKE_DDL) {
     await db.prepare(statement).run();
   }
+
+  // Migration 0145: a BEFORE INSERT trigger on each table whose rows are
+  // kept for good, so INSERT OR REPLACE cannot overwrite a row. Run after
+  // every table it names exists. cleanDatabase() leaves them in place:
+  // a DELETE runs no INSERT trigger.
+  // `tests/schema/append-only-no-replace-migration.test.ts` checks the
+  // copy against the file.
+  for (const statement of APPEND_ONLY_NO_REPLACE_DDL) {
+    await db.prepare(statement).run();
+  }
 }
 
 /**
@@ -2488,6 +2498,52 @@ END;`,
 BEFORE DELETE ON task_events
 BEGIN
   SELECT RAISE(ABORT, 'task_events is immutable');
+END;`,
+];
+
+/**
+ * Migration 0145's triggers, copied from the file word for word: one
+ * BEFORE INSERT trigger per append-only table, refusing an insert whose
+ * primary key is already in the table.
+ * `tests/schema/append-only-no-replace-migration.test.ts` checks the
+ * copy against the file.
+ */
+const APPEND_ONLY_NO_REPLACE_DDL: readonly string[] = [
+  `CREATE TRIGGER IF NOT EXISTS audit_log_no_replace
+BEFORE INSERT ON audit_log
+WHEN EXISTS (SELECT 1 FROM audit_log WHERE id = NEW.id)
+BEGIN
+  SELECT RAISE(ABORT, 'audit_log is append-only');
+END;`,
+  `CREATE TRIGGER IF NOT EXISTS authority_operations_no_replace
+BEFORE INSERT ON authority_operations
+WHEN EXISTS (SELECT 1 FROM authority_operations WHERE id = NEW.id)
+BEGIN
+  SELECT RAISE(ABORT, 'authority_operations is append-only');
+END;`,
+  `CREATE TRIGGER IF NOT EXISTS changelog_no_replace
+BEFORE INSERT ON changelog
+WHEN EXISTS (SELECT 1 FROM changelog WHERE id = NEW.id)
+BEGIN
+  SELECT RAISE(ABORT, 'changelog is append-only');
+END;`,
+  `CREATE TRIGGER IF NOT EXISTS tasks_no_replace
+BEFORE INSERT ON tasks
+WHEN EXISTS (SELECT 1 FROM tasks WHERE id = NEW.id)
+BEGIN
+  SELECT RAISE(ABORT, 'tasks are kept');
+END;`,
+  `CREATE TRIGGER IF NOT EXISTS task_records_no_replace
+BEFORE INSERT ON task_records
+WHEN EXISTS (SELECT 1 FROM task_records WHERE task_id = NEW.task_id AND record_type = NEW.record_type AND record_id = NEW.record_id)
+BEGIN
+  SELECT RAISE(ABORT, 'task_records is append-only');
+END;`,
+  `CREATE TRIGGER IF NOT EXISTS task_events_no_replace
+BEFORE INSERT ON task_events
+WHEN EXISTS (SELECT 1 FROM task_events WHERE id = NEW.id)
+BEGIN
+  SELECT RAISE(ABORT, 'task_events is append-only');
 END;`,
 ];
 
