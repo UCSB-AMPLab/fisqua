@@ -5,25 +5,38 @@
  * coalesced digest the sweep sends to each due recipient, the sign-in
  * link, the two project invitations, and the notice to an operator that a
  * workspace's stored scanner keys were erased. Colombian Spanish, tú-form,
- * composed from meaning rather than translated phrase by phrase. The
- * digest keeps the decisions surface's vocabulary: the pending items are
- * "preguntas", and "planteaste" covers both a filed proposal and a
- * duplicate question a colleague opened.
+ * composed from meaning rather than translated phrase by phrase. The four task groups name no
+ * person: the reader is «tú» and whoever acted appears by name beside
+ * each item, so the headings carry no gendered forms.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 export default {
   digestSubject_one: "{{count}} novedad en {{appName}}",
   digestSubject_other: "{{count}} novedades en {{appName}}",
   intro: "Esto es lo que ha pasado desde tu último resumen.",
-  ruledHeading_one: "Se resolvió {{count}} pregunta que planteaste",
-  ruledHeading_other: "Se resolvieron {{count}} preguntas que planteaste",
-  commentHeading_one:
-    "Hay comentarios nuevos en {{count}} pregunta en la que participaste",
-  commentHeading_other:
-    "Hay comentarios nuevos en {{count}} preguntas en las que participaste",
-  filedHeading_one: "{{count}} propuesta nueva espera tu decisión",
-  filedHeading_other: "{{count}} propuestas nuevas esperan tu decisión",
+  taskInReviewHeading_one: "{{count}} tarea espera tu revisión",
+  taskInReviewHeading_other: "{{count}} tareas esperan tu revisión",
+  taskSentBackHeading_one: "Te devolvieron {{count}} tarea",
+  taskSentBackHeading_other: "Te devolvieron {{count}} tareas",
+  taskAssignedHeading_one: "Te asignaron {{count}} tarea",
+  taskAssignedHeading_other: "Te asignaron {{count}} tareas",
+  taskApprovedHeading_one: "Se aprobó tu trabajo en {{count}} tarea",
+  taskApprovedHeading_other: "Se aprobó tu trabajo en {{count}} tareas",
+  taskEditedSuffix: "con cambios",
+  // La revisión de una propuesta de registro, para quien la propuso.
+  proposalRuledHeading_one: "Se revisó {{count}} propuesta de registro que hiciste",
+  proposalRuledHeading_other: "Se revisaron {{count}} propuestas de registro que hiciste",
+  proposalOutcome_approved: "Aprobada",
+  proposalOutcome_edited: "Aprobada con cambios",
+  proposalOutcome_declined: "Rechazada",
+  proposalOutcome_sent_back: "Devuelta a ti",
+  // Comentarios en una tarea.
+  taskCommentHeading_one: "Hay comentarios nuevos en {{count}} tarea en la que participas",
+  taskCommentHeading_other: "Hay comentarios nuevos en {{count}} tareas en las que participas",
+  // Respuestas en un hilo de comentarios sobre un registro.
+  threadReplyHeading_one: "Hay respuestas nuevas en {{count}} hilo de comentarios en el que participaste",
+  threadReplyHeading_other: "Hay respuestas nuevas en {{count}} hilos de comentarios en los que participaste",
   manageLine:
     "Puedes cambiar la frecuencia de estos resúmenes, o desactivarlos, en la configuración de tu cuenta.",
   accountLinkLabel: "Configuración de la cuenta",
@@ -83,4 +96,4 @@ export default {
     "No se podrá vincular ningún equipo Captua con este espacio de trabajo hasta que se guarden claves nuevas.",
 } as const;
 
-// @version v0.9.0
+// @version v0.12.0

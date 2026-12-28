@@ -11,24 +11,40 @@
  * the page's, and because the surface namespaces assume page chrome around
  * them that an email does not have.
  *
- * The digest speaks the decisions surface's language: pending
- * decisions are "questions", and the three groups mirror the three
- * Tier-1 events (a question you raised was ruled; new comments on a
- * thread you took part in; new proposals awaiting your ruling).
+ * The digest has a group per event: on tasks (waiting for your review,
+ * sent back, assigned, approved, commented on), on record proposals, and
+ * in comment threads on records. `taskEditedSuffix` follows an item the
+ * reviewer approved with a changed result.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 export default {
   digestSubject_one: "{{count}} update in {{appName}}",
   digestSubject_other: "{{count}} updates in {{appName}}",
   intro: "Here is what has happened since your last summary.",
-  ruledHeading_one: "{{count}} question you raised was ruled",
-  ruledHeading_other: "{{count}} questions you raised were ruled",
-  commentHeading_one: "New comments on {{count}} question you have taken part in",
-  commentHeading_other:
-    "New comments on {{count}} questions you have taken part in",
-  filedHeading_one: "{{count}} new proposal awaits your ruling",
-  filedHeading_other: "{{count}} new proposals await your ruling",
+  taskInReviewHeading_one: "{{count}} task is waiting for your review",
+  taskInReviewHeading_other: "{{count}} tasks are waiting for your review",
+  taskSentBackHeading_one: "{{count}} task was sent back to you",
+  taskSentBackHeading_other: "{{count}} tasks were sent back to you",
+  taskAssignedHeading_one: "{{count}} task was assigned to you",
+  taskAssignedHeading_other: "{{count}} tasks were assigned to you",
+  taskApprovedHeading_one: "Your work on {{count}} task was approved",
+  taskApprovedHeading_other: "Your work on {{count}} tasks was approved",
+  // After an item the reviewer approved with a changed result.
+  taskEditedSuffix: "with changes",
+  // A record proposal's ruling, told to its proposer.
+  proposalRuledHeading_one: "{{count}} record you proposed was reviewed",
+  proposalRuledHeading_other: "{{count}} records you proposed were reviewed",
+  proposalOutcome_approved: "Approved",
+  proposalOutcome_edited: "Approved with changes",
+  proposalOutcome_declined: "Declined",
+  proposalOutcome_sent_back: "Sent back to you",
+  // Comments on a task.
+  taskCommentHeading_one: "New comments on {{count}} task you are taking part in",
+  taskCommentHeading_other: "New comments on {{count}} tasks you are taking part in",
+  // Replies in a comment thread on a record.
+  threadReplyHeading_one: "New replies in {{count}} comment thread you have taken part in",
+  threadReplyHeading_other: "New replies in {{count}} comment threads you have taken part in",
   manageLine:
     "You can change how often you receive these summaries, or turn them off, in your account settings.",
   accountLinkLabel: "Account settings",
@@ -84,4 +100,4 @@ export default {
   keysErasedPairing: "No unit can be paired with this workspace until new keys are stored for it.",
 } as const;
 
-// @version v0.9.0
+// @version v0.12.0

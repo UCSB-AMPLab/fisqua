@@ -7,18 +7,30 @@
  * description, and one user for each part the tests play: a lead, two
  * cataloguers, a volunteer, two Reviewers, a federation steward and a
  * Reviewer who is a member workspace's admin but no steward; in the
- * second test tenant, a project and a description of its own. Actors
- * are built by hand, since the person loader with standings comes
- * later.
+ * second test tenant, a project and a description of its own. Each
+ * person's standing is stored, and so are the lead's project membership,
+ * the steward's federation membership and the member admin's flag, since
+ * a move asks them again when it is written; their actors are built by
+ * hand.
  *
  * `envCtx` builds the `EnvelopeContext` for an actor (or a program, with
  * null), over a registry of the fixture kinds, with tenant switches the
  * test may override. The read helpers return task records, events and
  * journal rows in the order they were written.
  *
+ * `giveTask` files a segmentation or description task through the
+ * envelope and gives it to a person, for the cataloguing screens'
+ * suites.
+ *
+ * `seedTaskRow` writes one `tasks` row straight to the table, with
+ * defaults that satisfy its checks (a fixture-note task on a
+ * description, filed by a person, assigned when it has an assignee), so
+ * a suite can test what reads a task without going through the
+ * envelope's moves and what they write besides the row.
+ *
  * Every value here is a test value.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { drizzle } from "drizzle-orm/d1";
 import { env } from "cloudflare:test";
@@ -27,8 +39,10 @@ import * as schema from "../../app/db/schema";
 import type { Tenant } from "../../app/context";
 import type { TaskActor } from "../../app/lib/tasks/contract";
 import type { EnvelopeContext } from "../../app/lib/tasks/envelope.server";
-import { buildRegistry, type KindRegistry } from "../../app/lib/tasks/registry.server";
-import { DEFAULT_TEST_TENANT_ID, SECOND_TEST_TENANT_ID } from "./db";
+import { buildRegistry, TASK_KINDS, type KindRegistry } from "../../app/lib/tasks/registry.server";
+import { fileTask } from "../../app/lib/tasks/envelope.server";
+import type { Standing } from "../../app/lib/validation/enums";
+import { DEFAULT_TEST_FEDERATION_ID, DEFAULT_TEST_TENANT_ID, SECOND_TEST_TENANT_ID } from "./db";
 import { createTestUser } from "./auth";
 import { createTestRepository } from "./repositories";
 import { createTestDescription } from "./descriptions";
@@ -81,6 +95,13 @@ export async function seedTaskWorld(): Promise<TaskWorld> {
     steward: await user("steward", SECOND_TEST_TENANT_ID),
     memberAdminReviewer: await user("member-admin"),
   };
+  for (const [name, id] of Object.entries(ids)) {
+    const standing = name === "vol" ? "volunteer" : name === "lead" || name.startsWith("cat") ? "cataloguer" : "reviewer";
+    await env.DB.prepare("INSERT INTO workspace_standings (tenant_id, user_id, standing, set_at) VALUES (?, ?, ?, 1)").bind(DEFAULT_TEST_TENANT_ID, id, standing).run();
+  }
+  // What makes the steward and the member admin what their actors say, as a move reads it again when it is written.
+  await env.DB.prepare("INSERT INTO federation_memberships (id, user_id, federation_id, role, created_at) VALUES (?, ?, ?, 'steward', 1)").bind(crypto.randomUUID(), ids.steward, DEFAULT_TEST_FEDERATION_ID).run();
+  await env.DB.prepare("UPDATE users SET is_admin = 1 WHERE id = ?").bind(ids.memberAdminReviewer).run();
   const repo = await createTestRepository();
   const descId = (await createTestDescription({ repositoryId: repo.id, title: "Escritura", scopeContent: "Antes" })).id;
   const descB = (await createTestDescription({ repositoryId: repo.id, title: "Otra escritura", scopeContent: "Antes" })).id;
@@ -90,6 +111,7 @@ export async function seedTaskWorld(): Promise<TaskWorld> {
   const project = (id: string, tenantId: string, by: string) =>
     env.DB.prepare("INSERT INTO projects (id, tenant_id, name, created_by, created_at, updated_at) VALUES (?, ?, 'Project', ?, 1, 1)").bind(id, tenantId, by).run();
   await project(projectId, DEFAULT_TEST_TENANT_ID, ids.lead);
+  await env.DB.prepare("INSERT INTO project_members (id, project_id, user_id, role, created_at) VALUES (?, ?, ?, 'lead', 1)").bind(crypto.randomUUID(), projectId, ids.lead).run();
   await project(otherProjectId, SECOND_TEST_TENANT_ID, ids.steward);
   const otherRepo = await createTestRepository({ tenantId: SECOND_TEST_TENANT_ID, code: "co-other" });
   const otherDescId = (await createTestDescription({ repositoryId: otherRepo.id, tenantId: SECOND_TEST_TENANT_ID })).id;
@@ -156,6 +178,72 @@ export const journalForRecord = (recordId: string) =>
 export const description = async (id: string) =>
   (await db().select().from(schema.descriptions).where(eq(schema.descriptions.id, id)).get())!;
 
+/**
+ * Writes one task row directly and returns its id. `projectId` and
+ * `originUserId` are required; an assignee with no `assignedBy` is
+ * taken as assigned by the filer.
+ */
+export async function seedTaskRow(
+  over: Partial<schema.TaskRow> & Pick<schema.TaskRow, "projectId" | "originUserId">,
+): Promise<string> {
+  const now = Date.now();
+  const assigned = over.assigneeId != null;
+  const row: schema.TaskRow = {
+    id: crypto.randomUUID(),
+    tenantId: DEFAULT_TEST_TENANT_ID,
+    kind: "records.fixture-note",
+    subjectType: "description",
+    subjectId: crypto.randomUUID(),
+    volumeDescriptionId: null,
+    originKind: "person",
+    originLabel: null,
+    originRef: null,
+    assigneeId: null,
+    assignedBy: assigned ? over.originUserId : null,
+    assignedAt: assigned ? now : null,
+    reviewerId: null,
+    reviewerPool: null,
+    reviewRequired: null,
+    reviewOutcome: null,
+    stewardRequired: false,
+    state: assigned ? "assigned" : "backlog",
+    result: null,
+    writeId: crypto.randomUUID(),
+    createdAt: now,
+    updatedAt: now,
+    closedAt: null,
+    ...over,
+  };
+  await db().insert(schema.tasks).values(row);
+  return row.id;
+}
+
+/**
+ * Files a task of a registered kind (segmentation, description) on
+ * `subject` and gives it to `to`, as a program filing, so a suite of the
+ * cataloguing screens can set up someone's work in one call. Returns the
+ * task id.
+ */
+export async function giveTask(
+  kind: "cataloguing.segmentation" | "cataloguing.description",
+  projectId: string,
+  subject: { type: "volume" | "entry"; id: string },
+  to: { userId: string; standing?: Standing },
+  opts: { reviewerId?: string } = {},
+): Promise<string> {
+  const out = await fileTask(envCtx(null, { kinds: TASK_KINDS }), {
+    kind,
+    projectId,
+    subject,
+    origin: { kind: "program", label: "test" },
+    originUserId: to.userId,
+    assignTo: { userId: to.userId, standing: to.standing ?? "cataloguer" },
+    reviewerId: opts.reviewerId,
+  });
+  if (!out.ok) throw new Error(out.reason);
+  return out.taskId;
+}
+
 export const count = async (table: string) => (await env.DB.prepare(`SELECT COUNT(*) AS n FROM ${table}`).first<{ n: number }>())!.n;
 
-// @version v0.10.0
+// @version v0.12.0

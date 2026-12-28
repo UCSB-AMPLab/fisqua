@@ -4,11 +4,12 @@
  * This suite pins `buildRegistry`, `TASK_KINDS`, `kindAvailable` and
  * `kindOf` from `app/lib/tasks/registry.server.ts`, and pins at compile
  * time that the kind contract has no field for a subject state: a task
- * never holds its subject's own state.
+ * never holds its subject's own state. A kind with no label key, the
+ * i18n key of the name the digest shows, is refused.
  *
  * Every value here is a test value.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { describe, it, expect, expectTypeOf } from "vitest";
 import { buildRegistry, kindAvailable, kindOf, TASK_KINDS } from "../../app/lib/tasks/registry.server";
@@ -19,6 +20,10 @@ import { fixtureAfterKind, fixtureKind } from "../helpers/task-kinds";
 const t = (over: Parameters<typeof makeTenantContext>[0]) => makeTenantContext(over);
 
 describe("the registry of kinds", () => {
+  it("refuses a kind with no label key", () => {
+    expect(() => buildRegistry([fixtureKind({ labelKey: "" })])).toThrow("Task kind records.fixture-note: no label key");
+  });
+
   it("buildRegistry refuses a duplicate kind", () => {
     expect(() => buildRegistry([fixtureKind(), fixtureKind()])).toThrow(/duplicate/);
   });
@@ -45,8 +50,24 @@ describe("the registry of kinds", () => {
     expect(kindOf("records.nothing", kinds)).toBeNull();
   });
 
-  it("TASK_KINDS is empty", () => {
-    expect([...TASK_KINDS.keys()]).toEqual([]);
+  it("TASK_KINDS holds segmentation, description, the four query kinds, possible duplicates and splits, description creation, capture QC, the page check, the follow-ups and the headings of an index", () => {
+    expect([...TASK_KINDS.keys()]).toEqual([
+      "cataloguing.segmentation",
+      "cataloguing.description",
+      "records.reading",
+      "authorities.reading",
+      "records.name-form",
+      "authorities.name-form",
+      "authorities.duplicate-pair",
+      "authorities.split",
+      "authorities.proposal",
+      "cataloguing.promotion",
+      "capture.qc",
+      "capture.page-check",
+      "records.follow-up",
+      "authorities.follow-up",
+      "authorities.heading",
+    ]);
     expect(kindOf("records.fixture-note")).toBeNull();
   });
 
@@ -67,4 +88,4 @@ describe("the registry of kinds", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.12.0

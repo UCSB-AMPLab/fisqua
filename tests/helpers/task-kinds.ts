@@ -17,9 +17,11 @@
  *     `setFixtureDone`.
  *
  * Both take overrides, so a test can change the scope, the hooks or the
- * flags of the contract.
+ * flags of the contract. Both name `FIXTURE_LABEL_KEY` as their label
+ * key, an existing key that reads in English and Spanish, so a test can
+ * read the kind's name through the translator.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
@@ -29,10 +31,13 @@ import { composeJournalEntry, journalFor } from "../../app/lib/stewardship.serve
 
 type Note = { text: string };
 
+export const FIXTURE_LABEL_KEY = "work:kind.cataloguing.segmentation";
+
 export function fixtureKind(over: Partial<TaskKindContract<Note>> & { scope?: ReviewScope } = {}): TaskKindContract<Note> {
   const { scope = "workspace", ...rest } = over;
   return {
     kind: "records.fixture-note",
+    labelKey: FIXTURE_LABEL_KEY,
     module: "records",
     requires: [],
     subjectTypes: ["description"],
@@ -82,6 +87,7 @@ export function fixtureAfterKind(over: Partial<TaskKindContract<null>> & { scope
   const { scope: _scope, ...rest } = over;
   return {
     kind: "records.fixture-check",
+    labelKey: FIXTURE_LABEL_KEY,
     module: "records",
     requires: [],
     subjectTypes: ["description"],
@@ -101,4 +107,4 @@ export function fixtureAfterKind(over: Partial<TaskKindContract<null>> & { scope
   };
 }
 
-// @version v0.10.0
+// @version v0.12.0
