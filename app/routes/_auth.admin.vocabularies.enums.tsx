@@ -13,9 +13,11 @@
  * FK chain. Migration 0067 narrowed that scope one level:
  * the filter is now `authorityScope(...)`, the federation plus the
  * ownership arm (shared records, or this tenant's own), spelt out at
- * each query site. Nothing changes while every record is shared.
+ * each query site. Nothing changes while every record is shared. A
+ * role's usage counts the links from entries in the project description
+ * editor too (`entry_entities`, `entry_places`, which carry the tenant).
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
 import { useState } from "react";
@@ -119,6 +121,9 @@ export async function loader({ request, context }: Route.LoaderArgs) {
       .groupBy(descriptionEntities.role)
       .all();
     for (const row of rows) usageMap.set(row.role, row.count);
+    // Links from entries in the project description editor use the roles too.
+    const entryRows = await db.all<{ role: string; count: number }>(sql`SELECT role, count(*) AS count FROM entry_entities WHERE tenant_id = ${tenant.id} GROUP BY role`);
+    for (const row of entryRows) usageMap.set(row.role, (usageMap.get(row.role) ?? 0) + row.count);
   } else if (vocabParam === "place-roles") {
     const rows = await db
       .select({
@@ -131,6 +136,8 @@ export async function loader({ request, context }: Route.LoaderArgs) {
       .groupBy(descriptionPlaces.role)
       .all();
     for (const row of rows) usageMap.set(row.role, row.count);
+    const entryRows = await db.all<{ role: string; count: number }>(sql`SELECT role, count(*) AS count FROM entry_places WHERE tenant_id = ${tenant.id} GROUP BY role`);
+    for (const row of entryRows) usageMap.set(row.role, (usageMap.get(row.role) ?? 0) + row.count);
   } else if (vocabParam === "entity-types") {
     const rows = await db
       .select({
@@ -581,4 +588,4 @@ export default function EnumVocabularyPage({
   );
 }
 
-// @version v0.9.0
+// @version v0.12.0

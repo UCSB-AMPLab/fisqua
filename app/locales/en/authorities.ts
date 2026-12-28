@@ -9,9 +9,15 @@
  * agnostic; the record-type-specific field labels come from the caller's
  * own namespace.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 export default {
+  // "Make a task" on a person's or place's page.
+  makeATaskMerge: "Merge with another record…",
+  makeATaskSplit: "Split this record…",
+  makeATaskOtherCode: "Code of the other record",
+  makeATaskNoRecord: "No other record has that code.",
+  makeATaskHasTask: "This record already has an open task of this kind.",
   // Merge workbench — page head
   mergeEyebrowEntities: "Authorities · Entities",
   mergeEyebrowPlaces: "Authorities · Places",
@@ -72,6 +78,23 @@ export default {
   mergeErrorRelationCollision:
     "Nothing was merged. After the merge, {{entity}} would hold two links to {{description}} as {{role}} that point to the same side of a relation.",
 
+  // Merge — refused because it changes more links than can be saved in one step
+  mergeTooLarge: "Nothing was merged. Fisqua cannot save this many link changes in one step.",
+
+  // Merge — refused because of the entries linked to the records
+  entryLinkMergeSelf: "Nothing was merged. A record cannot be merged into itself.",
+  entryLinkMergeNotVisible_one:
+    "Nothing was merged. 1 entry in another workspace is linked to the record being merged away, and the record being kept is not available in that workspace.",
+  entryLinkMergeNotVisible_other:
+    "Nothing was merged. {{count}} entries in other workspaces are linked to the record being merged away, and the record being kept is not available in those workspaces.",
+  entryLinkMergeCollision:
+    "Nothing was merged. The entry “{{title}}” is linked to both records as {{role}}, and the two links have different details. Make the links agree on the entry, or remove one, and merge again.",
+  entryLinkMergeCollisionHidden_one:
+    "Nothing was merged. 1 entry you cannot open is linked to both records in one role, and the two links have different details. Someone with access to that entry has to make the links agree, or remove one, before the merge.",
+  entryLinkMergeCollisionHidden_other:
+    "Nothing was merged. {{count}} entries you cannot open are linked to both records in one role, and on each of them the two links have different details. Someone with access to those entries has to make the links agree, or remove one, before the merge.",
+  entryLinkMergeChanged: "Nothing was merged. The entries linked to these records changed after you opened the page. Reload the page and try again.",
+
   // Merge — conflict state
   conflictTitle: "This record changed since you opened it",
   conflictBody:
@@ -104,6 +127,11 @@ export default {
   // Split — divide descriptions
   splitDivideHeading: "Divide linked descriptions",
   splitDivideNote: "Checked descriptions move to the new record",
+  splitEntriesHeading: "Divide linked entries",
+  splitEntryHidden: "An entry you cannot open",
+  splitEntriesNote: "Checked entries move to the new record",
+  splitEntriesMore_one: "Show 1 more entry",
+  splitEntriesMore_other: "Show {{count}} more entries",
   splitDestNew: "New record",
   splitDestOriginal: "Original",
 
@@ -155,6 +183,7 @@ export default {
   errorNamesIdentical: "The two records need distinct names.",
   errorUnassigned: "Every field must be assigned before splitting.",
   errorGeneric: "Something went wrong. Try again.",
+  noCodePrefix: "This workspace has no prefix for the codes of new records yet. A Fisqua operator can set it.",
   // Possible-duplicates worklist
   dupHeading: "Possible duplicates",
   dupIntro:
@@ -182,9 +211,6 @@ export default {
   dupLinksMeta: "{{count}} links",
 
   // Operation history
-  histHeading: "Operation history",
-  histBackToRecord: "Back to record",
-  histEmpty: "No operations recorded for this record.",
   histMergedInto: "Merged into {{name}}",
   histMergedFrom: "Merged from {{name}}",
   histSplitInto: "Split into {{name}}",
@@ -192,14 +218,12 @@ export default {
   histSeparate: "Marked not a duplicate of {{name}}",
   histDeleted: "Record deleted",
   histResolved: "Creation provenance recorded",
-  histUnknownRecord: "an unknown record",
   histDetailMoved: "{{count}} links moved",
   histDetailDropped: "{{count}} conflicting links captured",
   histDetailLeft: "{{count}} links left behind",
   dupShowing: "Showing {{shown}} of {{total}}",
   dupTabEntities: "Entities",
   dupTabPlaces: "Places",
-  histShowingLatest: "Showing the latest {{shown}} of {{total}} operations",
 
   // Linked-descriptions worklist (detail-page redesign)
   wlSearchPlaceholder: "Search titles and codes…",
@@ -218,7 +242,7 @@ export default {
   wlToggleCard: "Show or hide linked description details",
   wlCardLoading: "Loading details…",
   wlCardError: "These details could not be loaded.",
-  // Filter pill group labels (round 3)
+  // Filter pill group labels
   wlFilterByRole: "Filter by role:",
   wlFilterByRepo: "Filter by repository:",
   // Unfold snippet — source tiers, expansion, and multi-match steppers
@@ -241,7 +265,7 @@ export default {
   // Evidence for a merge of two entity records: a fact and the
   // descriptions that show it. A shared name is never evidence.
   merge_evidence: {
-    // By record type, as the pair page asks its question.
+    // By record type, as the page of the pair's task asks its question.
     facts_heading: {
       person: "What shows they are the same person?",
       family: "What shows they are the same family?",
@@ -319,4 +343,4 @@ export default {
   },
 } as const;
 
-// @version v0.9.0
+// @version v0.12.0

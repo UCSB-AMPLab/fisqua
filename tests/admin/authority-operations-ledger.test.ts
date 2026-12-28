@@ -6,8 +6,8 @@
  * migration 0057. The canonical entity/place merge and
  * split sites are the full-page workbench routes
  * (`entities.$id.merge`, `entities.$id.split`, and the place
- * counterparts) — the old `$id` intents were removed (review round 1,
- * DEFECT 1) because they wrote reason-less ledger rows. Delete remains
+ * counterparts) — the `$id` detail actions take no merge or
+ * split, so no ledger row is written without a reason. Delete remains
  * on the `$id` detail actions. The contract pinned:
  *
  *   - one ledger row per operation, with the right
@@ -40,7 +40,7 @@
  * user is a lead-tenant admin, i.e. a federation steward, so the
  * requireFederationSteward gate on every mutation passes.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -307,7 +307,7 @@ describe("authority_operations — entities", () => {
     expect(created!.displayName).toBe("Parent (new)");
   });
 
-  it("entity split skips foreign junction ids and counts only verified rows", async () => {
+  it("entity split refuses foreign junction ids and writes nothing", async () => {
     const { ctxUser } = await seedAdmin();
     const parent = await createTestEntity({
       id: "ent-idor",
@@ -360,20 +360,17 @@ describe("authority_operations — entities", () => {
       }),
       context: buildContext(ctxUser),
       params: { id: "ent-idor" },
-    } as any)) as Response;
-    expect(res.status).toBe(302);
+    } as any)) as any;
+    expect(res).toMatchObject({ ok: false, error: "conflict" });
 
-    const rows = await ledgerRows();
-    expect(rows.length).toBe(1);
-    const newId = rows[0].targetId!;
-    // Only the owned link was moved and counted.
-    expect(JSON.parse(rows[0].detail!).movedLinks).toBe(1);
+    // A crafted id refuses the split whole: no ledger row, the owned link stays.
+    expect(await ledgerRows()).toEqual([]);
     const own = await db()
       .select()
       .from(schema.descriptionEntities)
       .where(eq(schema.descriptionEntities.id, "link-own"))
       .get();
-    expect(own!.entityId).toBe(newId);
+    expect(own!.entityId).toBe("ent-idor");
     // The foreign junction row was never reassigned.
     const foreign = await db()
       .select()
@@ -622,7 +619,7 @@ describe("authority_operations — places", () => {
     expect(created!.displayName).toBe("Parent (new)");
   });
 
-  it("place split skips foreign junction ids and counts only verified rows", async () => {
+  it("place split refuses foreign junction ids and writes nothing", async () => {
     const { ctxUser } = await seedAdmin();
     const parent = await createTestPlace({
       id: "pl-idor",
@@ -672,20 +669,17 @@ describe("authority_operations — places", () => {
       }),
       context: buildContext(ctxUser),
       params: { id: "pl-idor" },
-    } as any)) as Response;
-    expect(res.status).toBe(302);
+    } as any)) as any;
+    expect(res).toMatchObject({ ok: false, error: "conflict" });
 
-    const rows = await ledgerRows();
-    expect(rows.length).toBe(1);
-    const newId = rows[0].targetId!;
-    // Only the owned link was moved and counted.
-    expect(JSON.parse(rows[0].detail!).movedLinks).toBe(1);
+    // A crafted id refuses the split whole: no ledger row, the owned link stays.
+    expect(await ledgerRows()).toEqual([]);
     const own = await db()
       .select()
       .from(schema.descriptionPlaces)
       .where(eq(schema.descriptionPlaces.id, "plink-own"))
       .get();
-    expect(own!.placeId).toBe(newId);
+    expect(own!.placeId).toBe("pl-idor");
     // The foreign junction row was never reassigned.
     const foreign = await db()
       .select()
@@ -776,6 +770,8 @@ describe("authority_operations — vocabulary merge", () => {
       await action({
         request: form({
           _action: "merge",
+          statusAsRead: "approved",
+          targetStatusAsRead: "approved",
           targetId: "vt-tgt",
           linkIds: JSON.stringify([entity.id]),
         }),
@@ -811,6 +807,9 @@ describe("authority_operations — vocabulary merge", () => {
       createdAt: now,
       updatedAt: now,
     });
+    // A split moves at least one entity.
+    const entity = await createTestEntity({ id: "ent-vt-a", entityCode: "ne-vta001", displayName: "Linked" });
+    await db().update(schema.entities).set({ primaryFunctionId: "vt-a" }).where(eq(schema.entities.id, entity.id));
 
     const { action } = await import(
       "../../app/routes/_auth.admin.vocabularies.functions.$id"
@@ -821,7 +820,8 @@ describe("authority_operations — vocabulary merge", () => {
         request: form({
           _action: "split",
           newName: "Alcalde de primer voto",
-          linkIds: "[]",
+          linkIds: JSON.stringify([entity.id]),
+          statusAsRead: "approved",
         }),
         context: buildContext(ctxUser),
         params: { id: "vt-a" },
@@ -1053,3 +1053,5 @@ describe("authority_operations — operation CHECK enum", () => {
     expect((await ledgerRows()).length).toBe(0);
   });
 });
+
+// @version v0.12.0

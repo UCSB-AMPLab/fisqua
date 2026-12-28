@@ -40,16 +40,24 @@
  * versions read, so a save of either since the read returns the
  * conflict, as in the entity merge. The stewardship journal records the
  * merge in the same batch: each link moved is an `unlink` and a `link`
- * row, each link dropped an `unlink` row (`composeLinkRepoint`,
- * `composeLinkDrop`), read from the stored link and written only while
+ * row, the moves made as one set after a guard that every link chosen
+ * is still the loser's (`composeLinksMove`; a link gone since the read
+ * refuses the merge as a conflict), each link dropped an `unlink` row
+ * (`composeLinkDrop`), read from the stored link and written only while
  * the link is still the loser's; the loser's pointer, and the
  * survivor's folded names when they change, are `update` rows with the
  * steward's note.
  *
- * @version v0.11.0
+ * The batch also moves every entry link to the loser to the survivor
+ * (`composeEntryLinkMerge`), and withdraws the loser's open
+ * possible-duplicate, split and query tasks (`composeWithdrawForRecords`),
+ * with the note "Record merged".
+ *
+ * @version v0.12.0
  */
 
 import { useTranslation } from "react-i18next";
+import { entryLinkRefusalMessage } from "~/lib/entry-link-merge-refusal";
 import { placeRoleLabel } from "~/lib/role-options";
 import { redirect, useActionData } from "react-router";
 import { tenantContext, userContext } from "../context";
@@ -131,6 +139,9 @@ export async function loader({ params, request, context }: Route.LoaderArgs) {
   return { loser, loserCards, survivor, survivorCards, roles };
 }
 
+/** The reads a refused merge batch may make to tell its cause, besides one per dropped link. */
+const MERGE_DIAGNOSIS_READS = 20;
+
 export async function action({ params, request, context }: Route.ActionArgs) {
   const { authorityScope, requireAuthorityMutation } = await import(
     "~/lib/authority-ownership.server"
@@ -147,7 +158,11 @@ export async function action({ params, request, context }: Route.ActionArgs) {
   requireAreaWork(user, "authorities");
   const tenant = context.get(tenantContext);
   requireCapability(tenant, "authorities");
-  const db = drizzle(context.cloudflare.env.DB);
+  // Every statement the action prepares is counted, so the whole merge is
+  // weighed before it is written (`fitsInvocation`).
+  const { countInvocationQueries, fitsInvocation, REQUEST_MIDDLEWARE_READS } = await import("~/lib/invocation-queries.server");
+  const counter = countInvocationQueries(context.cloudflare.env.DB);
+  const db = drizzle(counter.d1);
 
   const formData = await request.formData();
   const reason = (formData.get("reason") as string)?.trim() || "";
@@ -156,6 +171,8 @@ export async function action({ params, request, context }: Route.ActionArgs) {
   const loserId = (formData.get("loserId") as string) || params.id;
   const survivorId = formData.get("survivorId") as string;
   if (!survivorId) return { ok: false as const, error: "survivor" as const };
+  // A record merged into itself would lose every link as its own collision.
+  if (survivorId === loserId) return { ok: false as const, error: "entry_link_refusal" as const, refusal: { code: "self_merge" as const } };
 
   // Pair rule (see the entity merge): both sides must be this tenant's
   // own for the steward gate to be skipped.
@@ -219,34 +236,43 @@ export async function action({ params, request, context }: Route.ActionArgs) {
   // Each move and drop journals itself, read from the stored link at its
   // point in the batch, and only while the link is still the loser's
   // (`link-writes.server.ts`).
-  const { composeLinkDrop, composeLinkRepoint } = await import("~/lib/link-writes.server");
+  const { composeLinkDrop, composeLinksMove } = await import("~/lib/link-writes.server");
   const linkJournal = { userId: user.id, now: Date.now() };
   // The survivor's link each drop keeps in its place, as read.
   const keptLinks: Array<import("~/lib/link-writes.server").KeptLink> = [];
+  // The selected links and the survivor's links on their descriptions, in two reads however many are selected.
+  const selected = linkIds.length
+    ? await db
+        .select()
+        .from(descriptionPlaces)
+        .where(
+          and(
+            sql`${descriptionPlaces.id} IN (SELECT value FROM json_each(${JSON.stringify(linkIds)}))`,
+            eq(descriptionPlaces.placeId, loserId),
+            inArray(descriptionPlaces.descriptionId, tenantDescriptions),
+          ),
+        )
+        .all()
+    : [];
+  const selectedById = new Map(selected.map((l) => [l.id, l]));
+  const onDescriptions = [...new Set(selected.map((l) => l.descriptionId))];
+  const survivorLinks = onDescriptions.length
+    ? await db
+        .select({ id: descriptionPlaces.id, descriptionId: descriptionPlaces.descriptionId, role: descriptionPlaces.role })
+        .from(descriptionPlaces)
+        .where(and(eq(descriptionPlaces.placeId, survivorId), sql`${descriptionPlaces.descriptionId} IN (SELECT value FROM json_each(${JSON.stringify(onDescriptions)}))`))
+        .orderBy(descriptionPlaces.id)
+        .all()
+    : [];
+  // Every link chosen must still be the loser's: a merge never moves fewer than were chosen.
+  if (selected.length !== new Set(linkIds).size) {
+    return { ok: false as const, error: "conflict" as const, modifiedAt: loser.updatedAt };
+  }
+  const moving: string[] = [];
   for (const linkId of linkIds) {
-    const link = await db
-      .select()
-      .from(descriptionPlaces)
-      .where(
-        and(
-          eq(descriptionPlaces.id, linkId),
-          eq(descriptionPlaces.placeId, loserId),
-          inArray(descriptionPlaces.descriptionId, tenantDescriptions),
-        ),
-      )
-      .get();
+    const link = selectedById.get(linkId);
     if (!link) continue;
-    const conflict = await db
-      .select({ id: descriptionPlaces.id })
-      .from(descriptionPlaces)
-      .where(
-        and(
-          eq(descriptionPlaces.descriptionId, link.descriptionId),
-          eq(descriptionPlaces.placeId, survivorId),
-          eq(descriptionPlaces.role, link.role),
-        ),
-      )
-      .get();
+    const conflict = survivorLinks.find((k) => k.descriptionId === link.descriptionId && k.role === link.role);
     if (conflict) {
       droppedLinks.push(link);
       const kept = { id: conflict.id, recordId: survivorId, descriptionId: link.descriptionId, role: link.role, donorId: linkId, donorRecordId: loserId };
@@ -254,11 +280,11 @@ export async function action({ params, request, context }: Route.ActionArgs) {
       linkStatements.push(...composeLinkDrop(db, { junction: "place", kept }, linkJournal));
     } else {
       movedLinks += 1;
-      linkStatements.push(
-        ...composeLinkRepoint(db, { junction: "place", linkId, fromId: loserId, toId: survivorId }, linkJournal),
-      );
+      moving.push(linkId);
     }
   }
+  // The moves as one set, journalled, guarded that every one is still the loser's.
+  linkStatements.push(...composeLinksMove(db, { junction: "place", ids: moving, fromId: loserId, toId: survivorId }, linkJournal));
 
   let survivorVariants = survivor.nameVariants;
   if (addVariants) {
@@ -296,6 +322,16 @@ export async function action({ params, request, context }: Route.ActionArgs) {
     loserLinkCount - movedLinks - droppedLinks.length,
   );
 
+  // The entry links: refused before anything is written when a workspace
+  // has no access to the survivor or two links on one entry disagree.
+  const { planEntryLinkMerge, composeEntryLinkMergePlan, entryLinkMergeLedger, EntryLinkMergeRefusal, ENTRY_LINKS_CHANGED } = await import("~/lib/entry-link-merge.server");
+  let entryLinks: Awaited<ReturnType<typeof planEntryLinkMerge>>;
+  try {
+    entryLinks = await planEntryLinkMerge(db, "place", loserId, survivorId, { tenant, user, confined: await (await import("~/lib/volunteer.server")).isConfinedVolunteer(db, context) });
+  } catch (e) {
+    if (e instanceof EntryLinkMergeRefusal) return { ok: false as const, error: "entry_link_refusal" as const, refusal: { code: e.code, ...e.detail } };
+    throw e;
+  }
   const timestamp = Date.now();
   // Each record's new version is past the one it holds, whatever the
   // clock, so a save that read it before the merge fails after it.
@@ -366,13 +402,28 @@ export async function action({ params, request, context }: Route.ActionArgs) {
       sourceId: loserId,
       targetId: survivorId,
       userId: user.id,
-      detail: { reason, movedLinks, droppedLinks, addVariants, leftBehind },
+      detail: { reason, movedLinks, droppedLinks, addVariants, leftBehind, ...entryLinkMergeLedger(entryLinks) },
     }),
   );
+
+  // The loser's open possible-duplicate, split and query tasks go with it.
+  const { composeWithdrawForRecords } = await import("~/lib/tasks/program-withdraw");
+  // Every entry link to the record merged away names the survivor.
+  batch.push(...composeEntryLinkMergePlan(db, entryLinks));
+  batch.push(...composeWithdrawForRecords(db, { recordType: "place", ids: [loserId], gone: "merged", now: timestamp }));
+
+  // The whole merge, its batch and the reads that tell a refused batch's
+  // cause (one per dropped link, and a few more), within what one request
+  // may make; otherwise nothing is written.
+  if (!fitsInvocation(counter, batch.length + keptLinks.length + MERGE_DIAGNOSIS_READS + REQUEST_MIDDLEWARE_READS)) {
+    return { ok: false as const, error: "too_large" as const };
+  }
 
   try {
     await db.batch(batch as any);
   } catch (err) {
+    const { isBatchGuardError } = await import("~/lib/batch-guard.server");
+    if (isBatchGuardError(err, ENTRY_LINKS_CHANGED)) return { ok: false as const, error: "entry_link_refusal" as const, refusal: { code: "changed" as const } };
     // The guard failed when either record is now merged away or holds
     // another version: the same conflict as when the reads found it so.
     const now = await db
@@ -438,6 +489,12 @@ export default function PlaceMergeWorkbench({ loaderData }: Route.ComponentProps
     actionData && "error" in actionData && actionData.error === "conflict"
       ? actionData.modifiedAt
       : null;
+  const refusal =
+    actionData && "error" in actionData && actionData.error === "entry_link_refusal"
+      ? entryLinkRefusalMessage(t, actionData.refusal, (code) => placeRoleLabel(roles.labels, code))
+      : actionData && "error" in actionData && actionData.error === "too_large"
+        ? t("mergeTooLarge")
+        : null;
 
   return (
     <MergeWorkbench
@@ -451,6 +508,7 @@ export default function PlaceMergeWorkbench({ loaderData }: Route.ComponentProps
         fields: toFields(loser, loserCards.totalLinks),
       }}
       loserUpdatedAt={loser.updatedAt}
+      refusal={refusal}
       survivor={
         survivor
           ? {
@@ -473,4 +531,4 @@ export default function PlaceMergeWorkbench({ loaderData }: Route.ComponentProps
   );
 }
 
-// @version v0.11.0
+// @version v0.12.0

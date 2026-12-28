@@ -47,7 +47,7 @@
  *
  * A caller that writes nothing answers with its page's generic refusal.
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 import { sql, type SQL } from "drizzle-orm";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
@@ -248,13 +248,13 @@ export function placeLinkInsertOrFail(
   ];
 }
 
-/** Whether an error is the refusal of `entityLinkInsertOrFail` or `placeLinkInsertOrFail`. */
+/** Whether an error is the refusal of `entityLinkInsertOrFail` or `placeLinkInsertOrFail`, or of an entry link insert (`entry-links.server.ts`). */
 export function isRefusedLinkRole(err: unknown): boolean {
   for (let e: unknown = err, depth = 0; e && depth < 5; e = (e as { cause?: unknown }).cause, depth += 1) {
     const message = e instanceof Error ? e.message : String(e);
-    if (/NOT NULL constraint failed: description_(entities|places)\.role/.test(message)) return true;
+    if (/NOT NULL constraint failed: (description|entry)_(entities|places)\.role/.test(message)) return true;
   }
   return false;
 }
 
-// @version v0.11.0
+// @version v0.12.0

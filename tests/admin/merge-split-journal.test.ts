@@ -16,8 +16,8 @@
  *   - a repointed relation side whose row changed after the read (a
  *     reorder's sequence) is journalled from the stored row, as it was
  *     overwritten and as it is left;
- *   - a link moved off the loser before the batch is not moved and has
- *     no row;
+ *   - a link moved off the loser before the batch refuses the merge as
+ *     a conflict, and no row is written;
  *   - a merge whose kept link (the survivor's link that holds a dropped
  *     link's key) was removed after the read drops nothing and answers
  *     the conflict, so no relationship is lost; so does a merge whose
@@ -25,12 +25,13 @@
  *     changed after the read);
  *   - a place merge refuses a place saved since the read, as the entity
  *     merge does, and writes nothing;
- *   - a split journals each link it moves and the original's update;
+ *   - a split journals each link it moves and the original's update,
+ *     and an entity split counts the office the new record inherits;
  *   - a refused merge or split writes no row.
  *
  * Every value here is a test value.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -38,7 +39,7 @@ import { drizzle } from "drizzle-orm/d1";
 import { eq, sql } from "drizzle-orm";
 import { RouterContextProvider } from "react-router";
 import * as schema from "../../app/db/schema";
-import { applyMigrations, cleanDatabase, DEFAULT_TEST_TENANT_ID } from "../helpers/db";
+import { applyMigrations, cleanDatabase, DEFAULT_TEST_FEDERATION_ID, DEFAULT_TEST_TENANT_ID } from "../helpers/db";
 import { createTestUser } from "../helpers/auth";
 import { createTestRepository } from "../helpers/repositories";
 import { createTestDescription } from "../helpers/descriptions";
@@ -139,19 +140,24 @@ describe("an entity merge", () => {
   it("journals each moved link as unlink then link, and each dropped link as unlink", async () => {
     await post(entityMerge, loser, form(["l1", "l2"]));
     const rows = (await journalFor(descId)).map((r) => [r.kind, JSON.parse(r.diff).id, JSON.parse(r.diff).entityId]);
+    // The drop first; then the moves as one set, each link's unlink row before its link row.
     expect(rows).toEqual([
+      ["unlink", "l2", loser],
       ["unlink", "l1", loser],
       ["link", "l1", survivor],
-      ["unlink", "l2", loser],
     ]);
     for (const r of await journalFor(descId)) expect(r).toMatchObject({ userId: admin.id, runId: null, recordType: "description" });
-    expect(JSON.parse((await journalFor(descId))[1].diff)).toEqual(JSON.parse(JSON.stringify(await entityLinkRow("l1"))));
+    expect(JSON.parse((await journalFor(descId))[2].diff)).toEqual(JSON.parse(JSON.stringify(await entityLinkRow("l1"))));
   });
 
   it("takes a selection of 150 links, past D1's limit on bound values in one statement", async () => {
-    const selected = ["l1", ...Array.from({ length: 149 }, (_, i) => `absent-${i}`)];
+    const more = Array.from({ length: 148 }, (_, i) => `many-${i}`);
+    // Each in its own role, so none shares a key of the unique index with another.
+    for (const [i, id] of more.entries()) await entityLink(id, loser, `role-${i}`, null, i + 2);
+    const selected = ["l1", "l2", ...more];
     expect(await post(entityMerge, loser, form(selected))).toBeInstanceOf(Response);
     expect((await entityLinkRow("l1"))!.entityId).toBe(survivor);
+    expect((await entityLinkRow("many-147"))!.entityId).toBe(survivor);
   });
 
   it("counts a link the form names twice once in the ledger", async () => {
@@ -209,13 +215,13 @@ describe("an entity merge", () => {
     expect(entries.at(-1)!.content).toEqual(JSON.parse(JSON.stringify(await entityLinkRow("pc"))));
   });
 
-  it("a link moved off the loser before the batch is not moved and writes no row", async () => {
+  it("a link moved off the loser before the batch refuses the merge as a conflict, and writes no row", async () => {
     const other = (await createTestEntity({ entityCode: "ne-ms0003" })).id;
-    await post(entityMerge, loser, form(["l1", "l2"]), binding(`UPDATE description_entities SET entity_id = '${other}' WHERE id = 'l1'`));
+    const res = await post(entityMerge, loser, form(["l1", "l2"]), binding(`UPDATE description_entities SET entity_id = '${other}' WHERE id = 'l1'`));
+    expect(res).toMatchObject({ ok: false, error: "conflict" });
     expect((await entityLinkRow("l1"))!.entityId).toBe(other);
-    const rows = (await journalFor(descId)).map((r) => JSON.parse(r.diff).id);
-    expect(rows).not.toContain("l1");
-    expect(rows).toEqual(["l2"]);
+    expect((await entityLinkRow("l2"))!.entityId).toBe(loser);
+    expect(await allJournal()).toEqual([]);
   });
 
   it("a merge whose kept link was removed after the read drops nothing and returns the conflict", async () => {
@@ -313,9 +319,9 @@ describe("a place merge", () => {
     expect(await post(placeMerge, loser, form())).toBeInstanceOf(Response);
     const rows = (await journalFor(descId)).map((r) => [r.kind, JSON.parse(r.diff).id, JSON.parse(r.diff).placeId]);
     expect(rows).toEqual([
+      ["unlink", "p2", loser],
       ["unlink", "p1", loser],
       ["link", "p1", survivor],
-      ["unlink", "p2", loser],
     ]);
     expect(JSON.parse((await journalFor(loser))[0].diff)).toEqual({ mergedInto: { old: null, new: survivor } });
     expect(JSON.parse((await journalFor(survivor))[0].diff)).toEqual({ nameVariants: { old: "[]", new: JSON.stringify(["Hunza"]) } });
@@ -368,6 +374,23 @@ describe("a split", () => {
     expect(Object.keys(diff)).not.toContain("updatedBy");
   });
 
+  it("an entity split counts the office the new record inherits", async () => {
+    await env.DB.prepare("INSERT INTO vocabulary_terms (id, federation_id, canonical, status, entity_count, created_at, updated_at) VALUES ('t-office', ?, 'regidor', 'approved', 1, 1, 1)").bind(DEFAULT_TEST_FEDERATION_ID).run();
+    const original = (await createTestEntity({ entityCode: "ne-ms0011", displayName: "Two Regidores" })).id;
+    await env.DB.prepare("UPDATE entities SET primary_function = 'regidor', primary_function_id = 't-office' WHERE id = ?").bind(original).run();
+    await entityLink("lb", original, "creator");
+    const res = await post(entitySplit, original, {
+      reason: "two people",
+      nameA: "First",
+      nameB: "Second",
+      choices: JSON.stringify({ datesOfExistence: "original", history: "original", wikidataId: "original", viafId: "original", dbeId: "original" }),
+      linkIds: JSON.stringify(["lb"]),
+    });
+    expect(res).toBeInstanceOf(Response);
+    expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM entities WHERE primary_function_id = 't-office'").first()).toEqual({ n: 2 });
+    expect(await env.DB.prepare("SELECT entity_count AS n FROM vocabulary_terms WHERE id = 't-office'").first()).toEqual({ n: 2 });
+  });
+
   it("a place split does the same", async () => {
     const original = (await createTestPlace({ placeCode: "nl-ms0010", label: "Two Places", displayName: "Two Places" })).id;
     await placeLink("pa", original, "mentioned");
@@ -385,9 +408,10 @@ describe("a split", () => {
   });
 
   it("an entity split and a place split take a selection of 150 links", async () => {
-    const absent = Array.from({ length: 149 }, (_, i) => `absent-${i}`);
+    const absent = Array.from({ length: 149 }, (_, i) => `many-${i}`);
     const original = (await createTestEntity({ entityCode: "ne-ms0041", displayName: "Two People" })).id;
     await entityLink("lx", original, "creator");
+    for (const [i, id] of absent.entries()) await entityLink(id, original, `role-${i}`);
     expect(await post(entitySplit, original, {
       reason: "two people", nameA: "First", nameB: "Second",
       choices: JSON.stringify({ datesOfExistence: "original", history: "original", wikidataId: "original", viafId: "original", dbeId: "original" }),
@@ -396,10 +420,12 @@ describe("a split", () => {
     expect((await entityLinkRow("lx"))!.entityId).not.toBe(original);
     const place = (await createTestPlace({ placeCode: "nl-ms0041", label: "Two Places", displayName: "Two Places" })).id;
     await placeLink("px", place, "mentioned");
+    const placeLinks = absent.map((id) => `p-${id}`);
+    for (const [i, id] of placeLinks.entries()) await placeLink(id, place, `role-${i}`);
     expect(await post(placeSplit, place, {
       reason: "two places", nameA: "North", nameB: "South",
       choices: JSON.stringify({ coordinates: "original", tgnId: "original", hgisId: "original", whgId: "original" }),
-      linkIds: JSON.stringify(["px", ...absent]),
+      linkIds: JSON.stringify(["px", ...placeLinks]),
     })).toBeInstanceOf(Response);
     expect((await db().select().from(schema.descriptionPlaces).where(eq(schema.descriptionPlaces.id, "px")).get())!.placeId).not.toBe(place);
   });
@@ -424,4 +450,4 @@ describe("a split", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.12.0

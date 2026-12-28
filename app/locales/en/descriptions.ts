@@ -30,7 +30,7 @@
  * DACS's "Related archival materials" and "Processing information", RAD's
  * "Related groups of records".
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 export default {
   // Page
@@ -220,7 +220,6 @@ export default {
     acquisition: "Acquisition and Appraisal Information",
     related_materials: "Related Materials",
     conditions_access: "Conditions of Access and Use",
-    rights: "Rights Statements",
 
     // RAD-specific section labels
     edition: "Edition",
@@ -232,7 +231,6 @@ export default {
     physical_description: "Physical Description",
     publishers_series: "Publisher's Series",
     archival_description: "Archival Description",
-    standard_number: "Standard Number",
     access_points: "Access Points",
   },
 
@@ -286,9 +284,12 @@ export default {
     // Allied materials
     locationOfOriginals: "Location of originals",
     locationOfCopies: "Location of copies",
+    "locationOfOriginals.isadg": "Existence and location of originals",
+    "locationOfCopies.isadg": "Existence and location of copies",
     relatedMaterials: "Related units of description",
     "relatedMaterials.dacs": "Related archival materials",
     "relatedMaterials.rad": "Related groups of records",
+    relatedDescriptions: "Related descriptions",
     publicationNote: "Publication note",
     findingAids: "Finding aids",
 
@@ -314,7 +315,7 @@ export default {
     sectionTitle: "Section title",
     publicationTitle: "Publication title",
 
-    // Description control (RAD `standard_number` analogue lands here)
+    // Description control
     descriptionsArchivists: "Archivists",
     revisionHistory: "Revision history",
     languageOfDescription: "Language of description",
@@ -393,6 +394,8 @@ export default {
   link_confirm: "Confirm",
   link_cancel: "Cancel",
   remove_link_confirm: "Remove link with {{name}}?",
+  hidden_link_label: "A record that is no longer available in this workspace",
+  aria_remove_hidden_link: "Remove the link to a record that is no longer available in this workspace",
   remove_link_button: "Remove",
   // Refusals of a link edit or removal because of a relation between two people
   link_error_relation_side_save:
@@ -403,6 +406,21 @@ export default {
     "This link became part of a relation after you opened the page. Nothing was saved. Reload the page to see the link as it is now.",
   link_error_relation_changed_remove:
     "This link became part of a relation after you opened the page. Nothing was removed. Reload the page to see the link as it is now.",
+  // Refusals of a move on an entry's people and places (project description editor)
+  entry_link_error_link_changed:
+    "This link changed after you opened the page. Nothing was saved. Reload the page to see the link as it is now.",
+  entry_link_error_duplicate_link:
+    "This entry is already linked to this record with this role.",
+  entry_link_error_role_refused:
+    "This role is not among the approved roles. Choose another role.",
+  entry_link_error_task_changed:
+    "This entry's task is no longer yours to edit. Nothing was saved.",
+  entry_link_error_entry_changed:
+    "This entry was submitted, approved or given its description after you opened the page. Nothing was saved.",
+  entry_link_error_record_merged:
+    "This record was merged into another, or stopped being shared, after you chose it. Nothing was saved. Search for the record again.",
+  entry_link_error_not_allowed:
+    "You can't change this entry's people and places.",
   no_results: "No results found",
 
   // Draft/changelog
@@ -439,12 +457,20 @@ export default {
   // Base form: i18next falls back to it when Spanish selects the "many" category.
   error_delete_blocked:
     "Cannot delete -- {{count}} child descriptions",
+  error_delete_has_open_proposals:
+    "A record proposal waiting for review, or sent back to its proposer, cites this description. Delete it once the proposal is closed.",
+  error_delete_has_open_thread:
+    "This description has an open comment thread. You can delete it once the thread is resolved.",
+  error_delete_has_open_query:
+    "This description has an open query. You can delete it once the query is closed.",
   error_delete_has_volume:
     "This description is a volume in cataloguing. Remove the volume from its projects before deleting the description.",
   error_delete_cascade:
     "Deleting this description will remove {{entityCount}} entity links and {{placeCount}} place links.",
   error_delete_confirm:
     "Are you sure you want to delete {{title}}? This action cannot be undone.",
+  error_move_publishing:
+    "The description was not moved: a volume in it is being published, and the move would change its processing settings. Try again when it has been published.",
   error_move_children_one:
     "This description has {{count}} child that will also be moved.",
   error_move_children_other:
@@ -463,6 +489,16 @@ export default {
   success_entity_linked: "Entity linked.",
   success_place_linked: "Place linked.",
   success_link_removed: "Link removed.",
+  success_description_linked: "Description linked.",
+  success_description_link_removed: "Link removed.",
+
+  // Related descriptions (links between two descriptions of the workspace)
+  related_description_add: "Add related description",
+  related_description_error_self: "You can't relate a description to itself.",
+  related_description_error_duplicate: "These descriptions are already related.",
+  related_description_error_not_found: "That description isn't in this workspace.",
+  related_description_error_not_linked:
+    "This link was already removed. Reload the page to see the list as it is now.",
 
   // Accessibility labels
   aria_move_up: "Move up",
@@ -528,4 +564,4 @@ export default {
   next_page: "Next page",
 } as const;
 
-/* @version v0.11.0 */
+/* @version v0.12.0 */

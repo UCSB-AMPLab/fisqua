@@ -25,7 +25,7 @@
  * `preferís`, `sabés`, `tenés`, `sos`; siempre `quieres`, `prefieres`,
  * `sabes`, `tienes`, `eres`.
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 export default {
   // Página
@@ -216,7 +216,6 @@ export default {
     acquisition: "Información de adquisición y valoración",
     related_materials: "Materiales relacionados",
     conditions_access: "Condiciones de acceso y uso",
-    rights: "Declaraciones de derechos",
 
     // Etiquetas específicas de RAD
     edition: "Edición",
@@ -228,7 +227,6 @@ export default {
     physical_description: "Descripción física",
     publishers_series: "Serie del editor",
     archival_description: "Descripción archivística",
-    standard_number: "Número estándar",
     access_points: "Puntos de acceso",
   },
 
@@ -283,9 +281,12 @@ export default {
     // Materiales relacionados
     locationOfOriginals: "Localización de originales",
     locationOfCopies: "Localización de copias",
+    "locationOfOriginals.isadg": "Existencia y localización de los originales",
+    "locationOfCopies.isadg": "Existencia y localización de copias",
     relatedMaterials: "Unidades de descripción relacionadas",
     "relatedMaterials.dacs": "Materiales de archivo relacionados",
     "relatedMaterials.rad": "Grupos de documentos relacionados",
+    relatedDescriptions: "Descripciones relacionadas",
     publicationNote: "Nota de publicaciones",
     findingAids: "Instrumentos de descripción",
 
@@ -311,7 +312,7 @@ export default {
     sectionTitle: "Título de sección",
     publicationTitle: "Título de la publicación",
 
-    // Control de descripción (RAD `standard_number` cae aquí)
+    // Control de descripción
     descriptionsArchivists: "Archivistas",
     revisionHistory: "Historial de revisiones",
     languageOfDescription: "Idioma de la descripción",
@@ -390,6 +391,8 @@ export default {
   link_confirm: "Confirmar",
   link_cancel: "Cancelar",
   remove_link_confirm: "¿Eliminar vínculo con {{name}}?",
+  hidden_link_label: "Un registro que ya no está disponible en este espacio de trabajo",
+  aria_remove_hidden_link: "Eliminar vínculo con un registro que ya no está disponible en este espacio de trabajo",
   remove_link_button: "Eliminar",
   // Rechazos de una edición o eliminación de vínculo por una relación entre dos personas
   link_error_relation_side_save:
@@ -400,6 +403,21 @@ export default {
     "Este vínculo pasó a formar parte de una relación después de que abriste la página. No se guardó nada. Vuelve a cargar la página para ver el vínculo como está ahora.",
   link_error_relation_changed_remove:
     "Este vínculo pasó a formar parte de una relación después de que abriste la página. No se eliminó nada. Vuelve a cargar la página para ver el vínculo como está ahora.",
+  // Refusals of a move on an entry's people and places (project description editor)
+  entry_link_error_link_changed:
+    "Se modificó este vínculo después de que abriste la página. No se guardó nada. Vuelve a cargar la página para ver el vínculo como está ahora.",
+  entry_link_error_duplicate_link:
+    "Esta entrada ya está vinculada a este registro con este rol.",
+  entry_link_error_role_refused:
+    "Este rol no está entre los aprobados. Elige otro.",
+  entry_link_error_task_changed:
+    "Ya no te corresponde editar la tarea de esta entrada. No se guardó nada.",
+  entry_link_error_entry_changed:
+    "Después de que abriste la página, esta entrada se envió, se aprobó o se le creó la descripción. No se guardó nada.",
+  entry_link_error_record_merged:
+    "Después de que lo elegiste, este registro se fusionó con otro o dejó de estar compartido. No se guardó nada. Busca el registro de nuevo.",
+  entry_link_error_not_allowed:
+    "No puedes cambiar las personas y los lugares de esta entrada.",
   no_results: "No se encontraron resultados",
 
   // Borrador / changelog
@@ -436,12 +454,20 @@ export default {
   // Base form: i18next falls back to it when Spanish selects the "many" category.
   error_delete_blocked:
     "No se puede eliminar porque tiene {{count}} descripciones subordinadas.",
+  error_delete_has_open_proposals:
+    "Esta descripción está citada en una propuesta de registro que está en revisión o que se devolvió a quien la propuso. Podrás eliminar la descripción cuando se cierre la propuesta.",
+  error_delete_has_open_thread:
+    "Esta descripción tiene un hilo de comentarios abierto. Podrás eliminarla cuando el hilo esté resuelto.",
+  error_delete_has_open_query:
+    "Esta descripción tiene una consulta abierta. Podrás eliminarla cuando se cierre la consulta.",
   error_delete_has_volume:
     "Esta descripción tiene un volumen en el área de catalogación. Retira el volumen de los proyectos en que está antes de eliminar la descripción.",
   error_delete_cascade:
     "Al eliminar esta descripción se eliminarán {{entityCount}} vínculos con entidades y {{placeCount}} vínculos con lugares.",
   error_delete_confirm:
-    "¿Estás seguro de que deseas eliminar {{title}}? Esta acción no se puede deshacer.",
+    "¿Eliminar {{title}}? Esta acción no se puede deshacer.",
+  error_move_publishing:
+    "No se movió la descripción: se está publicando uno de sus volúmenes y, al moverla, a ese volumen se le aplicaría otra configuración de procesamiento. Vuelve a intentarlo cuando esté publicado.",
   error_move_children_one:
     "Junto con esta descripción se moverá su descripción subordinada.",
   error_move_children_other:
@@ -460,6 +486,16 @@ export default {
   success_entity_linked: "Entidad vinculada.",
   success_place_linked: "Lugar vinculado.",
   success_link_removed: "Vínculo eliminado.",
+  success_description_linked: "Descripción vinculada.",
+  success_description_link_removed: "Vínculo eliminado.",
+
+  // Descripciones relacionadas (vínculos entre dos descripciones del espacio de trabajo)
+  related_description_add: "Agregar descripción relacionada",
+  related_description_error_self: "No puedes relacionar una descripción consigo misma.",
+  related_description_error_duplicate: "Estas descripciones ya están relacionadas.",
+  related_description_error_not_found: "Esa descripción no está en este espacio de trabajo.",
+  related_description_error_not_linked:
+    "Este vínculo ya se había eliminado. Vuelve a cargar la página para ver la lista como está ahora.",
 
   // Etiquetas de accesibilidad
   aria_move_up: "Mover arriba",
@@ -525,4 +561,4 @@ export default {
   next_page: "Página siguiente",
 } as const;
 
-/* @version v0.11.0 */
+/* @version v0.12.0 */

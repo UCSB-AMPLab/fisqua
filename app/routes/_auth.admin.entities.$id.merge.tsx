@@ -19,7 +19,7 @@
  * `detail.evidence`, and the batch opens with a guard that every cited
  * link is still there, so a citation removed since the check returns
  * `evidence_stale`. The workbench has no "keep both": a pair without
- * evidence is kept apart on the duplicates card or the pair page.
+ * evidence is kept apart in a possible-duplicate task.
  *
  * Gated on the `authorities` capability like the other authority admin
  * routes; the mutation additionally follows the authority ownership
@@ -34,8 +34,8 @@
  * function the survivor does not hold moves, and a row of one it holds
  * fills the held row's empty fields and is deleted
  * (`arrivingEntityFunctions`). The ledger row names the rows moved
- * (`movedFunctions`) and gives the rows folded (`foldedFunctions`), as on
- * the decisions surface. The survivor's `updated_at` is set on every merge, even when
+ * (`movedFunctions`) and gives the rows folded (`foldedFunctions`), as a
+ * possible duplicate's merge does. The survivor's `updated_at` is set on every merge, even when
  * no names fold and no rows move, since the survivor publishes the
  * loser's retired codes and current code among its own former codes.
  *
@@ -74,8 +74,10 @@
  * left out of the journal diff.
  *
  * The stewardship journal records the merge in its batch: each link
- * moved is an `unlink` and a `link` row, each link dropped an `unlink`
- * row (`composeLinkRepoint`, `composeLinkDrop`), read from the stored
+ * moved is an `unlink` and a `link` row, the moves made as one set after
+ * a guard that every link chosen is still the loser's (`composeLinksMove`;
+ * a link gone since the read refuses the merge as a conflict), each link
+ * dropped an `unlink` row (`composeLinkDrop`), read from the stored
  * link and written only while the link is still the loser's; the
  * loser's pointer and provenance line, and the survivor's folded names
  * when they change, are `update` rows with the steward's note.
@@ -84,10 +86,16 @@
  * names another before the link it names), so a drop never meets the
  * foreign key on `related_to`, whatever order the form gives.
  *
- * @version v0.11.0
+ * The batch also moves every entry link to the loser to the survivor
+ * (`composeEntryLinkMerge`), and withdraws the loser's open
+ * possible-duplicate, split and query tasks (`composeWithdrawForRecords`),
+ * with the note "Record merged".
+ *
+ * @version v0.12.0
  */
 
 import { useTranslation } from "react-i18next";
+import { entryLinkRefusalMessage } from "~/lib/entry-link-merge-refusal";
 import { entityRoleLabel, placeRoleLabel } from "~/lib/role-options";
 import { redirect } from "react-router";
 import { useActionData } from "react-router";
@@ -102,6 +110,7 @@ import type { Route } from "./+types/_auth.admin.entities.$id.merge";
 import { evidenceErrorKey, evidenceShape, type EvidenceSide } from "~/components/admin/merge-evidence-panel";
 import type { LinkedDescriptionCardList } from "~/lib/authority-linked-context.server";
 import { isEvidenceError } from "~/lib/merge-facts";
+import { provenanceLine } from "~/lib/provenance-line";
 import { pageMeta, heading } from "../lib/page-title";
 
 export function meta(args: Route.MetaArgs) {
@@ -188,13 +197,17 @@ export async function loader({ params, request, context }: Route.LoaderArgs) {
   const roles = await readRolePickers(db, tenant.federationId, context);
 
   return {
-    loser,
+    // The page shows no sources, and they can name a record the reader cannot open.
+    loser: { ...loser, sources: null },
     loserCards,
-    survivor,
+    survivor: survivor && { ...survivor, sources: null },
     survivorCards,
     roles,
   };
 }
+
+/** The reads a refused merge batch may make to tell its cause, besides one per dropped link. */
+const MERGE_DIAGNOSIS_READS = 20;
 
 export async function action({ params, request, context }: Route.ActionArgs) {
   const { authorityScope, requireAuthorityMutation } = await import(
@@ -202,7 +215,7 @@ export async function action({ params, request, context }: Route.ActionArgs) {
   );
   const { requireAreaWork } = await import("~/lib/user-access.server");
   const { drizzle } = await import("drizzle-orm/d1");
-  const { and, eq, inArray, isNull, sql } = await import("drizzle-orm");
+  const { and, eq, inArray, sql } = await import("drizzle-orm");
   const { entities, descriptionEntities, descriptions } = await import("~/db/schema");
   const { logAuthorityOperation } = await import(
     "~/lib/authority-operations.server"
@@ -212,7 +225,11 @@ export async function action({ params, request, context }: Route.ActionArgs) {
   requireAreaWork(user, "authorities");
   const tenant = context.get(tenantContext);
   requireCapability(tenant, "authorities");
-  const db = drizzle(context.cloudflare.env.DB);
+  // Every statement the action prepares is counted, so the whole merge is
+  // weighed before it is written (`fitsInvocation`).
+  const { countInvocationQueries, fitsInvocation, REQUEST_MIDDLEWARE_READS } = await import("~/lib/invocation-queries.server");
+  const counter = countInvocationQueries(context.cloudflare.env.DB);
+  const db = drizzle(counter.d1);
 
   const formData = await request.formData();
   // The steward's note, optional: the evidence carries the reason.
@@ -221,6 +238,8 @@ export async function action({ params, request, context }: Route.ActionArgs) {
   const loserId = (formData.get("loserId") as string) || params.id;
   const survivorId = formData.get("survivorId") as string;
   if (!survivorId) return { ok: false as const, error: "survivor" as const };
+  // A record merged into itself would lose every link as its own collision.
+  if (survivorId === loserId) return { ok: false as const, error: "entry_link_refusal" as const, refusal: { code: "self_merge" as const } };
 
   // A merge rewrites BOTH sides, so the pair rule applies: no steward is
   // needed only when this tenant owns the survivor AND the loser.
@@ -315,7 +334,7 @@ export async function action({ params, request, context }: Route.ActionArgs) {
   // Each move and drop journals itself, read from the stored link at its
   // point in the batch, and only while the link is still the loser's
   // (`link-writes.server.ts`).
-  const { composeLinkDrop, composeLinkRepoint } = await import("~/lib/link-writes.server");
+  const { composeLinkDrop, composeLinksMove } = await import("~/lib/link-writes.server");
   const linkJournal = { userId: user.id, now: Date.now() };
   // The survivor's link each drop keeps in its place, as read.
   const keptLinks: Array<import("~/lib/link-writes.server").KeptLink> = [];
@@ -345,36 +364,42 @@ export async function action({ params, request, context }: Route.ActionArgs) {
   const ordered = order.ordered.map((l) => l.id);
   // Drops of links that name each other in a cycle go together, last.
   const cycleDrops: Array<import("~/lib/link-writes.server").KeptLink> = [];
+  // The selected links and the survivor's links on their descriptions, in two reads however many are selected.
+  const selected = ordered.length
+    ? await db
+        .select()
+        .from(descriptionEntities)
+        .where(
+          and(
+            sql`${descriptionEntities.id} IN (SELECT value FROM json_each(${JSON.stringify(ordered)}))`,
+            eq(descriptionEntities.entityId, loserId),
+            inArray(descriptionEntities.descriptionId, tenantDescriptions),
+          ),
+        )
+        .all()
+    : [];
+  const selectedById = new Map(selected.map((l) => [l.id, l]));
+  const onDescriptions = [...new Set(selected.map((l) => l.descriptionId))];
+  const survivorLinks = onDescriptions.length
+    ? await db
+        .select({ id: descriptionEntities.id, descriptionId: descriptionEntities.descriptionId, role: descriptionEntities.role, relatedTo: descriptionEntities.relatedTo })
+        .from(descriptionEntities)
+        .where(and(eq(descriptionEntities.entityId, survivorId), sql`${descriptionEntities.descriptionId} IN (SELECT value FROM json_each(${JSON.stringify(onDescriptions)}))`))
+        .orderBy(descriptionEntities.id)
+        .all()
+    : [];
+  // Every link chosen must still be the loser's: a merge never moves fewer than were chosen.
+  if (selected.length !== new Set(linkIds).size) {
+    return { ok: false as const, error: "conflict" as const, modifiedAt: loser.updatedAt };
+  }
+  const moving: string[] = [];
   for (const linkId of ordered) {
-    const link = await db
-      .select()
-      .from(descriptionEntities)
-      .where(
-        and(
-          eq(descriptionEntities.id, linkId),
-          eq(descriptionEntities.entityId, loserId),
-          inArray(descriptionEntities.descriptionId, tenantDescriptions),
-        ),
-      )
-      .get();
+    const link = selectedById.get(linkId);
     if (!link) continue;
     readLinks.push(link);
-    const conflict = await db
-      .select({ id: descriptionEntities.id })
-      .from(descriptionEntities)
-      .where(
-        and(
-          eq(descriptionEntities.descriptionId, link.descriptionId),
-          eq(descriptionEntities.entityId, survivorId),
-          eq(descriptionEntities.role, link.role),
-          // The unique index takes the link a relation side names
-          // (migration 0125): a side only sharing a role is no collision.
-          link.relatedTo === null
-            ? isNull(descriptionEntities.relatedTo)
-            : eq(descriptionEntities.relatedTo, link.relatedTo),
-        ),
-      )
-      .get();
+    // The unique index takes the link a relation side names
+    // (migration 0125): a side only sharing a role is no collision.
+    const conflict = survivorLinks.find((k) => k.descriptionId === link.descriptionId && k.role === link.role && k.relatedTo === link.relatedTo);
     if (conflict) {
       droppedLinks.push(link);
       repointed.push({ droppedId: linkId, keptId: conflict.id });
@@ -386,12 +411,12 @@ export async function action({ params, request, context }: Route.ActionArgs) {
     } else {
       movedLinks += 1;
       movedTo.set(linkId, survivorId);
-      linkStatements.push(
-        ...composeLinkRepoint(db, { junction: "entity", linkId, fromId: loserId, toId: survivorId }, linkJournal),
-      );
+      moving.push(linkId);
     }
   }
 
+  // The moves as one set, journalled, guarded that every one is still the loser's.
+  linkStatements.push(...composeLinksMove(db, { junction: "entity", ids: moving, fromId: loserId, toId: survivorId }, linkJournal));
   linkStatements.push(...composeCycleDrops(db, cycleDrops, linkJournal));
 
   // The other side of each relation whose loser side was dropped names
@@ -490,6 +515,16 @@ export async function action({ params, request, context }: Route.ActionArgs) {
     { id: survivorId, version: survivor.updatedAt, unmerged: true, functionIds: survivorFunctions.map((r) => r.id) },
   ];
 
+  // The entry links: refused before anything is written when a workspace
+  // has no access to the survivor or two links on one entry disagree.
+  const { planEntryLinkMerge, composeEntryLinkMergePlan, entryLinkMergeLedger, EntryLinkMergeRefusal, ENTRY_LINKS_CHANGED } = await import("~/lib/entry-link-merge.server");
+  let entryLinks: Awaited<ReturnType<typeof planEntryLinkMerge>>;
+  try {
+    entryLinks = await planEntryLinkMerge(db, "entity", loserId, survivorId, { tenant, user, confined: await (await import("~/lib/volunteer.server")).isConfinedVolunteer(db, context) });
+  } catch (e) {
+    if (e instanceof EntryLinkMergeRefusal) return { ok: false as const, error: "entry_link_refusal" as const, refusal: { code: e.code, ...e.detail } };
+    throw e;
+  }
   const timestamp = Date.now();
   // Each record's new version is past the one read, whatever the clock,
   // so a save that read it before the merge fails after it.
@@ -497,7 +532,7 @@ export async function action({ params, request, context }: Route.ActionArgs) {
   const survivorVersion = nextVersion(survivor.updatedAt, timestamp);
   // The provenance line's date is the acting member's calendar day.
   const now = formatIsoDateTime(timestamp, requestTimeZone(request)).slice(0, 10);
-  const sourceNote = `Merged into ${survivor.displayName} (${survivor.entityCode}) on ${now}`;
+  const sourceNote = provenanceLine("Merged into", survivor.displayName, survivor.entityCode, now);
 
   const loserSources = loser.sources ? `${loser.sources}\n${sourceNote}` : sourceNote;
   const { composeJournalEntry } = await import("~/lib/stewardship.server");
@@ -579,13 +614,30 @@ export async function action({ params, request, context }: Route.ActionArgs) {
       sourceId: loserId,
       targetId: survivorId,
       userId: user.id,
-      detail: { reason, movedLinks, droppedLinks, addVariants, leftBehind, movedFunctions, foldedFunctions: functions.folded, evidence },
+      detail: { reason, movedLinks, droppedLinks, addVariants, leftBehind, movedFunctions, foldedFunctions: functions.folded, evidence, ...entryLinkMergeLedger(entryLinks) },
     }),
   );
+
+  // The loser's open possible-duplicate, split and query tasks go with it.
+  const { composeWithdrawForEntityLinks, composeWithdrawForRecords } = await import("~/lib/tasks/program-withdraw");
+  // Every entry link to the record merged away names the survivor.
+  batch.push(...composeEntryLinkMergePlan(db, entryLinks));
+  batch.push(...composeWithdrawForRecords(db, { recordType: "entity", ids: [loserId], gone: "merged", now: timestamp }));
+  // The open queries on the loser's links go before the links move, while they still name it.
+  batch.splice(cycleDrops.length > 0 ? 1 : 0, 0, ...composeWithdrawForEntityLinks(db, { entityId: loserId, now: timestamp }));
+
+  // The whole merge, its batch and the reads that tell a refused batch's
+  // cause (one per dropped link, and a few more), within what one request
+  // may make; otherwise nothing is written.
+  if (!fitsInvocation(counter, batch.length + keptLinks.length + MERGE_DIAGNOSIS_READS + REQUEST_MIDDLEWARE_READS)) {
+    return { ok: false as const, error: "too_large" as const };
+  }
 
   try {
     await db.batch(batch as any);
   } catch (err) {
+    const { isBatchGuardError } = await import("~/lib/batch-guard.server");
+    if (isBatchGuardError(err, ENTRY_LINKS_CHANGED)) return { ok: false as const, error: "entry_link_refusal" as const, refusal: { code: "changed" as const } };
     if (!(await evidenceStillLinked(db, tenant.id, evidence))) {
       return { ok: false as const, error: "evidence_stale" as const };
     }
@@ -677,13 +729,17 @@ export default function EntityMergeWorkbench({
       ? t(evidenceErrorKey(actionData.error, evidenceShape(loser.entityType, survivor?.entityType)))
       : null;
   const refusal = evidenceError ??
+    (actionData && "error" in actionData && actionData.error === "entry_link_refusal"
+      ? entryLinkRefusalMessage(t, actionData.refusal, (code) => entityRoleLabel(roles.labels, code, true))
+      : null) ??
     (actionData && "error" in actionData && actionData.error === "relation_collision"
       ? t("mergeErrorRelationCollision", {
           description: actionData.collision.referenceCode,
           entity: actionData.collision.entityCode,
           role: actionData.collision.role ? entityRoleLabel(roles.labels, actionData.collision.role, true) : "",
         })
-      : null);
+      : null) ??
+    (actionData && "error" in actionData && actionData.error === "too_large" ? t("mergeTooLarge") : null);
 
   return (
     <MergeWorkbench
@@ -731,4 +787,4 @@ export default function EntityMergeWorkbench({
   );
 }
 
-/* @version v0.11.0 */
+/* @version v0.12.0 */
