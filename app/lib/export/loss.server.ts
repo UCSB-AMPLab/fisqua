@@ -55,7 +55,7 @@
  * card draws only the Dublin Core case; this one is honest and cheap,
  * and the surface renders it with the same three blocks.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
 import { and, eq, getTableColumns, inArray, sql } from "drizzle-orm";
@@ -157,10 +157,14 @@ function countableFields(fields: readonly string[]): string[] {
  * "Carries this field" means a value that is neither null nor
  * whitespace. A column holding an empty string is a column a cataloguer
  * never filled, and counting it would inflate every warning on the
- * page.
+ * page. `genre` holds a list as JSON text, so an empty list there is
+ * unfilled too.
  */
 function carriesExpression(field: string): SQL<number> {
   const column = columnFor(field);
+  if (field === "genre") {
+    return sql<number>`sum(case when ${column} is not null and replace(trim(${column}), ' ', '') not in ('', '[]') then 1 else 0 end)`;
+  }
   return sql<number>`sum(case when ${column} is not null and trim(${column}) != '' then 1 else 0 end)`;
 }
 
@@ -370,4 +374,4 @@ export function formCrosswalks(form: ExportForm, ownStandard: Standard): boolean
   return form === "dc" || isDescriptiveStandardForm(form);
 }
 
-/* @version v0.9.0 */
+/* @version v0.12.0 */

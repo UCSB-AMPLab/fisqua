@@ -54,7 +54,7 @@
  * export's fonds step reads its repositories here too, so every Dublin
  * Core file carries the same line.
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 
 import { and, asc, eq, inArray } from "drizzle-orm";
@@ -69,6 +69,7 @@ import {
   repositories,
 } from "../../db/schema";
 import { officeSql } from "../link-attributes.server";
+import { withReadableSources } from "../entity-sources.server";
 import { authorityScope } from "../authority-ownership.server";
 import { LegacyIdsSchema } from "../validation/legacy-ids";
 import type { Tenant } from "../../context";
@@ -309,7 +310,7 @@ export async function readRepositories(
   return out;
 }
 
-/** Entity rows in the order asked for. */
+/** Entity rows in the order asked for, their sources without the records the workspace cannot open (`entity-sources.server.ts`). */
 export async function readScopedEntities(
   db: DrizzleD1Database<any>,
   tenant: Tenant,
@@ -327,7 +328,7 @@ export async function readScopedEntities(
         ),
       )
       .all();
-    for (const row of rows) byId.set(row.id, row);
+    for (const row of await withReadableSources(db, tenant.federationId, [tenant.id], rows)) byId.set(row.id, row);
   }
   return ids.map((id) => byId.get(id)).filter((row): row is EntityRow => row !== undefined);
 }
@@ -511,4 +512,4 @@ function sortLinks(rows: ScopedLink[]): ScopedLink[] {
   });
 }
 
-/* @version v0.11.0 */
+/* @version v0.12.0 */

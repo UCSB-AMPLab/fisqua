@@ -88,7 +88,8 @@
  * read for each entities batch by the batch's entity ids, and its
  * `dbe_id` from the entity row.
  *
- * The link files (`entity_links.json`, `place_links.json`) are written by
+ * The link files (`entity_links.json`, `place_links.json`,
+ * `description_links.json`) are written by
  * `link-files.server.ts`, which keeps its own multipart-upload steps out of
  * this module.
  *
@@ -108,7 +109,10 @@
  * (`scripts/commands/entity-functions.ts`), one of the writers of
  * `entity_functions` that `exportEntities` names, was removed with it.
  *
- * @version v0.10.0
+ * The places read for the export carry the radius of uncertainty and
+ * the written location (migration 0153).
+ *
+ * @version v0.12.0
  */
 
 import {
@@ -124,7 +128,10 @@ import {
   isNull,
   sql,
 } from "drizzle-orm";
+import { withReadableSources } from "../entity-sources.server";
 import { authorityScope } from "../authority-ownership.server";
+import { idsOf, ofTenants } from "../tasks/by-id";
+import { hasCode } from "./authority-code.server";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import { z } from "zod";
 import {
@@ -1321,7 +1328,7 @@ export async function exportRepositories(
     .from(repositories)
     .where(
       and(
-        inArray(repositories.tenantId, tenantIds),
+        inArray(repositories.tenantId, sql`(${idsOf(tenantIds)})`),
         eq(repositories.enabled, true)
       )
     )
@@ -1336,7 +1343,7 @@ export async function exportRepositories(
     .from(descriptions)
     .where(
       and(
-        inArray(descriptions.tenantId, tenantIds),
+        inArray(descriptions.tenantId, sql`(${idsOf(tenantIds)})`),
         eq(descriptions.isPublished, true)
       )
     )
@@ -1357,7 +1364,7 @@ export async function exportRepositories(
     .from(descriptions)
     .where(
       and(
-        inArray(descriptions.tenantId, tenantIds),
+        inArray(descriptions.tenantId, sql`(${idsOf(tenantIds)})`),
         eq(descriptions.isPublished, true),
         isNull(descriptions.parentId)
       )
@@ -1369,7 +1376,7 @@ export async function exportRepositories(
       await db
         .select({ id: tenants.id, metsBaseUrl: tenants.metsBaseUrl })
         .from(tenants)
-        .where(inArray(tenants.id, tenantIds))
+        .where(inArray(tenants.id, sql`(${idsOf(tenantIds)})`))
         .all()
     ).map((t) => [t.id, t.metsBaseUrl])
   );
@@ -1381,7 +1388,7 @@ export async function exportRepositories(
   // parameters.
   const childrenByRoot = new Map<string, ExportChild[]>(rootRows.map((r) => [r.id, []]));
   const rootTenant = new Map(rootRows.map((r) => [r.id, r.tenantId]));
-  const rootChunk = Math.max(1, 90 - tenantIds.length);
+  const rootChunk = 90;
   for (let i = 0; i < rootRows.length; i += rootChunk) {
     const children = await db
       .select({
@@ -1394,7 +1401,7 @@ export async function exportRepositories(
       .where(
         and(
           inArray(descriptions.parentId, rootRows.slice(i, i + rootChunk).map((r) => r.id)),
-          inArray(descriptions.tenantId, tenantIds),
+          inArray(descriptions.tenantId, sql`(${idsOf(tenantIds)})`),
           eq(descriptions.isPublished, true),
           sql`${descriptions.rootDescriptionId} = ${descriptions.parentId}`
         )
@@ -1480,8 +1487,8 @@ const TERM_ID_CHUNK = 90;
 
 /**
  * Which entities entities.json holds, after `afterId` (from the start
- * when null): the federation's entities, not merged into another,
- * linked to at least one published description of a member tenant. The
+ * when null): the federation's entities, with a code, not merged into
+ * another, linked to at least one published description of a member tenant. The
  * link is an EXISTS on `description_entities`, so each entity is read
  * once however many descriptions name it.
  */
@@ -1502,8 +1509,9 @@ function entityExportWhere(
     // every batch, where the primary key in `id` order stops at the
     // batch's LIMIT.
     sql`+${entities.federationId} = ${tenant.federationId}`,
-    or(isNull(entities.tenantId), inArray(entities.tenantId, tenantIds)),
+    or(isNull(entities.tenantId), ofTenants(entities.tenantId, tenantIds)),
     isNull(entities.mergedInto),
+    hasCode(entities.entityCode),
     afterId === null ? undefined : gt(entities.id, afterId),
     exists(
       db
@@ -1513,7 +1521,7 @@ function entityExportWhere(
         .where(
           and(
             eq(descriptionEntities.entityId, entities.id),
-            inArray(descriptions.tenantId, tenantIds),
+            ofTenants(descriptions.tenantId, tenantIds),
             eq(descriptions.isPublished, true)
           )
         )
@@ -1575,6 +1583,7 @@ export class EntitiesChangedDuringPublishError extends Error {
 /** The entity columns entities.json is formatted from. */
 const ENTITY_EXPORT_COLUMNS = {
   id: entities.id,
+  tenantId: entities.tenantId,
   updatedAt: entities.updatedAt,
   entityCode: entities.entityCode,
   displayName: entities.displayName,
@@ -1620,8 +1629,8 @@ export function entityFunctionsBatchQuery(db: DrizzleD1Database<any>, entityIds:
 }
 
 /**
- * Export entities.json. Includes only entities linked to published
- * descriptions and not merged into another entity.
+ * Export entities.json. Includes only entities that have a code, are
+ * linked to published descriptions and are not merged into another entity.
  *
  * The file is never held whole: 78,136 entities make about 42 MB of
  * JSON, which as one string and with the rows beside it passes the
@@ -1734,8 +1743,10 @@ export async function exportEntities(
         written.push({ id: row.id, updatedAt: row.updatedAt });
         if (row.entityCode) live.add(row.entityCode);
       }
+      // A shared entity's sources can name a record of a workspace the publish leaves out.
+      const readable = await withReadableSources(db, tenant.federationId, tenantIds, batch);
       await upload.writeRows(
-        batch.map((row) => {
+        readable.map((row) => {
           const former = formerCodesFor(row.entityCode, row.legacyIds, inherited.get(row.id), live);
           for (const code of former) formerWritten.add(code);
           return formatEntity(
@@ -1796,8 +1807,8 @@ export async function exportEntities(
 }
 
 /**
- * Export places.json. Includes only places linked to published descriptions
- * and not merged into another place.
+ * Export places.json. Includes only places that have a code, are linked to
+ * published descriptions and are not merged into another place.
  *
  * Same JOIN-based implementation as exportEntities — see the comment there
  * for the SQLITE_TOOBIG rationale.
@@ -1830,6 +1841,8 @@ export async function exportPlaces(
       latitude: places.latitude,
       longitude: places.longitude,
       coordinatePrecision: places.coordinatePrecision,
+      uncertaintyM: places.uncertaintyM,
+      locationText: places.locationText,
       // historical_*, country_code, admin_level_*, wikidata_id all
       // dropped in 0036 (0% populated); the formatter emits literal
       // null for these fields to keep the export shape stable.
@@ -1855,9 +1868,10 @@ export async function exportPlaces(
         // member tenants' published descriptions (I4 keeps the federations
         // aligned).
         authorityScope(places, tenant.federationId, tenantIds),
-        inArray(descriptions.tenantId, tenantIds),
+        inArray(descriptions.tenantId, sql`(${idsOf(tenantIds)})`),
         eq(descriptions.isPublished, true),
-        isNull(places.mergedInto)
+        isNull(places.mergedInto),
+        hasCode(places.placeCode)
       )
     )
     .all();
@@ -1989,4 +2003,4 @@ export async function recordStepEnd(
     .where(eq(exportRuns.id, exportId));
 }
 
-// @version v0.10.0
+// @version v0.12.0

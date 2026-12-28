@@ -20,8 +20,10 @@
  * grouped and ordered as the 21 April 2026 export gave them, and its
  * `dbe_id` is written as that export's integer. `gender`,
  * `known_only_from_relation` and `qualified_name` are written as stored.
+ * A null in a field the Zasqua data contract types as text only is
+ * written as "".
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { describe, it, expect } from "vitest";
 import {
@@ -225,14 +227,43 @@ describe("formatEntity", () => {
     expect(result.primary_function).toBe("notary");
   });
 
-  it("exports null when both primaryFunction and primaryFunctionCanonical are null", () => {
+  it("exports the empty string when both primaryFunction and primaryFunctionCanonical are null", () => {
     const result = formatEntity(
       makeEntityRow({
         primaryFunction: null,
         primaryFunctionCanonical: null,
       })
     );
-    expect(result.primary_function).toBeNull();
+    expect(result.primary_function).toBe("");
+  });
+
+  it("writes a null in a text-only field as the empty string, and keeps null where the contract accepts it", () => {
+    const result = formatEntity(
+      makeEntityRow({
+        givenName: null,
+        surname: null,
+        honorific: null,
+        primaryFunction: null,
+        datesOfExistence: null,
+        history: null,
+        dateStart: null,
+        dateEnd: null,
+        wikidataId: null,
+        viafId: null,
+      })
+    );
+    expect(result).toMatchObject({
+      given_name: "",
+      surname: "",
+      honorific: "",
+      primary_function: "",
+      dates_of_existence: "",
+      history: "",
+      date_earliest: null,
+      date_latest: null,
+      wikidata_id: null,
+      viaf_id: null,
+    });
   });
 
   it("exports canonical even for deprecated vocabulary terms", () => {
@@ -402,4 +433,4 @@ describe("modified_at (place)", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.12.0

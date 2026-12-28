@@ -30,11 +30,14 @@
  * Zasqua data contract gives them (ISAD(G) 3.5.3 and 3.7.1). The
  * contract types `related_materials` as a string or null, and
  * `archivist_note` as a string only, so an empty related materials is
- * written as null and an empty archivist's note leaves the key out. The
- * publication note has no key in the contract and is not published
- * here.
+ * written as null and an empty archivist's note leaves the key out.
+ * `publication_note` (ISAD(G) 3.5.4) and `date_certainty` are written
+ * under the names data contract 1.3 gives them: strings as stored, an
+ * empty value as null. A null in any other field the contract types as
+ * text only (the notes, the conditions, the locations and the like) is
+ * written as "", so that an empty field has one form in the export.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 
 import type { ExportDescription } from "./types";
@@ -105,6 +108,7 @@ export function formatDescription(
     title: string;
     dateExpression: string | null;
     dateStart: string | null;
+    dateCertainty: string | null;
     hasDigital: boolean | null;
     iiifManifestUrl: string | null;
     scopeContent: string | null;
@@ -124,6 +128,7 @@ export function formatDescription(
     editionStatement: string | null;
     seriesStatement: string | null;
     publicationTitle?: string | null;
+    publicationNote: string | null;
     uniformTitle: string | null;
     sectionTitle: string | null;
     pages: string | null;
@@ -150,8 +155,9 @@ export function formatDescription(
     local_identifier: row.localIdentifier ?? "",
     title: row.title,
     description_level: row.descriptionLevel,
-    date_expression: row.dateExpression,
+    date_expression: row.dateExpression ?? "",
     date_start: row.dateStart,
+    date_certainty: row.dateCertainty || null,
     parent_id: row.parentId,
     parent_reference_code: parentRefCode,
     // Counted from the published children, not the stored child_count, which counts unpublished children too.
@@ -164,19 +170,20 @@ export function formatDescription(
     ...(formerReferenceCodes.length > 0
       ? { former_reference_codes: formerReferenceCodes }
       : {}),
-    scope_content: row.scopeContent,
+    scope_content: row.scopeContent ?? "",
     ocr_text: row.ocrText ?? "",
-    extent: row.extent,
-    arrangement: row.arrangement,
-    access_conditions: row.accessConditions,
-    reproduction_conditions: row.reproductionConditions,
-    language: LANGUAGE_MAP[row.language ?? ""] ?? row.language ?? null,
-    location_of_originals: row.locationOfOriginals,
-    location_of_copies: row.locationOfCopies,
+    extent: row.extent ?? "",
+    arrangement: row.arrangement ?? "",
+    access_conditions: row.accessConditions ?? "",
+    reproduction_conditions: row.reproductionConditions ?? "",
+    language: LANGUAGE_MAP[row.language ?? ""] ?? row.language ?? "",
+    location_of_originals: row.locationOfOriginals ?? "",
+    location_of_copies: row.locationOfCopies ?? "",
     related_materials: row.relatedMaterials || null,
-    finding_aids: row.findingAids,
-    notes: row.notes,
+    finding_aids: row.findingAids ?? "",
+    notes: row.notes ?? "",
     publication_title: row.publicationTitle || null,
+    publication_note: row.publicationNote || null,
     imprint: row.imprint,
     edition_statement: row.editionStatement,
     series_statement: row.seriesStatement,
@@ -190,4 +197,4 @@ export function formatDescription(
   };
 }
 
-// @version v0.10.0
+// @version v0.12.0

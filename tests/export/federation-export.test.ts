@@ -38,7 +38,7 @@
  * The fixture itself lives in `tests/helpers/federation-fixture.ts`,
  * which the publish pre-flight counts suite shares.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
@@ -226,6 +226,23 @@ describe("Federation export aggregation (step 8)", () => {
     expect(ahr.description_count).toBe(2);
   });
 
+  it("writes the same files for a federation of more workspaces than a statement takes parameters", async () => {
+    const { memberTenantIds, publishTenant } = await resolveExportScope(db, LEAD_TENANT);
+    const many = [...memberTenantIds, ...Array.from({ length: 150 }, () => crypto.randomUUID())];
+    // An entity the federation shares whose sources name another record, so that its reader is asked for.
+    await db.update(schema.entities).set({ tenantId: null, sources: "Fuente de prueba" }).where(eq(schema.entities.entityCode, "ne-ahr-001"));
+    const written = async (ids: string[]) => {
+      const storage = new RecordingStorage();
+      for (const write of [exportRepositories, exportEntities, exportPlaces]) await write(db, storage as unknown as ExportStorage, publishTenant, ids);
+      return storage.puts;
+    };
+    const few = await written(memberTenantIds);
+    expect(few.map((p) => p.key)).toEqual(["neogranadina/repositories.json", "neogranadina/entities.json", "neogranadina/places.json"]);
+    expect(await written(many)).toEqual(few);
+    expect(await getScopedFondsList(db, many)).toEqual(await getScopedFondsList(db, memberTenantIds));
+    expect(await getFondsOwners(db, many)).toEqual(await getFondsOwners(db, memberTenantIds));
+  });
+
   it("entities/places include the AHR-only authority under federation read, omit it under lead-only read", async () => {
     const scope = await resolveExportScope(db, LEAD_TENANT);
 
@@ -309,4 +326,4 @@ describe("Federation export aggregation (step 8)", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.12.0

@@ -9,16 +9,17 @@
  * description's `children_level` is the description level its
  * published children share (the most common one when they mix, ties
  * going to the broader level), or null when it has none, and
- * `publication_title` is the stored value. Every description has a
+ * `publication_title` is the stored value; `publication_note` and
+ * `date_certainty` are the stored values, null when empty. Every
+ * description has a
  * `mets_url`, its METS address under the tenant's base, whether or not
  * it is digitised, and null only when the tenant has no base.
  *
  * The formatter strips internal-only columns (e.g. `legacyIds`,
- * `pathCache`), preserves the ISAD(G) elements, and collapses
- * empty strings to `null` so the frontend's JSON consumers don't
- * have to discriminate "" vs missing.
+ * `pathCache`) and preserves the ISAD(G) elements. A null in a field
+ * the Zasqua data contract types as text only is written as "".
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { describe, it, expect } from "vitest";
 import {
@@ -204,6 +205,25 @@ describe("formatDescription: publication_title", () => {
   });
 });
 
+describe("formatDescription: publication_note and date_certainty", () => {
+  it("exports each as stored, and null for null or the empty string", () => {
+    const filled = formatDescription(
+      makeDescriptionRow({ publicationNote: "Publicado en el Boletín, 1925.", dateCertainty: "approximate" }),
+      makeRepoRow(),
+      null,
+      []
+    );
+    expect(filled.publication_note).toBe("Publicado en el Boletín, 1925.");
+    expect(filled.date_certainty).toBe("approximate");
+    for (const empty of [null, ""]) {
+      const out = formatDescription(makeDescriptionRow({ publicationNote: empty, dateCertainty: empty }), makeRepoRow(), null, []);
+      expect(out.publication_note).toBeNull();
+      expect(out.date_certainty).toBeNull();
+      expect("publication_note" in out && "date_certainty" in out).toBe(true);
+    }
+  });
+});
+
 // ---------------------------------------------------------------------------
 // formatDescription
 // ---------------------------------------------------------------------------
@@ -237,6 +257,32 @@ describe("formatDescription", () => {
     expect(result.creator_display).toBe("Juan de la Cruz");
     expect(result.place_display).toBe("Rionegro");
     expect(result.publication_title).toBeNull();
+  });
+
+  it("writes a null in a text-only field as the empty string, and keeps null where the contract accepts it", () => {
+    const row = makeDescriptionRow({
+      dateExpression: null,
+      dateStart: null,
+      scopeContent: null,
+      extent: null,
+      language: null,
+    });
+    expect(formatDescription(row, makeRepoRow(), null, [])).toMatchObject({
+      date_expression: "",
+      scope_content: "",
+      extent: "",
+      arrangement: "",
+      access_conditions: "",
+      reproduction_conditions: "",
+      language: "",
+      location_of_originals: "",
+      location_of_copies: "",
+      finding_aids: "",
+      notes: "",
+      date_start: null,
+      related_materials: null,
+      publication_note: null,
+    });
   });
 
   it("maps language code to display name", () => {
@@ -351,4 +397,4 @@ describe("modified_at (description)", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.12.0
