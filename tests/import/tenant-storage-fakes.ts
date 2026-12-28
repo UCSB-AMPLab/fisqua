@@ -3,7 +3,7 @@
  *
  * This helper module deals with standing in for every account the
  * federation and tenant storage commands touch: Backblaze B2, Cloudflare
- * (R2, DNS, Transform Rules, API tokens), the runner's GitHub repository,
+ * (R2, DNS, Transform Rules, Workers and their routes, API tokens), the runner's GitHub repository,
  * the Worker's secrets and the catalogue database. `fakeWorld(options)`
  * returns one `Providers` value whose clients read and change plain
  * in-memory state, the state itself so a test can look at it, and a
@@ -26,7 +26,8 @@
  * prefix, as B2 does with the delimiter `/`.
  * `listFileVersions` returns every entry, hide markers included, each
  * name's newest first; `hasFileVersions` says whether a bucket has any
- * entry at all. `copyFile` adds a file to the destination bucket
+ * entry at all. `deleteFileVersion` removes the one entry of that name
+ * and id. `copyFile` adds a file to the destination bucket
  * with the source's size, SHA1 and file info, after `onCopy` when a test
  * gives one (to stand in for a copy that comes out different), and then
  * calls `afterCopy` when a test gives one (to stand in for another
@@ -56,10 +57,12 @@
  * Every value here is a test value: no real account, endpoint, bucket,
  * zone, repository or key.
  *
- * @version v0.8.0
+ * @version v0.12.0
  */
+import { isDeepStrictEqual } from "node:util";
 import {
   RECORD_COLUMNS,
+  TransformRuleChanged,
   BucketNameTakenError,
   BucketRevisionConflictError,
   sha1Of,
@@ -70,10 +73,13 @@ import {
   type D1Api,
   type FederationRow,
   type GitHubApi,
+  type HostAnswer,
+  type HostProbe,
   type PendingScope,
   type Providers,
   type TenantRow,
   type TransformRule,
+  type WorkerScript,
   type WorkerSecretsApi,
 } from "../../scripts/lib/tenant-storage";
 
@@ -111,6 +117,11 @@ export interface World {
     domains: Map<string, string[]>;
     cnames: Map<string, { content: string; proxied: boolean }>;
     rules: Map<string, TransformRule[]>;
+    /** Workers by name, as `workerScript` reports them. */
+    scripts: Map<string, WorkerScript>;
+    /** Custom domains of Workers: host to Worker. */
+    workerDomains: Map<string, string>;
+    routes: Map<string, Array<{ pattern: string; script: string | null }>>;
     tokens: Array<{ name: string; bucket: string }>;
   };
   gh: { environments: Set<string>; secrets: Map<string, Map<string, string>>; variables: Map<string, string> };
@@ -133,6 +144,12 @@ export interface World {
   };
   calls: string[];
   issued: string[];
+  /**
+   * What a public address answers, and every address asked for. By
+   * default a host with a Worker answers 404, with the image Worker's
+   * header, and any other 400, as B2 does to a comma.
+   */
+  probe: { answer: (url: string) => HostAnswer | null; asked: string[] };
 }
 
 export interface FakeOptions {
@@ -211,6 +228,9 @@ export function fakeWorld(options: FakeOptions = {}): { world: World; providers:
       domains: new Map(),
       cnames: new Map(),
       rules: new Map([["zone-acme", [{ id: "keep-me", expression: "(http.host eq \"other.acme.example.test\")", action: "rewrite" }]]]),
+      scripts: new Map(),
+      workerDomains: new Map(),
+      routes: new Map(),
       tokens: [],
     },
     gh: {
@@ -234,6 +254,14 @@ export function fakeWorld(options: FakeOptions = {}): { world: World; providers:
     },
     calls: [],
     issued: [],
+    probe: {
+      asked: [],
+      answer: (url) => {
+        const host = new URL(url).hostname;
+        const routed = [...world.cf.routes.values()].flat().some((r) => r.pattern === `${host}/*`);
+        return routed || world.cf.workerDomains.has(host) ? { status: 404, worker: "iiif" } : { status: 400, worker: null };
+      },
+    },
   };
   let n = 0;
   const fileIdOf = (f: FakeB2File) => f.fileId ?? `FAKEFILE-${f.fileName}`;
@@ -366,6 +394,12 @@ export function fakeWorld(options: FakeOptions = {}): { world: World; providers:
             : { fileName: f.fileName, fileId: fileIdOf(f), action: "upload" as const, contentLength: f.contentLength, sha1: sha1Of(f) },
         );
     },
+    async deleteFileVersion(fileName, fileId) {
+      call(`b2.deleteFileVersion:${fileName}`);
+      for (const [bucketId, files] of world.b2.files) {
+        world.b2.files.set(bucketId, files.filter((f) => f.fileName !== fileName || fileIdOf(f) !== fileId));
+      }
+    },
     async hasFileVersions(bucketId) {
       call("b2.hasFileVersions");
       return (world.b2.files.get(bucketId) ?? []).length > 0;
@@ -417,8 +451,8 @@ export function fakeWorld(options: FakeOptions = {}): { world: World; providers:
       call("cf.addR2CustomDomain");
       world.cf.domains.set(name, [...(world.cf.domains.get(name) ?? []), domain]);
     },
-    async findCname(_zone, name) {
-      call("cf.findCname");
+    async findHostRecord(_zone, name) {
+      call("cf.findHostRecord");
       return world.cf.cnames.get(name) ?? null;
     },
     async createCname(_zone, name, content) {
@@ -429,9 +463,35 @@ export function fakeWorld(options: FakeOptions = {}): { world: World; providers:
       call("cf.transformRules");
       return [...(world.cf.rules.get(zone) ?? [])];
     },
-    async putTransformRules(zone, rules) {
-      call("cf.putTransformRules");
-      world.cf.rules.set(zone, rules);
+    async deleteTransformRule(zone, rule) {
+      call("cf.deleteTransformRule");
+      const rules = world.cf.rules.get(zone)!;
+      if (!isDeepStrictEqual(rules.find((r) => r.id === rule.id), rule)) throw new TransformRuleChanged();
+      world.cf.rules.set(zone, rules.filter((r) => r.id !== rule.id));
+    },
+    async workerScript(name) {
+      call("cf.workerScript");
+      return world.cf.scripts.get(name) ?? null;
+    },
+    async putWorkerScript(name, script) {
+      call(`cf.putWorkerScript:${name}`);
+      world.cf.scripts.set(name, {
+        code: script.code,
+        compatibilityDate: script.compatibilityDate,
+        bindings: Object.entries(script.vars).map(([key, text]) => ({ type: "plain_text", name: key, text })),
+      });
+    },
+    async workerDomain(hostname) {
+      call("cf.workerDomain");
+      return world.cf.workerDomains.get(hostname) ?? null;
+    },
+    async workerRoutes(zone) {
+      call("cf.workerRoutes");
+      return [...(world.cf.routes.get(zone) ?? [])];
+    },
+    async createWorkerRoute(zone, pattern, script) {
+      call("cf.createWorkerRoute");
+      world.cf.routes.set(zone, [...(world.cf.routes.get(zone) ?? []), { pattern, script }]);
     },
     async tokenNames() {
       call("cf.tokenNames");
@@ -573,7 +633,15 @@ export function fakeWorld(options: FakeOptions = {}): { world: World; providers:
     },
   };
 
-  return { world, providers: { b2, cloudflare, github, worker, d1, now: () => 1_800_000_000_000, holder: "fake-run" } };
+  const probe: HostProbe = {
+    async ask(url) {
+      world.probe.asked.push(url);
+      return world.probe.answer(url);
+    },
+    async wait() {},
+  };
+
+  return { world, providers: { b2, cloudflare, github, worker, d1, now: () => 1_800_000_000_000, holder: "fake-run", probe } };
 }
 
-// @version v0.8.0
+// @version v0.12.0

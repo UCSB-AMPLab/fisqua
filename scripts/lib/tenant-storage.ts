@@ -107,7 +107,10 @@
  * each file's id and SHA1) to read what the source bucket holds,
  * `listFileVersions` (`b2_list_file_versions`, hide markers and unfinished large files included) to
  * read every version at the destination, and `copyFile` (`b2_copy_file`,
- * server side) to write the copies.
+ * server side) to write the copies. The command that deletes replaced
+ * image sets (`scripts/lib/capture-cli/old-tiles.ts`) uses
+ * `listFileVersions` too, and `deleteFileVersion`
+ * (`b2_delete_file_version`), which deletes one version for good.
  *
  * Bucket role tags. Before any key is issued, the tenant step reads the
  * B2 bucket-info tags (`BUCKET_TAG_KEYS`) of the federation's tiles,
@@ -176,12 +179,13 @@
  * The request shapes follow the providers' public API documentation;
  * they are exercised here only against fakes.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
 import { execFileSync } from "node:child_process";
 import { hostname, userInfo } from "node:os";
 import { createHash, randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { escapeSql } from "./sql";
 import { runD1 } from "./d1-cli";
 import { runnerKeyStoreName } from "../../app/lib/pipeline/key-store";
@@ -427,6 +431,12 @@ export interface B2Api {
    */
   copyFile(sourceFileId: string, fileName: string, destinationBucketId: string): Promise<{ fileId: string }>;
   /**
+   * Deletes one version of a file for good: an upload, a hide marker or
+   * an unfinished large file. The next older version of the name, if
+   * there is one, becomes current. A version already gone is no error.
+   */
+  deleteFileVersion(fileName: string, fileId: string): Promise<void>;
+  /**
    * Whether a bucket holds any file version at all: uploads, hide
    * markers, old versions and unfinished large files alike
    * (`b2_list_file_versions` with `maxFileCount` 1). Reads one entry's
@@ -483,6 +493,13 @@ export interface TransformRule {
   [key: string]: unknown;
 }
 
+export interface WorkerScript {
+  /** Null when the Worker is not made of one module. */
+  code: string | null;
+  compatibilityDate: string | null;
+  bindings: Array<{ type: string; name: string; [key: string]: unknown }>;
+}
+
 export interface CloudflareApi {
   /** The account's R2 S3 endpoint. */
   s3Endpoint: string;
@@ -493,10 +510,27 @@ export interface CloudflareApi {
   putR2Cors(name: string, rules: unknown[]): Promise<void>;
   r2CustomDomains(name: string): Promise<string[]>;
   addR2CustomDomain(name: string, domain: string, zoneId: string): Promise<void>;
-  findCname(zoneId: string, name: string): Promise<{ content: string; proxied: boolean } | null>;
+  /** The record that gives the host its address: a CNAME, or an A or AAAA record, which a CNAME cannot join. */
+  findHostRecord(zoneId: string, name: string): Promise<{ content: string; proxied: boolean } | null>;
   createCname(zoneId: string, name: string, content: string): Promise<void>;
   transformRules(zoneId: string): Promise<TransformRule[]>;
-  putTransformRules(zoneId: string, rules: TransformRule[]): Promise<void>;
+  /**
+   * Deletes one rule by its id; the zone's other rules are not sent. The
+   * rule is read again first, and the command stops if it is no longer
+   * the one given.
+   */
+  deleteTransformRule(zoneId: string, rule: TransformRule): Promise<void>;
+  /** A Worker's code and settings, or null when the account has none of the name. */
+  workerScript(name: string): Promise<WorkerScript | null>;
+  /** Creates the Worker or replaces it whole: code, date and variables. */
+  putWorkerScript(
+    name: string,
+    script: { code: string; compatibilityDate: string; vars: Record<string, string> },
+  ): Promise<void>;
+  /** The Worker a host is a custom domain of, or null. */
+  workerDomain(hostname: string): Promise<string | null>;
+  workerRoutes(zoneId: string): Promise<Array<{ pattern: string; script: string | null }>>;
+  createWorkerRoute(zoneId: string, pattern: string, script: string): Promise<void>;
   tokenNames(): Promise<string[]>;
   createR2WriteToken(name: string, bucket: string): Promise<IssuedKey>;
 }
@@ -641,6 +675,35 @@ export interface Providers {
   holder?: string;
   /** The lock this run holds, set by `withProvisioningLock` on apply. */
   lease?: Lease | null;
+  /** Requests a public address; only the federation step uses it. */
+  probe?: HostProbe | null;
+}
+
+/** Asks a public address for its status, for the check on a federation's image address. */
+export interface HostProbe {
+  /** The answer's status and its `x-fisqua-worker` header, or null when no answer came. */
+  ask(url: string): Promise<HostAnswer | null>;
+  wait(ms: number): Promise<void>;
+}
+
+export interface HostAnswer {
+  status: number;
+  worker: string | null;
+}
+
+export function hostProbe(fetchImpl: typeof fetch): HostProbe {
+  return {
+    async ask(url) {
+      try {
+        const res = await fetchImpl(url, { redirect: "manual", signal: AbortSignal.timeout(20_000) });
+        await res.body?.cancel();
+        return { status: res.status, worker: res.headers.get("x-fisqua-worker") };
+      } catch {
+        return null;
+      }
+    },
+    wait: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  };
 }
 
 /** B2 refused an update made `ifRevisionIs` a revision the bucket no longer has. */
@@ -662,6 +725,13 @@ export class ProvisionStop extends Error {
   constructor(message: string) {
     super(message);
     this.name = "ProvisionStop";
+  }
+}
+
+/** A Transform Rule is not, just before its deletion, what the run read earlier. */
+export class TransformRuleChanged extends ProvisionStop {
+  constructor() {
+    super("The former Transform Rule changed while the command ran, so it is not deleted. Check it and run the command again");
   }
 }
 
@@ -2234,7 +2304,9 @@ export function b2Client(keyId: string, applicationKey: string, fetchImpl: typeo
           maxFileCount: 1000,
           ...(start ? { startFileName: start.name, ...(start.id ? { startFileId: start.id } : {}) } : {}),
         });
-        for (const f of body.files ?? []) {
+        // Without its list, an answer says nothing of the files.
+        if (!Array.isArray(body.files)) throw new Error(`b2_list_file_versions gave no list for ${prefix}`);
+        for (const f of body.files) {
           if (f.action !== "upload" && f.action !== "hide" && f.action !== "start") continue;
           out.push({
             fileName: f.fileName,
@@ -2276,6 +2348,13 @@ export function b2Client(keyId: string, applicationKey: string, fetchImpl: typeo
       const body = await call("b2_copy_file", { sourceFileId, fileName, destinationBucketId, metadataDirective: "COPY" });
       return { fileId: body.fileId };
     },
+    async deleteFileVersion(fileName, fileId) {
+      try {
+        await call("b2_delete_file_version", { fileName, fileId });
+      } catch (err) {
+        if ((err as any).body?.code !== "file_not_present") throw err;
+      }
+    },
   };
 }
 
@@ -2289,11 +2368,14 @@ export function cloudflareClient(
   fetchImpl: typeof fetch,
 ): CloudflareApi {
   const base = "https://api.cloudflare.com/client/v4";
+  const auth = { Authorization: `Bearer ${token}` };
   const req = async (method: string, path: string, body?: unknown, allow404 = false) => {
+    // A form's content type carries its boundary, which `fetch` writes.
+    const form = body instanceof FormData;
     const res = await fetchImpl(`${base}${path}`, {
       method,
-      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-      body: body === undefined ? undefined : JSON.stringify(body),
+      headers: form ? auth : { ...auth, "Content-Type": "application/json" },
+      body: body === undefined ? undefined : form ? body : JSON.stringify(body),
     });
     if (allow404 && res.status === 404) return null;
     return json(res, `${method} ${path}`);
@@ -2325,9 +2407,9 @@ export function cloudflareClient(
     async addR2CustomDomain(name, domain, zoneId) {
       await req("POST", `${acct}/r2/buckets/${name}/domains/custom`, { domain, zoneId, enabled: true });
     },
-    async findCname(zoneId, name) {
-      const body = await req("GET", `/zones/${zoneId}/dns_records?type=CNAME&name=${encodeURIComponent(name)}`);
-      const r = body.result?.[0];
+    async findHostRecord(zoneId, name) {
+      const body = await req("GET", `/zones/${zoneId}/dns_records?name=${encodeURIComponent(name)}`);
+      const r = (body.result ?? []).find((x: { type: string }) => ["A", "AAAA", "CNAME"].includes(x.type));
       return r ? { content: r.content, proxied: Boolean(r.proxied) } : null;
     },
     async createCname(zoneId, name, content) {
@@ -2337,8 +2419,53 @@ export function cloudflareClient(
       const body = await req("GET", `/zones/${zoneId}/rulesets/phases/http_request_transform/entrypoint`, undefined, true);
       return body?.result?.rules ?? [];
     },
-    async putTransformRules(zoneId, rules) {
-      await req("PUT", `/zones/${zoneId}/rulesets/phases/http_request_transform/entrypoint`, { rules });
+    async deleteTransformRule(zoneId, rule) {
+      const body = await req("GET", `/zones/${zoneId}/rulesets/phases/http_request_transform/entrypoint`);
+      const now = (body.result.rules ?? []).find((r: TransformRule) => r.id === rule.id);
+      if (!rule.id || !isDeepStrictEqual(now, rule)) throw new TransformRuleChanged();
+      await req("DELETE", `/zones/${zoneId}/rulesets/${body.result.id}/rules/${rule.id}`);
+    },
+    async workerScript(name) {
+      const settings = await req("GET", `${acct}/workers/scripts/${name}/settings`, undefined, true);
+      if (settings === null) return null;
+      const res = await fetchImpl(`${base}${acct}/workers/scripts/${name}/content/v2`, { headers: auth });
+      if (!res.ok) await json(res, `GET ${acct}/workers/scripts/${name}/content/v2`);
+      // One part for each module of the Worker.
+      const modules = res.headers.get("content-type")?.startsWith("multipart/")
+        ? [...(await res.formData()).values()]
+        : [await res.text()];
+      const [only] = modules;
+      return {
+        code: modules.length !== 1 ? null : typeof only === "string" ? only : await only.text(),
+        compatibilityDate: settings.result?.compatibility_date ?? null,
+        bindings: settings.result?.bindings ?? [],
+      };
+    },
+    async putWorkerScript(name, script) {
+      const form = new FormData();
+      const metadata = {
+        main_module: "worker.js",
+        compatibility_date: script.compatibilityDate,
+        bindings: Object.entries(script.vars).map(([key, text]) => ({ type: "plain_text", name: key, text })),
+      };
+      form.set("metadata", new Blob([JSON.stringify(metadata)], { type: "application/json" }));
+      form.set("worker.js", new Blob([script.code], { type: "application/javascript+module" }), "worker.js");
+      await req("PUT", `${acct}/workers/scripts/${name}`, form);
+    },
+    async workerDomain(hostname) {
+      const body = await req("GET", `${acct}/workers/domains?hostname=${encodeURIComponent(hostname)}`);
+      const found = (body.result ?? []).find((d: { hostname: string }) => d.hostname === hostname);
+      return found?.service ?? null;
+    },
+    async workerRoutes(zoneId) {
+      const body = await req("GET", `/zones/${zoneId}/workers/routes`);
+      return (body.result ?? []).map((r: { pattern: string; script?: string }) => ({
+        pattern: r.pattern,
+        script: r.script ?? null,
+      }));
+    },
+    async createWorkerRoute(zoneId, pattern, script) {
+      await req("POST", `/zones/${zoneId}/workers/routes`, { pattern, script });
     },
     async tokenNames() {
       const body = await req("GET", `${acct}/tokens`);
@@ -2581,4 +2708,4 @@ export function wranglerD1(target: Target, run: CommandRunner): D1Api {
   };
 }
 
-// @version v0.9.0
+// @version v0.12.0

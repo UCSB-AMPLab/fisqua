@@ -15,7 +15,9 @@
  *     returns the record it would write;
  *   - an applied run creates the tiles, masters and manifest buckets (the
  *     masters bucket private with no CORS rule and no host), the hosts,
- *     the Transform Rule (keeping the zone's other rules), Fisqua's three
+ *     the Worker of the tiles host and its route (leaving the zone's
+ *     Transform Rules as they are; the change from an earlier version's
+ *     host is pinned in `image-worker.test.ts`), Fisqua's three
  *     keys (the masters list key with `listBuckets` and `listFiles` only),
  *     the six Worker secrets and the federation record, and no
  *     runner Environment or runner key; a second run finds everything and
@@ -162,7 +164,7 @@
  *     provisioning and adoption, dry run included, naming the rules and
  *     leaving them in place; an empty list is adopted.
  *
- * @version v0.8.0
+ * @version v0.12.0
  */
 import { describe, it, expect } from "vitest";
 import { readFileSync } from "node:fs";
@@ -186,6 +188,7 @@ import {
   reviewTilesCorsRules,
   reviewTilesOrigins,
 } from "../../scripts/lib/federation-storage";
+import { IMAGE_WORKER_CODE, IMAGE_WORKER_COMPATIBILITY_DATE } from "../../scripts/lib/image-worker";
 import { adoptValuesFrom, parseArgs, runFederationCommand } from "../../scripts/commands/provision-federation-storage";
 import { provisionTenantStorage } from "../../scripts/lib/tenant-storage";
 import { provisionWorkingBucket } from "../../scripts/lib/working-bucket";
@@ -202,7 +205,7 @@ import {
 const OPTS = { slug: "acme", domain: "acme.example.test", target: "production" as const };
 const SHARED_MASTERS = "shared-masters";
 const STAGING = { ...OPTS, target: "staging" as const };
-const WRITES = /create|put|set|update|add|write/i;
+const WRITES = /create|put|set|update|add|write|delete/i;
 
 function capture() {
   const lines: string[] = [];
@@ -229,6 +232,7 @@ describe("federation storage names", () => {
       reviewTilesBucket: "acme-group-review-tiles",
       manifestBucket: "acme-group-manifests",
       tilesHost: "iiif.acme.example.test",
+      imageWorker: "fisqua-iiif-acme-group",
       manifestHost: "manifests.acme.example.test",
       imageBaseUrl: "https://iiif.acme.example.test",
       manifestBaseUrl: "https://manifests.acme.example.test",
@@ -250,6 +254,7 @@ describe("federation storage names", () => {
       reviewTilesBucket: "acme-staging-review-tiles",
       manifestBucket: "acme-staging-manifests",
       tilesHost: "iiif-staging.acme.example.test",
+      imageWorker: "fisqua-iiif-acme-staging",
       manifestHost: "manifests-staging.acme.example.test",
       secretPrefix: "FEDERATION_ACME",
     });
@@ -320,11 +325,20 @@ describe("provisioning a federation", () => {
       content: new URL(FAKE_B2_DOWNLOAD).hostname,
       proxied: true,
     });
-    const rules = world.cf.rules.get("zone-acme")!;
-    expect(rules.map((r) => r.id ?? r.expression)).toEqual(["keep-me", "(http.host eq \"iiif.acme.example.test\")"]);
-    expect(rules[1].action_parameters).toEqual({
-      uri: { path: { expression: "concat(\"/file/acme-iiif-tiles\", http.request.uri.path)" } },
+    expect(world.cf.scripts.get("fisqua-iiif-acme")).toEqual({
+      code: IMAGE_WORKER_CODE,
+      compatibilityDate: IMAGE_WORKER_COMPATIBILITY_DATE,
+      bindings: [
+        { type: "plain_text", name: "SITE_ORIGIN", text: `${FAKE_B2_DOWNLOAD}/file/acme-iiif-tiles` },
+        { type: "plain_text", name: "MANAGED_BY", text: "fisqua provision-federation-storage" },
+      ],
     });
+    expect(world.cf.routes.get("zone-acme")).toEqual([{ pattern: "iiif.acme.example.test/*", script: "fisqua-iiif-acme" }]);
+    // The zone's Transform Rules are not touched.
+    expect(world.cf.rules.get("zone-acme")!.map((r) => r.id)).toEqual(["keep-me"]);
+    expect(out.lines.at(-1)).toBe(
+      "  [ok] https://iiif.acme.example.test/fisqua-check/0,0,16,16/16,/0/default.jpg answers 404; addresses with commas are served",
+    );
 
     // Fisqua's read key covers the whole tiles bucket and its list key the
     // whole masters bucket; the runner's keys are the tenant step's.
@@ -970,6 +984,11 @@ describe("federation arguments", () => {
   const PROVISION = ["--federation", "acme", "--domain", "acme.example.test"];
 
   it("needs --confirm-production to apply against production, and is a dry run by default", () => {
+    expect(parseArgs([...PROVISION, "--target", "staging"]).replaceImageWorker).toBe(false);
+    expect(parseArgs([...PROVISION, "--target", "staging", "--replace-image-worker"]).replaceImageWorker).toBe(true);
+    expect(() => parseArgs(["--federation", "neogranadina", "--adopt", "--target", "staging", "--replace-image-worker"])).toThrow(
+      /takes no --replace-image-worker/,
+    );
     expect(() => parseArgs([...PROVISION, "--target", "production", "--apply"])).toThrow(/confirm-production/);
     expect(parseArgs([...PROVISION, "--target", "production", "--apply", "--confirm-production"]).apply).toBe(true);
     expect(parseArgs([...PROVISION, "--target", "production"]).apply).toBe(false);
@@ -2094,9 +2113,9 @@ describe("tag writes at a revision, and tags confirmed before keys", () => {
   it("issues no key over a bucket whose tag changed after the checks", async () => {
     const { world, providers } = fakeWorld();
     // The tag of the tiles bucket changes after step 1 read it, before Fisqua's key is issued.
-    const put = providers.cloudflare!.putTransformRules;
-    providers.cloudflare!.putTransformRules = async (zone, rules) => {
-      await put(zone, rules);
+    const route = providers.cloudflare!.createWorkerRoute;
+    providers.cloudflare!.createWorkerRoute = async (zone, pattern, script) => {
+      await route(zone, pattern, script);
       world.b2.buckets.get("acme-iiif-tiles")!.bucketInfo = { "fisqua-role": "masters", "fisqua-env": "staging", "fisqua-federation": "acme" };
     };
     expect(await stopped(provisionFederationStorage({ ...OPTS, apply: true }, providers, () => {}))).toMatch(
@@ -2261,13 +2280,13 @@ describe("the provisioning lock", () => {
   it("refuses a second applied federation run while the first holds the lock, and releases it after", async () => {
     const { world, providers } = fakeWorld();
     let second: string | null = null;
-    const put = providers.cloudflare!.putTransformRules;
-    providers.cloudflare!.putTransformRules = async (zone, rules) => {
+    const route = providers.cloudflare!.createWorkerRoute;
+    providers.cloudflare!.createWorkerRoute = async (zone, pattern, script) => {
       // Run A pauses here; run B starts meanwhile.
       if (second === null) {
         second = await stopped(provisionFederationStorage({ ...OPTS, apply: true }, { ...providers, holder: "run-b" }, () => {}));
       }
-      await put(zone, rules);
+      await route(zone, pattern, script);
     };
     await provisionFederationStorage({ ...OPTS, apply: true }, providers, () => {});
     expect(second).toBe(
@@ -2849,4 +2868,4 @@ describe("the pending-work exemption and the account endpoints", () => {
   });
 });
 
-// @version v0.8.0
+// @version v0.12.0

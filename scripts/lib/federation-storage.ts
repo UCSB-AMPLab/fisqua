@@ -16,11 +16,12 @@
  * the private B2 review-tiles bucket `{slug}-review-tiles`, the R2
  * manifest bucket `{slug}-manifests`, the hosts `iiif.{domain}` and
  * `manifests.{domain}`, the secret prefix `FEDERATION_{SLUG}`, and the
- * names of Fisqua's four keys. On staging the buckets and keys carry
+ * names of Fisqua's four keys and of the Worker that serves the image
+ * host. On staging the buckets, keys and Worker carry
  * `-staging` after the slug and the hosts become `iiif-staging.{domain}`
  * and `manifests-staging.{domain}`.
  *
- * `provisionFederationStorage(options, providers, log)` walks four steps
+ * `provisionFederationStorage(options, providers, log)` walks five steps
  * in order, and every step reads what exists before it writes, so a run
  * that stopped part way finishes the job when run again without making
  * anything twice:
@@ -31,9 +32,10 @@
  *      B2 holds for another account stops the command, which never picks
  *      another name. The manifest bucket is created with the same CORS
  *      rule as the tiles and `manifests.{domain}` is attached to it as a
- *      custom domain. `iiif.{domain}` becomes a proxied CNAME to the
- *      account's B2 download host, with a Transform Rule that puts
- *      `/file/{tiles bucket}` before the path. The domain's zone must
+ *      custom domain. `iiif.{domain}` is served by a small Worker of the
+ *      federation's own, which reads the tiles bucket (`setUpImageHost`
+ *      in `./image-worker`); the Transform Rule an earlier version made
+ *      for the host is deleted. The domain's zone must
  *      already be in the Cloudflare account. With `mastersBucket` the
  *      federation takes an existing private B2 bucket as its masters
  *      bucket instead: nothing is created or changed on it, and the
@@ -102,6 +104,9 @@
  *      gains it, its other columns and keys untouched. When the tiles or masters bucket changes, the output
  *      names the federation's tenants, whose runner keys the tenant step
  *      must then issue again.
+ *   5. A request to the image address with the commas an IIIF viewer
+ *      writes (`checkImageHost`), whose answer is printed. On apply, an
+ *      answer other than 200 or 404 stops the command.
  *
  * `adoptFederationStorage(options, providers, log)` records storage that
  * already exists, as for Neogranadina's federation: it creates no bucket
@@ -156,7 +161,7 @@
  * In a dry run, which is the default, every step reads and prints what
  * it would do, and nothing is written. No secret value is ever printed.
  *
- * @version v0.8.0
+ * @version v0.12.0
  */
 
 import {
@@ -207,8 +212,8 @@ import {
   type Log,
   type Providers,
   type Target,
-  type TransformRule,
 } from "./tenant-storage";
+import { checkImageHost, imageWorkerName, setUpImageHost } from "./image-worker";
 import { mastersListSecretNames } from "../../app/lib/capture/masters.server";
 import { reviewShareSecretNames } from "../../app/lib/pipeline/tenant-destination.server";
 
@@ -269,6 +274,8 @@ export interface FederationStorageNames {
   reviewTilesBucket: string;
   manifestBucket: string;
   tilesHost: string;
+  /** The Worker that serves the tiles host. */
+  imageWorker: string;
   manifestHost: string;
   imageBaseUrl: string;
   manifestBaseUrl: string;
@@ -305,6 +312,7 @@ export function federationStorageNames(slug: string, domain: string, target: Tar
     reviewTilesBucket: reviewTilesBucketFor(slug, target),
     manifestBucket: `${base}-manifests`,
     tilesHost,
+    imageWorker: imageWorkerName(slug, target),
     manifestHost,
     imageBaseUrl: `https://${tilesHost}`,
     manifestBaseUrl: `https://${manifestHost}`,
@@ -328,6 +336,8 @@ export interface ProvisionFederationOptions {
    * without it, the recorded one is kept.
    */
   mastersBucket?: string | null;
+  /** Replace a Worker that has the image Worker's name but not the command's mark. */
+  replaceImageWorker?: boolean;
 }
 
 export interface AdoptFederationOptions {
@@ -335,18 +345,6 @@ export interface AdoptFederationOptions {
   target: Target;
   apply: boolean;
   values: DestinationValues;
-}
-
-function transformRuleFor(host: string, bucket: string): TransformRule {
-  return {
-    description: `IIIF tiles on ${host} from the B2 bucket ${bucket}`,
-    expression: `(http.host eq "${host}")`,
-    action: "rewrite",
-    action_parameters: {
-      uri: { path: { expression: `concat("/file/${bucket}", http.request.uri.path)` } },
-    },
-    enabled: true,
-  };
 }
 
 async function loadFederation(providers: Providers, slug: string): Promise<FederationRow> {
@@ -912,6 +910,7 @@ async function provisionFederation(
   log(`  review-tiles bucket (B2, private): ${names.reviewTilesBucket}`);
   log(`  manifest bucket (R2):         ${names.manifestBucket}`);
   log(`  tiles host:                   ${names.tilesHost}`);
+  log(`  tiles host's Worker:          ${names.imageWorker}`);
   log(`  manifest host:                ${names.manifestHost}`);
   log(`  Worker secret prefix:         ${names.secretPrefix}`);
   log("  Each tenant's output goes under its slug in these buckets; provision-tenant-storage issues its keys.");
@@ -927,6 +926,7 @@ async function provisionFederation(
   let reviewBucketId: string | null = null;
   let s3ApiUrl: string | null = null;
   let downloadHost: string | null = null;
+  let imageHostExisted = false;
   const tagFor = (role: BucketRole): BucketTag => ({ role, env: options.target as "staging" | "production", federation: options.slug });
   // A bucket the record moves away from keeps the tag of its role, so no
   // later run can give it another role.
@@ -1002,31 +1002,18 @@ async function provisionFederation(
       log(`  [create] ${apply ? "attached" : "would attach"} ${names.manifestHost} to ${names.manifestBucket}`);
     }
 
-    const target = downloadHost ?? "(the B2 download host)";
-    const record = await cloudflare.findCname(zoneId, names.tilesHost);
-    if (record) {
-      if (downloadHost && record.content !== downloadHost) {
-        throw new ProvisionStop(`${names.tilesHost} already points at ${record.content}, not ${downloadHost}`);
-      }
-      if (!record.proxied) throw new ProvisionStop(`${names.tilesHost} exists but is not proxied`);
-      log(`  [exists] ${names.tilesHost}, proxied CNAME to ${record.content}`);
+    if (!downloadHost) {
+      log(`  [unchecked] Worker ${names.imageWorker} and ${names.tilesHost} (no B2 credentials)`);
     } else {
-      if (apply) {
-        if (!downloadHost) throw new ProvisionStop("The B2 download host is unknown");
-        await cloudflare.createCname(zoneId, names.tilesHost, downloadHost);
-      }
-      log(`  [create] ${apply ? "" : "would create "}proxied CNAME ${names.tilesHost} -> ${target}`);
-    }
-    const rules = await cloudflare.transformRules(zoneId);
-    const wanted = transformRuleFor(names.tilesHost, names.tilesBucket);
-    const same = rules.find((r) => r.expression === wanted.expression);
-    if (same && JSON.stringify(same.action_parameters) === JSON.stringify(wanted.action_parameters)) {
-      log(`  [exists] Transform Rule adding /file/${names.tilesBucket} on ${names.tilesHost}`);
-    } else if (same) {
-      throw new ProvisionStop(`A Transform Rule for ${names.tilesHost} exists with another rewrite; it is left for a person`);
-    } else {
-      if (apply) await cloudflare.putTransformRules(zoneId, [...rules, wanted]);
-      log(`  [create] ${apply ? "" : "would add "}Transform Rule adding /file/${names.tilesBucket} on ${names.tilesHost}`);
+      const imageHost = {
+        host: names.tilesHost,
+        worker: names.imageWorker,
+        tilesBucket: names.tilesBucket,
+        downloadHost,
+        zoneId,
+        replaceWorker: options.replaceImageWorker ?? false,
+      };
+      ({ existed: imageHostExisted } = await setUpImageHost(imageHost, cloudflare, providers.probe ?? null, apply, log));
     }
   }
 
@@ -1066,6 +1053,10 @@ async function provisionFederation(
     return values;
   }
   await recordDestination(federation, values, providers, apply, log);
+
+  log("");
+  log("5. Image address");
+  await checkImageHost(names.tilesHost, imageHostExisted, providers.probe ?? null, apply, log);
   return values;
 }
 
@@ -1234,4 +1225,4 @@ async function adoptFederation(options: AdoptFederationOptions, providers: Provi
   await recordDestination(federation, values, providers, apply, log);
 }
 
-// @version v0.8.0
+// @version v0.12.0
