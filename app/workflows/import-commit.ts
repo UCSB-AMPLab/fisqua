@@ -17,7 +17,7 @@
  * batches wrote; a step return recorded before that count existed adds
  * nothing to it.
  *
- * @version v0.8.0
+ * @version v0.12.0
  */
 
 import {
@@ -102,10 +102,14 @@ export class ImportCommitWorkflow extends WorkflowEntrypoint<
         ocrPagesWritten: 0,
       };
 
+      // Each step's number in the run, so that one run again is counted once.
+      let steps = 0;
+
       // Create batches, in topological order (parents before children).
       const createBatches = batches(config.createCodes);
       for (let i = 0; i < createBatches.length; i++) {
         const label = `create-batch:${i + 1}/${createBatches.length}`;
+        const done = ++steps;
         const r = await step.do(label, async () => {
           await recordRunStepStart(db, runId, label);
           const res = await processCreateBatch(db, store, config, createBatches[i]);
@@ -117,7 +121,7 @@ export class ImportCommitWorkflow extends WorkflowEntrypoint<
             created: executed.created + res.created,
             pathCacheCapped: (executed.pathCacheCapped ?? 0) + res.pathCacheCapped,
             ocrPagesWritten: (executed.ocrPagesWritten ?? 0) + (res.ocrPagesWritten ?? 0),
-          });
+          }, done);
           return res;
         });
         executed.created += r.created;
@@ -129,6 +133,7 @@ export class ImportCommitWorkflow extends WorkflowEntrypoint<
       const updateBatches = batches(config.updateCodes);
       for (let i = 0; i < updateBatches.length; i++) {
         const label = `update-batch:${i + 1}/${updateBatches.length}`;
+        const done = ++steps;
         const r = await step.do(label, async () => {
           await recordRunStepStart(db, runId, label);
           const res = await processUpdateBatch(db, store, config, updateBatches[i]);
@@ -137,7 +142,7 @@ export class ImportCommitWorkflow extends WorkflowEntrypoint<
             updated: executed.updated + res.updated,
             unchanged: executed.unchanged + res.unchanged,
             ocrPagesWritten: (executed.ocrPagesWritten ?? 0) + (res.ocrPagesWritten ?? 0),
-          });
+          }, done);
           return res;
         });
         executed.updated += r.updated;
@@ -151,7 +156,7 @@ export class ImportCommitWorkflow extends WorkflowEntrypoint<
       await step.do("recompute", async () => {
         await recordRunStepStart(db, runId, "recompute");
         await recomputeStructuralCaches(db, config);
-        await recordRunStepEnd(db, runId, "recompute", executed);
+        await recordRunStepEnd(db, runId, "recompute", executed, steps + 1);
       });
 
       // Terminal: write the accumulated write-derived counts, mark complete.

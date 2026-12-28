@@ -12,7 +12,7 @@
  * accessibility text use the infinitive; the tú imperative is kept for
  * instructional help text.
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 export default {
   title: "Importaciones",
@@ -442,10 +442,10 @@ export default {
 
   runs: {
     link: "Ejecuciones",
-    heading: "Ejecuciones de importación",
+    heading: "Ejecuciones",
     intro:
-      "Cada importación confirmada queda registrada aquí como una ejecución reversible, con su mensaje, su autor y sus conteos.",
-    empty: "Aún no hay ejecuciones. Confirma una simulación para crear una.",
+      "Cada importación confirmada queda registrada aquí como una ejecución reversible, con su mensaje, su autor y sus conteos. También queda registrada cada forma del nombre aprobada que se aplica a los registros.",
+    empty: "Aún no hay ejecuciones. Las verás aquí cuando se confirme una importación o se aplique a los registros una forma del nombre aprobada.",
     colMessage: "Mensaje",
     colKind: "Tipo",
     colStatus: "Estado",
@@ -454,10 +454,12 @@ export default {
     countsSummary:
       "{{created}} creados · {{updated}} actualizados · {{unchanged}} sin cambios · {{skipped}} omitidos · {{rejected}} rechazados",
     revertCountsSummary: "{{reverted}} revertidos · {{kept}} conservados",
+    bulkCountsSummary: "Registros modificados: {{changed}} · campos que ya tenían esta forma: {{done}} · campos por fuera: {{left}}",
     unchanged: "Sin cambios",
     kind: {
       import: "Importación",
       revert: "Reversión",
+      bulk: "Aplicación de una decisión",
     },
     status: {
       pending: "Pendiente",
@@ -468,6 +470,13 @@ export default {
   },
 
   runDetail: {
+    notStarted: "Esta ejecución nunca se inició, así que no se modificó ningún registro. Descártala antes de intentarlo de nuevo.",
+    stalled: "Esta ejecución se detuvo antes de terminar y es posible que haya modificado algunos registros. Descártala antes de volver a aplicar o revertir la decisión.",
+    stalledRevert: "Esta reversión se detuvo sin haber modificado ningún registro. Descártala y después podrás iniciar otra.",
+    stalledPartly: "Esta reversión se detuvo cuando ya había modificado algunos registros, así que no se puede descartar. Pídele a un operador de Fisqua que la reanude: seguirá desde donde quedó. Mientras no termine, no podrás volver a revertir la importación ni agregar sus descripciones como volúmenes a un proyecto de catalogación.",
+    discard: "Descartar esta ejecución",
+    query: "Consulta",
+    openQuery: "Abrir la consulta",
     back: "Volver a las ejecuciones",
     profile: "Perfil de asignación",
     profileDeleted: "Perfil eliminado",
@@ -487,15 +496,38 @@ export default {
     acceptedItem: "{{count}} filas de nivel {{level}} se importaron sin {{fields}}",
   },
 
+  bulk: {
+    changed: "Registros modificados",
+    done: "Campos que ya tenían esta forma",
+    left: "Campos que quedaron por fuera",
+    leftHeading: "Quedaron por fuera",
+    keptHeading: "Se conservaron como estaban",
+    noCode: "Sin código",
+    moreInReport: "Se muestran los primeros {{shown}} de {{total}}. El informe los incluye todos.",
+    reason: {
+      gone: "El registro o el vínculo ya no existe, o el registro se fusionó con otro.",
+      no_variant: "El campo no tiene ninguna de las variantes.",
+      shared: "Este registro es compartido: solo la administración de la federación puede modificarlo.",
+      draft: "Alguien tiene cambios sin guardar en este registro.",
+      too_long: "El nuevo texto es demasiado largo para este campo.",
+      overlap: "Las variantes se superponen en este texto y Fisqua no puede reemplazarlas con seguridad. Corrige el campo a mano.",
+      changed_since: "El registro se editó después de que se revisaran los cambios.",
+      edited: "El campo se editó después de la ejecución.",
+      no_room: "El texto anterior ya no cabe en el registro.",
+    },
+  },
+
   revert: {
     heading: "Revertir esta ejecución",
     help: "La reversión deshace los cambios de esta ejecución como una ejecución nueva y registrada. Los registros que creó se eliminan; los que actualizó se restauran a sus valores anteriores. Los registros editados después de la ejecución se conservan intactos, nunca se sobrescriben.",
+    helpBulk: "Al revertir, los campos que todavía tienen el texto que dejó esta ejecución recuperan el anterior. La reversión queda registrada como una ejecución nueva. Los campos editados después se conservan como están y se incluyen en una lista.",
     helpRevertOfRevert: "Revertir una reversión vuelve a aplicar la ejecución que deshizo. Esos cambios regresan como una ejecución nueva y registrada; los registros editados desde entonces se conservan intactos.",
     messageLabel: "Mensaje de la reversión",
     messagePlaceholder: "p. ej. Reversión de la importación de diezmos del ACC: perfil equivocado",
     messageHelp: "Obligatorio. Indica por qué reviertes: queda registrado con la ejecución de reversión.",
     justificationLabel: "Justificación (opcional)",
     confirm: "Entiendo que esto revierte los cambios de la ejecución y conserva los registros editados después",
+    confirmFields: "Entiendo que esto revierte los cambios de la ejecución y conserva los campos editados después",
     submit: "Revertir ejecución",
     note: "No se fuerza nada: los registros editados después de la ejecución se conservan y se reportan, nunca se sobrescriben.",
     revertsLabel: "Revierte:",
@@ -507,14 +539,23 @@ export default {
     reinserted: "Recreados",
     skippedEdited: "Conservados · editados después",
     skippedForeignChildren: "Conservados · con descripciones subordinadas nuevas",
+    skippedOpenThread: "Conservados · con un hilo de comentarios abierto",
+    skippedOpenQuery: "Conservados · con una consulta abierta",
     skippedConflict: "Conservados · código en uso",
+    skippedGone: "Conservados · el registro ya no existe o se fusionó",
+    skippedShared: "Conservados · compartidos por la federación",
+    skippedNoRoom: "Conservados · el texto anterior ya no cabe",
+    alreadyEarlier: "Campos que ya tenían el texto anterior",
     downloadReport: "Descargar informe de reversión",
     errors: {
       revertFailed: "No se pudo iniciar la reversión. Inténtalo de nuevo.",
       notRevertable: "Esta ejecución no se puede revertir.",
       notComplete: "Esta ejecución no ha terminado, así que aún no se puede revertir.",
       alreadyReverted: "Esta ejecución ya fue revertida.",
+      rulingRunning: "Esta decisión se está aplicando o revirtiendo en otra ejecución. Espera a que termine.",
       hasVolumes: "Las siguientes descripciones tienen volúmenes en el área de catalogación: {{codes}}. Retira cada volumen de los proyectos en que está antes de revertir esta ejecución.",
+      stewardsOnly: "Esta ejecución modificó registros que comparte toda la federación. Solo la administración de la federación puede revertirla.",
+      discardFailed: "No se pudo descartar esta ejecución. Puede que ya se haya iniciado o terminado, o que se haya creado hace menos de cinco minutos.",
       messageRequired: "Escribe un mensaje que describa esta reversión.",
     },
   },
@@ -529,4 +570,4 @@ export default {
   },
 } as const;
 
-/* @version v0.11.0 */
+/* @version v0.12.0 */

@@ -133,7 +133,7 @@
  * still moved, in the same batch as the page statement, because the
  * text is part of the description's published record.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
 import { and, eq, inArray, sql } from "drizzle-orm";
@@ -381,6 +381,8 @@ export async function loadCommitConfig(
   if (run.kind !== "import") {
     throw new ImportCommitConfigError(`run ${params.runId} is not an import run`);
   }
+  const { DISCARDED, notDiscardedSql } = await import("./ruling-runs.server");
+  if (run.status === "error" && run.errorMessage === DISCARDED) throw new ImportCommitConfigError(DISCARDED);
   if (!run.sourceArtifact) {
     throw new ImportCommitConfigError(`run ${params.runId} has no source artefact`);
   }
@@ -622,7 +624,8 @@ export async function loadCommitConfig(
     chunk(updateCodes, IMPORT_BATCH_SIZE).length +
     1; // the recompute step
 
-  await db
+  // Someone may have discarded it, as never started, since it was read.
+  const taken = await db
     .update(stewardshipRuns)
     .set({
       status: "running",
@@ -631,7 +634,9 @@ export async function loadCommitConfig(
       totalSteps,
       lastHeartbeatAt: Date.now(),
     })
-    .where(eq(stewardshipRuns.id, params.runId));
+    .where(and(eq(stewardshipRuns.id, params.runId), notDiscardedSql(params.runId)))
+    .returning({ id: stewardshipRuns.id });
+  if (taken.length === 0) throw new ImportCommitConfigError(DISCARDED);
 
   return {
     runId: params.runId,
@@ -1265,6 +1270,9 @@ export async function recomputeStructuralCaches(
   return { recomputed };
 }
 
+/** A run of a ruling that has ended stays as it ended, whatever a restarted Workflow does. */
+const stepsGoOn = sql`(${stewardshipRuns.taskId} IS NULL OR ${stewardshipRuns.status} = 'running')`;
+
 /** Heartbeat: mark the start of a run step (exportRuns step-tracking shape). */
 export async function recordRunStepStart(
   db: DrizzleD1Database<any>,
@@ -1275,15 +1283,16 @@ export async function recordRunStepStart(
   await db
     .update(stewardshipRuns)
     .set({ currentStep: stepName, currentStepStartedAt: now, currentStepCompletedAt: null, lastHeartbeatAt: now })
-    .where(eq(stewardshipRuns.id, runId));
+    .where(and(eq(stewardshipRuns.id, runId), stepsGoOn));
 }
 
-/** Heartbeat: mark the end of a run step and advance the completed counter. */
+/** Heartbeat: mark the end of a run step and record how many are completed: `done`, the step's number in the run, so that a step run again is counted once. */
 export async function recordRunStepEnd(
   db: DrizzleD1Database<any>,
   runId: string,
   stepName: string,
-  counts: RunCounts,
+  counts: RunCounts | Readonly<Record<string, number | undefined>>,
+  done: number,
 ): Promise<void> {
   const now = Date.now();
   await db
@@ -1292,10 +1301,10 @@ export async function recordRunStepEnd(
       currentStep: stepName,
       currentStepCompletedAt: now,
       lastHeartbeatAt: now,
-      stepsCompleted: sql`${stewardshipRuns.stepsCompleted} + 1`,
+      stepsCompleted: done,
       recordCounts: JSON.stringify(counts),
     })
-    .where(eq(stewardshipRuns.id, runId));
+    .where(and(eq(stewardshipRuns.id, runId), stepsGoOn));
 }
 
 /**
@@ -1322,16 +1331,17 @@ export async function finalizeRun(
     .where(eq(stewardshipRuns.id, runId));
 }
 
-/** Failure tombstone: mark the run `error` with a human-readable message. */
+/** Failure tombstone: mark the run `error` with a human-readable message. A discarded run keeps its own, which is what refuses it later. */
 export async function failRun(
   db: DrizzleD1Database<any>,
   runId: string,
   message: string,
 ): Promise<void> {
+  const { notDiscardedSql } = await import("./ruling-runs.server");
   await db
     .update(stewardshipRuns)
     .set({ status: "error", errorMessage: message, completedAt: Date.now() })
-    .where(eq(stewardshipRuns.id, runId));
+    .where(and(eq(stewardshipRuns.id, runId), notDiscardedSql(runId)));
 }
 
 export interface MintImportRunInput {
@@ -1416,6 +1426,7 @@ export async function mintImportRun(
         startedAt: sql`null`.as("started_at"),
         completedAt: sql`null`.as("completed_at"),
         createdAt: sql`${now}`.as("created_at"),
+        taskId: sql`null`.as("task_id"),
       })
       .from(importUploads)
       .where(stagedUpload),
@@ -1439,4 +1450,4 @@ export async function mintImportRun(
   return minted ? { runId: id } : null;
 }
 
-// @version v0.9.0
+// @version v0.12.0

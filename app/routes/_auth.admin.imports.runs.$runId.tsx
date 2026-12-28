@@ -16,11 +16,23 @@
  * not complete, already reverted, or has no message. Reverting a revert is
  * allowed — it re-applies the original.
  *
- * The loader and action both gate on the admin role + the `imports`
- * capability and read the run tenant-scoped through `getRun` (a
+ * A `bulk` run, which applies an approved name form to the records, and
+ * the revert of one, have the same page: the counts of what was changed
+ * and left out, the fields left out or kept, by their records' codes and
+ * with the reason, and a link to the query. They belong to the area of
+ * that query, not to imports: whoever works in it opens the page and its
+ * administrators revert the run, or the federation's stewards when it
+ * changed records the federation shares. A run that ended in error after
+ * it changed something is reverted like a completed one. One whose
+ * Workflow was not started or stopped, and the revert of an import that
+ * was not started or stopped before it changed a record, can be discarded here
+ * (`../lib/import/ruling-runs.server.ts`).
+ *
+ * For every other run the loader and action both gate on the imports
+ * area + the `imports` capability. Both read the run tenant-scoped through `getRun` (a
  * first-class `tenant_id` filter), so a cross-tenant run id 404s.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 
 import { useEffect, useState } from "react";
@@ -56,13 +68,32 @@ interface ImportCounts {
 
 /** Revert-shaped counts (spec §4). */
 interface RevertCounts {
+  skippedGone?: number;
+  skippedShared?: number;
+  skippedNoRoom?: number;
+  /** Fields that had their earlier text before the revert reached them. */
+  alreadyEarlier?: number;
   deleted: number;
   restored: number;
   reinserted: number;
   skippedEdited: number;
   skippedForeignChildren: number;
+  skippedOpenThread?: number;
+  skippedOpenQuery?: number;
   skippedConflict: number;
 }
+
+/** The fields a run left out or kept, for a run that applied a ruling or reverted one. */
+interface LeftField {
+  recordType: string;
+  referenceCode: string | null;
+  entityCode?: string | null;
+  labelKey: string;
+  reason: string;
+}
+
+/** At most this many of them are listed; the report has them all. */
+const LISTED = 100;
 
 export function meta(args: Route.MetaArgs) {
   return pageMeta(
@@ -77,13 +108,18 @@ export async function loader({ context, params }: Route.LoaderArgs) {
   const { drizzle } = await import("drizzle-orm/d1");
   const { getRun } = await import("~/lib/import/runs.server");
 
+  const { changedNothing, isForStewards, isStalled, isUnstarted, mayOpenRun, mayRevertRun, runArea } = await import("~/lib/import/ruling-runs.server");
+
   const user = context.get(userContext);
-  requireAreaWork(user, "imports");
   const tenant = context.get(tenantContext);
-  requireCapability(tenant, "imports");
 
   const db = drizzle(context.cloudflare.env.DB);
   const run = await getRun(db, tenant.id, params.runId);
+  const area = runArea(run?.taskKind ?? null);
+  if (!mayOpenRun(user, tenant, run?.taskKind ?? null)) {
+    requireAreaWork(user, area);
+    requireCapability(tenant, area === "authorities" ? "authorities" : "imports");
+  }
   if (!run) throw new Response(null, { status: 404 });
 
   let counts: Record<string, number> | null = null;
@@ -95,19 +131,50 @@ export async function loader({ context, params }: Route.LoaderArgs) {
     }
   }
 
-  // A run is revertable when it is a completed import or revert that has
-  // not itself been reverted. (Reverting a revert re-applies the original.)
-  const canRevert =
-    (run.kind === "import" || run.kind === "revert") &&
-    run.status === "complete" &&
-    !run.revertedByRunId;
+  // A completed run of any kind that has not itself been reverted can be.
+  // (Reverting a revert re-applies the original.) The imports page offers
+  // it to whoever opens it and its action refuses those who only work
+  // there; a ruling's run offers it to its area's administrators alone.
+  // A ruling's run can also be reverted when it ended in error after it
+  // changed something, and only by the stewards of the federation when it
+  // changed records the federation shares.
+  const { anchoredDescriptionsOfRun, isRevertable } = await import("~/lib/import/revert.server");
+  const revertable = (run.taskId === null || mayRevertRun(user, tenant, run.taskKind)) && (await isRevertable(db, run));
+  const stewardsOnly = revertable && run.taskId !== null && (await isForStewards(db, user, tenant, run.id));
+  const canRevert = revertable && !stewardsOnly;
+  const mayDiscard = mayRevertRun(user, tenant, run.taskKind);
+  const stalled = mayDiscard && isStalled(run);
+  // A stopped revert of an import that changed a record is not discarded: the page says what to do instead.
+  const stalledPartly = stalled && run.taskId === null && !(await changedNothing(db, run.id));
+  const discardable = !mayDiscard || stalledPartly ? null : isUnstarted(run) ? ("notStarted" as const) : stalled ? (run.taskId === null ? ("stalledRevert" as const) : ("stalled" as const)) : null;
 
   // Descriptions the run created that are volumes in cataloguing: a revert
   // would delete them, so it is refused, and the page says so first.
-  const { anchoredDescriptionsOfRun } = await import("~/lib/import/revert.server");
   const anchoredCodes = canRevert ? await anchoredDescriptionsOfRun(db, tenant.id, run.id) : [];
 
-  return { run, counts, canRevert, anchoredCodes };
+  // What a ruling's run left out, or its revert kept.
+  let left: { total: number; rows: LeftField[] } | null = null;
+  if (run.taskId !== null && run.reportArtifact) {
+    const { getStagingStore } = await import("~/lib/import/staging.server");
+    const { fieldLabelKey } = await import("~/lib/queries/targets.server");
+    const bytes = await getStagingStore(context.cloudflare.env).getBytes(run.reportArtifact);
+    if (bytes) {
+      const report = JSON.parse(new TextDecoder().decode(bytes)) as { leftOut?: any[]; keptRecords?: any[] };
+      const all = report.leftOut ?? report.keptRecords ?? [];
+      left = {
+        total: all.length,
+        rows: all.slice(0, LISTED).map((x) => ({
+          recordType: x.recordType,
+          referenceCode: x.referenceCode,
+          entityCode: x.entityCode ?? null,
+          labelKey: fieldLabelKey({ recordType: x.recordType, field: x.field }),
+          reason: x.reason,
+        })),
+      };
+    }
+  }
+
+  return { run, counts, canRevert, stewardsOnly, discardable, stalledPartly, anchoredCodes, left, opensTask: tenant.workSystemEnabled };
 }
 
 export async function action({ context, params, request }: Route.ActionArgs) {
@@ -115,35 +182,47 @@ export async function action({ context, params, request }: Route.ActionArgs) {
   const { drizzle } = await import("drizzle-orm/d1");
   const { getRun } = await import("~/lib/import/runs.server");
 
+  const { discardRun, failRulingRun, isForStewards, mayOpenRun, rulingRunActive, runArea } = await import("~/lib/import/ruling-runs.server");
+
   const user = context.get(userContext);
-  requireAreaWork(user, "imports");
   const tenant = context.get(tenantContext);
-  requireCapability(tenant, "imports");
 
   const env = context.cloudflare.env;
   const db = drizzle(env.DB);
 
+  const target = await getRun(db, tenant.id, params.runId);
+  const area = runArea(target?.taskKind ?? null);
+  if (!mayOpenRun(user, tenant, target?.taskKind ?? null)) {
+    requireAreaWork(user, area);
+    requireCapability(tenant, area === "authorities" ? "authorities" : "imports");
+  }
+
   const formData = await request.formData();
-  if (formData.get("intent") !== "revert") {
+  const intent = formData.get("intent");
+  if (intent !== "revert" && intent !== "discard") {
     return { ok: false as const, error: "revertFailed" };
   }
-  // Reverting a run removes the records it brought in: administration,
-  // which a staff grant does not have, though committing one is work.
-  requireArea(user, "imports");
+  // Reverting an import removes the records it brought in, and reverting a
+  // ruling's run changes many records at once: administration of the run's
+  // area, which a staff grant does not have, though committing one is work.
+  requireArea(user, area);
 
-  // The target must be this tenant's completed, not-yet-reverted import or
-  // revert. This read is the friendly path; the atomic mutex against a
-  // double-submit race lives in `mintRevertRun`.
-  const target = await getRun(db, tenant.id, params.runId);
+  if (intent === "discard") {
+    if (!(await discardRun(db, tenant.id, params.runId))) return { ok: false as const, error: "discardFailed" };
+    return redirect(`/admin/imports/runs/${params.runId}`);
+  }
+
+  // The target must be one of this tenant's runs that can be reverted
+  // (`isRevertable`). This read is the friendly path; the atomic mutex against a double-submit
+  // race lives in `mintRevertRun`.
   if (!target) throw new Response(null, { status: 404 });
-  if (target.kind !== "import" && target.kind !== "revert") {
-    return { ok: false as const, error: "notRevertable" };
+  const { anchoredDescriptionsOfRun, isRevertable, mintRevertRun } = await import("~/lib/import/revert.server");
+  if (!(await isRevertable(db, target))) {
+    return { ok: false as const, error: target.status === "complete" || (target.taskId && target.revertedByRunId) ? "alreadyReverted" : "notComplete" };
   }
-  if (target.status !== "complete") {
-    return { ok: false as const, error: "notComplete" };
-  }
-  if (target.revertedByRunId) {
-    return { ok: false as const, error: "alreadyReverted" };
+
+  if (target.taskId && (await rulingRunActive(db, target.taskId))) {
+    return { ok: false as const, error: "rulingRunning" };
   }
 
   const message = String(formData.get("message") ?? "").trim();
@@ -153,10 +232,17 @@ export async function action({ context, params, request }: Route.ActionArgs) {
   const justificationRaw = String(formData.get("justification") ?? "").trim();
   const justification = justificationRaw === "" ? null : justificationRaw;
 
-  const { mintRevertRun, anchoredDescriptionsOfRun } = await import("~/lib/import/revert.server");
   const anchoredCodes = await anchoredDescriptionsOfRun(db, tenant.id, target.id);
   if (anchoredCodes.length > 0) {
     return { ok: false as const, error: "hasVolumes", codes: anchoredCodes };
+  }
+  // A ruling's run can have changed records the federation shares, which
+  // only its stewards change back. Everything that can fail is read before
+  // the revert is written.
+  const { isFederationSteward } = await import("~/lib/federation.server");
+  const steward = target.taskId ? await isFederationSteward(db, user, tenant) : undefined;
+  if (target.taskId && !steward && (await isForStewards(db, user, tenant, target.id))) {
+    return { ok: false as const, error: "stewardsOnly" };
   }
   const minted = await mintRevertRun(db, {
     tenantId: tenant.id,
@@ -176,21 +262,18 @@ export async function action({ context, params, request }: Route.ActionArgs) {
   // Launch the Workflow after the mint has landed (the commit pattern). The
   // instance id is the revert run's own: a target whose earlier revert was
   // refused and let it go can be reverted again, and Cloudflare keeps the
-  // failed instance's id. The double-submit mutex is the mint. A create
-  // failure tombstones the revert run AND releases the target lock, since
-  // nothing was applied yet.
+  // failed instance's id. The double-submit mutex is the mint. An error
+  // here ends the revert run and lets the target go, unless a Workflow has
+  // taken the run up: then only the answer was lost, and the Workflow goes on.
   context.cloudflare.ctx.waitUntil(
-    env.IMPORT_REVERT.create({ id: `revert-${revertRunId}`, params: { runId: revertRunId } })
+    env.IMPORT_REVERT.create({ id: `revert-${revertRunId}`, params: { runId: revertRunId, ...(steward === undefined ? {} : { steward }) } })
       .then(() => undefined)
       .catch(async (err: unknown) => {
         const { drizzle } = await import("drizzle-orm/d1");
-        const { failRun } = await import("~/lib/import/commit.server");
-        const { releaseRevertLock } = await import("~/lib/import/revert.server");
         const d = drizzle(env.DB);
         const msg =
           err instanceof Error ? err.message : "failed to create import-revert workflow";
-        await failRun(d, revertRunId, `workflow create failed: ${msg}`);
-        await releaseRevertLock(d, target.id, revertRunId);
+        await failRulingRun(d, revertRunId, `workflow create failed: ${msg}`);
       }),
   );
 
@@ -209,7 +292,7 @@ function Stat({ value, label }: { value: number; label: string }) {
 export default function ImportRunDetailPage({ loaderData }: Route.ComponentProps) {
   const { t } = useTranslation("imports");
   const { formatIsoDateTime } = useFormatters();
-  const { run, counts, canRevert, anchoredCodes } = loaderData;
+  const { run, counts, canRevert, stewardsOnly, discardable, stalledPartly, anchoredCodes, left, opensTask } = loaderData;
   const actionData = useActionData<typeof action>();
   const revalidator = useRevalidator();
   const navigation = useNavigation();
@@ -227,6 +310,9 @@ export default function ImportRunDetailPage({ loaderData }: Route.ComponentProps
     run.totalSteps > 0 ? Math.min(100, Math.round((run.stepsCompleted / run.totalSteps) * 100)) : 0;
 
   const isRevert = run.kind === "revert";
+  const isImport = run.kind === "import";
+  const isBulk = run.kind === "bulk";
+  const ofRuling = run.taskId !== null;
   const acceptedFindings: AcceptedFinding[] = (() => {
     if (!run.acceptedFindings) return [];
     try {
@@ -250,7 +336,7 @@ export default function ImportRunDetailPage({ loaderData }: Route.ComponentProps
       })
       .join(", ");
   const revertError = actionData && !actionData.ok ? actionData.error : undefined;
-  const importCounts = !isRevert ? (counts as ImportCounts | null) : null;
+  const importCounts = isImport ? (counts as ImportCounts | null) : null;
   const revertCounts = isRevert ? (counts as unknown as RevertCounts | null) : null;
   // In-flight revert heartbeats write the adapter-shaped counts (no
   // revert-native fields), so every read must default — otherwise the
@@ -261,7 +347,12 @@ export default function ImportRunDetailPage({ loaderData }: Route.ComponentProps
   const keptTotal = revertCounts
     ? (revertCounts.skippedEdited ?? 0) +
       (revertCounts.skippedForeignChildren ?? 0) +
-      (revertCounts.skippedConflict ?? 0)
+      (revertCounts.skippedOpenThread ?? 0) +
+      (revertCounts.skippedOpenQuery ?? 0) +
+      (revertCounts.skippedConflict ?? 0) +
+      (revertCounts.skippedGone ?? 0) +
+      (revertCounts.skippedShared ?? 0) +
+      (revertCounts.skippedNoRoom ?? 0)
     : 0;
 
   return (
@@ -323,7 +414,7 @@ export default function ImportRunDetailPage({ loaderData }: Route.ComponentProps
       )}
 
       <dl className="mt-6 grid grid-cols-1 gap-x-8 gap-y-3 text-sm sm:grid-cols-2">
-        {!isRevert && (
+        {isImport && (
           <div>
             <dt className="text-xs uppercase tracking-wider text-stone-400">{t("runDetail.profile")}</dt>
             <dd className="text-stone-700">
@@ -340,6 +431,16 @@ export default function ImportRunDetailPage({ loaderData }: Route.ComponentProps
           <dt className="text-xs uppercase tracking-wider text-stone-400">{t("runDetail.created")}</dt>
           <dd className="font-mono text-xs text-stone-600">{formatIsoDateTime(run.createdAt)}</dd>
         </div>
+        {run.taskId && opensTask && (
+          <div>
+            <dt className="text-xs uppercase tracking-wider text-stone-400">{t("runDetail.query")}</dt>
+            <dd>
+              <Link to={`/tareas/${run.taskId}`} className="font-semibold text-indigo hover:underline">
+                {t("runDetail.openQuery")}
+              </Link>
+            </dd>
+          </div>
+        )}
       </dl>
 
       {inFlight && (
@@ -363,10 +464,41 @@ export default function ImportRunDetailPage({ loaderData }: Route.ComponentProps
         </section>
       )}
 
+      {/* A run whose Workflow was not started, or stopped, holds the ruling or the import until someone discards it, or restarts it. */}
+      {(discardable || stalledPartly || revertError === "discardFailed") && (
+        <section className="mt-8 rounded-lg border border-stone-200 p-6">
+          {revertError === "discardFailed" ? (
+            <p role="alert" className="text-sm text-stone-700">{t("revert.errors.discardFailed")}</p>
+          ) : (
+            <p className="text-sm text-stone-700">{t(`runDetail.${discardable ?? "stalledPartly"}`)}</p>
+          )}
+          {discardable && (
+            <Form method="post" className="mt-4">
+              <input type="hidden" name="intent" value="discard" />
+              <button type="submit" disabled={navigation.state !== "idle"} className="rounded-md border border-stone-200 px-4 py-2 text-sm font-semibold text-stone-700 hover:bg-stone-50 disabled:opacity-50">
+                {t("runDetail.discard")}
+              </button>
+            </Form>
+          )}
+        </section>
+      )}
+
       {run.status === "error" && run.errorMessage && (
         <div role="alert" className="mt-8 rounded-md border border-madder bg-madder-tint px-4 py-3 text-sm text-madder-deep">
           {t("runDetail.errorHeading")}: {run.errorMessage}
         </div>
+      )}
+
+      {/* What applying a ruling changed. */}
+      {isBulk && counts && (
+        <section className="mt-8">
+          <h2 className="text-sm font-semibold uppercase tracking-wider text-stone-500">{t("runDetail.countsHeading")}</h2>
+          <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3">
+            <Stat value={counts.changed ?? 0} label={t("bulk.changed")} />
+            <Stat value={counts.done ?? 0} label={t("bulk.done")} />
+            <Stat value={counts.left ?? 0} label={t("bulk.left")} />
+          </div>
+        </section>
       )}
 
       {/* Import counts. */}
@@ -394,7 +526,7 @@ export default function ImportRunDetailPage({ loaderData }: Route.ComponentProps
 
       {/* Accepted incompleteness (design §3.5): which required-field gaps the
           operator knowingly imported, per class with counts. */}
-      {!isRevert && acceptedFindings.length > 0 && (
+      {isImport && acceptedFindings.length > 0 && (
         <section className="mt-8">
           <h2 className="text-sm font-semibold uppercase tracking-wider text-stone-500">
             {t("runDetail.acceptedHeading")}
@@ -427,19 +559,53 @@ export default function ImportRunDetailPage({ loaderData }: Route.ComponentProps
             {t("revert.split", { reverted: revertedTotal, kept: keptTotal })}
           </p>
           <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3">
-            <Stat value={revertCounts.deleted ?? 0} label={t("revert.deleted")} />
+            {!ofRuling && <Stat value={revertCounts.deleted ?? 0} label={t("revert.deleted")} />}
             <Stat value={revertCounts.restored ?? 0} label={t("revert.restored")} />
-            <Stat value={revertCounts.reinserted ?? 0} label={t("revert.reinserted")} />
+            {!ofRuling && <Stat value={revertCounts.reinserted ?? 0} label={t("revert.reinserted")} />}
             <Stat value={revertCounts.skippedEdited ?? 0} label={t("revert.skippedEdited")} />
-            <Stat value={revertCounts.skippedForeignChildren ?? 0} label={t("revert.skippedForeignChildren")} />
-            <Stat value={revertCounts.skippedConflict ?? 0} label={t("revert.skippedConflict")} />
+            {ofRuling ? (
+              <>
+                <Stat value={revertCounts.skippedGone ?? 0} label={t("revert.skippedGone")} />
+                <Stat value={revertCounts.skippedShared ?? 0} label={t("revert.skippedShared")} />
+                {(revertCounts.skippedNoRoom ?? 0) > 0 && <Stat value={revertCounts.skippedNoRoom!} label={t("revert.skippedNoRoom")} />}
+                <Stat value={revertCounts.alreadyEarlier ?? 0} label={t("revert.alreadyEarlier")} />
+              </>
+            ) : (
+              <>
+                <Stat value={revertCounts.skippedForeignChildren ?? 0} label={t("revert.skippedForeignChildren")} />
+                <Stat value={revertCounts.skippedOpenThread ?? 0} label={t("revert.skippedOpenThread")} />
+                <Stat value={revertCounts.skippedOpenQuery ?? 0} label={t("revert.skippedOpenQuery")} />
+                <Stat value={revertCounts.skippedConflict ?? 0} label={t("revert.skippedConflict")} />
+              </>
+            )}
           </div>
+        </section>
+      )}
+
+      {/* What a ruling's run left out, or its revert kept. */}
+      {left && left.total > 0 && (
+        <section className="mt-8">
+          <h2 className="text-sm font-semibold uppercase tracking-wider text-stone-500">
+            {t(isRevert ? "bulk.keptHeading" : "bulk.leftHeading")}
+          </h2>
+          <ul className="mt-3 divide-y divide-stone-100 rounded-lg border border-stone-200 bg-white text-sm">
+            {left.rows.map((x, i) => (
+              <li key={i} className="flex flex-wrap gap-x-3 px-4 py-2 text-stone-700">
+                <span className="font-mono text-xs leading-5">{[x.referenceCode, x.entityCode].filter(Boolean).join(" · ") || t("bulk.noCode")}</span>
+                <span>{t(x.labelKey)}</span>
+                <span className="text-stone-500">{t(`bulk.reason.${x.reason}`)}</span>
+              </li>
+            ))}
+          </ul>
+          {left.total > left.rows.length && (
+            <p className="mt-2 text-sm text-stone-500">{t("bulk.moreInReport", { shown: left.rows.length, total: left.total })}</p>
+          )}
         </section>
       )}
 
       {/* Artefact downloads. Import runs link the upload's artefacts; a
           revert run streams its own run-scoped report. */}
-      {!isRevert && run.uploadId && (
+      {isImport && run.uploadId && (
         <section className="mt-8 flex flex-wrap gap-3">
           <a
             href={`/admin/imports/uploads/${run.uploadId}/download/source`}
@@ -461,15 +627,19 @@ export default function ImportRunDetailPage({ loaderData }: Route.ComponentProps
           </a>
         </section>
       )}
-      {isRevert && run.reportArtifact && (
+      {!isImport && run.reportArtifact && (
         <section className="mt-8 flex flex-wrap gap-3">
           <a
             href={`/admin/imports/runs/${run.id}/report`}
             className="rounded-md border border-stone-200 px-4 py-2 text-sm font-semibold text-stone-700 hover:bg-stone-50"
           >
-            {t("revert.downloadReport")}
+            {t(isRevert ? "revert.downloadReport" : "runDetail.downloadReport")}
           </a>
         </section>
+      )}
+
+      {(stewardsOnly || revertError === "stewardsOnly") && (
+        <p className="mt-10 text-sm text-stone-600">{t("revert.errors.stewardsOnly")}</p>
       )}
 
       {/* Revert action (spec §4): its own required message + a confirm. */}
@@ -482,7 +652,7 @@ export default function ImportRunDetailPage({ loaderData }: Route.ComponentProps
             <DocsHelpLink topic="importsRevert" />
           </div>
           <p className="mt-2 text-sm text-stone-600">
-            {isRevert ? t("revert.helpRevertOfRevert") : t("revert.help")}
+            {isRevert ? t("revert.helpRevertOfRevert") : t(isBulk ? "revert.helpBulk" : "revert.help")}
           </p>
 
           {anchoredCodes.length > 0 ? (
@@ -509,7 +679,7 @@ export default function ImportRunDetailPage({ loaderData }: Route.ComponentProps
                 name="message"
                 required
                 maxLength={500}
-                placeholder={t("revert.messagePlaceholder")}
+                placeholder={ofRuling ? undefined : t("revert.messagePlaceholder")}
                 className="block w-full rounded-lg border border-stone-200 px-3 py-2 text-sm text-stone-700 focus:border-madder focus:outline-none"
               />
               <p className="mt-1 text-xs text-stone-400">{t("revert.messageHelp")}</p>
@@ -532,7 +702,7 @@ export default function ImportRunDetailPage({ loaderData }: Route.ComponentProps
                 onChange={(e) => setConfirmed(e.target.checked)}
                 className="mt-0.5 h-4 w-4 rounded border-stone-200 text-madder focus:ring-madder"
               />
-              {t("revert.confirm")}
+              {t(ofRuling ? "revert.confirmFields" : "revert.confirm")}
             </label>
             <button
               type="submit"
@@ -550,7 +720,7 @@ export default function ImportRunDetailPage({ loaderData }: Route.ComponentProps
               {reverting && <BusySpinner />}
               {reverting ? t("busy.revert") : t("revert.submit")}
             </button>
-            <p className="text-xs text-stone-400">{t("revert.note")}</p>
+            {!ofRuling && <p className="text-xs text-stone-400">{t("revert.note")}</p>}
           </Form>
         </section>
       )}
@@ -558,4 +728,4 @@ export default function ImportRunDetailPage({ loaderData }: Route.ComponentProps
   );
 }
 
-// @version v0.10.0
+// @version v0.12.0
