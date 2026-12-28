@@ -28,11 +28,19 @@
  *   4. Every volume belongs to the tenant, has the request's kind, is in
  *      Received, is held by no open run and has a reference code that
  *      can be a tile root. A published volume is refused separately,
- *      because regenerating one is not supported. A volume whose pages
+ *      because regenerating one is not supported; one reopened for a
+ *      retake is Received again. Every run after a volume's first writes
+ *      to a tile root of its own (`readTileRoots`). A volume whose pages
  *      came from a Captua capture delivery is refused until every
  *      opening of that delivery is approved in capture QC
  *      (`capture_qc_pending`, `app/lib/capture/hold.server.ts`).
- *   5. Each volume's declaration family resolves to its latest version;
+ *   5. Each volume's declaration family resolves to its latest version.
+ *      A captured volume's family is the nearest level at or above its
+ *      description that has one, in the hierarchy as it is now; any
+ *      other volume's is the one it was registered with. A request that
+ *      names the declaration it expects of a volume is refused when it
+ *      is another by now (`settings_changed`), and a sample run is refused
+ *      the same way for a captured volume it names none for;
  *      a wave needs a gate pass for that exact row and the configured
  *      script version, and a sample run is limited in size.
  *   6. Page lists are read, each volume's capture QC is read
@@ -67,8 +75,13 @@
  *      is refused (`rotate_deg_unsupported`, naming the volumes). When
  *      the runner's script version is v1.1.0 or later
  *      (`ROTATE_AND_PURGE_FROM`), the capture QC rotations go into the
- *      spec, and, when the federation has a review-tiles bucket, the
- *      review prefixes still to purge are read (`readReviewPurges`).
+ *      spec.
+ *      The pages a reviewer asked to keep whole are read
+ *      (`readPageSettings`) and go into the recipe as page overrides; a
+ *      setting applies only while the page's master is the image it was
+ *      made for. When any volume has one and the runner's script version
+ *      is below v1.8.0 (`FULL_IMAGE_FROM`), the request is refused
+ *      (`full_image_unsupported`, naming the volumes).
  *      Each volume's calibration objects (contract 1.12) are read from
  *      its registered delivery's shots (`readCalibrationObjects`); when
  *      any volume has one and the runner's script version is below
@@ -89,12 +102,10 @@
  *      digest, as `calibration`, for the runner to pull and verify.
  *      From v1.1.0, a page capture QC rotated carries `quarter_turns`; with a
  *      review-tiles bucket as well, the spec names it in a `review` block
- *      on the federation's delivery endpoint, and each volume lists in
- *      `review_purge` the prefix of every review run of its deliveries,
- *      earlier deliveries included, whose purge is not yet recorded. A
- *      volume with none lists nothing. A review row is used only when
- *      its delivery is one of that volume's and its prefix is exactly
- *      `{slug}/{delivery id}/`. Below v1.1.0 none of this is read or
+ *      on the federation's delivery endpoint. No volume lists a
+ *      `review_purge`: the capture previews are kept while the processed
+ *      pages are checked beside them, and a clean-up run deletes them
+ *      after publication. Below v1.1.0 none of this is read or
  *      written, and the spec is the one v1.0.0 reads. A spec with review
  *      fields is held to the strict bucket and endpoint rules; a working
  *      store they refuse is refused as `dispatch_unconfigured`, and a
@@ -111,14 +122,16 @@
  *      volume's decision set must also still be at the revision read
  *      in step 6 (no set at all, for a volume that had none), so a
  *      rotation or an exclusion changed on an approved set since then
- *      loses the claim as a replaced page list does. A run
+ *      loses the claim as a replaced page list does. A captured volume of
+ *      a sample run must be in the sample of the settings the spec
+ *      carries, for this runner version. A run
  *      that took fewer volumes than it asked for closes itself in the
  *      same batch as an error with stage `claim`.
  *  11. A lost claim is refused as if the hold had been seen in step 4,
  *      or for the capture QC hold, a page list replaced, a decision set
  *      changed since its rotations were read (`volume_pages_changed`, as
- *      for a page list) or a restriction flagged since then, whichever
- *      lost it.
+ *      for a page list), a restriction flagged or a volume taken out of
+ *      its sample (`settings_changed`) since then, whichever lost it.
  *  12. The spec is published; a failure abandons the run.
  *  13. The run-volume rows are written, one per volume, in statements
  *      sized from a measured parameter count; a failure abandons the run.
@@ -141,7 +154,9 @@
  *      error's message.
  *
  * Abandoning a run closes it as an error naming the stage and marks its
- * pending chunks `not_sent`; a closed run holds nothing.
+ * pending chunks `not_sent`; a closed run holds nothing. The abandon and
+ * dispatched batches take an optional `guard`, a further condition of
+ * each statement; preservation intake passes the preservation hold's.
  *
  * The run-size limits, the lifetime constants, the job grouping target
  * and the recipe presets are passed in as `config`; `DEFAULT_RUN_CONFIG`
@@ -160,9 +175,10 @@
  * same two.
  *
  * `startRunAction` is the start-run route's body: it validates the JSON
- * request, calls `startPipelineRun` and maps refusals to responses.
+ * request, calls `startPipelineRun`, or the starter given in its place
+ * (`process.server.ts` keeps the sample there), and maps refusals to responses.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
 import { and, asc, eq, getTableColumns, gt, gte, inArray, isNull, sql, type SQL } from "drizzle-orm";
@@ -180,6 +196,7 @@ import {
   descriptions,
   federations,
   pipelineGatePasses,
+  pipelinePageSettings,
   pipelineRecipeDeclarations,
   pipelineRunChunks,
   pipelineRunVolumes,
@@ -192,6 +209,7 @@ import type { Tenant, User } from "../../context";
 import { PIPELINE_RUN_KINDS, PIPELINE_RUN_PURPOSES } from "../validation/enums";
 import { captureQcPendingSql, readCaptureQcPending } from "../capture/hold.server";
 import type { FederationHosting } from "../export/attribution";
+import { composeBatchGuard, isBatchGuardError } from "../batch-guard.server";
 import { requireMediaPipelineAccess } from "./access.server";
 import {
   GitHubAppTokenError,
@@ -202,13 +220,14 @@ import {
 } from "./github-app.server";
 import { pipelineEnvironmentOf, type PipelineEnvironment } from "./key-store";
 import { groupJobs } from "./grouping";
-import { RecipeError, resolveRecipe, type RecipePresets } from "./recipe";
+import { RecipeError, fullImageOverrides, resolveRecipe, type RecipePresets } from "./recipe";
 import { isRestricted } from "./restriction";
+import { capturedSql, ifCapturedSql, nearestScopeSql } from "./settings-sql";
 import { closeRunIfChunksDone, expireRun, runHoldsVolumesSql } from "./run-state.server";
 import {
   ManifestInputsError,
   RunSpecError,
-  TILE_ROOT_PATTERN,
+  isTileRoot,
   buildRunSpec,
   checkVolumePages,
   specPages,
@@ -249,8 +268,8 @@ export const PARAM_LIMIT = 100;
 export const DISPATCH_TIMEOUT_MS = 30_000;
 
 /**
- * The runner release that reads `quarter_turns` and `review_purge`.
- * Below it, dispatch reads neither and the spec carries neither.
+ * The runner release that reads `quarter_turns` and the `review` block.
+ * Below it, the spec carries neither.
  */
 export const ROTATE_AND_PURGE_FROM = [1, 1, 0] as const;
 
@@ -270,6 +289,14 @@ export const ROTATE_DEG_FROM = [1, 2, 0] as const;
  * shots is refused below it (`calibration_unsupported`) and never sent.
  */
 export const CALIBRATION_FROM = [1, 3, 0] as const;
+
+/**
+ * The runner release that keeps a page's full image when its recipe asks
+ * (`FULL_IMAGE_PARAMS`). An older runner refuses the parameters, so a
+ * volume with such a page is refused below it (`full_image_unsupported`)
+ * and never sent.
+ */
+export const FULL_IMAGE_FROM = [1, 8, 0] as const;
 
 const RUNNER_IMAGE_PATTERN = /^[^@\s]+@sha256:[0-9a-f]{64}$/;
 const DISPATCH_REPO_PATTERN = /^[^/\s]+\/[^/\s]+$/;
@@ -345,6 +372,8 @@ export interface StartRunInput {
   kind: "volume_run" | "item_pdf";
   purpose: "sample" | "wave";
   maxReviewFrac: number;
+  /** The declaration the request was made for, by volume id; a volume without one takes whichever is its own, except a captured one in a sample run, which is refused. */
+  declarationOf?: ReadonlyMap<string, string>;
 }
 
 export type StartRunRefusalCode =
@@ -363,6 +392,7 @@ export type StartRunRefusalCode =
   | "volume_pages_changed"
   | "invalid_reference_code"
   | "no_declaration"
+  | "settings_changed"
   | "gate_not_passed"
   | "invalid_page_list"
   | "recipe_invalid"
@@ -374,7 +404,8 @@ export type StartRunRefusalCode =
   | "restricted_material"
   | "volume_source_invalid"
   | "rotate_deg_unsupported"
-  | "calibration_unsupported";
+  | "calibration_unsupported"
+  | "full_image_unsupported";
 
 /** A start-run request refused before anything of the new run was dispatched. */
 export class StartRunRefusal extends Error {
@@ -493,8 +524,31 @@ export interface ClaimArgs {
    * sets are not checked.
    */
   qcRevisions?: Map<string, number>;
+  /**
+   * For a sample run, the declaration the spec applies to each volume. A
+   * captured volume is claimed only while it is in that declaration's
+   * sample for the run's script version. Absent, samples are not checked.
+   */
+  sampleDeclarations?: ReadonlyMap<string, string>;
   kind: StartRunInput["kind"];
   now: number;
+}
+
+/**
+ * Whether the `pipeline_volumes` row is without a capture delivery, or in
+ * the sample that `declarations` names for it, with the runner version.
+ * It binds one value.
+ */
+function sampledSql(ids: string[], declarations: ReadonlyMap<string, string>, scriptVersion: string): SQL {
+  const wanted = JSON.stringify(ids.map((id) => [id, declarations.get(id) ?? "", scriptVersion]));
+  return ifCapturedSql(
+    sql`${pipelineVolumes.tenantId}`,
+    sql`${pipelineVolumes.id}`,
+    sql`EXISTS (SELECT 1 FROM json_each(${wanted}) j JOIN pipeline_sample_volumes sv ON sv.tenant_id = ${pipelineVolumes.tenantId}
+      AND sv.pipeline_volume_id = json_extract(j.value, '$[0]') AND sv.declaration_id = json_extract(j.value, '$[1]')
+      AND sv.script_version = json_extract(j.value, '$[2]') AND sv.removed_at IS NULL
+      WHERE json_extract(j.value, '$[0]') = ${pipelineVolumes.id})`,
+  );
 }
 
 /**
@@ -561,6 +615,7 @@ export function buildClaimStatements(
             qcRevisions === null
               ? undefined
               : sql`COALESCE((SELECT qs.revision FROM capture_deliveries qd JOIN capture_qc_sets qs ON qs.tenant_id = qd.tenant_id AND qs.delivery_id = qd.id WHERE qd.tenant_id = pipeline_volumes.tenant_id AND qd.pipeline_volume_id = pipeline_volumes.id AND qd.state = 'registered'), -1) = (SELECT json_extract(j.value, '$[1]') FROM json_each(${qcRevisions}) j WHERE json_extract(j.value, '$[0]') = ${pipelineVolumes.id})`,
+            args.sampleDeclarations === undefined ? undefined : sampledSql(ids, args.sampleDeclarations, run.scriptVersion),
           ),
         ),
     );
@@ -617,11 +672,12 @@ export function buildClaimStatements(
   return statements;
 }
 
-/** Closes a run that failed before any chunk was sent. */
+/** Closes a run that failed before any chunk was sent; `guard`, when given, is a condition every statement also needs. */
 export function buildAbandonStatements(
   db: DrizzleD1Database<any>,
-  args: { runId: string; tenantId: string; stage: string; now: number },
+  args: { runId: string; tenantId: string; stage: string; now: number; guard?: SQL },
 ): BatchItem<"sqlite">[] {
+  const guard = args.guard ?? sql`1`;
   return [
     db
       .update(pipelineRuns)
@@ -635,6 +691,7 @@ export function buildAbandonStatements(
           eq(pipelineRuns.id, args.runId),
           eq(pipelineRuns.tenantId, args.tenantId),
           isNull(pipelineRuns.tokenRevokedAt),
+          guard,
         ),
       ),
     db
@@ -645,16 +702,18 @@ export function buildAbandonStatements(
           eq(pipelineRunChunks.runId, args.runId),
           eq(pipelineRunChunks.tenantId, args.tenantId),
           eq(pipelineRunChunks.status, "pending"),
+          guard,
         ),
       ),
   ];
 }
 
-/** The batch after a 204 for chunk `chunkIndex`. */
+/** The batch after a 204 for chunk `chunkIndex`; `guard`, when given, is a condition every statement also needs. */
 export function buildDispatchedStatements(
   db: DrizzleD1Database<any>,
-  args: { runId: string; tenantId: string; chunkIndex: number; now: number },
+  args: { runId: string; tenantId: string; chunkIndex: number; now: number; guard?: SQL },
 ): BatchItem<"sqlite">[] {
+  const guard = args.guard ?? sql`1`;
   return [
     db
       .update(pipelineRunChunks)
@@ -665,6 +724,7 @@ export function buildDispatchedStatements(
           eq(pipelineRunChunks.tenantId, args.tenantId),
           eq(pipelineRunChunks.chunkIndex, args.chunkIndex),
           eq(pipelineRunChunks.status, "pending"),
+          guard,
         ),
       ),
     db
@@ -675,6 +735,7 @@ export function buildDispatchedStatements(
           eq(pipelineRuns.id, args.runId),
           eq(pipelineRuns.tenantId, args.tenantId),
           eq(pipelineRuns.status, "pending"),
+          guard,
         ),
       ),
   ];
@@ -889,19 +950,40 @@ export type ChunkDispatchResult =
   | { sent: true; httpStatus: number | null }
   | { sent: false; httpStatus: number | null; appTokenStep: GitHubAppTokenStep };
 
+/** A dispatch the caller's `beforePost` check stopped after the token was minted: nothing was sent. */
+export type DispatchStopped = { sent: false; stopped: true };
+
 /**
  * Step 14's request for one chunk: an installation token of the GitHub
  * App, then the `repository_dispatch` event naming the run, its spec
  * URL and the chunk. A token that cannot be minted is reported with the
  * step that failed and the request is not sent; a request that fails or
- * times out has a null status. Nothing is written.
+ * times out has a null status. Nothing is written. `beforePost`, when
+ * given, runs once the token is in hand, immediately before the request:
+ * when it answers false, nothing is sent and the result is
+ * `DispatchStopped`. Preservation intake passes its read of the
+ * preservation hold, since minting a token can wait on GitHub.
  */
 export async function postChunkDispatch(
   env: PipelineDispatchEnv,
   fetchImpl: typeof fetch,
   now: number,
   payload: { runId: string; specUrl: string; chunkIndex: number; chunkCount: number },
-): Promise<ChunkDispatchResult> {
+): Promise<ChunkDispatchResult>;
+export async function postChunkDispatch(
+  env: PipelineDispatchEnv,
+  fetchImpl: typeof fetch,
+  now: number,
+  payload: { runId: string; specUrl: string; chunkIndex: number; chunkCount: number },
+  beforePost: () => Promise<boolean>,
+): Promise<ChunkDispatchResult | DispatchStopped>;
+export async function postChunkDispatch(
+  env: PipelineDispatchEnv,
+  fetchImpl: typeof fetch,
+  now: number,
+  payload: { runId: string; specUrl: string; chunkIndex: number; chunkCount: number },
+  beforePost?: () => Promise<boolean>,
+): Promise<ChunkDispatchResult | DispatchStopped> {
   let token: string;
   try {
     token = await installationToken(env, fetchImpl, now);
@@ -910,6 +992,7 @@ export async function postChunkDispatch(
     const named = err instanceof GitHubAppTokenError;
     return { sent: false, httpStatus: named ? err.status : null, appTokenStep: named ? err.step : "unexpected" };
   }
+  if (beforePost && !(await beforePost())) return { sent: false, stopped: true };
   try {
     const res = await fetchImpl(`https://api.github.com/repos/${env.PIPELINE_DISPATCH_REPO}/dispatches`, {
       method: "POST",
@@ -998,13 +1081,80 @@ function checkVolumes(
   if (held.length > 0) {
     throw new StartRunRefusal("volume_in_open_run", { volume_ids: held.map((v) => v.id) });
   }
-  const badCodes = ordered.filter((v) => !TILE_ROOT_PATTERN.test(v.referenceCode));
+  const badCodes = ordered.filter((v) => !isTileRoot(v.referenceCode));
   if (badCodes.length > 0) {
     throw new StartRunRefusal("invalid_reference_code", {
       reference_codes: badCodes.map((v) => v.referenceCode),
     });
   }
   return ordered.map(({ held: _held, ...v }) => v);
+}
+
+/** The roots, of `[volume id, root]` pairs, that another volume of the tenant uses (`readTileRoots`). */
+const takenRootsSql = (tenantId: string, roots: Array<[volumeId: string, root: string]>) =>
+  sql`SELECT j.value ->> 1 AS root FROM json_each(${JSON.stringify(roots)}) j WHERE
+    EXISTS (SELECT 1 FROM pipeline_volumes pv WHERE pv.tenant_id = ${tenantId} AND pv.reference_code = j.value ->> 1 AND pv.id <> j.value ->> 0)
+    OR EXISTS (SELECT 1 FROM pipeline_volumes pv WHERE pv.tenant_id = ${tenantId} AND pv.current_tile_root = j.value ->> 1 AND pv.id <> j.value ->> 0)
+    OR EXISTS (SELECT 1 FROM pipeline_run_volumes rv WHERE rv.tenant_id = ${tenantId} AND rv.tile_root = j.value ->> 1 AND rv.pipeline_volume_id <> j.value ->> 0)`;
+
+const rootsTaken = (roots: string[]) => new StartRunRefusal("invalid_reference_code", { reference_codes: roots });
+
+const ROOTS_TAKEN = "tile_roots_taken";
+
+/**
+ * Each volume's tile root, by volume id. For a volume no run has named it
+ * is the reference code; after that it is `{reference_code}--r{n}`, one
+ * more than the runs that have named it, so no run writes over the tiles
+ * readers are served, nor over those of a page a browser may still hold
+ * from before it was corrected. On every run, the first included, a root that
+ * another volume of the tenant uses is refused: as its reference code, as
+ * the root of one of its runs, or as the root its tiles are at. The tenant
+ * is the scope, since its tiles have a key prefix of their own. The batch
+ * that writes the run's volume rows checks the same, since another
+ * dispatch can take a root after this read.
+ */
+async function readTileRoots(
+  db: DrizzleD1Database<any>,
+  tenantId: string,
+  volumes: VolumeRow[],
+): Promise<Map<string, string>> {
+  const roots = new Map(volumes.map((v) => [v.id, v.referenceCode]));
+  for (const chunk of chunked(volumes, READ_ID_CHUNK)) {
+    const counted = await db
+      .select({ volumeId: pipelineRunVolumes.pipelineVolumeId, runs: sql<number>`COUNT(*)` })
+      .from(pipelineRunVolumes)
+      .where(
+        and(
+          eq(pipelineRunVolumes.tenantId, tenantId),
+          inArray(
+            pipelineRunVolumes.pipelineVolumeId,
+            chunk.map((v) => v.id),
+          ),
+        ),
+      )
+      .groupBy(pipelineRunVolumes.pipelineVolumeId)
+      .all();
+    const runs = new Map(counted.map((c) => [c.volumeId, Number(c.runs)]));
+    for (const v of chunk) {
+      const earlier = runs.get(v.id) ?? 0;
+      if (earlier > 0) roots.set(v.id, `${v.referenceCode}--r${earlier + 1}`);
+    }
+  }
+  for (const chunk of chunked(volumes, READ_ID_CHUNK)) {
+    const taken = await db.all<{ root: string }>(takenRootsSql(tenantId, chunk.map((v) => [v.id, roots.get(v.id) as string])));
+    if (taken.length > 0) throw rootsTaken(taken.map((r) => r.root));
+  }
+  return roots;
+}
+
+/** The level whose settings each volume takes, by volume id: a captured one's nearest now, any other's as registered; and which are captured. */
+async function readScopes(db: DrizzleD1Database<any>, tenantId: string, volumes: VolumeRow[]): Promise<{ scopes: Map<string, string>; captured: Set<string> }> {
+  const scopes = new Map(volumes.map((v) => [v.id, v.recipeScopeDescriptionId]));
+  const now = await db.all<{ id: string; scope: string }>(sql`SELECT v.id, ${nearestScopeSql(tenantId, sql`v.description_id`)} AS scope
+    FROM pipeline_volumes v WHERE v.tenant_id = ${tenantId} AND v.id IN (SELECT value FROM json_each(${JSON.stringify(volumes.map((v) => v.id))}))
+      AND ${capturedSql(tenantId, sql`v.id`)}`);
+  for (const r of now) scopes.set(r.id, r.scope);
+  return { scopes, captured: new Set(now.map((r) => r.id)) };
 }
 
 async function readLatestDeclarations(
@@ -1345,10 +1495,50 @@ export function pagesWithout(rows: PageRow[], excluded: ReadonlySet<string> | un
     .map((p, i) => ({ ...p, seq: i + 1 }));
 }
 
+/** A page a reviewer asked to keep whole, and the check that asked. */
+export interface PageSetting {
+  pageKey: string;
+  checkId: string;
+}
+
+/**
+ * Each volume's pages to keep whole, in page order. A setting holds for
+ * the master it was made for: when a new capture replaced the page, the
+ * digests differ and it is left out. A volume with none is absent.
+ */
+export async function readPageSettings(
+  db: DrizzleD1Database<any>,
+  tenantId: string,
+  volumeIds: string[],
+): Promise<Map<string, PageSetting[]>> {
+  const out = new Map<string, PageSetting[]>();
+  for (const chunk of chunked(volumeIds, READ_ID_CHUNK)) {
+    const rows = await db
+      .select({ volumeId: pipelinePageSettings.pipelineVolumeId, pageKey: pipelinePageSettings.pageKey, checkId: pipelinePageSettings.checkId })
+      .from(pipelinePageSettings)
+      .innerJoin(
+        pipelineVolumePages,
+        and(
+          eq(pipelineVolumePages.tenantId, pipelinePageSettings.tenantId),
+          eq(pipelineVolumePages.pipelineVolumeId, pipelinePageSettings.pipelineVolumeId),
+          eq(pipelineVolumePages.pageKey, pipelinePageSettings.pageKey),
+          eq(pipelineVolumePages.sha256, pipelinePageSettings.imageSha256),
+        ),
+      )
+      .where(and(eq(pipelinePageSettings.tenantId, tenantId), inArray(pipelinePageSettings.pipelineVolumeId, chunk)))
+      .orderBy(pipelinePageSettings.pipelineVolumeId, pipelineVolumePages.seq)
+      .all();
+    for (const row of rows) out.set(row.volumeId, [...(out.get(row.volumeId) ?? []), { pageKey: row.pageKey, checkId: row.checkId }]);
+  }
+  return out;
+}
+
 /**
  * Per volume, the prefix of every review run of its deliveries whose
  * purge is not yet recorded (`purge_status` null), earlier deliveries
  * included, oldest first and each once. A volume with none is absent.
+ * With `attempts`, a prefix whose deletion failed is given too, until
+ * that many clean-up runs have tried it.
  *
  * The runner deletes what these prefixes name, so a row is used only
  * when its delivery is one of the tenant's deliveries of that same
@@ -1360,6 +1550,7 @@ export async function readReviewPurges(
   db: DrizzleD1Database<any>,
   tenant: { id: string; slug: string },
   volumeIds: string[],
+  attempts?: number,
 ): Promise<Map<string, string[]>> {
   const out = new Map<string, string[]>();
   for (const chunk of chunked(volumeIds, READ_ID_CHUNK)) {
@@ -1383,7 +1574,9 @@ export async function readReviewPurges(
         and(
           eq(captureReviewRuns.tenantId, tenant.id),
           inArray(captureReviewRuns.pipelineVolumeId, chunk),
-          isNull(captureReviewRuns.purgeStatus),
+          attempts === undefined
+            ? isNull(captureReviewRuns.purgeStatus)
+            : sql`${captureReviewRuns.purgeStatus} IS NOT 'purged' AND ${captureReviewRuns.purgeAttempts} < ${attempts}`,
         ),
       )
       .orderBy(asc(captureReviewRuns.createdAt), asc(captureReviewRuns.reviewPrefix))
@@ -1591,18 +1784,25 @@ export async function startPipelineRun(
   if (qcPending.length > 0) {
     throw new StartRunRefusal("capture_qc_pending", { volume_ids: qcPending });
   }
+  const tileRoots = await readTileRoots(db, tenantId, volumes);
 
   // 5. Declarations and gate.
-  const declarations = await readLatestDeclarations(
-    db,
-    tenantId,
-    unique(volumes.map((v) => v.recipeScopeDescriptionId)),
-  );
-  const undeclared = volumes.filter((v) => !declarations.has(v.recipeScopeDescriptionId));
+  const { scopes, captured } = await readScopes(db, tenantId, volumes);
+  const scopeOf = (v: VolumeRow) => scopes.get(v.id) as string;
+  const declarations = await readLatestDeclarations(db, tenantId, unique(volumes.map(scopeOf)));
+  const undeclared = volumes.filter((v) => !declarations.has(scopeOf(v)));
   if (undeclared.length > 0) {
     throw new StartRunRefusal("no_declaration", { volume_ids: undeclared.map((v) => v.id) });
   }
-  const declarationOf = (v: VolumeRow) => declarations.get(v.recipeScopeDescriptionId) as DeclarationRow;
+  const declarationOf = (v: VolumeRow) => declarations.get(scopeOf(v)) as DeclarationRow;
+  const sampled = input.purpose === "sample" && kind === "volume_run";
+  const resettled = volumes.filter((v) => {
+    const expected = input.declarationOf?.get(v.id);
+    return expected === undefined ? sampled && captured.has(v.id) : expected !== declarationOf(v).id;
+  });
+  if (resettled.length > 0) {
+    throw new StartRunRefusal("settings_changed", { volume_ids: resettled.map((v) => v.id) });
+  }
   if (input.purpose === "wave") {
     const declarationIds = unique(volumes.map((v) => declarationOf(v).id));
     const passed = await readGatePassed(db, tenantId, declarationIds, scriptVersion);
@@ -1663,12 +1863,23 @@ export async function startPipelineRun(
       runner_from: `v${CALIBRATION_FROM.join(".")}`,
     });
   }
-  const rotatesAndPurges = scriptVersionAtLeast(scriptVersion, ROTATE_AND_PURGE_FROM);
+  const pageSettings = await readPageSettings(db, tenantId, ids);
+  const wholePages = (v: VolumeRow) => {
+    const listed = new Set((pages.get(v.id) ?? []).map((p) => p.pageKey));
+    return (pageSettings.get(v.id) ?? []).filter((s) => listed.has(s.pageKey));
+  };
+  const withWholePages = volumes.filter((v) => wholePages(v).length > 0).map((v) => v.id);
+  if (withWholePages.length > 0 && !scriptVersionAtLeast(scriptVersion, FULL_IMAGE_FROM)) {
+    throw new StartRunRefusal("full_image_unsupported", {
+      volume_ids: withWholePages,
+      runner_from: `v${FULL_IMAGE_FROM.join(".")}`,
+    });
+  }
+  const rotates = scriptVersionAtLeast(scriptVersion, ROTATE_AND_PURGE_FROM);
   const review =
-    rotatesAndPurges && destination.reviewTilesBucket !== null
+    rotates && destination.reviewTilesBucket !== null
       ? { endpoint: destination.deliveryEndpoint, bucket: destination.reviewTilesBucket }
       : undefined;
-  const purges = review !== undefined ? await readReviewPurges(db, tenant, ids) : null;
   let pageTotal = 0;
   for (const rows of pages.values()) pageTotal += rows.length;
   if (pageTotal > config.maxRunPages) {
@@ -1698,7 +1909,7 @@ export async function startPipelineRun(
   const recipes = new Map<string, RunSpecRecipe>();
   for (const v of volumes) {
     try {
-      recipes.set(v.id, resolveRecipe(kind, declarationOf(v), config.presets, []));
+      recipes.set(v.id, resolveRecipe(kind, declarationOf(v), config.presets, wholePages(v).flatMap(fullImageOverrides)));
     } catch (err) {
       if (!(err instanceof RecipeError)) throw err;
       throw new StartRunRefusal("recipe_invalid", { volume_id: v.id, rule: err.code });
@@ -1812,13 +2023,13 @@ export async function startPipelineRun(
       volumes: volumes.map((v) => ({
         // Step 8 found no restriction; the claim records that.
         volume: { ...v, restricted: false },
+        tileRoot: tileRoots.get(v.id) as string,
         pages: pages.get(v.id) ?? [],
         recipe: recipes.get(v.id) as RunSpecRecipe,
         description: descriptionRows.get(v.descriptionId) ?? null,
         repository: null,
-        rotations: rotatesAndPurges ? qc.rotations.get(v.id) : undefined,
+        rotations: rotates ? qc.rotations.get(v.id) : undefined,
         rotateDegs: rotateDegs.get(v.id),
-        reviewPurge: purges?.get(v.id),
         calibration: calibration.get(v.id),
       })),
       tenant: input.tenant,
@@ -1870,6 +2081,7 @@ export async function startPipelineRun(
       volumeIds: ids,
       pagesRevisions: new Map(volumes.map((v) => [v.id, v.pagesRevision])),
       qcRevisions: qc.qcRevisions,
+      sampleDeclarations: sampled ? new Map(volumes.map((v) => [v.id, declarationOf(v).id])) : undefined,
       kind,
       now,
     }),
@@ -1916,6 +2128,14 @@ export async function startPipelineRun(
         reference_codes: nowRestricted.map((id) => byId.get(id)?.referenceCode ?? id),
       });
     }
+    // A volume taken out of the sample since it was reserved, as when the
+    // start that reserved it was refused.
+    if (sampled) {
+      const wanted = new Map(volumes.map((v) => [v.id, declarationOf(v).id]));
+      const out = await db.all<{ id: string }>(sql`SELECT id FROM pipeline_volumes
+        WHERE tenant_id = ${tenantId} AND id IN (SELECT value FROM json_each(${JSON.stringify(ids)})) AND NOT ${sampledSql(ids, wanted, scriptVersion)}`);
+      if (out.length > 0) throw new StartRunRefusal("settings_changed", { volume_ids: out.map((v) => v.id) });
+    }
     throw new StartRunRefusal("volume_in_open_run", { volume_ids: ids });
   }
 
@@ -1954,7 +2174,7 @@ export async function startPipelineRun(
       jobIndex: place.jobIndex,
       chunkIndex: place.chunkIndex,
       referenceCode: v.referenceCode,
-      tileRoot: v.referenceCode,
+      tileRoot: tileRoots.get(v.id) as string,
       expectedCount: v.expectedCount,
       resolvedRecipe: JSON.stringify(recipes.get(v.id)),
       status: "dispatched" as const,
@@ -1965,10 +2185,21 @@ export async function startPipelineRun(
   const inserts = chunked(rows, RUN_VOLUME_ROWS_PER_STATEMENT).map((group) =>
     runVolumeInsert(db, tenantId, group),
   );
+  const ofRun = [...tileRoots];
+  const rootsFree = chunked(ofRun, READ_ID_CHUNK).map((chunk) =>
+    composeBatchGuard(db, sql`NOT EXISTS (${takenRootsSql(tenantId, chunk)})`, ROOTS_TAKEN),
+  );
   try {
-    for (const batch of chunked(inserts, BATCH_LIMIT)) await runBatch(db, batch);
+    for (const batch of chunked(inserts, BATCH_LIMIT - rootsFree.length)) await runBatch(db, [...rootsFree, ...batch]);
   } catch (err) {
     await abandon("ledger");
+    if (isBatchGuardError(err, ROOTS_TAKEN)) {
+      // A large run writes its rows in several batches: the ones before this went to no runner.
+      await db.delete(pipelineRunVolumes).where(and(eq(pipelineRunVolumes.tenantId, tenantId), eq(pipelineRunVolumes.runId, runId)));
+      const taken: string[] = [];
+      for (const chunk of chunked(ofRun, READ_ID_CHUNK)) taken.push(...(await db.all<{ root: string }>(takenRootsSql(tenantId, chunk))).map((r) => r.root));
+      throw rootsTaken(taken);
+    }
     throw err;
   }
 
@@ -2036,6 +2267,7 @@ export async function startRunAction(
   request: Request,
   tenant: Tenant,
   user: User,
+  start: typeof startPipelineRun = startPipelineRun,
 ): Promise<Response> {
   // The gate runs first, so a tenant without the capability learns
   // nothing about the request's shape.
@@ -2054,7 +2286,7 @@ export async function startRunAction(
     });
   }
   try {
-    const result = await startPipelineRun(deps, { tenant, user, ...body.data });
+    const result = await start(deps, { tenant, user, ...body.data });
     return jsonResponse(200, result);
   } catch (err) {
     if (err instanceof StartRunRefusal) {
@@ -2064,4 +2296,4 @@ export async function startRunAction(
   }
 }
 
-// @version v0.9.0
+// @version v0.12.0

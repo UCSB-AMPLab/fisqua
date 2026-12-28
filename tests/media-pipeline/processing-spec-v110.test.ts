@@ -33,10 +33,10 @@
  *     claim width, and a start that loses its claim that way is refused
  *     with `volume_pages_changed`;
  *   - with v1.1.0 and a review-tiles bucket, the spec names the bucket in
- *     a `review` block on the federation's delivery endpoint, and each
- *     volume's `review_purge` lists the prefixes of its review runs whose
- *     purge is not recorded, earlier deliveries included; a volume with
- *     none has no field, and without the bucket there is neither; a row
+ *     a `review` block on the federation's delivery endpoint, and no
+ *     volume has a `review_purge`: the previews are kept for the page
+ *     check; `readReviewPurges` gives the prefixes of a volume's review
+ *     runs whose purge is not recorded, earlier deliveries included; a row
  *     whose delivery belongs to another volume, or whose prefix is not
  *     `{slug}/{delivery id}/`, is left out and logged by its ids;
  *   - a store the strict rules refuse is refused naming what it came
@@ -61,7 +61,7 @@
  *     a page again; and a volume with every opening excluded is refused
  *     as `invalid_page_list` (`no_pages`) with nothing claimed.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach, vi } from "vitest";
 import { env } from "cloudflare:test";
@@ -95,17 +95,17 @@ import {
 } from "../helpers/media-pipeline";
 import { clearGitHubAppCaches } from "../../app/lib/pipeline/github-app.server";
 import {
-  startPipelineRun,
   buildClaimStatements,
   readPageRotations,
   readReviewPurges,
   CLAIM_ID_CHUNK,
   StartRunRefusal,
-  startRunAction,
   type PipelineRunConfig,
   type StartRunDeps,
   type StartRunInput,
 } from "../../app/lib/pipeline/dispatch.server";
+// The starter behind the media route, which puts captured volumes in their sample.
+import { startSampledRun as startPipelineRun, startSampledRunAction } from "../../app/lib/pipeline/process.server";
 import { getPipelineSpecStore, pipelineKey } from "../../app/lib/pipeline/store.server";
 import { TONAL_DEFAULT_PRESET } from "../../app/lib/pipeline/recipe";
 import { REVIEW_RUN_LIFETIME_CONSTANTS } from "../../app/lib/pipeline/run-config";
@@ -453,6 +453,8 @@ describe("processing specs for runner v1.1.0", () => {
     await env.DB.prepare("UPDATE pipeline_volumes SET held_by_run_id = NULL WHERE id = ?").bind(a.id).run();
     await env.DB.prepare("DELETE FROM capture_qc_rotations").run();
     await env.DB.prepare("DELETE FROM capture_review_runs").run();
+    // A second run would write to a tile root of its own.
+    await env.DB.prepare("DELETE FROM pipeline_run_volumes").run();
     await seedTenantDestination(DEFAULT_TEST_TENANT_ID, { ...TEST_DESTINATION, pipelineReviewTilesBucket: null });
     const without = await startPipelineRun(deps({ now: () => fixed }), input(s));
     expect(await normalised(without.runId)).toBe(before);
@@ -905,14 +907,12 @@ describe("processing specs for runner v1.1.0", () => {
     return { s, a, b, prefixes: [earlierPrefix, currentPrefix] };
   }
 
-  it("names the review bucket and each volume's unpurged review prefixes under v1.1.0", async () => {
-    const { s, a, b, prefixes } = await purgeSetup();
+  it("names the review bucket under v1.1.0, and asks for no preview to be deleted", async () => {
+    const { s } = await purgeSetup();
     const { runId } = await startPipelineRun(deps({ envOverrides: V110 }), input(s));
     const { json } = await storedSpec(runId);
     expect(json.review).toEqual({ backend: "b2", endpoint: TEST_DELIVERY_ENDPOINT, bucket: REVIEW_BUCKET });
-    const byId = Object.fromEntries(json.volumes.map((v: Json) => [v.volume_id, v]));
-    expect(byId[a.id].review_purge).toEqual(prefixes);
-    expect("review_purge" in byId[b.id]).toBe(false);
+    expect(json.volumes.some((v: Json) => "review_purge" in v)).toBe(false);
     // The strict bucket and endpoint rules hold for every store it names.
     expect(() => validateRunSpec(json)).not.toThrow();
     expect(json.working.endpoint).toBe(B2_HOST);
@@ -963,7 +963,7 @@ describe("processing specs for runner v1.1.0", () => {
         maxReviewFrac: 0.1,
       }),
     });
-    const res = await startRunAction(deps({ envOverrides: V110 }), request, s.tenant, s.user);
+    const res = await startSampledRunAction(deps({ envOverrides: V110 }), request, s.tenant, s.user);
     expect(res.status).toBe(400);
     expect(await res.json()).toEqual({ error: "tenant_destination_unset", invalid: ["pipeline_tiles_bucket"] });
     expect(await first("SELECT COUNT(*) AS n FROM pipeline_runs WHERE kind = 'volume_run'")).toEqual({ n: 0 });
@@ -987,7 +987,7 @@ describe("processing specs for runner v1.1.0", () => {
       method: "POST",
       body: JSON.stringify({ pipelineVolumeIds: [a.id, b.id], kind: "volume_run", purpose: "sample", maxReviewFrac: 0.1 }),
     });
-    const res = await startRunAction(deps({ envOverrides: V110 }), request, s.tenant, s.user);
+    const res = await startSampledRunAction(deps({ envOverrides: V110 }), request, s.tenant, s.user);
     expect(res.status).toBe(400);
     const body = await res.json();
     expect(body).toEqual({ error: "volume_source_invalid", volume_ids: [b.id], invalid: ["masters_endpoint"] });
@@ -1028,7 +1028,7 @@ describe("processing specs for runner v1.1.0", () => {
     expect(r.detail).toEqual({ invalid: ["pipeline_review_tiles_bucket"] });
   });
 
-  it("purges only rows of the volume's own deliveries under the tenant's own prefix, and logs the rest by id", async () => {
+  it("reads only the previews of the volume's own deliveries under the tenant's own prefix, and logs the rest by id", async () => {
     const { s, a, b, prefixes } = await purgeSetup();
     // Volume b's delivery, and a row that names volume a with it.
     const bDelivery = await delivery(b.id, b.referenceCode, SINGLE_AND_SPREAD, { status: "captured" });
@@ -1053,24 +1053,16 @@ describe("processing specs for runner v1.1.0", () => {
       expect(lines.every((l) => l.includes(a.id))).toBe(true);
       expect(lines.some((l) => l.includes(bDelivery))).toBe(true);
       expect(lines.some((l) => l.includes(crossed) || l.includes(foreign))).toBe(false);
-
-      const { runId } = await startPipelineRun(deps({ envOverrides: V110 }), input(s));
-      const { text, json } = await storedSpec(runId);
-      const byId = Object.fromEntries(json.volumes.map((v: Json) => [v.volume_id, v]));
-      expect(byId[a.id].review_purge).toEqual(prefixes);
-      expect(byId[b.id].review_purge).toEqual([bOwn]);
-      expect(text).not.toContain(foreign);
     } finally {
       warn.mockRestore();
     }
   });
 
-  it("records the purge a processing report gives for the prefixes the spec named", async () => {
+  it("records the purge a processing report gives, as one started before v0.12.0 does", async () => {
     const { s, a, prefixes } = await purgeSetup();
     const { runId } = await startPipelineRun(deps({ envOverrides: V110 }), input(s, { pipelineVolumeIds: [a.id] }));
     const { json } = await storedSpec(runId);
-    const named: string[] = json.volumes[0].review_purge;
-    expect(named).toEqual(prefixes);
+    const named: string[] = prefixes;
 
     const run = { tenantId: DEFAULT_TEST_TENANT_ID, runId } as SeededRun;
     const volume = { id: a.id, referenceCode: a.referenceCode, pageKeys: a.pageKeys } as SeededVolume;
@@ -1085,16 +1077,18 @@ describe("processing specs for runner v1.1.0", () => {
       headers: callbackHeaders(json.callback.token, body),
       body: JSON.stringify(body),
     });
+    const waits: Promise<unknown>[] = [];
     const res = (await callbackAction({
       request,
       params: { runId, volumeId: a.id },
       context: {
         cloudflare: {
           env: { DB: env.DB, BUCKET: env.BUCKET, PIPELINE_CALLBACK_ORIGIN: ORIGIN, PIPELINE_WORKING_BUCKET: "test-working" },
-          ctx: { waitUntil: () => {} },
+          ctx: { waitUntil: (p: Promise<unknown>) => waits.push(p) },
         },
       },
     } as any)) as Response;
+    await Promise.all(waits);
     expect(res.status, await res.clone().text()).toBe(200);
 
     const rows = (
@@ -1113,4 +1107,4 @@ describe("processing specs for runner v1.1.0", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.12.0

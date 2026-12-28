@@ -23,7 +23,7 @@
  * without access shows. The image is contained in its box, turned by
  * the opening's quarter-turns, and loaded lazily.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
 import { useState } from "react";
@@ -77,7 +77,7 @@ function Thumbnail({
 }) {
   const id = `${access.base}${encodeURIComponent(image.pageKey)}`;
   const [attempt, setAttempt] = useState<{ src: string | null; tries: number }>(() => {
-    const token = access.token();
+    const token = access.token?.() ?? null;
     if (!token) return { src: null, tries: 2 };
     const ratio = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
     return { src: reviewTileUrl(id, "full", width * ratio <= 96 ? "96," : "200,", token), tries: 0 };
@@ -95,7 +95,7 @@ function Thumbnail({
         data-thumbnail=""
         onError={() =>
           setAttempt((a) => {
-            const token = access.token();
+            const token = access.token?.() ?? null;
             return a.tries === 0 && token ? { src: reviewTileUrl(id, "full", "max", token), tries: 1 } : { src: null, tries: 2 };
           })
         }
@@ -179,4 +179,4 @@ export function ContactSheet({ openings, states, currentId, zoom, selected, canD
   );
 }
 
-// @version v0.9.0
+// @version v0.12.0

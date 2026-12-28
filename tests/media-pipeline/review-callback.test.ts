@@ -27,7 +27,7 @@
  *     review run, and the processing-run read the status call makes does
  *     not see the review run.
  *
- * @version v0.8.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -81,15 +81,16 @@ async function post(runId: string, volumeId: string, token: string, body: Callba
     headers: callbackHeaders(token, body),
     body: JSON.stringify(body),
   });
-  return answer(
-    await settle(() =>
-      action({
-        request,
-        params: { runId, volumeId },
-        context: { cloudflare: { env: testEnv(), ctx: { waitUntil: () => {} } } },
-      } as any),
-    ),
+  const waits: Promise<unknown>[] = [];
+  const res = await settle(() =>
+    action({
+      request,
+      params: { runId, volumeId },
+      context: { cloudflare: { env: testEnv(), ctx: { waitUntil: (p: Promise<unknown>) => waits.push(p) } } },
+    } as any),
   );
+  await Promise.allSettled(waits);
+  return answer(res);
 }
 
 const postReview = (run: SeededReviewRun, body: CallbackBody) => post(run.runId, run.volumeId, run.token, body);
@@ -412,4 +413,4 @@ describe("the capture QC hold with a review run", () => {
   });
 });
 
-// @version v0.8.0
+// @version v0.12.0

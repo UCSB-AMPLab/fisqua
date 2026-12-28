@@ -12,9 +12,12 @@
  * The tables cluster into four rough groups. First, the template
  * baseline -- `users`, `magicLinks`, `projects`, `projectMembers`,
  * `projectInvites` -- carries authentication and collaborative
- * cataloguing membership. The `users` table includes five role flags
- * (superadmin, collab admin, archive user, user manager, cataloguer)
- * that gate access across the admin back-office.
+ * cataloguing membership. The `users` table includes the role flags
+ * (superadmin, collab admin, archive user, user manager, the area
+ * admins) that gate access across the admin back-office, and the
+ * person's pronouns. `workspaceStandings` holds each person's standing
+ * (Volunteer, Cataloguer or Reviewer) in each workspace; a project
+ * membership is `lead` or `member`, one row per person and project.
  *
  * Second, the segmentation and description model: `volumes` and
  * `volumePages` represent bound IIIF volumes at the image level,
@@ -22,8 +25,9 @@
  * segment out of each volume, and `resegmentationFlags` + `qcFlags`
  * capture quality-control signals at the entry and page scope. The
  * `comments` table is the platform's one comment store -- comments are
- * one archival record class. A row targets exactly one of an entry, a
- * page, a QC flag, or a pending decision (four-way DB CHECK), and its
+ * one archival record class. A row targets exactly one of nine things (a
+ * DB CHECK): an entry, a page, a QC flag, a pending decision, one of the
+ * four kinds of record, or a task; and its
  * author is exactly one of a user or an agency label (CHECK). Page-
  * targeted comments can carry optional image-region coordinates so
  * that a single click becomes a pin and a drag becomes a bounding box.
@@ -74,11 +78,8 @@
  * run that holds each volume, and `preservationCopyRetryRequests`, the
  * operator's requests to retry the second copy of an object's version.
  *
- * Seventh, `changelog.decisionId` (migration 0131), for the ruling a
- * change file carries out. 0131 also stored cataloguing queries in
- * `pendingDecisions`, with `decisionAssignments` for handing one to
- * someone to answer; 0135 removed both, and the queries' kinds and
- * rulings are kept for the task system that replaces them.
+ * Seventh, `changelog.decisionId` (migration 0131): the task, or the
+ * ruling a change file carries out, that a change came from.
  *
  * Eighth, authorship on authority records (migration 0137):
  * `entities.createdBy`/`updatedBy` and `places.createdBy`/`updatedBy`,
@@ -90,7 +91,9 @@
  * `taskEvents` (the append-only log of its transitions), with
  * `changelog.taskId` and `changelog.reviewedBy` for the task a journal
  * row records and the person who approved it, and
- * `tenants.volunteersEnabled`.
+ * `tenants.volunteersEnabled`. Migration 0151 adds `queryTasks`, the
+ * payload of a reading or name-form query task, and
+ * `changelog.citedTaskId`, the query task a change file's row carries out.
  *
  * Per-standard mandatoriness on `descriptions` runs in app-layer Zod
  * validators (`app/lib/validation/descriptions/`) and is invoked at
@@ -114,7 +117,7 @@
  * left in the database for migration purity and should be treated as
  * legacy for any future schema work.
  *
- * @version v0.11.1
+ * @version v0.12.0
  */
 
 import { sql } from "drizzle-orm";
@@ -143,17 +146,30 @@ import {
   VOCABULARY_LISTS,
   FEDERATION_CREDIT_ROLES,
   VOLUME_STATUSES,
+  DESCRIPTION_STATUSES,
   ENTRY_TYPES,
   RESOURCE_TYPES_ES,
   PROJECT_ROLES,
+  STANDINGS,
   COMMENT_AUTHOR_ROLES,
   DESCRIPTIVE_STANDARDS,
   QC_PROBLEM_TYPES,
+  QC_PROBLEMS,
+  RETAKE_REQUEST_KINDS,
+  RETAKE_REQUEST_STAGES,
+  RETAKE_REQUEST_STATES,
+  PAGE_CHANGE_STATES,
   QC_RESOLUTION_ACTIONS,
   GEONAMES_FCLASSES,
   PIPELINE_RUN_KINDS,
   PIPELINE_LEDGER_RUN_KINDS,
   CAPTURE_REVIEW_RUN_STATUSES,
+  PAGE_ANSWERS,
+  PAGE_CHECK_OUTCOMES,
+  PAGE_SETTINGS,
+  CAPTURE_REQUEST_STATES,
+  PIPELINE_REOPENED_FROM,
+  PREVIEW_CLEANUP_STATUSES,
   CAPTURE_REVIEW_PURGE_STATUSES,
   PIPELINE_VOLUME_STATES,
   PIPELINE_PLATENS,
@@ -525,6 +541,8 @@ export const users = sqliteTable("users", {
   isCollabAdmin: integer("is_collab_admin", { mode: "boolean" }).notNull().default(false),
   isArchiveUser: integer("is_archive_user", { mode: "boolean" }).notNull().default(false),
   isUserManager: integer("is_user_manager", { mode: "boolean" }).notNull().default(false),
+  // Nothing reads or writes `is_cataloguer` since migration 0148, which
+  // turned it into standings; a later migration drops the column.
   isCataloguer: integer("is_cataloguer", { mode: "boolean" }).notNull().default(false),
   // Area-admin flags (0107). Each passes one area of the workspace's
   // administration; `isAdmin` (workspace admin) passes all four. The
@@ -548,11 +566,17 @@ export const users = sqliteTable("users", {
     .notNull()
     .default("daily"),
   lastDigestAt: integer("last_digest_at"),
+  // When the sweep last started on the person's digest, sent or not
+  // (0156): the due are taken least recently started first.
+  digestAttemptedAt: integer("digest_attempted_at"),
   locale: text("locale", { enum: ["en", "es"] }),
   lastActiveAt: integer("last_active_at"),
   createdAt: integer("created_at").notNull(),
   updatedAt: integer("updated_at").notNull(),
   githubId: text("github_id").unique(),
+  // The person's own pronouns (0148): she, he, they, or null when not
+  // set. Only the person sets them, in their settings.
+  pronouns: text("pronouns", { enum: ["she", "he", "they"] }),
 });
 
 // federation_memberships (migration 0049) is the grant join table:
@@ -742,7 +766,17 @@ export const projects = sqliteTable("projects", {
   createdAt: integer("created_at").notNull(),
   updatedAt: integer("updated_at").notNull(),
   archivedAt: integer("archived_at"),
-});
+}, (table) => [
+  // A workspace's one standing project of each mark (0152, widened by
+  // 0158): authority work, capture QC; marked in its settings.
+  uniqueIndex("projects_standing_idx")
+    .on(table.tenantId, sql`(CASE WHEN json_valid(settings) THEN json_extract(settings, '$.standing') END)`)
+    .where(sql`CASE WHEN json_valid(settings) THEN json_extract(settings, '$.standing') END IS NOT NULL`),
+  // The one for the headings of a subject index (0170).
+  uniqueIndex("projects_headings_idx")
+    .on(table.tenantId)
+    .where(sql`CASE WHEN json_valid(settings) THEN json_extract(settings, '$.standing') END = 'headings'`),
+]);
 
 export const projectMembers = sqliteTable(
   "project_members",
@@ -757,7 +791,30 @@ export const projectMembers = sqliteTable(
     index("pm_project_idx").on(table.projectId),
     index("pm_user_idx").on(table.userId),
     index("pm_project_user_idx").on(table.projectId, table.userId),
+    // One row per person and project (0148).
+    uniqueIndex("pm_project_user_unique").on(table.projectId, table.userId),
   ]
+);
+
+// A person's standing in one workspace (0148). A row with a null
+// `standing` is "no standing", set by a Cataloguing admin; no row is
+// "never set", which for a person reaching the workspace through a
+// federation grant means Cataloguer by the federation's default
+// (app/lib/standings.server.ts).
+export const workspaceStandings = sqliteTable(
+  "workspace_standings",
+  {
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "restrict" }),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    standing: text("standing", { enum: [...STANDINGS] }),
+    setBy: text("set_by").references(() => users.id, { onDelete: "set null" }),
+    setAt: integer("set_at").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.tenantId, table.userId] })],
 );
 
 export const projectInvites = sqliteTable("project_invites", {
@@ -800,6 +857,9 @@ export const volumes = sqliteTable(
     // volume exists. NULL for a volume whose code matched no description,
     // or a second volume with one code, when 0139 ran.
     descriptionId: text("description_id").references(() => descriptions.id, { onDelete: "restrict" }),
+    // Raised each time the volume's pages change (0163); a save made from
+    // an older page list is refused.
+    pagesRevision: integer("pages_revision").notNull().default(0),
   },
   (table) => [
     index("vol_project_idx").on(table.projectId),
@@ -898,7 +958,7 @@ export const entries = sqliteTable(
     modifiedBy: text("modified_by").references(() => users.id),
     // Description status and assignment
     descriptionStatus: text("description_status", {
-      enum: ["unassigned", "assigned", "in_progress", "described", "reviewed", "approved", "sent_back", "promoted"],
+      enum: [...DESCRIPTION_STATUSES],
     }).default("unassigned"),
     assignedDescriber: text("assigned_describer").references(() => users.id),
     assignedDescriptionReviewer: text("assigned_description_reviewer").references(() => users.id),
@@ -980,6 +1040,8 @@ export const qcFlags = sqliteTable(
       enum: [...QC_PROBLEM_TYPES],
     }).notNull(),
     description: text("description").notNull(),
+    /** The reporter's problem in the shared QC vocabulary; NULL reads as `problemType` (migration 0161). */
+    problem: text("problem", { enum: [...QC_PROBLEMS] }),
     status: text("status", { enum: ["open", "resolved", "wontfix"] })
       .notNull()
       .default("open"),
@@ -998,27 +1060,90 @@ export const qcFlags = sqliteTable(
   ]
 );
 
-// A comment targets exactly one of: an entry, a page, a QC flag, or a
-// pending decision -- enforced by a four-way DB CHECK constraint
-// (migration 0071 folded the short-lived decision_comments table in;
-// comments are one archival record class). Its author is exactly one
-// of a user or an agency label ("Fisqua" for the system's own
-// comments) -- CHECK-enforced either/or. tenant_id and volume_id stay
-// required for the three volume-anchored targets (DB CHECKs); only
-// decision-targeted rows may omit them. Page-targeted comments may
-// carry image-region coordinates (region_x/y/w/h as REALs in 0-1
-// normalised page space); the "region requires page_id" invariant
-// lives in `app/lib/comments.server.ts` rather than a CHECK because
-// expressing it alongside the four-way XOR would read awkwardly.
+/**
+ * A retake request filed from a page flag (0160): the splitting screen's
+ * volume and page, the flag, the problem (shared QC vocabulary) and an
+ * optional note (`other` needs one), who asked and when. Open until met
+ * or withdrawn; Retakes lists the open ones beside capture QC's
+ * rejections. 0163 adds how it is met: its kind, where a missing page
+ * goes and which entry it joins, what was sent to the unit, and its
+ * stage while it is open. Capture QC, its hold and intake do not read it.
+ */
+export const retakeRequests = sqliteTable(
+  "retake_requests",
+  {
+    id: text("id").primaryKey(),
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "restrict" }),
+    volumeId: text("volume_id")
+      .notNull()
+      .references(() => volumes.id, { onDelete: "cascade" }),
+    pageId: text("page_id")
+      .notNull()
+      .references(() => volumePages.id, { onDelete: "cascade" }),
+    qcFlagId: text("qc_flag_id").references(() => qcFlags.id, { onDelete: "set null" }),
+    problem: text("problem", { enum: [...QC_PROBLEMS] }).notNull(),
+    note: text("note"),
+    requestedBy: text("requested_by")
+      .notNull()
+      .references(() => users.id, { onDelete: "restrict" }),
+    requestedAt: integer("requested_at").notNull(),
+    state: text("state", { enum: [...RETAKE_REQUEST_STATES] }).notNull().default("open"),
+    closedAt: integer("closed_at"),
+    /** What meets it; null until it is sent. */
+    kind: text("kind", { enum: [...RETAKE_REQUEST_KINDS] }),
+    /** The page position a missing page follows; 0 is before page 1. */
+    gapAfter: integer("gap_after"),
+    /** The entry an inserted page joins. */
+    entryId: text("entry_id").references(() => entries.id, { onDelete: "set null" }),
+    /** JSON `{ startPage, startY, endPage, endY }` of that entry when it was chosen. */
+    entrySeen: text("entry_seen"),
+    sentAt: integer("sent_at"),
+    sentBy: text("sent_by").references(() => users.id, { onDelete: "restrict" }),
+    /** The delivery the request was sent on, and the opening it names there. */
+    sentDeliveryId: text("sent_delivery_id"),
+    sentRecordId: integer("sent_record_id"),
+    /** The `captureQcRequests` id of an insertion sent to the unit. */
+    sentRequestId: text("sent_request_id"),
+    /** JSON array of the `volumePages` ids inserted for it. */
+    insertedPageIds: text("inserted_page_ids"),
+    closedBy: text("closed_by").references(() => users.id, { onDelete: "restrict" }),
+    stage: text("stage", { enum: [...RETAKE_REQUEST_STAGES] }).notNull().default("waiting"),
+  },
+  (table) => [
+    index("retake_requests_tenant_state_idx").on(table.tenantId, table.state, table.requestedAt),
+    index("retake_requests_volume_idx").on(table.volumeId),
+  ],
+);
+
+// A comment is on exactly one of nine things (a DB CHECK, migration
+// 0167): an entry, a page, a page flag, a pending decision (0171 closed
+// those to new comments), a description, an entity, a place, a repository or a task. Its author is
+// exactly one of a user or an agency label ("Fisqua" for the system's
+// own comments), by a CHECK. `volume_id` is required for the first three
+// and refused for the four kinds of record; `tenant_id` is required for
+// all but a decision, whose federation-level rows have none. A NULL
+// `volume_id` therefore does not say what a comment is on.
+//
+// The comments on a record make threads: a first comment and one level
+// of replies, open until `resolved_at` is set on the first. A thread's
+// `tenant_id` is the workspace it was started in, also on an entity or a
+// place that a federation shares (`app/lib/record-threads.server.ts`).
+//
+// Page-targeted comments may carry image-region coordinates
+// (region_x/y/w/h as REALs in 0-1 normalised page space); that a region
+// needs a page is checked in `app/lib/comments.server.ts`.
 export const comments = sqliteTable(
   "comments",
   {
     id: text("id").primaryKey(),
     // Required unless decision-targeted (DB CHECK); a decision comment
-    // copies its decision's tenant (null for federation-level rows).
+    // copies its decision's tenant (null for federation-level rows), and
+    // a reply on a record its thread's.
     tenantId: text("tenant_id"),
-    // Denormalised for cheap volume-scoped queries. Required unless
-    // decision-targeted (DB CHECK).
+    // Denormalised for cheap volume-scoped queries. Required for a
+    // comment on an entry, a page or a flag (DB CHECK).
     volumeId: text("volume_id").references(() => volumes.id, {
       onDelete: "cascade",
     }),
@@ -1030,6 +1155,14 @@ export const comments = sqliteTable(
     decisionId: text("decision_id").references(() => pendingDecisions.id, {
       onDelete: "restrict",
     }),
+    // CASCADE: a record's threads are deleted with it. The code refuses to
+    // delete a record that has an open one.
+    descriptionId: text("description_id").references(() => descriptions.id, { onDelete: "cascade" }),
+    entityId: text("entity_id").references(() => entities.id, { onDelete: "cascade" }),
+    placeId: text("place_id").references(() => places.id, { onDelete: "cascade" }),
+    repositoryId: text("repository_id").references(() => repositories.id, { onDelete: "cascade" }),
+    // RESTRICT: tasks are kept. Written for the kinds that take comments (`TASK_COMMENT_KINDS`).
+    taskId: text("task_id").references(() => tasks.id, { onDelete: "restrict" }),
     // Image-region coordinates for page-targeted pins. All four nullable;
     // a single click stores a pin (w=h=0 or NULL), a drag stores a box.
     regionX: real("region_x"),
@@ -1073,6 +1206,17 @@ export const comments = sqliteTable(
     index("comment_qc_flag_idx").on(table.qcFlagId),
     index("comment_parent_idx").on(table.parentId),
     index("comment_decision_idx").on(table.decisionId, table.createdAt),
+    index("comment_description_idx").on(table.descriptionId, table.createdAt).where(sql`description_id IS NOT NULL`),
+    index("comment_entity_idx").on(table.entityId, table.createdAt).where(sql`entity_id IS NOT NULL`),
+    index("comment_place_idx").on(table.placeId, table.createdAt).where(sql`place_id IS NOT NULL`),
+    index("comment_repository_idx").on(table.repositoryId, table.createdAt).where(sql`repository_id IS NOT NULL`),
+    index("comment_task_idx").on(table.taskId, table.createdAt).where(sql`task_id IS NOT NULL`),
+    // The first comments of the open threads on records, by workspace.
+    index("comment_open_threads_idx")
+      .on(table.tenantId, table.createdAt)
+      .where(
+        sql`parent_id IS NULL AND resolved_at IS NULL AND deleted_at IS NULL AND (description_id IS NOT NULL OR entity_id IS NOT NULL OR place_id IS NOT NULL OR repository_id IS NOT NULL)`,
+      ),
   ]
 );
 
@@ -1341,6 +1485,11 @@ export const descriptions = sqliteTable(
     updatedBy: text("updated_by").references(() => users.id, { onDelete: "set null" }),
     createdAt: integer("created_at").notNull(),
     updatedAt: integer("updated_at").notNull(),
+    // Set while the description's IIIF manifest is still to be written
+    // (migration 0154): a description created from a volume's entries
+    // carries it until its manifest is written, after the batch that
+    // created it; every other description reads false.
+    manifestPending: integer("manifest_pending", { mode: "boolean" }).notNull().default(false),
   },
   (table) => [
     index("desc_parent_pos_idx").on(table.parentId, table.position),
@@ -1355,6 +1504,65 @@ export const descriptions = sqliteTable(
     // 0116: the publish step reads a fonds' descriptions in id order.
     index("descriptions_tenant_root_id_idx").on(table.tenantId, table.rootDescriptionId, table.id),
   ]
+);
+
+// The manifests still to be written (migration 0154): one row per
+// description created from a volume's entries whose manifest has not been
+// written yet, holding the task it came from, the destination it was
+// built for (storage endpoint, bucket, key prefix, public address), the object key under
+// that prefix and the manifest as the creating batch built it. The row is
+// deleted once the manifest is written, and goes with its description.
+export const pendingManifests = sqliteTable(
+  "pending_manifests",
+  {
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "restrict" }),
+    descriptionId: text("description_id")
+      .primaryKey()
+      .references(() => descriptions.id, { onDelete: "cascade" }),
+    taskId: text("task_id"),
+    endpoint: text("endpoint").notNull(),
+    bucket: text("bucket").notNull(),
+    keyPrefix: text("key_prefix").notNull(),
+    baseUrl: text("base_url").notNull(),
+    objectKey: text("object_key").notNull(),
+    body: text("body").notNull(),
+    // Why the last write of this manifest was not made, when one was not.
+    lastError: text("last_error"),
+    // When a write was last tried; NULL until then.
+    attemptedAt: integer("attempted_at"),
+    // How many attempts have been recorded; raised by each.
+    attemptSeq: integer("attempt_seq").notNull().default(0),
+    // The stored manifest's identity, set afresh whenever the row is
+    // inserted or its destination, key or body changes.
+    revision: text("revision")
+      .notNull()
+      .default(sql`(lower(hex(randomblob(16))))`),
+    createdAt: integer("created_at").notNull(),
+  },
+  (table) => [
+    index("pending_manifests_tenant_idx").on(table.tenantId, table.createdAt),
+    index("pending_manifests_task_idx").on(table.taskId),
+    index("pending_manifests_order_idx").on(table.tenantId, table.attemptedAt, table.objectKey),
+  ],
+);
+
+// One lease per manifest key while Fisqua writes to it (migration 0154):
+// the writer's token and when the lease runs out. Every manifest write of
+// Fisqua's takes the key's lease first, so two of them never write the
+// same key at once; the media pipeline's writes do not take part.
+export const manifestWriteLeases = sqliteTable(
+  "manifest_write_leases",
+  {
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "restrict" }),
+    objectKey: text("object_key").notNull(),
+    token: text("token").notNull(),
+    expiresAt: integer("expires_at").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.tenantId, table.objectKey] })],
 );
 
 export const entities = sqliteTable(
@@ -1525,6 +1733,12 @@ export const places = sqliteTable(
     // the rule of `entities.createdBy` and `entities.updatedBy`.
     createdBy: text("created_by").references(() => users.id, { onDelete: "set null" }),
     updatedBy: text("updated_by").references(() => users.id, { onDelete: "set null" }),
+    // The radius, in metres, of the circle the place is somewhere within,
+    // around its coordinates; NULL when none is recorded (migration 0153).
+    uncertaintyM: real("uncertainty_m"),
+    // Where the place is, in words, for a place whose coordinates are
+    // not known (migration 0153).
+    locationText: text("location_text"),
   },
   (table) => [
     // Codes are unique per FEDERATION (invariant I5) — migration 0048
@@ -1622,16 +1836,18 @@ export const drafts = sqliteTable(
       .references(() => users.id),
     snapshot: text("snapshot").notNull(), // JSON blob of form state
     updatedAt: integer("updated_at").notNull(),
+    // When the form that wrote it was opened (migration 0178); NULL when not known.
+    formOpenedAt: integer("form_opened_at"),
   },
   (table) => [
-    // Per-tenant uniqueness (migration 0050): entities/places are
-    // federation-SHARED records, so two tenants may each hold a draft on
-    // the same (recordId, recordType) -- the uniqueness domain is the
-    // tenant, not the platform.
+    // One draft per person, record and workspace (migration 0172).
+    // Entities and places are federation-shared, so two workspaces may
+    // each hold drafts of the same (recordId, recordType).
     uniqueIndex("drafts_record_idx").on(
       table.tenantId,
       table.recordId,
       table.recordType,
+      table.userId,
     ),
     index("drafts_user_idx").on(table.userId),
   ]
@@ -1678,12 +1894,21 @@ export const changelog = sqliteTable(
     // this append-only table.
     taskId: text("task_id"),
     reviewedBy: text("reviewed_by").references(() => users.id),
+    // The query task a change file's row carries out (migration 0151); no
+    // FK, as run_id. Apart from `taskId`: the row is the operator's, not
+    // the task's doer's.
+    citedTaskId: text("cited_task_id"),
   },
   (table) => [
     index("changelog_record_idx").on(table.recordId, table.recordType, table.createdAt),
     index("changelog_run_idx").on(table.runId),
     index("changelog_decision_idx").on(table.decisionId),
     index("changelog_task_idx").on(table.taskId),
+    index("changelog_cited_task_idx").on(table.citedTaskId),
+    // The person or place a link row names (migration 0177); a read has to repeat the expression.
+    index("changelog_linked_record_idx")
+      .on(sql`CASE WHEN json_valid(${table.diff}) THEN COALESCE(json_extract(${table.diff}, '$.entityId'), json_extract(${table.diff}, '$.placeId')) END`, table.createdAt)
+      .where(sql`${table.kind} IN ('link', 'unlink')`),
   ]
 );
 
@@ -1714,6 +1939,103 @@ export const descriptionPlaces = sqliteTable(
     uniqueIndex("dp_unique_idx").on(table.descriptionId, table.placeId, table.role),
   ]
 );
+
+/**
+ * Links between related descriptions (migration 0157): one row per
+ * pair, both descriptions in the row's workspace, the lower id first
+ * (`descriptionAId < descriptionBId`, a CHECK in the migration), so a
+ * pair is stored once and in one direction. Both descriptions read the
+ * same row; deleting either deletes it.
+ */
+export const descriptionLinks = sqliteTable(
+  "description_links",
+  {
+    id: text("id").primaryKey(),
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "restrict" }),
+    descriptionAId: text("description_a_id")
+      .notNull()
+      .references(() => descriptions.id, { onDelete: "cascade" }),
+    descriptionBId: text("description_b_id")
+      .notNull()
+      .references(() => descriptions.id, { onDelete: "cascade" }),
+    createdBy: text("created_by").references(() => users.id, { onDelete: "set null" }),
+    createdAt: integer("created_at").notNull(),
+  },
+  (table) => [
+    uniqueIndex("description_links_pair_idx").on(table.descriptionAId, table.descriptionBId),
+    index("description_links_b_idx").on(table.descriptionBId),
+  ]
+);
+export type DescriptionLinkRow = typeof descriptionLinks.$inferSelect;
+
+/**
+ * People, families and corporate bodies linked to an entry (migration
+ * 0155): the columns of `description_entities` without its relation
+ * sides, with the workspace and, for a link a proposal's approval wrote,
+ * that proposal's task. Fisqua copies an entry's links to its
+ * description when it creates the description.
+ */
+export const entryEntities = sqliteTable(
+  "entry_entities",
+  {
+    id: text("id").primaryKey(),
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "restrict" }),
+    entryId: text("entry_id")
+      .notNull()
+      .references(() => entries.id, { onDelete: "cascade" }),
+    entityId: text("entity_id")
+      .notNull()
+      .references(() => entities.id, { onDelete: "restrict" }),
+    role: text("role", { enum: [...ENTITY_ROLES] }).notNull(),
+    roleNote: text("role_note"),
+    roleRaw: text("role_raw"),
+    sequence: integer("sequence").notNull().default(0),
+    honorific: text("honorific"),
+    nameAsRecorded: text("name_as_recorded"),
+    attributes: text("attributes").notNull().default("{}"),
+    attributionCertainty: text("attribution_certainty", { enum: [...ATTRIBUTION_CERTAINTIES] }),
+    // The proposal whose approval wrote the link; NULL for a link a person wrote.
+    proposalTaskId: text("proposal_task_id").references(() => tasks.id, { onDelete: "restrict" }),
+    createdAt: integer("created_at").notNull(),
+  },
+  (table) => [
+    uniqueIndex("entry_entities_unique_idx").on(table.entryId, table.entityId, table.role),
+    index("entry_entities_entity_idx").on(table.entityId),
+  ]
+);
+export type EntryEntityRow = typeof entryEntities.$inferSelect;
+
+/** Places linked to an entry (migration 0155), as `entryEntities` for people. */
+export const entryPlaces = sqliteTable(
+  "entry_places",
+  {
+    id: text("id").primaryKey(),
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "restrict" }),
+    entryId: text("entry_id")
+      .notNull()
+      .references(() => entries.id, { onDelete: "cascade" }),
+    placeId: text("place_id")
+      .notNull()
+      .references(() => places.id, { onDelete: "restrict" }),
+    role: text("role", { enum: [...PLACE_ROLES] }).notNull(),
+    roleNote: text("role_note"),
+    roleRaw: text("role_raw"),
+    attributionCertainty: text("attribution_certainty", { enum: [...ATTRIBUTION_CERTAINTIES] }),
+    proposalTaskId: text("proposal_task_id").references(() => tasks.id, { onDelete: "restrict" }),
+    createdAt: integer("created_at").notNull(),
+  },
+  (table) => [
+    uniqueIndex("entry_places_unique_idx").on(table.entryId, table.placeId, table.role),
+    index("entry_places_place_idx").on(table.placeId),
+  ]
+);
+export type EntryPlaceRow = typeof entryPlaces.$inferSelect;
 
 export const siteSettings = sqliteTable("site_settings", {
   key: text("key").primaryKey(),
@@ -1799,7 +2121,7 @@ export const stewardshipRuns = sqliteTable(
       .notNull()
       .references(() => tenants.id),
     federationId: text("federation_id").references(() => federations.id),
-    kind: text("kind", { enum: ["import", "revert"] }).notNull(),
+    kind: text("kind", { enum: ["import", "revert", "bulk"] }).notNull(),
     message: text("message").notNull(),
     justification: text("justification"),
     userId: text("user_id")
@@ -1831,11 +2153,15 @@ export const stewardshipRuns = sqliteTable(
     startedAt: integer("started_at"),
     completedAt: integer("completed_at"),
     createdAt: integer("created_at").notNull(),
+    // The query task whose ruling a bulk run applies, and a revert of
+    // one; NULL on imports and their reverts (migration 0169).
+    taskId: text("task_id").references((): AnySQLiteColumn => tasks.id),
   },
   (table) => [
     index("stewardship_runs_tenant_idx").on(table.tenantId, table.createdAt),
     index("stewardship_runs_status_idx").on(table.status),
     index("stewardship_runs_reverts_idx").on(table.revertsRunId),
+    index("stewardship_runs_task_idx").on(table.taskId).where(sql`task_id IS NOT NULL`),
   ]
 );
 
@@ -2107,9 +2433,7 @@ export const authorityOperations = sqliteTable(
 // across records) and 'authority-structure' (one person's record to
 // split, or two to join). Their payloads and rulings are validated by
 // the Zod schemas in app/lib/decisions/queries/, which the task system
-// is to reuse. Migration 0131 stored them in the decisions queue and
-// 0135 took that storage out again: no table holds a query now, and
-// `pendingDecisions` keeps its own kinds, rulings and statuses only.
+// is to reuse. No table holds a query (0135).
 // ---------------------------------------------------------------------------
 
 export const QUERY_KINDS = ["reading", "name-form", "authority-structure"] as const;
@@ -2134,26 +2458,14 @@ export type QueryRuling = (typeof QUERY_RULINGS)[number];
 export const BOT_LABEL = "Fisqua (bot)";
 
 // ---------------------------------------------------------------------------
-// Pending decisions (migration 0069; pairs reshaped by 0072): the
-// queue where a workspace's open questions wait for a ruling, kept
-// afterwards as the audit trail of who ruled what, on which evidence,
-// and what it produced. Two kinds: 'authority-proposal' (created open;
-// accept mints or links and stamps result_id) and 'duplicate-pair' (a
-// pair the scan flagged, made durable — the scan itself stays live and
-// unpersisted, so a row exists only once something durable happens: a
-// comment lands on the pair, or it is ruled. Ruled 'merged' stamps the
-// survivor in result_id; ruled 'kept_both' is the persisted "not a
-// duplicate" the scan subtracts. source_ref carries the sorted pairKey
-// so the lazy get-or-create can find an existing row. 0072 absorbed
-// the earlier 'duplicate-dismissal' kind into this shape).
-// Vocabulary proposals do NOT get rows here: vocabulary_terms keeps its
-// own status machine and the surface reads it directly.
-//
-// tenant_id follows the 0067 ownership shape: set = the tenant's own
-// question (its admins rule); NULL = shared-space question (steward
-// rules). payload is JSON because the kinds carry different shapes and
-// no query filters on its parts; everything the queue filters on is a
-// real column.
+// Pending decisions (migration 0069; pairs reshaped by 0072): the queue
+// questions waited in before they were tasks. Nothing reads or writes
+// it: migration 0171 made a task of every row, with the row's id, and
+// its triggers refuse a new row, a change to one and a comment on one.
+// The table stays because rows of `external_authority_links` and of the
+// outbox name it (RESTRICT); a later migration drops it. Two kinds:
+// 'authority-proposal' and 'duplicate-pair'; tenant_id NULL is a
+// question about records the federation shares.
 // ---------------------------------------------------------------------------
 
 export const PENDING_DECISION_KINDS = [
@@ -2214,28 +2526,47 @@ export const pendingDecisions = sqliteTable(
   ]
 );
 
-// Decision threads live in `comments` (decision_id target) since
-// migration 0071 folded the short-lived decision_comments table in --
-// comments are one archival record class.
-
 // ---------------------------------------------------------------------------
 // Notification outbox (0074). Tier-1 email notifications never send
 // inline: each event fans out one row per recipient at action time
 // (snapshotting the recipient set -- the actor never gets a row, and
 // neither does a recipient whose digest_frequency is 'off'), and the
 // 15-minute cron sweep coalesces every pending row for a due recipient
-// into one digest email. sent_at NULL = pending; the sweep sends via
-// Resend first and marks after, so a failure between the two retries
-// next tick (a rare double email is accepted over a silently lost
-// one). decision_id is RESTRICT for the same reason comments' is: a
-// decision carrying its case file is never hard-deleted.
+// into one digest email. sent_at NULL = pending; the sweep marks a
+// digest's rows before it sends the digest through Resend, and puts
+// them back to pending when Resend refuses it, so no digest is sent
+// twice. A row names exactly one of a decision, a task or the first
+// comment of a thread on a record (0168's CHECK). decision_id is
+// RESTRICT for the same reason comments' is: a decision carrying its
+// case file is never hard-deleted; task_id is RESTRICT because a task is
+// never deleted; comment_id is CASCADE, as a record's threads are
+// deleted with it.
 // ---------------------------------------------------------------------------
 
-export const NOTIFICATION_KINDS = [
-  "decision_ruled",
-  "decision_comment",
-  "proposal_filed",
+export const TASK_NOTIFICATION_KINDS = [
+  "task_in_review",
+  "task_sent_back",
+  "task_assigned",
+  "task_approved",
+  // A record proposal approved, approved with changes, declined or sent
+  // back, told to its proposer in their own workspace (migration 0153's
+  // kind; `notification_outbox.kind` has no CHECK).
+  "proposal_ruled",
+  // A comment on a task whose kind takes them.
+  "task_comment",
 ] as const;
+
+// A reply in a comment thread on a record.
+export const THREAD_NOTIFICATION_KINDS = ["thread_reply"] as const;
+
+export const NOTIFICATION_KINDS = [
+  ...TASK_NOTIFICATION_KINDS,
+  ...THREAD_NOTIFICATION_KINDS,
+] as const;
+
+export type TaskNotificationKind = (typeof TASK_NOTIFICATION_KINDS)[number];
+export type ThreadNotificationKind = (typeof THREAD_NOTIFICATION_KINDS)[number];
+export type NotificationKind = (typeof NOTIFICATION_KINDS)[number];
 
 export const notificationOutbox = sqliteTable(
   "notification_outbox",
@@ -2245,18 +2576,23 @@ export const notificationOutbox = sqliteTable(
       .notNull()
       .references(() => users.id, { onDelete: "cascade" }),
     kind: text("kind", { enum: [...NOTIFICATION_KINDS] }).notNull(),
-    decisionId: text("decision_id")
-      .notNull()
-      .references(() => pendingDecisions.id, { onDelete: "restrict" }),
+    decisionId: text("decision_id").references(() => pendingDecisions.id, {
+      onDelete: "restrict",
+    }),
+    taskId: text("task_id").references(() => tasks.id, { onDelete: "restrict" }),
+    commentId: text("comment_id").references(() => comments.id, { onDelete: "cascade" }),
     // Who acted; null when the actor is an agency (a pipeline comment).
     actorUserId: text("actor_user_id").references(() => users.id),
     createdAt: integer("created_at").notNull(),
     sentAt: integer("sent_at"),
+    // The ruling a `proposal_ruled` row tells, as it was made (migration 0153): JSON.
+    detail: text("detail"),
   },
   (table) => [
     // The sweep's read: pending rows (sent_at NULL) grouped by
     // recipient.
     index("idx_notification_outbox_pending").on(table.userId, table.sentAt),
+    index("idx_notification_outbox_comment").on(table.commentId).where(sql`comment_id IS NOT NULL`),
   ]
 );
 
@@ -2744,12 +3080,21 @@ export const pipelineVolumes = sqliteTable(
      * from.
      */
     pagesRevision: integer("pages_revision").notNull().default(0),
+    /** When the published volume was reopened for a retake (0163), or null. */
+    reopenedAt: integer("reopened_at"),
+    /** The state the volume was reopened from (0164), or null. */
+    reopenedFrom: text("reopened_from", { enum: [...PIPELINE_REOPENED_FROM] }),
+    /** The `reopened_at` the last reopening replaced (0164), or null. */
+    reopenedBefore: integer("reopened_before"),
+    /** JSON of the pages and rotations a volume reopened from `prepared` was processed with (0164), or null. */
+    reopenedPages: text("reopened_pages"),
   },
   (table) => [
     unique().on(table.tenantId, table.referenceCode),
     unique().on(table.tenantId, table.descriptionId),
     index("pipeline_volumes_state_idx").on(table.tenantId, table.state),
     index("pipeline_volumes_held_idx").on(table.tenantId, table.heldByRunId),
+    index("pipeline_volumes_tile_root_idx").on(table.tenantId, table.currentTileRoot),
   ]
 );
 
@@ -2936,6 +3281,8 @@ export const pipelineRunVolumes = sqliteTable(
      * spec named review prefixes to delete; null otherwise.
      */
     reviewPurge: text("review_purge"),
+    /** JSON `[[page_key, sha256], ...]`, each processed page's digest (0164); null for a runner before v1.8.0. */
+    pageDigests: text("page_digests"),
   },
   (table) => [
     unique().on(table.runId, table.pipelineVolumeId),
@@ -2944,6 +3291,7 @@ export const pipelineRunVolumes = sqliteTable(
     index("pipeline_run_volumes_flags_idx").on(table.flagsTruncated, table.flagsIngestedAt),
     // 0112: the digitization queue's revision counts a tenant's run volumes by status.
     index("pipeline_run_volumes_tenant_idx").on(table.tenantId, table.status, table.reportedAt),
+    index("pipeline_run_volumes_tile_root_idx").on(table.tenantId, table.tileRoot),
   ]
 );
 
@@ -3072,9 +3420,11 @@ export const ocrPagesStaging = sqliteTable(
 // published row may name a canonical key across all tenants, because
 // the canonical key space is shared. Those three rules are partial
 // unique indexes in the migration. `canonicalExpect` is the condition
-// the canonical put is made under. The `previous*` columns record a
-// pre-pipeline chain of delivery objects, which nothing in Fisqua
-// deletes. Rows are never deleted by application code.
+// the canonical put is made under. The `previous*` columns record the
+// chain of delivery objects the publication replaced. Fisqua deletes
+// none of it by itself; an operator can delete a replaced image set with
+// `fisqua capture old-tiles`, which records it in
+// `pipelineImageSetDeletions`. Rows are never deleted by application code.
 // ---------------------------------------------------------------------------
 export const pipelinePublications = sqliteTable(
   "pipeline_publications",
@@ -3126,6 +3476,10 @@ export const pipelinePublications = sqliteTable(
     /** Where migrated OCR text replaced by this publication was kept. */
     previousOcrCopyKey: text("previous_ocr_copy_key"),
     previousOcrSha256: text("previous_ocr_sha256"),
+    /** When a later publication of the volume took this one's place (0163). */
+    supersededAt: integer("superseded_at"),
+    /** The delivery that held the volume when it was published (0165); null when none did. */
+    deliveryId: text("delivery_id"),
   },
   (table) => [
     uniqueIndex("pipeline_publications_in_flight")
@@ -3133,14 +3487,122 @@ export const pipelinePublications = sqliteTable(
       .where(sql`status IN ('claimed','copying')`),
     uniqueIndex("pipeline_publications_published")
       .on(table.pipelineVolumeId)
-      .where(sql`status = 'published'`),
+      .where(sql`status = 'published' AND superseded_at IS NULL`),
     uniqueIndex("pipeline_publications_canonical_key")
       .on(table.canonicalKey)
-      .where(sql`status IN ('claimed','copying','published')`),
+      .where(sql`status IN ('claimed','copying')`),
+    uniqueIndex("pipeline_publications_canonical_published")
+      .on(table.canonicalKey)
+      .where(sql`status = 'published' AND superseded_at IS NULL`),
     index("pipeline_publications_tenant_idx").on(table.tenantId, table.status, table.claimedAt),
     index("pipeline_publications_stalled_idx")
       .on(table.needsPerson, table.resolveAttempts, table.status, table.copyingAt, table.claimedAt)
       .where(sql`status IN ('claimed','copying')`),
+  ],
+);
+
+/**
+ * The replaced image sets an operator deleted from the tiles bucket
+ * (0179), one row per set. The row is written before the first file is
+ * deleted; `finishedAt` is set once none is left, so a deletion that
+ * stopped partway can be found and finished. Rows are kept.
+ */
+export const pipelineImageSetDeletions = sqliteTable(
+  "pipeline_image_set_deletions",
+  {
+    id: text("id").primaryKey(),
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "restrict" }),
+    pipelineVolumeId: text("pipeline_volume_id")
+      .notNull()
+      .references(() => pipelineVolumes.id, { onDelete: "restrict" }),
+    /** The publication that replaced the set. */
+    publicationId: text("publication_id")
+      .notNull()
+      .references(() => pipelinePublications.id, { onDelete: "restrict" }),
+    /** The set's folder under the workspace's prefix in the tiles bucket. */
+    imageRoot: text("image_root").notNull(),
+    replacedAt: integer("replaced_at").notNull(),
+    /** The digest of the list the operator confirmed. */
+    listSha256: text("list_sha256").notNull(),
+    /** What storage held when the deletion started. */
+    files: integer("files").notNull(),
+    versions: integer("versions").notNull(),
+    bytes: integer("bytes").notNull(),
+    startedAt: integer("started_at").notNull(),
+    startedBy: text("started_by")
+      .notNull()
+      .references(() => users.id, { onDelete: "restrict" }),
+    finishedAt: integer("finished_at"),
+    finishedBy: text("finished_by").references(() => users.id, { onDelete: "restrict" }),
+  },
+  (table) => [uniqueIndex("pipeline_image_set_deletions_root_idx").on(table.tenantId, table.imageRoot)],
+);
+
+/**
+ * The page list each publication was made from (0163): one row per page,
+ * from the volume's registered delivery without the openings capture QC
+ * excluded, numbered from 1 as the run numbered them. A later
+ * publication compares its own list with the standing one, by record
+ * and role, to tell which pages changed.
+ */
+export const pipelinePublishedPages = sqliteTable(
+  "pipeline_published_pages",
+  {
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "restrict" }),
+    pipelineVolumeId: text("pipeline_volume_id")
+      .notNull()
+      .references(() => pipelineVolumes.id, { onDelete: "restrict" }),
+    publicationId: text("publication_id")
+      .notNull()
+      .references(() => pipelinePublications.id, { onDelete: "restrict" }),
+    seq: integer("seq").notNull(),
+    pageKey: text("page_key").notNull(),
+    captuaRecordId: integer("captua_record_id").notNull(),
+    role: text("role", { enum: [...CAPTURE_IMAGE_ROLES] }).notNull(),
+    imageSha256: text("image_sha256").notNull(),
+    quarterTurns: integer("quarter_turns").notNull().default(0),
+    rotateDeg: integer("rotate_deg"),
+  },
+  (table) => [
+    primaryKey({ columns: [table.publicationId, table.seq] }),
+    index("pipeline_published_pages_volume_idx").on(table.tenantId, table.pipelineVolumeId),
+  ],
+);
+
+/**
+ * A publication's change to its volume's cataloguing pages (0163): the
+ * page map as applied, and how far the rebuild of the manifests of the
+ * descriptions made from the volume's entries has gone (`cursor` is the
+ * last description id queued).
+ */
+export const volumePageChanges = sqliteTable(
+  "volume_page_changes",
+  {
+    id: text("id").primaryKey(),
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "restrict" }),
+    volumeId: text("volume_id")
+      .notNull()
+      .references(() => volumes.id, { onDelete: "cascade" }),
+    publicationId: text("publication_id")
+      .notNull()
+      .unique()
+      .references(() => pipelinePublications.id, { onDelete: "restrict" }),
+    /** JSON `{ map, inserted }`, as `app/lib/pages/page-change.ts` gives it. */
+    pageMap: text("page_map").notNull(),
+    state: text("state", { enum: [...PAGE_CHANGE_STATES] }).notNull(),
+    cursor: text("cursor"),
+    createdAt: integer("created_at").notNull(),
+    finishedAt: integer("finished_at"),
+  },
+  (table) => [
+    index("volume_page_changes_state_idx").on(table.state, table.createdAt),
+    index("volume_page_changes_volume_idx").on(table.volumeId),
   ],
 );
 
@@ -3344,6 +3806,8 @@ export const captureDeliveries = sqliteTable(
     preservationConsideredReason: text("preservation_considered_reason"),
     /** The revision of the delivery's capture QC set when it was considered (0142); a later revision makes it eligible again. */
     preservationConsideredRevision: integer("preservation_considered_revision"),
+    /** The minor version of the contract the handover was made under (0160); NULL before, read as below 1.9. */
+    contractMinor: integer("contract_minor"),
   },
   (table) => [
     primaryKey({ columns: [table.tenantId, table.id] }),
@@ -3388,6 +3852,7 @@ export const captureImages = sqliteTable(
   (table) => [
     index("capture_images_delivery_idx").on(table.tenantId, table.deliveryId),
     index("capture_images_record_idx").on(table.tenantId, table.deliveryId, table.captuaRecordId),
+    index("capture_images_page_idx").on(table.tenantId, table.deliveryId, table.pageKey),
   ],
 );
 
@@ -3504,8 +3969,42 @@ export const captureQcDecisions = sqliteTable(
     decidedAt: integer("decided_at").notNull(),
     /** The set's revision as of the write that last wrote this decision (0100). */
     setRevision: integer("set_revision").notNull().default(0),
+    /** The problem the reviewer chose, one code of the shared QC vocabulary (0160); NULL before. */
+    problem: text("problem", { enum: [...QC_PROBLEMS] }),
   },
   (table) => [primaryKey({ columns: [table.tenantId, table.deliveryId, table.captuaRecordId] })],
+);
+
+/**
+ * Missing-opening requests of capture QC (0160, contract §10.4): one row
+ * per request, on the delivery it was made on. `sentAt` is null while
+ * the request is a draft of a review, and the time of the send once the
+ * unit can read it in the decisions answer.
+ */
+export const captureQcRequests = sqliteTable(
+  "capture_qc_requests",
+  {
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "restrict" }),
+    id: text("id").notNull(),
+    deliveryId: text("delivery_id").notNull(),
+    kind: text("kind", { enum: ["missing_opening"] }).notNull(),
+    afterRecordId: integer("after_record_id").notNull(),
+    count: integer("count"),
+    expected: text("expected"),
+    note: text("note").notNull(),
+    requestedBy: text("requested_by")
+      .notNull()
+      .references(() => users.id, { onDelete: "restrict" }),
+    requestedByName: text("requested_by_name").notNull(),
+    requestedAt: integer("requested_at").notNull(),
+    sentAt: integer("sent_at"),
+  },
+  (table) => [
+    primaryKey({ columns: [table.tenantId, table.id] }),
+    index("capture_qc_requests_delivery_idx").on(table.tenantId, table.deliveryId),
+  ],
 );
 
 export const captureQcRotations = sqliteTable(
@@ -3547,6 +4046,69 @@ export const captureQcFetches = sqliteTable(
     primaryKey({ columns: [table.tenantId, table.decisionsId] }),
     index("capture_qc_fetches_delivery_idx").on(table.tenantId, table.deliveryId, table.setRevision),
   ],
+);
+
+/**
+ * A capture QC review's decisions while it lasts (0158): one row per
+ * opening decided in the review of a delivery, kept apart from the set
+ * the unit reads until the review is sent to the scanner, when they are
+ * copied into the set, each with its own decider, and deleted. The
+ * decision may also be a missing page (`side` `left` or `right`). The
+ * problem is one code of the shared QC vocabulary (`qc-problems.ts`);
+ * rotations are a JSON array of `{captureId, role, quarterTurns}`.
+ */
+export const captureQcDrafts = sqliteTable(
+  "capture_qc_drafts",
+  {
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "restrict" }),
+    deliveryId: text("delivery_id").notNull(),
+    captuaRecordId: integer("captua_record_id").notNull(),
+    decision: text("decision", { enum: [...CAPTURE_QC_DECISIONS] }).notNull(),
+    reason: text("reason", { enum: [...CAPTURE_QC_REASONS] }),
+    side: text("side", { enum: [...CAPTURE_QC_SIDES] }),
+    note: text("note"),
+    problem: text("problem", { enum: [...QC_PROBLEMS] }),
+    decidedBy: text("decided_by")
+      .notNull()
+      .references(() => users.id, { onDelete: "restrict" }),
+    decidedByName: text("decided_by_name").notNull(),
+    decidedAt: integer("decided_at").notNull(),
+    rotations: text("rotations").notNull().default("[]"),
+  },
+  (table) => [primaryKey({ columns: [table.tenantId, table.deliveryId, table.captuaRecordId] })],
+);
+
+/**
+ * The version of a capture QC review's drafts (0162): one row per
+ * delivery whose drafts were ever written, raised by one at every draft
+ * write and every clear; no row reads as version 0. The send requires
+ * the version it read with the drafts.
+ */
+export const captureQcDraftVersions = sqliteTable(
+  "capture_qc_draft_versions",
+  {
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "restrict" }),
+    deliveryId: text("delivery_id").notNull(),
+    version: integer("version").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.tenantId, table.deliveryId] })],
+);
+
+/** The missing-opening requests removed from a review's drafts, which are not saved again (migration 0173). */
+export const captureQcClearedRequests = sqliteTable(
+  "capture_qc_cleared_requests",
+  {
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "restrict" }),
+    deliveryId: text("delivery_id").notNull(),
+    requestId: text("request_id").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.tenantId, table.deliveryId, table.requestId] })],
 );
 
 export const captureQcReviewers = sqliteTable(
@@ -3609,12 +4171,163 @@ export const captureReviewRuns = sqliteTable(
     createdAt: integer("created_at").notNull(),
     purgeStatus: text("purge_status", { enum: [...CAPTURE_REVIEW_PURGE_STATUSES] }),
     purgedAt: integer("purged_at"),
+    /** The clean-up runs that have tried to delete the previews (0164). */
+    purgeAttempts: integer("purge_attempts").notNull().default(0),
   },
   (table) => [
     primaryKey({ columns: [table.tenantId, table.runId, table.pipelineVolumeId] }),
     index("capture_review_runs_delivery_idx").on(table.tenantId, table.deliveryId, table.createdAt),
     index("capture_review_runs_volume_idx").on(table.tenantId, table.pipelineVolumeId, table.createdAt),
   ],
+);
+
+// ---------------------------------------------------------------------------
+// Page checks (0164)
+// A processed volume that came with a capture delivery is checked page by
+// page before it is published. A `pipelinePageChecks` row is one check of
+// one run's pages of a volume, with at most one open per run and volume.
+// Its answers are drafts until the check is finished, when they are
+// written to `pipelineReviewItems` as verdicts. `pipelinePageSettings`
+// keeps the pages to be processed with their full image,
+// `pipelineSampleVolumes` the sample of each version of a collection's
+// settings and of the runner, and `pipelineCaptureRequests` the pages for
+// which a new capture was asked. `capturePreviewCleanups` is the ledger of
+// the runs that delete the capture previews of published volumes.
+// ---------------------------------------------------------------------------
+const tenantRef = () => text("tenant_id").notNull().references(() => tenants.id, { onDelete: "restrict" });
+const pipelineVolumeRef = () => text("pipeline_volume_id").notNull().references(() => pipelineVolumes.id, { onDelete: "restrict" });
+
+export const pipelinePageChecks = sqliteTable(
+  "pipeline_page_checks",
+  {
+    id: text("id").primaryKey(),
+    tenantId: tenantRef(),
+    pipelineVolumeId: pipelineVolumeRef(),
+    runId: text("run_id").notNull().references(() => pipelineRuns.id, { onDelete: "restrict" }),
+    /** JSON array of the page keys to look at, or null for every page. */
+    pages: text("pages"),
+    /** Raised by every answer; a write from an older one is refused. */
+    revision: integer("revision").notNull().default(0),
+    outcome: text("outcome", { enum: [...PAGE_CHECK_OUTCOMES] }),
+    /** Who confirmed having looked at the pages; null when Fisqua finished the check itself. */
+    confirmedBy: text("confirmed_by").references(() => users.id, { onDelete: "restrict" }),
+    confirmedAt: integer("confirmed_at"),
+    finishedAt: integer("finished_at"),
+    /** Set on an unfinished check when a later run's check replaces it. */
+    supersededAt: integer("superseded_at"),
+    createdAt: integer("created_at").notNull(),
+  },
+  (table) => [
+    uniqueIndex("pipeline_page_checks_open_idx")
+      .on(table.runId, table.pipelineVolumeId)
+      .where(sql`finished_at IS NULL AND superseded_at IS NULL`),
+    index("pipeline_page_checks_volume_idx").on(table.tenantId, table.pipelineVolumeId, table.createdAt),
+  ],
+);
+
+export const pipelinePageAnswers = sqliteTable(
+  "pipeline_page_answers",
+  {
+    checkId: text("check_id").notNull().references(() => pipelinePageChecks.id, { onDelete: "restrict" }),
+    pageKey: text("page_key").notNull(),
+    answer: text("answer", { enum: [...PAGE_ANSWERS] }).notNull(),
+    /** Capture QC's reason, for `recapture` only. */
+    reason: text("reason", { enum: [...CAPTURE_QC_REASONS] }),
+    note: text("note"),
+    answeredBy: text("answered_by").notNull().references(() => users.id, { onDelete: "restrict" }),
+    answeredAt: integer("answered_at").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.checkId, table.pageKey] })],
+);
+
+export const pipelinePageSettings = sqliteTable(
+  "pipeline_page_settings",
+  {
+    tenantId: tenantRef(),
+    pipelineVolumeId: pipelineVolumeRef(),
+    pageKey: text("page_key").notNull(),
+    /** The master image the setting is for; with another master it does not apply. */
+    imageSha256: text("image_sha256").notNull(),
+    setting: text("setting", { enum: [...PAGE_SETTINGS] }).notNull(),
+    checkId: text("check_id").notNull().references(() => pipelinePageChecks.id, { onDelete: "restrict" }),
+    setBy: text("set_by").notNull().references(() => users.id, { onDelete: "restrict" }),
+    setAt: integer("set_at").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.pipelineVolumeId, table.pageKey] })],
+);
+
+export const pipelineSampleVolumes = sqliteTable(
+  "pipeline_sample_volumes",
+  {
+    tenantId: tenantRef(),
+    declarationId: text("declaration_id").notNull().references(() => pipelineRecipeDeclarations.id, { onDelete: "restrict" }),
+    scriptVersion: text("script_version").notNull(),
+    pipelineVolumeId: pipelineVolumeRef(),
+    addedBy: text("added_by").notNull().references(() => users.id, { onDelete: "restrict" }),
+    addedAt: integer("added_at").notNull(),
+    removedBy: text("removed_by").references(() => users.id, { onDelete: "restrict" }),
+    removedAt: integer("removed_at"),
+  },
+  (table) => [
+    primaryKey({ columns: [table.declarationId, table.scriptVersion, table.pipelineVolumeId] }),
+    index("pipeline_sample_volumes_volume_idx").on(table.tenantId, table.pipelineVolumeId),
+  ],
+);
+
+export const pipelineCaptureRequests = sqliteTable(
+  "pipeline_capture_requests",
+  {
+    id: text("id").primaryKey(),
+    tenantId: tenantRef(),
+    pipelineVolumeId: pipelineVolumeRef(),
+    checkId: text("check_id").notNull().references(() => pipelinePageChecks.id, { onDelete: "restrict" }),
+    pageKey: text("page_key").notNull(),
+    /** The page's number in the check that asked. */
+    position: integer("position"),
+    captuaRecordId: integer("captua_record_id").notNull(),
+    role: text("role", { enum: [...CAPTURE_IMAGE_ROLES] }).notNull(),
+    /** The capture to be replaced; another one for the same record and role meets the request. */
+    imageSha256: text("image_sha256").notNull(),
+    /** With `tenantId`, the delivery's key (a composite foreign key in 0164). */
+    deliveryId: text("delivery_id").notNull(),
+    reason: text("reason", { enum: [...CAPTURE_QC_REASONS] }).notNull(),
+    note: text("note"),
+    state: text("state", { enum: [...CAPTURE_REQUEST_STATES] }).notNull().default("open"),
+    requestedBy: text("requested_by").notNull().references(() => users.id, { onDelete: "restrict" }),
+    requestedAt: integer("requested_at").notNull(),
+    closedBy: text("closed_by").references(() => users.id, { onDelete: "restrict" }),
+    closedAt: integer("closed_at"),
+    /** Withdrawn before the unit read it, so no new capture is to come. */
+    takenBack: integer("taken_back", { mode: "boolean" }).notNull().default(false),
+  },
+  (table) => [
+    unique().on(table.checkId, table.pageKey),
+    index("pipeline_capture_requests_state_idx").on(table.tenantId, table.state, table.requestedAt),
+    index("pipeline_capture_requests_volume_idx").on(table.tenantId, table.pipelineVolumeId, table.state),
+  ],
+);
+
+export const capturePreviewCleanups = sqliteTable(
+  "capture_preview_cleanups",
+  {
+    id: text("id").primaryKey(),
+    tenantId: tenantRef(),
+    status: text("status", { enum: [...PREVIEW_CLEANUP_STATUSES] }).notNull().default("pending"),
+    /** SHA-256 hex digest of the callback token; the token is never stored. */
+    callbackTokenHash: text("callback_token_hash").notNull(),
+    tokenExpiresAt: integer("token_expires_at").notNull(),
+    /** Set when the run closes; null while it is open. */
+    tokenRevokedAt: integer("token_revoked_at"),
+    specSha256: text("spec_sha256").notNull(),
+    /** JSON array of the volumes and the prefixes the run was asked to delete. */
+    volumes: text("volumes").notNull(),
+    /** JSON `{ class, ... }`, or null. */
+    error: text("error"),
+    createdAt: integer("created_at").notNull(),
+    dispatchedAt: integer("dispatched_at"),
+    completedAt: integer("completed_at"),
+  },
+  (table) => [index("capture_preview_cleanups_open_idx").on(table.tokenRevokedAt, table.tokenExpiresAt)],
 );
 
 // ---------------------------------------------------------------------------
@@ -3992,7 +4705,8 @@ export const preservationEvents = sqliteTable(
 // once at filing; `task_events` logs every transition. None of the three
 // can be deleted, a closed task cannot change, and a task keeps its
 // kind, subject and origin (the migration's triggers). Task ids share
-// the id space of `pending_decisions` (`app/lib/tasks/types.ts`).
+// the id space of `pending_decisions`, whose rows became tasks with
+// their own ids (`app/lib/tasks/types.ts`).
 // ---------------------------------------------------------------------------
 
 export const tasks = sqliteTable(
@@ -4047,6 +4761,111 @@ export const tasks = sqliteTable(
 
 export type TaskRow = typeof tasks.$inferSelect;
 
+// A reading or name-form query task's own facts (migration 0151): the
+// payload as filed (targets, evidence, the filer's reading and
+// recommendation), the kind of query, its area and its group key. One
+// row per task; the task's `result` holds the ruling. A row keeps its
+// task, workspace, kind, area and group key (the migration's trigger).
+export const QUERY_TASK_KINDS = ["reading", "name-form"] as const;
+export const QUERY_TASK_AREAS = ["records", "authorities"] as const;
+export const queryTasks = sqliteTable(
+  "query_tasks",
+  {
+    taskId: text("task_id")
+      .primaryKey()
+      .references(() => tasks.id, { onDelete: "restrict" }),
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "restrict" }),
+    queryKind: text("query_kind", { enum: QUERY_TASK_KINDS }).notNull(),
+    area: text("area", { enum: QUERY_TASK_AREAS }).notNull(),
+    payload: text("payload").notNull(),
+    groupKey: text("group_key"),
+    createdAt: integer("created_at").notNull(),
+    // The tasks one group ruling covered, this one among them (JSON ids); NULL when ruled alone.
+    ruledWith: text("ruled_with"),
+  },
+  (table) => [index("query_tasks_group_idx").on(table.tenantId, table.area, table.queryKind, table.groupKey)],
+);
+export type QueryTaskRow = typeof queryTasks.$inferSelect;
+
+/**
+ * A record proposal's own facts (migration 0153): one row per task of
+ * the kind `authorities.proposal`, in the lead workspace (`tenantId`),
+ * naming the proposer's workspace, whether it proposes a new record or
+ * a change, the record type, the record (set for a change; set on
+ * approval for a new record), the proposal as filed or resubmitted, and
+ * the cited description or, from migration 0155, the cited entry.
+ */
+export const PROPOSAL_KINDS = ["new", "change"] as const;
+export const proposalTasks = sqliteTable(
+  "proposal_tasks",
+  {
+    taskId: text("task_id")
+      .primaryKey()
+      .references(() => tasks.id, { onDelete: "restrict" }),
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "restrict" }),
+    proposerTenantId: text("proposer_tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "restrict" }),
+    kind: text("kind", { enum: PROPOSAL_KINDS }).notNull(),
+    recordType: text("record_type", { enum: ["entity", "place"] }).notNull(),
+    recordId: text("record_id"),
+    payload: text("payload").notNull(),
+    // NULL once the description is deleted; the payload keeps its code and title.
+    citedDescriptionId: text("cited_description_id").references(() => descriptions.id, { onDelete: "set null" }),
+    createdAt: integer("created_at").notNull(),
+    // The cited entry, for a proposal filed from the project description editor (migration 0155); exactly one of
+    // the two citations is set when the row is written, and each may later only go to NULL.
+    citedEntryId: text("cited_entry_id").references(() => entries.id, { onDelete: "set null" }),
+  },
+  (table) => [
+    index("proposal_tasks_cited_idx").on(table.proposerTenantId, table.citedDescriptionId),
+    index("proposal_tasks_cited_entry_idx").on(table.proposerTenantId, table.citedEntryId),
+    index("proposal_tasks_record_idx").on(table.recordType, table.recordId),
+  ],
+);
+export type ProposalTaskRow = typeof proposalTasks.$inferSelect;
+
+/**
+ * A subject-index heading's own facts (migration 0170): one row per task
+ * of the kind `authorities.heading`, with the heading as the index has
+ * it, the type, name, filing name and role the load proposes, the
+ * manuscript it cites (the code as given, and the workspace's description
+ * with that code), the outside matches it suggests (`HeadingCandidate[]`
+ * as JSON) and its "uncertain" mark; and the record the answer made or
+ * linked, once there is one.
+ */
+export const HEADING_TYPES = ["topic", "corporate", "person", "family", "place"] as const;
+export const headingTasks = sqliteTable(
+  "heading_tasks",
+  {
+    taskId: text("task_id")
+      .primaryKey()
+      .references(() => tasks.id, { onDelete: "restrict" }),
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "restrict" }),
+    heading: text("heading").notNull(),
+    proposedType: text("proposed_type", { enum: HEADING_TYPES }).notNull(),
+    proposedName: text("proposed_name").notNull(),
+    sortName: text("sort_name"),
+    proposedRole: text("proposed_role"),
+    citedRef: text("cited_ref"),
+    // NULL when no description of the workspace has the code, or once it is deleted; `citedRef` keeps the code.
+    citedDescriptionId: text("cited_description_id").references(() => descriptions.id, { onDelete: "set null" }),
+    externalCandidates: text("external_candidates").notNull().default("[]"),
+    uncertain: integer("uncertain", { mode: "boolean" }).notNull().default(false),
+    recordType: text("record_type", { enum: ["entity", "place"] }),
+    recordId: text("record_id"),
+    createdAt: integer("created_at").notNull(),
+  },
+  (table) => [index("heading_tasks_cited_idx").on(table.citedDescriptionId)],
+);
+export type HeadingTaskRow = typeof headingTasks.$inferSelect;
+
 export const taskRecords = sqliteTable(
   "task_records",
   {
@@ -4056,10 +4875,13 @@ export const taskRecords = sqliteTable(
     recordType: text("record_type").notNull(),
     recordId: text("record_id").notNull(),
     access: text("access", { enum: TASK_RECORD_ACCESS }).notNull(),
+    // For a covered link (`entity-link`), the description it was on when the task was filed (migration 0174).
+    descriptionId: text("description_id"),
   },
   (table) => [
     primaryKey({ columns: [table.taskId, table.recordType, table.recordId] }),
     index("task_records_record_idx").on(table.recordType, table.recordId),
+    index("task_records_description_idx").on(table.descriptionId).where(sql`description_id IS NOT NULL`),
   ],
 );
 
@@ -4189,4 +5011,19 @@ export const preservationCopyRetryRequests = sqliteTable(
   (table) => [index("preservation_copy_retry_requests_object_idx").on(table.objectId, table.version, table.requestedAt)],
 );
 
-// @version v0.11.1
+// The preservation hold (migration 0147): at most one row, `id` 1. While
+// `held` is 1, Fisqua starts no preservation run or copy retry and refuses
+// every preservation callback (`app/lib/preservation/hold.server.ts`).
+// `generation` counts the times it has been set; every preservation write
+// requires the hold off at the generation its operation started at.
+// `changedAt` and `changedBy` record the last set or lift. No row is the
+// hold off, at generation 0.
+export const preservationHold = sqliteTable("preservation_hold", {
+  id: integer("id").primaryKey(),
+  held: integer("held").notNull(),
+  generation: integer("generation").notNull().default(0),
+  changedAt: integer("changed_at").notNull(),
+  changedBy: text("changed_by").notNull(),
+});
+
+// @version v0.12.0

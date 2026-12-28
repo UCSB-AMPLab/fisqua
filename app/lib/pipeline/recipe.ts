@@ -39,7 +39,7 @@
  * passed in is refused with `preset_unavailable`. A refused input
  * throws a `RecipeError` with a code.
  *
- * @version v0.8.0
+ * @version v0.12.0
  */
 
 import type { PipelineOutputClass, PipelineRunKind } from "../validation/enums";
@@ -134,6 +134,29 @@ export interface RecipeDeclaration {
 }
 
 export type RecipePageOverride = RunSpecRecipe["page_overrides"][number];
+
+/**
+ * What a page kept whole asks of the runner, by stage. Preprocess does not
+ * look for the page's edges, straighten it or cut it at the fold; render
+ * trims nothing, draws no outline and leaves the page out of the volume's
+ * width. Rotation, contrast and levels still apply. The runner accepts
+ * these for a page only (`RUN_PRESETS.acceptedKeys` leaves out `crop` and
+ * `width_prior`).
+ */
+export const FULL_IMAGE_PARAMS = {
+  preprocess: { crop: "off" },
+  render: { trim: "off", mask: "off", width_prior: "off" },
+} as const;
+
+/** The overrides of one page kept whole, with the page check that asked as their verdict. */
+export function fullImageOverrides(page: { pageKey: string; checkId: string }): RecipePageOverride[] {
+  return (["preprocess", "render"] as const).map((stage) => ({
+    page_key: page.pageKey,
+    stage,
+    params: { ...FULL_IMAGE_PARAMS[stage] },
+    verdict_id: page.checkId,
+  }));
+}
 
 export type RecipeErrorCode =
   | "ocr_requires_bilevel"
@@ -257,4 +280,4 @@ export function resolveRecipe(
   };
 }
 
-// @version v0.8.0
+// @version v0.12.0

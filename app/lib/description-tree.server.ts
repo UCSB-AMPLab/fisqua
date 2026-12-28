@@ -25,7 +25,10 @@
  *     and the new parent is not the description or under it
  *     (`notOwnAncestor`). That last check is made by the database at the
  *     write, so a concurrent move that puts the new parent under the
- *     moved record makes the move change nothing. The subtree's root,
+ *     moved record makes the move change nothing. The same condition
+ *     refuses a move that would change the processing settings of a
+ *     captured volume while it is being published, as saving settings is
+ *     refused then (`publishing`). The subtree's root,
  *     depth and path cache (`subtreeFollows`, which moves each of those rows' versions,
  *     so a later move that read one of them before is refused, and the
  *     version guards above stand for the root, depth and path read) and
@@ -56,7 +59,7 @@
  *
  * Hand edits carry no run, so every row's `run_id` is NULL.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { and, eq, sql, type SQL } from "drizzle-orm";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
@@ -65,6 +68,7 @@ import { descriptions } from "../db/schema";
 import { composeGuardedJournalEntry, computeDiff } from "./stewardship.server";
 import { nextVersion, nextVersionSql } from "./record-version.server";
 import { rawBatchItem } from "./pipeline/callback.server";
+import { moveChangesPublishingSql } from "./pipeline/settings-sql";
 
 /** The parent's child count one higher, and its version moved; only where `guard` holds, if given. */
 export function parentCountUp(
@@ -219,7 +223,7 @@ export async function swapDescriptionPositions(
   return changes(results[1]) > 0 && changes(results[3]) > 0;
 }
 
-export type DescriptionMoveOutcome = { ok: true } | { ok: false; reason: "changed" };
+export type DescriptionMoveOutcome = { ok: true } | { ok: false; reason: "changed" | "publishing" };
 
 type Description = typeof descriptions.$inferSelect;
 
@@ -248,6 +252,7 @@ export async function moveDescription(
   // A move to where the description already is changes nothing.
   if (!diff) return { ok: true };
 
+  const publishing = moveChangesPublishingSql(tenantId, desc.id, desc.parentId, newParent.id);
   const moveWhere = and(
     eq(descriptions.tenantId, tenantId),
     eq(descriptions.id, desc.id),
@@ -255,6 +260,7 @@ export async function moveDescription(
     sql`${descriptions.parentId} IS ${desc.parentId}`,
     sql`EXISTS (SELECT 1 FROM descriptions AS np WHERE np.tenant_id = ${tenantId} AND np.id = ${newParent.id} AND np.updated_at = ${newParent.updatedAt})`,
     notOwnAncestor(desc.id, newParent.id),
+    sql`NOT ${publishing}`,
   )!;
   // Everything after the move runs only once this batch's journal row is
   // written, which happens exactly when the move's own condition holds.
@@ -283,7 +289,9 @@ export async function moveDescription(
   ];
   const results = await db.batch(statements as [BatchItem<"sqlite">, ...BatchItem<"sqlite">[]]);
   const update = results[1] as { meta?: { changes?: number } };
-  return (update.meta?.changes ?? 0) > 0 ? { ok: true } : { ok: false, reason: "changed" };
+  if ((update.meta?.changes ?? 0) > 0) return { ok: true };
+  const why = await db.get<{ publishing: number }>(sql`SELECT ${publishing} AS publishing`);
+  return { ok: false, reason: Number(why?.publishing) === 1 ? "publishing" : "changed" };
 }
 
-// @version v0.10.0
+// @version v0.12.0

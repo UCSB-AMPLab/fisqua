@@ -29,7 +29,7 @@
  * (Unidad documental compuesta) as `folder`, and every other level as
  * `other`.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
 import type { ScreenState } from "./screens";
@@ -59,6 +59,10 @@ export function handoverQueueState(state: ScreenState): QueueState | null {
       return "retakes_requested";
     case "approved":
     case "processing":
+    case "pages_to_check":
+    case "process_again":
+    case "waiting_sample":
+    case "ready":
     case "published":
     case "failed":
       return "approved";
@@ -131,4 +135,4 @@ export function knownSkipReason(reason: string): SkipReason | null {
   return (SKIP_REASONS as readonly string[]).includes(reason) ? (reason as SkipReason) : null;
 }
 
-// @version v0.9.0
+// @version v0.12.0

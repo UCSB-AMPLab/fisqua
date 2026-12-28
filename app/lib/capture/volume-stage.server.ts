@@ -14,7 +14,8 @@
  * `none`; `received` is `delivered`; preparing the review images, in
  * capture QC, and a failed tiling for capture QC (`review_failed`, so QC
  * has not happened) are `in_qc`; `retakes_requested` stays itself;
- * approved, processing, published, and a pipeline failure after approval
+ * approved, every state of processing and of the page check, published,
+ * and a pipeline failure after approval
  * (`failed`) are `qc_passed`; `refused` stays itself. A delivery a retake
  * superseded is not what the screens report while the retake holds the
  * code; when a superseded delivery is all a code has, it reads as
@@ -26,7 +27,7 @@
  * A volume digitized before capture QC existed has no delivery, so its
  * capture stage is `none`; its media pipeline stage says where it is.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { and, eq, inArray } from "drizzle-orm";
 import { descriptions } from "../../db/schema";
@@ -59,6 +60,10 @@ export function captureStageOf(state: ScreenState | null): CaptureStage {
       return "retakes_requested";
     case "approved":
     case "processing":
+    case "pages_to_check":
+    case "process_again":
+    case "waiting_sample":
+    case "ready":
     case "published":
     case "failed":
       return "qc_passed";
@@ -96,4 +101,4 @@ export const readCaptureStages: StageRead<CaptureStageRead> = async (db, tenantI
   return out;
 };
 
-// @version v0.10.0
+// @version v0.12.0

@@ -20,9 +20,18 @@
  * exactly as `DismissDialog` does, so a dialog can be driven by a
  * fetcher on one page and a form on another without the shell knowing.
  *
- * @version v0.7.0
+ * A dialog taller than the window keeps its header and its buttons in
+ * view, and only what is between them scrolls.
+ *
+ * THE KEYBOARD. When a dialog is opened the focus is moved into it, to
+ * the field with `autoFocus` if it has one and otherwise to its first
+ * control. Until it is closed the rest of the page is inert, Tab goes
+ * round inside it and Escape cancels. The focus is then given back to
+ * the control that had it.
+ *
+ * @version v0.12.0
  */
-import type { ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 
 export interface HandlistDialogShellProps {
   /** Mono uppercase line naming the subject and its count. */
@@ -37,6 +46,9 @@ export interface HandlistDialogShellProps {
   onDismiss: () => void;
 }
 
+/** What Tab stops at. */
+const CONTROLS = "a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled])";
+
 export function HandlistDialogShell({
   provenance,
   title,
@@ -45,28 +57,63 @@ export function HandlistDialogShell({
   footer,
   onDismiss,
 }: HandlistDialogShellProps) {
+  const root = useRef<HTMLDivElement>(null);
+  // Read before a field of the dialog takes the focus.
+  const [opener] = useState(() => (typeof document === "undefined" ? null : (document.activeElement as HTMLElement | null)));
+  const dismiss = useRef(onDismiss);
+  dismiss.current = onDismiss;
+  useEffect(() => {
+    const box = root.current;
+    if (!box) return;
+    const controls = () => Array.from(box.querySelectorAll<HTMLElement>(CONTROLS));
+    if (!box.contains(document.activeElement)) controls()[0]?.focus();
+    const made: Element[] = [];
+    for (let el: Element = box; el.parentElement && el !== document.body; el = el.parentElement) {
+      for (const other of Array.from(el.parentElement.children)) {
+        if (other === el || other.hasAttribute("inert")) continue;
+        other.setAttribute("inert", "");
+        made.push(other);
+      }
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") dismiss.current();
+      if (e.key !== "Tab") return;
+      const all = controls();
+      const inside = box.contains(document.activeElement);
+      const edge = e.shiftKey ? all[0] : all.at(-1);
+      if (all.length === 0 || (inside && document.activeElement !== edge)) return;
+      e.preventDefault();
+      (e.shiftKey ? all.at(-1) : all[0])?.focus();
+    };
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      for (const el of made) el.removeAttribute("inert");
+      if (opener?.isConnected) opener.focus();
+    };
+  }, [opener]);
   return (
     <div
+      ref={root}
       className="fixed inset-0 z-50 flex items-center justify-center bg-[rgba(20,32,58,0.42)] p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby={titleId}
-      onKeyDown={(e) => {
-        if (e.key === "Escape") onDismiss();
-      }}
     >
-      <div className="max-h-[90vh] w-full max-w-[27rem] overflow-y-auto rounded-lg border border-stone-200 bg-white p-6 shadow-lg">
-        <p className="font-mono text-11 font-medium uppercase tracking-[0.04em] text-stone-400">
-          {provenance}
-        </p>
-        <p
-          id={titleId}
-          className="mt-1 font-serif text-xl font-semibold leading-snug tracking-[-0.005em] text-indigo"
-        >
-          {title}
-        </p>
-        {children}
-        <div className="mt-5 flex items-center justify-end gap-2.5">
+      <div className="flex max-h-[90vh] w-full max-w-[27rem] flex-col overflow-hidden rounded-lg border border-stone-200 bg-white shadow-lg">
+        <div className="shrink-0 px-6 pt-6">
+          <p className="font-mono text-11 font-medium uppercase tracking-[0.04em] text-stone-400">
+            {provenance}
+          </p>
+          <p
+            id={titleId}
+            className="mt-1 font-serif text-xl font-semibold leading-snug tracking-[-0.005em] text-indigo"
+          >
+            {title}
+          </p>
+        </div>
+        <div className="min-h-0 overflow-y-auto px-6 pb-1">{children}</div>
+        <div className="flex shrink-0 items-center justify-end gap-2.5 px-6 pb-6 pt-4">
           {footer}
         </div>
       </div>
@@ -124,3 +171,5 @@ export function DialogConfirmButton({
     </button>
   );
 }
+
+// @version v0.12.0

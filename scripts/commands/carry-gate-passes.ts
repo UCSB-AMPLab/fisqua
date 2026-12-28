@@ -1,17 +1,16 @@
 #!/usr/bin/env npx tsx
 /**
- * Carry Gate Passes — Copy v1.0.0 Gate Passes to Runner v1.1.0
+ * Carry Gate Passes — Copy v1.7.0 Gate Passes to Runner v1.8.0
  *
- * This command copies gate passes won on runner v1.0.0 to v1.1.0. A wave
+ * This command copies gate passes won on runner v1.7.0 to v1.8.0. A wave
  * needs a gate pass for its recipe declaration on the script version the
- * deployment pins. Migration 0105 copied every pass won on v1.0.0 to
- * v1.1.0 when it ran; this command runs the same statement
- * (`scripts/lib/gate-pass-carry.ts`) again, so a pass won on v1.0.0 after
- * that is carried too. Run it on each environment when its runner pin
- * moves to v1.1.0, and whenever a v1.0.0 pass is recorded while another
- * environment already pins v1.1.0. It runs on the operator's machine.
+ * deployment pins, and a page without a setting of its own is processed
+ * by v1.8.0 as v1.7.0 processed it (`scripts/lib/gate-pass-carry.ts`).
+ * Run it on each environment when its runner pin moves to v1.8.0, only
+ * after the same volumes, processed with both versions, have been shown
+ * to have identical pages. It runs on the operator's machine.
  *
- * A dry run is the default: it counts the v1.0.0 passes with no v1.1.0
+ * A dry run is the default: it counts the v1.7.0 passes with no v1.8.0
  * pass and writes nothing. `--apply` copies them; `--apply` against
  * production also needs `--confirm-production`. The copy keeps each
  * pass's `passed_by` and `passed_at`, notes why it exists, and names the
@@ -24,13 +23,13 @@
  *   npx tsx scripts/commands/carry-gate-passes.ts --target staging --apply
  *   npx tsx scripts/commands/carry-gate-passes.ts --target production --apply --confirm-production
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
 import { pathToFileURL } from "node:url";
 import { d1Args, execCommand } from "../lib/tenant-storage";
 import { runD1 } from "../lib/d1-cli";
-import { CARRY_GATE_PASSES_SQL, CARRY_TO_VERSION, PENDING_CARRY_SQL } from "../lib/gate-pass-carry";
+import { CARRY_FROM_VERSION, CARRY_GATE_PASSES_SQL, CARRY_TO_VERSION, PENDING_CARRY_SQL } from "../lib/gate-pass-carry";
 
 export interface CarryGatePassesOptions {
   target: "staging" | "production";
@@ -67,7 +66,7 @@ export async function runCarryGatePasses(
 ): Promise<{ pending: number; carried: number }> {
   const count = () => Number(query(PENDING_CARRY_SQL)[0]?.n ?? 0);
   const pending = count();
-  log(`${pending} gate pass${pending === 1 ? "" : "es"} on v1.0.0 with no ${CARRY_TO_VERSION} pass (${options.target}).`);
+  log(`${pending} gate pass${pending === 1 ? "" : "es"} on ${CARRY_FROM_VERSION} with no ${CARRY_TO_VERSION} pass (${options.target}).`);
   if (!options.apply) {
     log("Dry run: nothing was written. Run with --apply to copy them.");
     return { pending, carried: 0 };
@@ -98,4 +97,4 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   });
 }
 
-// @version v0.9.0
+// @version v0.12.0

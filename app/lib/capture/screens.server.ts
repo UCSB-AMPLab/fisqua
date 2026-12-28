@@ -5,8 +5,8 @@
  * who may see each screen, the volumes a tenant's scanner handed over,
  * and the capture QC queue with the people a volume can be assigned to.
  * Every read is scoped to the request's tenant; nothing here writes.
- * Assigning a reviewer stays with `assignReviewerAction` (`qc.server.ts`),
- * which the queue posts to.
+ * Assigning a volume's review is `assignQcReviewAction`
+ * (`qc-tasks.server.ts`), which the queue posts to.
  *
  * `captureAccess` answers who the user is to capture work on the tenant.
  * A manager administers it: whoever passes the digitization area, or a
@@ -16,7 +16,8 @@
  * Workers open Volumes, the whole capture QC queue, Retakes, the
  * digitization queue and the Scanner screen, decide on and assign any
  * volume, start its review run (`isQcWorker` in `qc.server.ts`). `reviewer` says whether the
- * user is the assigned reviewer of any of the tenant's volumes, who
+ * user is the doer or named reviewer of any of the tenant's volumes'
+ * capture QC reviews (`qc-people.server.ts`), who
  * opens the queue and Retakes for their own volumes only. Its reads are
  * retried while D1 refuses them as overloaded (`retryD1Read`); the
  * assignment read is logged as `capture_reviewer_assignment`.
@@ -27,7 +28,7 @@
  * that holds the volume, or the latest when none does), the pipeline
  * volume and its description's title, the latest run that named it
  * (`readLatestRuns`), the holding delivery's decision set and the
- * assigned reviewer, and, on a retake whose approvals were carried over
+ * doer of its capture QC review, and, on a retake whose approvals were carried over
  * (`carried_from`), how many openings it brought back changed and still
  * to review again (`countUnchangedRejections` leaves out a rejected one
  * brought back unchanged). Its
@@ -36,7 +37,20 @@
  * refused handover carries the rule of its first problem, which the page
  * shows translated; a failed run carries the message the run recorded
  * for the volume (`readRunError`), or the status call's sentence when it
- * recorded none. Rows are ordered by handover, newest first.
+ * recorded none. A first delivery whose decision set has not been sent
+ * carries the advice to keep the volume at hand (`adviceLine`). Rows are
+ * ordered by handover, newest first.
+ *
+ * Each row also carries what a steward needs to process and publish it:
+ * its collection (the level whose settings it takes, null while none
+ * has settings), whether it is restricted, whether it can be processed
+ * only as part of that level's sample, since when it is being processed,
+ * its page check with the pages flagged in it and the person it is given
+ * to, and from when it can be published. A run's spec link has to have
+ * expired and the run to have closed before a volume of it is published.
+ * What is known of the processing is read in one statement for all the
+ * volumes a run has reported (`readProcessed`), which counts the flagged
+ * pages of the unfinished checks only, from their open flags.
  *
  * `loadVolumeScreenStates` gives the same screen state for a handful
  * of named volumes without reading the whole tenant: it reads only those
@@ -64,18 +78,20 @@
  * handover first within each group. `loadCaptureVolumes` gives each row
  * that review step for the queue to read.
  * `loadReviewerCandidates`
- * lists who may be assigned, as `assignReviewerAction` allows: the
- * tenant's own users (archive staff), then the other people holding a
- * membership in its federation, under the federation's name.
+ * lists who may be given a volume's review, as `assignQcReviewAction`
+ * allows: the tenant's own users (archive staff), then the other people
+ * holding a membership in its federation, under the federation's name,
+ * each only with a standing in the workspace (`loadEffectiveStandings`).
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
+import { loadEffectiveStandings } from "../standings";
+import { readQcDoers, readQcVolumesOf, readVolumesUnderReview } from "./qc-people.server";
 import { and, asc, eq, inArray, isNotNull, ne, sql } from "drizzle-orm";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import {
   captureDeliveries,
-  captureQcReviewers,
   captureQcSets,
   descriptions,
   federationMemberships,
@@ -90,15 +106,20 @@ import { isFederationSteward } from "../federation.server";
 import { retryD1Read, type D1Site } from "../d1-overload";
 import { canAdministerArea, canWorkInArea } from "../user-access.server";
 import { readLatestRuns, readProblems, statusRows, type StatusRow } from "./link.server";
+import { openingAskedSql } from "./reopen.server";
 import { countUnchangedRejections } from "./retakes.server";
 import { captureLinkState, type StatusRun } from "./status";
+import { PAGE_CHECK_KIND, PAGE_CHECK_SUBJECT } from "../tasks/kinds/page-check.server";
+import { latestCheckIdSql, nearestScopeSql, onlyNewRunSql, settingsCurrentSql } from "../pipeline/settings-sql";
 import {
   nextStepOf,
   queuedVolume,
   queueReadinessFor,
+  reviewReadinessOf,
   screenStateFor,
   sortQueue,
   type NextStep,
+  type ProcessedFacts,
   type QueueReadiness,
   type ReviewStep,
   type ScreenState,
@@ -119,7 +140,7 @@ export interface CaptureAccess {
   manager: boolean;
   /** Does capture work: every manager, and a federation staff grant. */
   worker: boolean;
-  /** The assigned reviewer of at least one of the tenant's volumes. */
+  /** The doer or named reviewer of at least one of the tenant's volumes' capture QC reviews (`qc-people.server.ts`). */
   reviewer: boolean;
 }
 
@@ -133,13 +154,7 @@ export async function captureAccess(
     canAdministerArea(user, "digitization") || (await isFederationSteward(db, user, tenant, site));
   const worker = manager || canWorkInArea(user, "digitization");
   const assigned = await retryD1Read(
-    () =>
-      db
-        .select({ id: captureQcReviewers.pipelineVolumeId })
-        .from(captureQcReviewers)
-        .where(and(eq(captureQcReviewers.tenantId, tenant.id), eq(captureQcReviewers.reviewerId, user.id)))
-        .limit(1)
-        .all(),
+    () => readQcVolumesOf(db, tenant.id, user.id, 1),
     undefined,
     undefined,
     { ...site, read: "capture_reviewer_assignment" },
@@ -173,18 +188,43 @@ export interface CaptureVolumeRow {
   excluded: number;
   decided: number;
   /**
-   * On a retake whose approvals were carried over, the openings it
-   * brought back changed and still undecided; null otherwise. An opening
-   * rejected earlier and brought back unchanged is not one of them.
+   * The holding delivery is a first delivery whose decision set has not
+   * been sent: its row carries the advice to keep the volume at hand.
    */
-  reviewAgain: number | null;
+  adviceLine?: boolean;
 }
 
 /**
  * A Volumes row with its holding delivery's review step (`deriveScreenState`),
  * which the queue reads its readiness from.
  */
-export type CaptureVolumeReviewRow = CaptureVolumeRow & { reviewStep: ReviewStep };
+export type CaptureVolumeReviewRow = CaptureVolumeRow & {
+  /** The delivery it reports, and whether its approvals were carried over from an earlier one. */
+  deliveryId: string;
+  carried: boolean;
+  reviewStep: ReviewStep;
+  /** The level whose settings the volume takes; null while no level at or above it has settings. */
+  collection: { id: string; title: string } | null;
+  restricted: boolean;
+  /** Pages flagged in the unfinished check, and the pages it covers. */
+  flagged: number;
+  pages: number;
+  /** When its run started, while it is being processed. */
+  startedAt: number | null;
+  /** From when it can be published (`StepRow`). */
+  publishFrom: number | "run_open" | "off" | null;
+  /** Its last run has not let it go: the run has other volumes to finish, whatever it said of this one. */
+  held: boolean;
+  /** Why pages to check have no check yet: the flags are still being stored, or the check is still to be opened; null otherwise. */
+  checkWait: "flags" | "check" | null;
+  /** The run that made its processed pages. */
+  runId: string | null;
+  /** The last check of that run, and who it is given to. */
+  checkId: string | null;
+  checker: { id: string; name: string } | null;
+  /** The sample of its collection has not been passed, so it can be processed only as part of it. */
+  sampleOnly: boolean;
+};
 
 type DeliveryLight = StatusRow;
 
@@ -192,6 +232,8 @@ export async function loadCaptureVolumes(
   db: DrizzleD1Database<any>,
   tenantId: string,
   now: number,
+  /** The runner version runs are started with; a sample is passed for one version. */
+  scriptVersion = "",
 ): Promise<CaptureVolumeReviewRow[]> {
   const deliveryRows = await readStatusDeliveries(db, tenantId, null);
   const byRef = new Map<string, DeliveryLight[]>();
@@ -213,6 +255,8 @@ export async function loadCaptureVolumes(
       createdAt: pipelineVolumes.createdAt,
       updatedAt: pipelineVolumes.updatedAt,
       heldByRunId: pipelineVolumes.heldByRunId,
+      restricted: pipelineVolumes.restricted,
+      scopeId: sql<string>`${nearestScopeSql(tenantId, sql`${pipelineVolumes.descriptionId}`)}`,
     })
     .from(pipelineVolumes)
     .innerJoin(
@@ -230,6 +274,8 @@ export async function loadCaptureVolumes(
 
   const runs = await readLatestRuns(db, tenantId, volumes.map((v) => v.id), now);
   const reviewBucket = await federationHasReviewBucket(db, tenantId);
+  const processed = await readProcessed(db, tenantId, volumes, runs, now, scriptVersion);
+  const levels = await readLevels(db, tenantId, scriptVersion);
 
   // The decision sets of the holding deliveries.
   const holderIds = deliveryRows.filter((r) => r.state === "registered").map((r) => r.id);
@@ -239,19 +285,9 @@ export async function loadCaptureVolumes(
   const reviews = await readLatestReviewRuns(db, tenantId, holderIds, now);
 
   // Reviewers, by name as the queue shows them.
-  const reviewerRows = await db
-    .select({
-      volumeId: captureQcReviewers.pipelineVolumeId,
-      reviewerId: captureQcReviewers.reviewerId,
-      name: users.name,
-      email: users.email,
-    })
-    .from(captureQcReviewers)
-    .innerJoin(users, eq(users.id, captureQcReviewers.reviewerId))
-    .where(eq(captureQcReviewers.tenantId, tenantId))
-    .all();
+  // The doer of each volume's capture QC review, by name as the queue shows them.
   const reviewerOf = new Map(
-    reviewerRows.map((r) => [r.volumeId, { id: r.reviewerId, name: personName(r.name, r.email) }]),
+    [...(await readQcDoers(db, tenantId))].map(([volumeId, d]) => [volumeId, { id: d.id, name: personName(d.name, d.email) }]),
   );
 
   // Volumes an earlier handover was superseded on: a retake came back.
@@ -282,6 +318,7 @@ export async function loadCaptureVolumes(
       sets,
       reviews,
       reviewBucket,
+      processed,
     });
     if (state === null) continue;
 
@@ -289,7 +326,7 @@ export async function loadCaptureVolumes(
     if (linked.state === "refused") {
       const [first] = await readProblems(db, tenantId, d, 1);
       problem = { kind: "refusal", rule: first && first.rule !== "problems-truncated" ? first.rule : "" };
-    } else if (linked.state === "failed") {
+    } else if (state === "failed") {
       // The runner's own words where it recorded them; otherwise what the
       // status call says.
       const run = v ? runs.get(v.id) ?? null : null;
@@ -307,6 +344,9 @@ export async function loadCaptureVolumes(
     const registered = v !== null && d.state === "registered";
     const reviewer = v ? reviewerOf.get(v.id) ?? null : null;
     const hasEarlierDelivery = v !== null && retaken.has(v.id);
+    const run = v ? runs.get(v.id) ?? null : null;
+    const done = v ? processed.get(v.id) ?? null : null;
+    const level = v ? levels.get(v.scopeId) ?? null : null;
     out.push({
       referenceCode: ref,
       volumeId: v?.id ?? null,
@@ -332,14 +372,22 @@ export async function loadCaptureVolumes(
       rejected: set?.rejectedCount ?? 0,
       excluded: set?.excludedCount ?? 0,
       decided: set?.decidedCount ?? 0,
-      reviewAgain:
-        set?.carriedFrom && v
-          ? Math.max(
-              0,
-              d.openings - set.decidedCount - (await countUnchangedRejections(db, tenantId, d.id, v.id, now)),
-            )
-          : null,
       reviewStep,
+      deliveryId: d.id,
+      carried: Boolean(set?.carriedFrom) && v !== null,
+      adviceLine: registered && !hasEarlierDelivery && !set,
+      collection: level && { id: level.id, title: level.title },
+      restricted: v?.restricted ?? false,
+      flagged: done?.flagged ?? 0,
+      pages: done?.pages ?? 0,
+      startedAt: state === "processing" && run ? run.dispatchedAt ?? run.createdAt : null,
+      publishFrom: state === "ready" ? done?.publishFrom ?? null : null,
+      runId: done?.runId ?? null,
+      held: v !== null && run !== null && run.holds && v.heldByRunId === run.runId,
+      checkId: state === "pages_to_check" ? done?.checkId ?? null : null,
+      checkWait: state === "pages_to_check" ? done?.checkWait ?? null : null,
+      checker: done?.checker ?? null,
+      sampleOnly: level !== null && !level.passed,
     });
   }
   out.sort((a, b) => b.handedOverAt - a.handedOverAt || a.referenceCode.localeCompare(b.referenceCode));
@@ -387,6 +435,7 @@ async function readStatusDeliveries(
 interface HolderSet {
   state: "in_capture_qc" | "retakes_requested" | "approved";
   stateEnteredAt: number;
+  openingAsked: number;
   approvedCount: number;
   rejectedCount: number;
   excludedCount: number;
@@ -407,6 +456,7 @@ async function readHolderSets(
         deliveryId: captureQcSets.deliveryId,
         state: captureQcSets.state,
         stateEnteredAt: captureQcSets.stateEnteredAt,
+        openingAsked: openingAskedSql(),
         approvedCount: captureQcSets.approvedCount,
         rejectedCount: captureQcSets.rejectedCount,
         excludedCount: captureQcSets.excludedCount,
@@ -419,6 +469,124 @@ async function readHolderSets(
     for (const r of rows) sets.set(r.deliveryId, r);
   }
   return sets;
+}
+
+/** A volume a run has reported: what its state is read from, and what its row shows. */
+interface ProcessedRow {
+  facts: ProcessedFacts;
+  runId: string;
+  checkId: string | null;
+  checkWait: "flags" | "check" | null;
+  flagged: number;
+  pages: number;
+  publishFrom: number | "run_open" | null;
+  checker: { id: string; name: string } | null;
+}
+
+/** Whether the run holds the volume still. */
+const holdsVolume = (run: StatusRun | null, volume: VolumeLight): boolean => run !== null && run.holds && volume.heldByRunId === run.runId;
+
+/** What the latest run says of a volume, for `ProcessedFacts`. */
+function runStepOf(run: StatusRun | null, volume: VolumeLight): ProcessedFacts["run"] {
+  if (run === null || run.volumeStatus === "prepared" || run.volumeStatus === "review_pending") return "reported";
+  if (run.volumeStatus === "aborted" || run.volumeStatus === "halted") return "failed";
+  return holdsVolume(run, volume) ? "open" : "failed";
+}
+
+/**
+ * What is known of the processing of those volumes that a run has
+ * reported and that are not published, by volume id, from their last run.
+ */
+async function readProcessed(
+  db: DrizzleD1Database<any>,
+  tenantId: string,
+  volumes: VolumeLight[],
+  runs: Map<string, StatusRun>,
+  now: number,
+  /** The runner version in use, or empty to leave it out of the state. */
+  scriptVersion = "",
+): Promise<Map<string, ProcessedRow>> {
+  const out = new Map<string, ProcessedRow>();
+  const reported = volumes.filter((v) => {
+    const run = runs.get(v.id);
+    return v.state === "prepared" || v.state === "ready" || (v.state === "received" && (run?.volumeStatus === "prepared" || run?.volumeStatus === "review_pending"));
+  });
+  if (reported.length === 0) return out;
+  const vId = sql`v.id`;
+  const vRun = sql`v.last_run_id`;
+  const rows = await db.all<{
+    id: string;
+    run_id: string;
+    current: number;
+    only_new_run: number;
+    check_id: string | null;
+    finished_at: number | null;
+    outcome: "accepted" | "process_again" | "recapture" | null;
+    pages: number;
+    flagged: number;
+    flags_pending: number;
+    link_expires: number | null;
+    run_open: number;
+    person_id: string | null;
+    person_name: string | null;
+    person_email: string | null;
+  }>(sql`SELECT v.id, v.last_run_id AS run_id, ${settingsCurrentSql(tenantId, vId, vRun)} AS current,
+      ${onlyNewRunSql(tenantId, vId, vRun, scriptVersion)} AS only_new_run,
+      c.id AS check_id, c.finished_at, c.outcome,
+      CASE WHEN c.pages IS NULL THEN COALESCE(rv.expected_count, v.expected_count) ELSE json_array_length(c.pages) END AS pages,
+      CASE WHEN c.id IS NULL OR c.finished_at IS NOT NULL THEN 0
+        WHEN c.pages IS NULL THEN (SELECT COUNT(DISTINCT i.page_key) FROM pipeline_review_items i
+          WHERE i.tenant_id = ${tenantId} AND i.pipeline_volume_id = v.id AND i.run_id = v.last_run_id)
+        ELSE (SELECT COUNT(*) FROM json_each(c.pages) p WHERE EXISTS (SELECT 1 FROM pipeline_review_items fi
+          WHERE fi.tenant_id = ${tenantId} AND fi.run_id = v.last_run_id AND fi.pipeline_volume_id = v.id AND fi.page_key = p.value)) END AS flagged,
+      (rv.flags_truncated = 1 AND rv.flags_ingested_at IS NULL) AS flags_pending,
+      r.spec_url_expires_at AS link_expires,
+      (r.token_revoked_at IS NULL AND r.token_expires_at > ${now}) AS run_open,
+      u.id AS person_id, u.name AS person_name, u.email AS person_email
+    FROM pipeline_volumes v
+    LEFT JOIN pipeline_runs r ON r.tenant_id = ${tenantId} AND r.id = v.last_run_id
+    LEFT JOIN pipeline_run_volumes rv ON rv.tenant_id = ${tenantId} AND rv.run_id = v.last_run_id AND rv.pipeline_volume_id = v.id
+    LEFT JOIN pipeline_page_checks c ON c.tenant_id = ${tenantId} AND c.id = ${latestCheckIdSql(tenantId, vId, vRun)}
+    LEFT JOIN tasks k ON k.tenant_id = ${tenantId} AND k.kind = ${PAGE_CHECK_KIND} AND k.subject_type = ${PAGE_CHECK_SUBJECT} AND k.subject_id = c.id
+      AND k.state NOT IN ('done','withdrawn')
+    LEFT JOIN users u ON u.id = k.assignee_id
+    WHERE v.tenant_id = ${tenantId} AND v.last_run_id IS NOT NULL AND v.id IN (SELECT value FROM json_each(${JSON.stringify(reported.map((v) => v.id))}))`);
+  const volumeOf = new Map(reported.map((v) => [v.id, v]));
+  for (const r of rows) {
+    const v = volumeOf.get(r.id)!;
+    out.set(r.id, {
+      facts: {
+        run: runStepOf(runs.get(r.id) ?? null, v),
+        settingsCurrent: Number(r.current) === 1,
+        onlyNewRun: Number(r.only_new_run) === 1,
+        sentBack: v.state === "received" && !holdsVolume(runs.get(r.id) ?? null, v),
+        check: r.check_id === null ? null : r.finished_at === null ? "open" : r.outcome,
+        ready: v.state === "ready",
+      },
+      runId: r.run_id,
+      checkWait: r.check_id !== null ? null : Number(r.flags_pending) === 1 ? "flags" : "check",
+      checkId: r.finished_at === null ? r.check_id : null,
+      flagged: Number(r.flagged),
+      pages: Number(r.pages),
+      publishFrom: Number(r.run_open) === 1 ? "run_open" : r.link_expires !== null && Number(r.link_expires) > now ? Number(r.link_expires) : null,
+      checker: r.person_id === null ? null : { id: r.person_id, name: personName(r.person_name, r.person_email ?? "") },
+    });
+  }
+  return out;
+}
+
+/** The levels of the tenant that have settings, by description id, with whether their latest settings have a pass for `scriptVersion`. */
+async function readLevels(
+  db: DrizzleD1Database<any>,
+  tenantId: string,
+  scriptVersion: string,
+): Promise<Map<string, { id: string; title: string; passed: boolean }>> {
+  const rows = await db.all<{ id: string; title: string | null; code: string; passed: number }>(sql`SELECT s.id, s.title, s.reference_code AS code,
+      EXISTS (SELECT 1 FROM pipeline_gate_passes g WHERE g.tenant_id = ${tenantId} AND g.declaration_id = d.id AND g.script_version = ${scriptVersion}) AS passed
+    FROM pipeline_recipe_declarations d JOIN descriptions s ON s.id = d.scope_description_id AND s.tenant_id = ${tenantId}
+    WHERE d.tenant_id = ${tenantId} AND d.version = (SELECT MAX(m.version) FROM pipeline_recipe_declarations m
+      WHERE m.tenant_id = ${tenantId} AND m.scope_description_id = d.scope_description_id)`);
+  return new Map(rows.map((r) => [r.id, { id: r.id, title: r.title?.trim() || r.code, passed: Number(r.passed) === 1 }]));
 }
 
 interface VolumeLight {
@@ -441,6 +609,7 @@ function deriveScreenState(args: {
   sets: Map<string, HolderSet>;
   reviews: Map<string, LatestReviewRun>;
   reviewBucket: boolean;
+  processed: Map<string, ProcessedRow>;
 }) {
   const d = args.delivery;
   const v = args.volume;
@@ -464,11 +633,11 @@ function deriveScreenState(args: {
       heldByRunId: v.heldByRunId,
     },
     run: args.run,
-    captureQc: set && { state: set.state, enteredAt: set.stateEnteredAt },
+    captureQc: set && { state: set.state, enteredAt: set.stateEnteredAt, openingAsked: Number(set.openingAsked) === 1 },
     review: review && { state: review.state, enteredAt: review.enteredAt },
   });
   const reviewStep: ReviewStep = !args.reviewBucket ? "not_applicable" : review ? review.state : "none";
-  return { set, review, linked, reviewStep, state: screenStateFor(linked.state, reviewStep) };
+  return { set, review, linked, reviewStep, state: screenStateFor(linked.state, reviewStep, v ? args.processed.get(v.id)?.facts ?? null : null) };
 }
 
 /**
@@ -519,6 +688,7 @@ export async function loadVolumeScreenStates(
   const holderIds = deliveryRows.filter((r) => r.state === "registered").map((r) => r.id);
   const sets = await readHolderSets(db, tenantId, holderIds);
   const reviews = await readLatestReviewRuns(db, tenantId, holderIds, now);
+  const processed = await readProcessed(db, tenantId, volumes, runs, now);
 
   for (const v of volumes) {
     const chosen = statusRows(byRef.get(v.referenceCode) ?? []);
@@ -530,6 +700,7 @@ export async function loadVolumeScreenStates(
       sets,
       reviews,
       reviewBucket,
+      processed,
     });
     if (state !== null) out.set(v.id, state);
   }
@@ -580,6 +751,7 @@ export async function loadReferenceScreenStates(
   const holderIds = deliveryRows.filter((r) => r.state === "registered").map((r) => r.id);
   const sets = await readHolderSets(db, tenantId, holderIds);
   const reviews = await readLatestReviewRuns(db, tenantId, holderIds, now);
+  const processed = await readProcessed(db, tenantId, [...volumes.values()], runs, now);
 
   for (const [ref, rows] of byRef) {
     const chosen = statusRows(rows);
@@ -593,6 +765,7 @@ export async function loadReferenceScreenStates(
       sets,
       reviews,
       reviewBucket,
+      processed,
     });
     if (state !== null) out.set(ref, { state, receivedAt: delivery.receivedAt });
   }
@@ -643,9 +816,12 @@ export async function readRunError(
 }
 
 /**
- * The volumes waiting for capture review (`queuedVolume`) that have a
- * pipeline volume to review. A user who is not a worker sees only those
- * assigned to them.
+ * The volumes waiting for capture review that have a pipeline volume to
+ * review: those `queuedVolume` keeps, and those whose current delivery
+ * has a review someone holds (`readVolumesUnderReview`), such as one
+ * sent and awaiting its named reviewer, whose set is already whole. A
+ * user who is not a worker sees only those whose open review names
+ * them, as doer or named reviewer.
  */
 export async function loadCaptureQueue(
   db: DrizzleD1Database<any>,
@@ -655,15 +831,44 @@ export async function loadCaptureQueue(
   now: number,
 ): Promise<CaptureQueueRow[]> {
   const rows = await loadCaptureVolumes(db, tenantId, now);
+  const underReview = await readVolumesUnderReview(db, tenantId);
+  // A person who is not a worker sees the volumes whose open review names
+  // them, as doer or named reviewer: the test the viewer applies.
+  const theirs = worker ? null : new Set((await readQcVolumesOf(db, tenantId, user.id)).map((v) => v.volumeId));
+  const queued = rows.filter(
+    (r) =>
+      r.volumeId !== null &&
+      (queuedVolume(r) || underReview.has(r.volumeId)) &&
+      (theirs === null || theirs.has(r.volumeId)),
+  );
+  const unchanged = await countUnchangedRejections(
+    db,
+    tenantId,
+    queued.filter((r) => r.carried).map((r) => ({ deliveryId: r.deliveryId, volumeId: r.volumeId! })),
+    now,
+  );
   return sortQueue(
-    rows
-      .filter((r) => r.volumeId !== null && queuedVolume(r) && (worker || r.reviewer?.id === user.id))
-      .map(({ reviewStep, ...r }) => ({ ...r, readiness: queueReadinessFor({ ...r, reviewStep }) })),
+    queued
+      // A volume kept for its held review alone (its set already whole)
+      // is as ready as its review images.
+      .map(({ reviewStep, deliveryId, carried, ...r }) => ({
+        ...r,
+        reviewAgain: carried ? Math.max(0, r.openings - r.decided - (unchanged.get(deliveryId) ?? 0)) : null,
+        readiness: queuedVolume(r) ? queueReadinessFor({ ...r, reviewStep }) : reviewReadinessOf(reviewStep),
+      })),
   );
 }
 
 /** A queued volume, with whether it can be reviewed now. */
-export type CaptureQueueRow = CaptureVolumeRow & { readiness: QueueReadiness };
+export type CaptureQueueRow = CaptureVolumeRow & {
+  readiness: QueueReadiness;
+  /**
+   * On a retake whose approvals were carried over, the openings it
+   * brought back changed and still undecided; null otherwise. An opening
+   * rejected earlier and brought back unchanged is not one of them.
+   */
+  reviewAgain: number | null;
+};
 
 export interface ReviewerCandidates {
   /** The tenant's own users. */
@@ -674,7 +879,12 @@ export interface ReviewerCandidates {
   federation: Array<{ id: string; name: string }>;
 }
 
-export async function loadReviewerCandidates(db: DrizzleD1Database<any>, tenant: Tenant): Promise<ReviewerCandidates> {
+export async function loadReviewerCandidates(
+  db: DrizzleD1Database<any>,
+  tenant: Tenant,
+  /** Whether volunteers are offered; a page check is not given to one. */
+  opts: { volunteers: boolean } = { volunteers: true },
+): Promise<ReviewerCandidates> {
   const staffRows = await db
     .select({ id: users.id, name: users.name, email: users.email })
     .from(users)
@@ -688,10 +898,17 @@ export async function loadReviewerCandidates(db: DrizzleD1Database<any>, tenant:
     .where(and(eq(federationMemberships.federationId, tenant.federationId), ne(users.tenantId, tenant.id)))
     .orderBy(asc(users.name), asc(users.email))
     .all();
+  // A review is given only to someone with a standing in the workspace
+  // (the task envelope's rule), so only they are offered.
+  const standing = await loadEffectiveStandings(db, tenant, [...staffRows, ...memberRows].map((u) => u.id));
+  const offered = (u: { id: string }) => {
+    const held = standing.get(u.id) ?? null;
+    return held !== null && (opts.volunteers || held !== "volunteer");
+  };
   return {
-    staff: staffRows.map((u) => ({ id: u.id, name: personName(u.name, u.email) })),
+    staff: staffRows.filter(offered).map((u) => ({ id: u.id, name: personName(u.name, u.email) })),
     federationName: await federationNameOf(db, tenant),
-    federation: memberRows.map((u) => ({ id: u.id, name: personName(u.name, u.email) })),
+    federation: memberRows.filter(offered).map((u) => ({ id: u.id, name: personName(u.name, u.email) })),
   };
 }
 
@@ -711,4 +928,4 @@ export function personName(name: string | null, email: string): string {
   return trimmed.length > 0 ? trimmed : email;
 }
 
-// @version v0.9.0
+// @version v0.12.0

@@ -41,7 +41,7 @@
  * operator action, as with the other capability gates. Writes made
  * through a grant are recorded at the middleware envelope.
  *
- * @version v0.8.0
+ * @version v0.12.0
  */
 
 import type { DrizzleD1Database } from "drizzle-orm/d1";
@@ -53,7 +53,7 @@ import { requireCapability } from "../tenant";
  * True when `user` may run the media pipeline for `tenant`: the same
  * answer `isFederationSteward` gives.
  */
-async function isMediaPipelineLead(
+export async function isMediaPipelineLead(
   db: DrizzleD1Database<any>,
   tenant: Tenant,
   user: User,
@@ -79,4 +79,4 @@ export async function requireMediaPipelineAccess(
   }
 }
 
-// @version v0.8.0
+// @version v0.12.0

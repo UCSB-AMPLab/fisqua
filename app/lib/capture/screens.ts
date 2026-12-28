@@ -21,8 +21,9 @@
  *     (registered, no opening decided yet): received;
  *   - `preparing_review`, `in_capture_qc`, `retakes_requested` and
  *     `approved`: themselves;
- *   - `queued`, `running` and `review_pending` (the review of the
- *     processed output): processing;
+ *   - `queued` and `running`: processing;
+ *   - `review_pending`, a volume whose run has reported it: pages to
+ *     check, unless what is known of its processing says otherwise;
  *   - `published`, `failed`, `refused` and `superseded`: themselves;
  *   - `unknown`: null, since no handover is known and the screens list
  *     only volumes a scanner handed over.
@@ -32,6 +33,21 @@
  * review images failed. A volume still `registered` in a federation with
  * no review-tiles bucket is in capture QC at once, since no review run
  * will come.
+ *
+ * It also applies `ProcessedFacts` to a volume whose run has reported it
+ * (`processedStateOf`). The first that holds gives the state: a run is
+ * working on it again (processing); its last run failed (failed); its
+ * settings have changed since, its accepted pages wait for a pass that
+ * they can get only through a new run (the runner was replaced, or the
+ * volume is not in the sample), its check ended with a page to process
+ * again, or it was sent back to be processed and that run was refused
+ * (to process again); its pages have not been checked (pages to check); its settings' sample has not been passed, so it is still
+ * `prepared` (waiting for the sample); otherwise it is ready to publish.
+ * The unit is told `review_pending` for all of them.
+ *
+ * `mayProcess` and `mayPublish` say which volumes the screen offers to
+ * process and publish; the server decides again. `leftOutReason` names
+ * why a volume is in neither group.
  *
  * `nextStepOf` names the one step a person can take next, only where the
  * app can take it. A volume whose review images failed is retried; a
@@ -69,7 +85,7 @@
  * prepared and failed, keeping the order it was given within each group.
  * `waitingDays` counts whole days since a delivery was registered.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
 import type { CaptureLinkState } from "../validation/enums";
@@ -82,6 +98,10 @@ export const SCREEN_STATES = [
   "retakes_requested",
   "approved",
   "processing",
+  "pages_to_check",
+  "process_again",
+  "waiting_sample",
+  "ready",
   "published",
   "failed",
   "review_failed",
@@ -98,6 +118,10 @@ export const DRAWN_SCREEN_STATES: readonly ScreenState[] = [
   "retakes_requested",
   "approved",
   "processing",
+  "pages_to_check",
+  "process_again",
+  "waiting_sample",
+  "ready",
   "published",
 ];
 
@@ -117,8 +141,9 @@ export function screenStateOf(state: CaptureLinkState): ScreenState | null {
       return state;
     case "queued":
     case "running":
-    case "review_pending":
       return "processing";
+    case "review_pending":
+      return "pages_to_check";
     case "unknown":
       return null;
   }
@@ -131,11 +156,87 @@ export function screenStateOf(state: CaptureLinkState): ScreenState | null {
  */
 export type ReviewStep = "none" | "open" | "ready" | "failed" | "not_applicable";
 
-/** The screen state, with the review run applied (module header). */
-export function screenStateFor(state: CaptureLinkState, review: ReviewStep = "not_applicable"): ScreenState | null {
+/** What is known of a volume its run has reported, for the screens (module header). */
+export interface ProcessedFacts {
+  /** What the latest run says of the volume: working on it, failed, or reported. */
+  run: "open" | "failed" | "reported";
+  /** Whether the settings it was processed with are the ones it would take now. */
+  settingsCurrent: boolean;
+  /** Whether its accepted pages wait for a pass that they can get only through a new run. */
+  onlyNewRun: boolean;
+  /** The volume itself is back in `received` with no run holding it: its new run was refused. */
+  sentBack: boolean;
+  /** How the last check of its last run ended; `open` while unfinished, null when there is none. */
+  check: "open" | "accepted" | "process_again" | "recapture" | null;
+  /** The volume itself is ready to publish. */
+  ready: boolean;
+}
+
+export function processedStateOf(p: ProcessedFacts): ScreenState {
+  if (p.run === "open") return "processing";
+  if (p.run === "failed") return "failed";
+  if (p.sentBack || !p.settingsCurrent || p.onlyNewRun || p.check === "process_again") return "process_again";
+  if (p.check !== "accepted") return "pages_to_check";
+  return p.ready ? "ready" : "waiting_sample";
+}
+
+/** The screen state, with the review run and the processing applied (module header). */
+export function screenStateFor(
+  state: CaptureLinkState,
+  review: ReviewStep = "not_applicable",
+  processed: ProcessedFacts | null = null,
+): ScreenState | null {
+  if (state === "review_pending" && processed !== null) return processedStateOf(processed);
   if (review === "failed" && (state === "registered" || state === "in_capture_qc")) return "review_failed";
   if (review === "not_applicable" && state === "registered") return "in_capture_qc";
   return screenStateOf(state);
+}
+
+/** What `mayProcess`, `mayPublish` and `leftOutReason` read of a Volumes row. */
+export interface StepRow {
+  volumeId: string | null;
+  state: ScreenState;
+  restricted: boolean;
+  collection: { id: string; title: string } | null;
+  runId: string | null;
+  /** When it can be published: a time still to come, `run_open` while its run has other volumes to finish, `off` where publishing is not turned on, or null for now. */
+  publishFrom: number | "run_open" | "off" | null;
+  /** Its last run still has other volumes to finish, and until then it cannot be processed again. */
+  held: boolean;
+}
+
+export function mayProcess(v: StepRow): boolean {
+  return v.volumeId !== null && !v.restricted && v.collection !== null && !v.held && (v.state === "approved" || v.state === "failed" || v.state === "process_again");
+}
+
+export function mayPublish(v: StepRow): boolean {
+  return v.volumeId !== null && !v.restricted && v.state === "ready" && v.runId !== null && v.publishFrom === null;
+}
+
+export const LEFT_OUT_REASONS = [
+  "restricted", "not_approved", "no_settings", "processing", "pages_to_check", "waiting_sample", "run_open", "too_early", "not_set_up", "published",
+] as const;
+export type LeftOutReason = (typeof LEFT_OUT_REASONS)[number];
+
+/** Why a volume can be neither processed nor published now; null when it can be one of them. */
+export function leftOutReason(v: StepRow): LeftOutReason | null {
+  if (mayProcess(v) || mayPublish(v)) return null;
+  if (v.restricted) return "restricted";
+  switch (v.state) {
+    case "approved":
+    case "failed":
+    case "process_again":
+      return v.collection !== null && v.held ? "run_open" : "no_settings";
+    case "processing":
+    case "pages_to_check":
+    case "waiting_sample":
+    case "published":
+      return v.state;
+    case "ready":
+      return v.publishFrom === "off" ? "not_set_up" : v.publishFrom === "run_open" ? "run_open" : "too_early";
+    default:
+      return "not_approved";
+  }
 }
 
 export type NextStep =
@@ -295,6 +396,8 @@ export const REFUSAL_RULES: readonly string[] = [
   "object-missing",
   "missing-object",
   "calibration-object",
+  "published-opening-missing",
+  "published-order-changed",
   "calibration-applies-from",
   "calibration-identity",
   "calibration-key",
@@ -326,4 +429,4 @@ export function waitingDays(since: number, now: number): number {
   return Math.max(0, Math.floor((now - since) / DAY_MS));
 }
 
-// @version v0.9.0
+// @version v0.12.0
