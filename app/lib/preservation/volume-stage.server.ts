@@ -28,12 +28,16 @@
  *     copies over two location types) an object fresh from intake reads
  *     `registered` until its third copy has been checked.
  *
+ * When the federation's stored policy cannot be read, no copy's status
+ * can be told, as on the preservation pages: the stage of an object is
+ * `unknown`, with neither mark.
+ *
  * Two marks ride along with the stage, whatever it is: `overdue`, when
  * the ledger calls any present copy overdue, and `failing`, when it
  * calls any present copy failing.
  *
  * `readPreservationStages` reads, once, the tenant's federation and its
- * policy (`readPreservationPolicy`), and then, for each chunk of ids: the
+ * policy (`tryPreservationPolicy`), and then, for each chunk of ids: the
  * tenant's descriptions among them; the objects linked to those; and the
  * objects' present copies, each with its latest full fixity check as the
  * copy's row keeps it (`last_check_*`, kept by every writer that records
@@ -47,18 +51,18 @@
  * and a filter on it would let SQLite pick the federation-led indexes
  * instead. Copies are read in pages of `CHECK_PAGE` rows by id.
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 import { and, asc, eq, gt, sql, type SQL } from "drizzle-orm";
 import { descriptions, federations, preservationCopies, preservationObjects, tenants } from "../../db/schema";
 import { copyStatus, latestCheckOf, type LedgerCheck, type LedgerCopy, type LedgerEvent, type LedgerObject } from "./ledger";
-import { readPreservationPolicy, type PreservationPolicy } from "./policy";
+import { tryPreservationPolicy, type PreservationPolicy } from "./policy";
 import { chunked, type StageRead } from "../volume-stage";
 
 /** Rows per page when copies are read. */
 export const CHECK_PAGE = 500;
 
-export type PreservationStage = "none" | "registered" | "preserved";
+export type PreservationStage = "none" | "registered" | "preserved" | "unknown";
 
 export interface PreservationStageRead {
   stage: PreservationStage;
@@ -84,10 +88,11 @@ function stageOf(
   object: LedgerObject | null,
   copies: readonly LedgerCopy[],
   latestCheck: (copyId: string) => LedgerCheck | null,
-  policy: PreservationPolicy,
+  policy: PreservationPolicy | null,
   now: number,
 ): Omit<PreservationStageRead, "objectId"> {
   if (!object || object.state === "withdrawn") return { stage: "none", overdue: false, failing: false };
+  if (policy === null) return { stage: "unknown", overdue: false, failing: false };
   let overdue = false;
   let failing = false;
   let heldBack = false;
@@ -150,13 +155,13 @@ export const readPreservationStages: StageRead<PreservationStageRead> = async (d
   const out = new Map<string, PreservationStageRead>();
   // The tenant's federation and its policy, read once.
   const fed = await db
-    .select({ stored: federations.preservationPolicy })
+    .select({ id: federations.id, stored: federations.preservationPolicy })
     .from(tenants)
     .innerJoin(federations, eq(federations.id, tenants.federationId))
     .where(eq(tenants.id, tenantId))
     .get();
   if (!fed) return out;
-  const policy = readPreservationPolicy(fed.stored);
+  const policy = tryPreservationPolicy(fed.id, fed.stored);
 
   for (const ids of chunked(descriptionIds)) {
     const known = await db
@@ -228,4 +233,4 @@ export const readPreservationStages: StageRead<PreservationStageRead> = async (d
   return out;
 };
 
-// @version v0.11.0
+// @version v0.12.0
