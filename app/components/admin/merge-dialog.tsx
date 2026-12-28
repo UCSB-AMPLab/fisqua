@@ -12,16 +12,29 @@
  * runs that route's loader alone; a plain fetch of the address would be
  * a document request, which renders the list page and fails.
  *
- * @version v0.9.0
+ * The dialog resets only when it opens or is shown for another source:
+ * the parent's renders, such as the one each search answer causes, keep
+ * the search text, its results and the selection. Its count is the
+ * record's full number of links (`totalLinks`), and "select all" chooses
+ * every one of them, loaded or not (`useLinkSelection`). The confirmation
+ * carries the target's status as its search result showed it
+ * (`targetStatusAsRead`) and any fields the page adds (`hiddenFields`),
+ * as they were when the dialog opened or was shown for its source,
+ * submits to `formAction` when given, and stays disabled from submission
+ * until the navigation it started ends.
+ *
+ * @version v0.12.0
  */
 
 import { useState, useEffect, useCallback, useRef } from "react";
-import { Form, useFetcher } from "react-router";
+import { Form, useFetcher, useNavigation } from "react-router";
 import { currentSearchResults, mergeSearchPath } from "~/lib/merge-search";
 import { useTranslation } from "react-i18next";
 import { Search } from "lucide-react";
 import {
   LinkReassignmentList,
+  SelectionFields,
+  useLinkSelection,
   type DescriptionLink,
 } from "./link-reassignment-list";
 
@@ -29,6 +42,8 @@ interface SearchResult {
   id: string;
   displayName: string;
   code: string;
+  /** The target's status as the search read it, carried as `targetStatusAsRead`. */
+  status?: string;
 }
 
 interface MergeDialogProps {
@@ -54,6 +69,12 @@ interface MergeDialogProps {
    * vocabulary terms, whose action does not carry the guard.
    */
   recordUpdatedAt?: number | string;
+  /** The record's full number of links, when `links` is only the loaded page of them. */
+  totalLinks?: number;
+  /** The address the merge submits to; the current address when omitted. */
+  formAction?: string;
+  /** Further fields the merge submits as hidden inputs, such as the source's state as the page showed it. */
+  hiddenFields?: Record<string, string>;
 }
 
 export function MergeDialog({
@@ -66,6 +87,9 @@ export function MergeDialog({
   searchEndpoint,
   i18nNamespace,
   recordUpdatedAt,
+  totalLinks,
+  formAction,
+  hiddenFields,
 }: MergeDialogProps) {
   const { t } = useTranslation(i18nNamespace);
   const dialogRef = useRef<HTMLDivElement>(null);
@@ -81,19 +105,36 @@ export function MergeDialog({
   const [selectedTarget, setSelectedTarget] = useState<SearchResult | null>(
     null
   );
-  const [selectedLinkIds, setSelectedLinkIds] = useState<Set<string>>(
-    () => new Set(links.map((l) => l.id))
-  );
+  const total = totalLinks ?? links.length;
+  const linkSelection = useLinkSelection(links, total, true);
+  const { reset: resetSelection } = linkSelection;
+  // The page's fields (`hiddenFields`, such as the source's status) as
+  // they were when the dialog opened or was shown for this source: a
+  // revalidation while it is open does not change what it submits.
+  const latestFields = useRef(hiddenFields);
+  latestFields.current = hiddenFields;
+  const [fieldsAsOpened, setFieldsAsOpened] = useState(hiddenFields);
 
-  // Reset when dialog opens/closes
+  // Disabled from submission until the navigation it started ends: on
+  // success the page moves to the survivor and closes the dialog; on a
+  // refusal the navigation ends on this page and the dialog can be used
+  // again.
+  const navigation = useNavigation();
+  const [submitted, setSubmitted] = useState(false);
   useEffect(() => {
-    if (isOpen) {
-      setStep(1);
-      setSearchQuery("");
-      setSelectedTarget(null);
-      setSelectedLinkIds(new Set(links.map((l) => l.id)));
-    }
-  }, [isOpen, links]);
+    if (navigation.state === "idle") setSubmitted(false);
+  }, [navigation.state]);
+
+  // Reset only when the dialog opens or is shown for another source.
+  useEffect(() => {
+    setStep(1);
+    setSearchQuery("");
+    setRequestedFor(null);
+    setSelectedTarget(null);
+    setSubmitted(false);
+    resetSelection();
+    setFieldsAsOpened(latestFields.current);
+  }, [isOpen, sourceId, resetSelection]);
 
   // Focus trap: focus the dialog when opened
   useEffect(() => {
@@ -119,33 +160,28 @@ export function MergeDialog({
   const handleSelectTarget = useCallback(
     (result: SearchResult) => {
       setSelectedTarget(result);
-      if (links.length > 0) {
+      if (total > 0) {
         setStep(2);
       }
       // If no links, stay on step 1 but show confirm button
     },
-    [links.length]
+    [total]
   );
 
-  const handleToggleLink = useCallback((id: string) => {
-    setSelectedLinkIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) {
-        next.delete(id);
-      } else {
-        next.add(id);
-      }
-      return next;
-    });
-  }, []);
-
-  const handleSelectAll = useCallback(() => {
-    setSelectedLinkIds(new Set(links.map((l) => l.id)));
-  }, [links]);
-
-  const handleDeselectAll = useCallback(() => {
-    setSelectedLinkIds(new Set());
-  }, []);
+  /** The hidden fields every confirmation carries. */
+  const confirmationFields = (target: SearchResult) => (
+    <>
+      <input type="hidden" name="_action" value="merge" />
+      {recordUpdatedAt != null && (
+        <input type="hidden" name="_updatedAt" value={String(recordUpdatedAt)} />
+      )}
+      {Object.entries(fieldsAsOpened ?? {}).map(([name, value]) => (
+        <input key={name} type="hidden" name={name} value={value} />
+      ))}
+      <input type="hidden" name="targetId" value={target.id} />
+      <input type="hidden" name="targetStatusAsRead" value={target.status ?? ""} />
+    </>
+  );
 
   // Handle Escape key
   useEffect(() => {
@@ -159,7 +195,7 @@ export function MergeDialog({
 
   if (!isOpen) return null;
 
-  const showConfirmOnStep1 = selectedTarget && links.length === 0;
+  const showConfirmOnStep1 = selectedTarget && total === 0;
 
   return (
     <div
@@ -236,24 +272,13 @@ export function MergeDialog({
                 {t("mergeCancel")}
               </button>
               {showConfirmOnStep1 && (
-                <Form method="post">
-                  <input type="hidden" name="_action" value="merge" />
-                  {recordUpdatedAt != null && (
-                    <input
-                      type="hidden"
-                      name="_updatedAt"
-                      value={String(recordUpdatedAt)}
-                    />
-                  )}
-                  <input
-                    type="hidden"
-                    name="targetId"
-                    value={selectedTarget.id}
-                  />
+                <Form method="post" action={formAction} onSubmit={() => setSubmitted(true)}>
+                  {confirmationFields(selectedTarget)}
                   <input type="hidden" name="linkIds" value="[]" />
                   <button
                     type="submit"
-                    className="rounded-md bg-indigo px-4 py-2 text-sm font-semibold text-parchment hover:bg-indigo-deep"
+                    disabled={submitted}
+                    className="rounded-md bg-indigo px-4 py-2 text-sm font-semibold text-parchment hover:bg-indigo-deep disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     {t("mergeConfirm")}
                   </button>
@@ -275,21 +300,21 @@ export function MergeDialog({
             <p className="mt-1 text-sm text-stone-500">
               {t("mergeReassignSubtitle", {
                 name: sourceName,
-                count: links.length,
+                count: total,
               })}
             </p>
 
             <div className="mt-4">
               <LinkReassignmentList
                 links={links}
-                selectedIds={selectedLinkIds}
-                onToggle={handleToggleLink}
+                selectedIds={linkSelection.selectedIds}
+                onToggle={linkSelection.toggle}
                 defaultChecked={true}
                 loadMoreLabel={t("loadMore")}
                 selectAllLabel={t("selectAll")}
                 deselectAllLabel={t("deselectAll")}
-                onSelectAll={handleSelectAll}
-                onDeselectAll={handleDeselectAll}
+                onSelectAll={linkSelection.selectAll}
+                onDeselectAll={linkSelection.deselectAll}
               />
             </div>
 
@@ -301,28 +326,13 @@ export function MergeDialog({
               >
                 {t("mergeCancel")}
               </button>
-              <Form method="post">
-                <input type="hidden" name="_action" value="merge" />
-                {recordUpdatedAt != null && (
-                  <input
-                    type="hidden"
-                    name="_updatedAt"
-                    value={String(recordUpdatedAt)}
-                  />
-                )}
-                <input
-                  type="hidden"
-                  name="targetId"
-                  value={selectedTarget.id}
-                />
-                <input
-                  type="hidden"
-                  name="linkIds"
-                  value={JSON.stringify(Array.from(selectedLinkIds))}
-                />
+              <Form method="post" action={formAction} onSubmit={() => setSubmitted(true)}>
+                {confirmationFields(selectedTarget)}
+                <SelectionFields selection={linkSelection.selection} total={total} />
                 <button
                   type="submit"
-                  className="rounded-md bg-indigo px-4 py-2 text-sm font-semibold text-parchment hover:bg-indigo-deep"
+                  disabled={submitted}
+                  className="rounded-md bg-indigo px-4 py-2 text-sm font-semibold text-parchment hover:bg-indigo-deep disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   {t("mergeConfirm")}
                 </button>
@@ -335,4 +345,4 @@ export function MergeDialog({
   );
 }
 
-// @version v0.9.0
+// @version v0.12.0

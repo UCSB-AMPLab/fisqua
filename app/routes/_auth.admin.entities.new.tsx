@@ -28,15 +28,23 @@
  * (`distinctFunctionLines`). The `entities.functions` column is not
  * written.
  *
- * The entity is written through `composeEntityCreate`, which stamps
- * `createdBy` and `updatedBy` with the person saving and writes the
- * `create` row of the journal in the same batch.
+ * The entity is written through `composeEntityCreateWithLink`, which
+ * stamps `createdBy` and `updatedBy` with the person saving, writes the
+ * `create` row of the journal, and links the cited description, in the
+ * same batch. Every new record meets the minimum (`authority-minimum.ts`):
+ * a cited description, chosen in the form by its reference code, with
+ * the name as written there and the role; and for a person, surname,
+ * given names and the office, which is the primary function. A person,
+ * family or corporate body with no dates typed gets "fl." dates from the
+ * cited description. A function term the form proposes is written in
+ * the same batch.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 
 import { useState } from "react";
-import { Form, useActionData, redirect, Link } from "react-router";
+import type { BatchItem } from "drizzle-orm/batch";
+import { Form, useActionData, useLoaderData, redirect, Link } from "react-router";
 import { useTranslation } from "react-i18next";
 import { ChevronRight } from "lucide-react";
 import { tenantContext, userContext } from "../context";
@@ -45,6 +53,7 @@ import { CollapsibleSection } from "~/components/admin/collapsible-section";
 import { NameVariantInput } from "~/components/forms/name-variant-input";
 import { LodLinkField } from "~/components/forms/lod-link-field";
 import { TypeaheadInput } from "~/components/admin/typeahead-input";
+import { CitedDescriptionFields } from "~/components/authorities/cited-description-fields";
 import { resolveSubmittedTerm } from "~/lib/typeahead-term.server";
 import type { Route } from "./+types/_auth.admin.entities.new";
 import { pageMeta, heading } from "../lib/page-title";
@@ -67,7 +76,10 @@ export async function loader({ context }: Route.LoaderArgs) {
   requireAreaWork(user, "authorities");
   const tenant = context.get(tenantContext);
   requireCapability(tenant, "authorities");
-  return {};
+  const { drizzle } = await import("drizzle-orm/d1");
+  const { readRolePickers } = await import("~/lib/vocabulary.server");
+  const pickers = await readRolePickers(drizzle(context.cloudflare.env.DB), tenant.federationId, context);
+  return { roleGroups: pickers.entityGroups };
 }
 
 // ---------------------------------------------------------------------------
@@ -75,7 +87,6 @@ export async function loader({ context }: Route.LoaderArgs) {
 // ---------------------------------------------------------------------------
 
 export async function action({ request, context }: Route.ActionArgs) {
-  const { authorityScope } = await import("~/lib/authority-ownership.server");
   const { requireAreaWork } = await import("~/lib/user-access.server");
   const { drizzle } = await import("drizzle-orm/d1");
   const { eq, and, sql } = await import("drizzle-orm");
@@ -147,15 +158,17 @@ export async function action({ request, context }: Route.ActionArgs) {
   // tenant-owned one the minting tenant's. Never derived from a
   // record's `tenantId` afterwards — ownership can be transferred, and
   // a published code cannot follow it without becoming false.
-  const { resolveAuthorityCodePrefix } = await import("~/lib/codes.server");
+  const { noPrefixAsNull, resolveAuthorityCodePrefix } = await import("~/lib/codes.server");
+  const prefix = await resolveAuthorityCodePrefix(
+    db,
+    "entity",
+    tenant.federationId,
+    ownerTenantId
+  ).catch(noPrefixAsNull);
+  if (prefix === null) return { ok: false as const, error: "no_code_prefix" };
   const entityCode = await generateUniqueCode(
     db,
-    await resolveAuthorityCodePrefix(
-      db,
-      "entity",
-      tenant.federationId,
-      ownerTenantId
-    ),
+    prefix,
     entities,
     entities.entityCode
   );
@@ -216,10 +229,35 @@ export async function action({ request, context }: Route.ActionArgs) {
     viafId: viafId || null,
   });
 
-  if (!parsed.success) {
+  // The minimum for a new record (authority-minimum.ts): a cited
+  // description with the name as written and the role, and for a person
+  // surname, given names and office. The errors join the schema's, under
+  // the form's own field names.
+  const { entityMinimum, minimumErrors } = await import("~/lib/authority-minimum");
+  const { citedFromForm } = await import("~/lib/authority-create-form.server");
+  const { cited, description: citedDescription } = await citedFromForm(db, tenant.id, formData);
+  const minimum = entityMinimum.safeParse({
+    type: entityType,
+    name: displayName ?? "",
+    sortName,
+    surname,
+    givenName,
+    office: primaryFunction,
+    variants: nameVariants,
+    cited,
+  });
+  const minimumFieldErrors: Record<string, string[]> = {};
+  if (!minimum.success) {
+    const formName: Record<string, string> = { name: "displayName", type: "entityType", office: "primaryFunction" };
+    for (const [key, messages] of Object.entries(minimumErrors(minimum.error))) {
+      minimumFieldErrors[formName[key] ?? key] = messages;
+    }
+  }
+
+  if (!parsed.success || !minimum.success) {
     return {
       ok: false as const,
-      errors: parsed.error.flatten().fieldErrors,
+      errors: { ...minimumFieldErrors, ...(parsed.success ? {} : parsed.error.flatten().fieldErrors) } as Record<string, string[] | undefined>,
     };
   }
 
@@ -228,6 +266,7 @@ export async function action({ request, context }: Route.ActionArgs) {
 
   // Resolve primaryFunctionId from typeahead
   let resolvedFunctionId: string | null = null;
+  let termInsert: BatchItem<"sqlite"> | null = null;
   const primaryFunctionIdRaw = (formData.get("primaryFunctionId") as string)?.trim();
   const primaryFunctionText = parsed.data.primaryFunction ?? null;
   let storedFunctionText = primaryFunctionText;
@@ -277,8 +316,10 @@ export async function action({ request, context }: Route.ActionArgs) {
     if (existingTerm) {
       resolvedFunctionId = existingTerm.id;
     } else {
+      // The new term is written in the entity's batch, so a refused
+      // entity leaves no term behind.
       const newTermId = crypto.randomUUID();
-      await db.insert(vocabularyTerms).values({
+      termInsert = db.insert(vocabularyTerms).values({
         id: newTermId,
         federationId: tenant.federationId,
         canonical: primaryFunctionText,
@@ -297,9 +338,11 @@ export async function action({ request, context }: Route.ActionArgs) {
   const { functions: _functionsText, ...entityData } = parsed.data;
 
   try {
-    const { composeEntityCreate } = await import("~/lib/authority-create.server");
+    const { composeEntityCreateWithLink } = await import("~/lib/authority-create.server");
+    const { composeTermCounts } = await import("~/lib/function-term.server");
     await db.batch([
-      ...composeEntityCreate(db, {
+      ...(termInsert ? [termInsert] : []),
+      ...composeEntityCreateWithLink(db, { values: {
       federationId: tenant.federationId,
       tenantId: ownerTenantId,
       id,
@@ -318,32 +361,17 @@ export async function action({ request, context }: Route.ActionArgs) {
       viafId: parsed.data.viafId ?? null,
       createdAt: now,
       updatedAt: now,
-      }, { userId: user.id, now }),
+      },
+        federationId: tenant.federationId,
+        cited: { ...minimum.data.cited, office: storedFunctionText },
+        citedDates: citedDescription,
+        journal: { userId: user.id, now },
+      }),
       ...newEntityFunctions(db, id, lines, now),
-    ]);
+      // The term's count, read as the batch runs (function-term.server.ts).
+      ...composeTermCounts(db, tenant.federationId, [resolvedFunctionId], now),
+    ] as unknown as [BatchItem<"sqlite">, ...BatchItem<"sqlite">[]]);
 
-    // Update entity count on the vocabulary term
-    if (resolvedFunctionId) {
-      const [{ count: entityCountForTerm }] = await db
-        .select({ count: sql<number>`count(*)` })
-        .from(entities)
-        .where(
-          and(
-            authorityScope(entities, tenant.federationId, tenant.id),
-            eq(entities.primaryFunctionId, resolvedFunctionId)
-          )
-        )
-        .all();
-      await db
-        .update(vocabularyTerms)
-        .set({ entityCount: entityCountForTerm, updatedAt: now })
-        .where(
-          and(
-            eq(vocabularyTerms.id, resolvedFunctionId),
-            eq(vocabularyTerms.federationId, tenant.federationId)
-          )
-        );
-    }
   } catch (e) {
     if (String(e).includes("UNIQUE constraint failed")) {
       return { ok: false as const, error: "duplicate_code" };
@@ -359,8 +387,9 @@ export async function action({ request, context }: Route.ActionArgs) {
 // ---------------------------------------------------------------------------
 
 export default function NewEntityPage() {
+  const { roleGroups } = useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
-  const { t } = useTranslation("entities");
+  const { t } = useTranslation(["entities", "authorities"]);
 
   const errors =
     actionData && "errors" in actionData ? actionData.errors : undefined;
@@ -404,7 +433,9 @@ export default function NewEntityPage() {
         <div className="mt-4 rounded-md border border-indigo bg-indigo-tint px-4 py-3 text-sm text-stone-700">
           {globalError === "duplicate_code"
             ? t("errorDuplicateCode")
-            : t("errorGeneric")}
+            : globalError === "no_code_prefix"
+              ? t("authorities:noCodePrefix")
+              : t("errorGeneric")}
         </div>
       )}
 
@@ -495,6 +526,11 @@ export default function NewEntityPage() {
                 />
               </div>
             </div>
+          </CollapsibleSection>
+
+          {/* The cited description every new record carries */}
+          <CollapsibleSection title={t("proposals:cited")}>
+            <CitedDescriptionFields roleGroups={roleGroups} errors={errors} />
           </CollapsibleSection>
 
           {/* Description area */}
@@ -667,4 +703,4 @@ function FieldTextarea({
   );
 }
 
-// @version v0.10.0
+// @version v0.12.0

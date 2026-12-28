@@ -13,8 +13,9 @@
  *
  * Every value here is a test value.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
+import { citedFields, placeFields, personFields, seedCitedDescription } from "../helpers/cited-description";
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
 import { drizzle } from "drizzle-orm/d1";
@@ -69,13 +70,15 @@ beforeEach(async () => {
   await cleanDatabase();
   const user = await createTestUser({ isAdmin: true });
   admin = makeUserContext({ id: user.id, tenantId: DEFAULT_TEST_TENANT_ID, isAdmin: true });
+  // Every new record cites a description (authority-minimum.ts).
+  await seedCitedDescription();
 });
 
 describe("authority creators stamp their author and write a create row", () => {
   it("the new-entity form writes the entity with its author and one create row", async () => {
     const { action } = await import("../../app/routes/_auth.admin.entities.new");
     const res = (await action({
-      request: form({ displayName: "Pedro Díaz", sortName: "Díaz, Pedro", entityType: "person", nameVariants: "[]" }),
+      request: form({ displayName: "Pedro Díaz", sortName: "Díaz, Pedro", entityType: "person", nameVariants: "[]", ...personFields("Díaz", "Pedro") }),
       context: buildContext(admin),
       params: {},
     } as any)) as Response;
@@ -91,7 +94,7 @@ describe("authority creators stamp their author and write a create row", () => {
   it("the new-place form writes the place with its author and one create row", async () => {
     const { action } = await import("../../app/routes/_auth.admin.places.new");
     const res = (await action({
-      request: form({ label: "Honda", displayName: "Honda", nameVariants: "[]" }),
+      request: form({ label: "Honda", displayName: "Honda", nameVariants: "[]", ...placeFields("Honda") }),
       context: buildContext(admin),
       params: {},
     } as any)) as Response;
@@ -101,6 +104,33 @@ describe("authority creators stamp their author and write a create row", () => {
     const rows = await journalFor(id);
     expect(rows.map((r) => r.kind)).toEqual(["create"]);
     expect(rows[0]).toMatchObject({ recordType: "place", userId: admin.id, runId: null });
+  });
+
+  it("a workspace with no code prefix is told so by the new-record forms and the split, and nothing is made", async () => {
+    await env.DB.prepare("UPDATE federations SET entity_code_prefix = NULL, place_code_prefix = NULL").run();
+    await env.DB.prepare("UPDATE tenants SET entity_code_prefix = NULL, place_code_prefix = NULL").run();
+    await createTestEntity({ id: ORIGINAL, entityCode: "ne-ac0002", displayName: "Pedro Díaz" });
+    const refused = { ok: false, error: "no_code_prefix" };
+    const newEntity = await import("../../app/routes/_auth.admin.entities.new");
+    expect(await newEntity.action({
+      request: form({ displayName: "Ana Díaz", sortName: "Díaz, Ana", entityType: "person", nameVariants: "[]", ...personFields("Díaz", "Ana") }),
+      context: buildContext(admin), params: {},
+    } as any)).toEqual(refused);
+    const newPlace = await import("../../app/routes/_auth.admin.places.new");
+    expect(await newPlace.action({
+      request: form({ label: "Honda", displayName: "Honda", nameVariants: "[]", ...placeFields("Honda") }),
+      context: buildContext(admin), params: {},
+    } as any)).toEqual(refused);
+    const split = await import("../../app/routes/_auth.admin.entities.$id.split");
+    expect(await split.action({
+      request: form({
+        _action: "split", reason: "two people", nameA: "Pedro Díaz", nameB: "Pedro Díaz el mozo",
+        choices: JSON.stringify({ datesOfExistence: "original", history: "original", wikidataId: "original", viafId: "original", dbeId: "original" }), linkIds: "[]",
+      }),
+      context: buildContext(admin), params: { id: ORIGINAL },
+    } as any)).toEqual(refused);
+    expect(await db().select().from(schema.entities).all()).toHaveLength(1);
+    expect(await db().select().from(schema.places).all()).toHaveLength(0);
   });
 
   it("an entity split writes the sibling with its author and one create row, and stamps the original", async () => {
@@ -148,4 +178,4 @@ describe("authority creators stamp their author and write a create row", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.12.0

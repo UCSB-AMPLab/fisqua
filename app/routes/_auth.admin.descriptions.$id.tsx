@@ -66,8 +66,9 @@
  *
  * After an edit conflict, the overwrite resubmits the editor's fields
  * with `_force=true`. A forced update that carries none of the editable
- * fields is refused, and a save deletes the autosaved draft only when
- * it carried fields.
+ * fields is refused. A save that changes nothing writes nothing and
+ * leaves every autosaved draft; one with changes deletes the draft of
+ * whoever saves, and never one that someone else holds.
  *
  * A parent publishes its children's level (`children_level`), read from
  * its published children. Publishing or unpublishing a description, and
@@ -98,6 +99,14 @@
  * read from the stored junction row, so a write the database refuses
  * leaves no row (`composeStoredLinkJournal`).
  *
+ * The related descriptions list reads the links between this
+ * description and others of the workspace from both sides
+ * (`readDescriptionLinks`); whoever may edit the description adds and
+ * removes them (`link_description`, `remove_description_link`, and the
+ * search `search_related_descriptions`), without the authorities
+ * capability, through `description-links.server.ts`, which journals
+ * each change and moves neither description's version.
+ *
  * A description is deleted through `deleteDescription`
  * (`description-delete.server.ts`), which keeps the record and each of
  * its links in the journal, in the batch of the delete.
@@ -108,9 +117,19 @@
  * that lost the race leaves no row. The publish toggle does the same
  * with its change of `isPublished`, and stamps `updatedBy`.
  *
- * @version v0.11.0
+ * Read, not edited, a passage selected in a text field raises a query
+ * (`RaiseQueryArea`) when the workspace has the work system on.
+ *
+ * The authority pickers offer "Propose a new record…" when nothing
+ * matches, to anyone with a standing: the proposal window
+ * (`ProposalWindow`, intent `propose_record`) files a record proposal
+ * citing this description. The names proposed from it that wait for
+ * review are shown with «Por aprobar».
+ *
+ * @version v0.12.0
  */
 
+import { RaiseQueryArea } from "../components/queries/raise-query";
 import { useState, useEffect } from "react";
 import {
   Form,
@@ -138,8 +157,13 @@ import { PublishToggle, publishToggleKey } from "~/components/descriptions/publi
 import { TranscriptLine } from "~/components/descriptions/transcript-line";
 import { HandlistPicker } from "~/components/handlists/handlist-picker";
 import { AddToQueueButton } from "~/components/capture/add-to-queue";
+import { CommentsLink } from "~/components/admin/comments-link";
+import { HistoryLink } from "~/components/admin/history-link";
 import { hasCapability } from "~/lib/tenant";
 import type { BatchItem } from "drizzle-orm/batch";
+import { ProposeChangeWindow } from "~/components/authorities/propose-change-window";
+import { useCorrectionSelection } from "~/components/authorities/correction-selection";
+import { ProposalWindow } from "~/components/authorities/proposal-window";
 import type { Route } from "./+types/_auth.admin.descriptions.$id";
 import { pageMeta, heading } from "../lib/page-title";
 
@@ -309,6 +333,9 @@ export async function loader({ params, context }: Route.LoaderArgs) {
     .all();
 
   const entityLinkCount = entityLinks.length;
+  // The descriptions related to this one, read from both sides of each pair.
+  const { readDescriptionLinks } = await import("~/lib/description-links.server");
+  const descriptionLinks = await readDescriptionLinks(db, tenant.id, id);
   const placeLinkCount = placeLinks.length;
 
   // The role pickers and labels come from the federation's lists; a
@@ -365,7 +392,11 @@ export async function loader({ params, context }: Route.LoaderArgs) {
   const { transcriptSummary } = await import("~/lib/ocr/search.server");
   const transcript = await transcriptSummary(db, tenant.id, id);
 
+  const { threadCount } = await import("~/lib/record-threads.server");
+  const openThreads = await threadCount(db, user, tenant, { type: "description", id });
+
   return {
+    openThreads,
     description,
     ancestors,
     repositories: repoList,
@@ -375,6 +406,7 @@ export async function loader({ params, context }: Route.LoaderArgs) {
     placeLinkCount,
     entityLinks,
     placeLinks,
+    descriptionLinks,
     roles,
     conflictDraft,
     // How many handlists this person can reach already hold this
@@ -393,6 +425,29 @@ export async function loader({ params, context }: Route.LoaderArgs) {
     // Gates the Entity/Place linker fields; off tenants catalogue with
     // the plain-text creator/place display fields.
     authoritiesEnabled: tenant.authoritiesEnabled,
+    // A passage of a field can raise a query when the work system is on.
+    queriesEnabled: tenant.workSystemEnabled,
+    // Record proposals: whoever opens this editor may propose a new
+    // shared record from the picker. The proposals citing this
+    // description that wait show here: in review, with «Por aprobar»; sent
+    // back, with the steward's note and, for their proposer, "Correct and
+    // resend".
+    proposals: tenant.authoritiesEnabled
+      ? await (async () => {
+          const { pendingProposalsFor, recordForChange } = await import("~/lib/proposal-form.server");
+          const rows = await pendingProposalsFor(db, tenant.id, id);
+          const list = await Promise.all(
+            rows.map(async (r) => ({
+              ...r,
+              mine: r.proposerId === user.id,
+              // A change sent back is corrected against the record as it stands.
+              record: r.kind === "change" && r.state === "sent_back" && r.proposal.action === "change" ? await recordForChange(db, r.recordType, r.proposal.recordId) : null,
+            })),
+          );
+          return { mayPropose: true, list };
+        })()
+      : null,
+    maptilerKey: env.MAPTILER_KEY ?? null,
   };
 }
 
@@ -401,6 +456,7 @@ export async function loader({ params, context }: Route.LoaderArgs) {
 // ---------------------------------------------------------------------------
 
 export async function action({ params, request, context }: Route.ActionArgs) {
+  const receivedAt = Date.now();
   const { requireArea, requireAreaWork } = await import("~/lib/user-access.server");
   const { drizzle } = await import("drizzle-orm/d1");
   const { eq, sql, and } = await import("drizzle-orm");
@@ -468,9 +524,63 @@ export async function action({ params, request, context }: Route.ActionArgs) {
       .get();
     if (!own) throw new Response("Not found", { status: 404 });
   }
+  // Links between related descriptions need no capability, but act on
+  // this page's description, which must be the request tenant's.
+  const DESCRIPTION_LINK_INTENTS = new Set(["link_description", "remove_description_link", "search_related_descriptions"]);
+  if (DESCRIPTION_LINK_INTENTS.has(intent)) {
+    const own = await db
+      .select({ id: descriptions.id })
+      .from(descriptions)
+      .where(and(eq(descriptions.id, id), eq(descriptions.tenantId, tenant.id)))
+      .get();
+    if (!own) throw new Response("Not found", { status: 404 });
+  }
   const notFound = () => new Response("Not found", { status: 404 });
 
   switch (intent) {
+    case "propose_record": {
+      // A new shared record proposed from the picker, citing this
+      // description, filed in the federation lead's standing project
+      // for the stewards (proposal-form.server.ts).
+      const { proposalFromForm, fileProposalFromRequest } = await import("~/lib/proposal-form.server");
+      const { proposalSchema } = await import("~/lib/tasks/kinds/proposal.server");
+      const { minimumErrors } = await import("~/lib/authority-minimum");
+      const raw = await proposalFromForm(db, tenant.id, formData);
+      const parsed = proposalSchema.safeParse(raw);
+      if (!parsed.success) return { ok: false as const, errors: minimumErrors(parsed.error) };
+      const out = await fileProposalFromRequest(db, tenant, user, parsed.data, ((formData.get("note") as string) ?? "").trim());
+      return out.ok ? { ok: true as const, message: "proposal_filed" } : { ok: false as const, reason: out.reason };
+    }
+
+    case "resubmit_proposal":
+    case "resubmit_change": {
+      // A proposal sent back to its proposer, corrected and resent from
+      // the description it cites (proposal-form.server.ts).
+      const { proposalFromForm, changeProposalFromForm, recordForChange, resubmitProposalFromRequest } = await import("~/lib/proposal-form.server");
+      const { proposalSchema } = await import("~/lib/tasks/kinds/proposal.server");
+      const { minimumErrors } = await import("~/lib/authority-minimum");
+      const { proposalTasks } = await import("~/db/schema");
+      const taskId = ((formData.get("taskId") as string) ?? "").trim();
+      const row = await db
+        .select({ recordType: proposalTasks.recordType, recordId: proposalTasks.recordId })
+        .from(proposalTasks)
+        .where(and(eq(proposalTasks.taskId, taskId), eq(proposalTasks.proposerTenantId, tenant.id), eq(proposalTasks.citedDescriptionId, id)))
+        .get();
+      if (!row) throw notFound();
+      let raw: unknown;
+      if (intent === "resubmit_change") {
+        const record = row.recordId ? await recordForChange(db, row.recordType, row.recordId) : null;
+        if (!record) throw notFound();
+        raw = await changeProposalFromForm(db, tenant.id, row.recordType, record, formData);
+      } else {
+        raw = await proposalFromForm(db, tenant.id, formData);
+      }
+      const parsed = proposalSchema.safeParse(raw);
+      if (!parsed.success) return { ok: false as const, errors: minimumErrors(parsed.error) };
+      const out = await resubmitProposalFromRequest(db, tenant, user, taskId, ((formData.get("writeId") as string) ?? "").trim(), parsed.data, ((formData.get("note") as string) ?? "").trim());
+      return out.ok ? { ok: true as const, message: "proposal_resent" } : { ok: false as const, reason: out.reason };
+    }
+
     case "toggle_publish": {
       // Publishing or unpublishing exposes or withdraws a record; it is
       // administration, which a staff grant does not have.
@@ -534,10 +644,12 @@ export async function action({ params, request, context }: Route.ActionArgs) {
     }
 
     case "autosave": {
-      const { saveDraft } = await import("~/lib/drafts.server");
+      const { formOpenedAtOf, saveDraft } = await import("~/lib/drafts.server");
       const snapshot = formData.get("snapshot") as string;
       if (snapshot) {
-        await saveDraft(db, tenant.id, id, "description", user.id, snapshot);
+        const saved = await saveDraft(db, tenant.id, id, "description", user.id, snapshot, formOpenedAtOf(formData));
+        // A tab opened later holds the draft: the page does not say this one was saved.
+        if (!saved) return { ok: true as const };
       }
       return { ok: true as const, autosaved: true };
     }
@@ -548,7 +660,7 @@ export async function action({ params, request, context }: Route.ActionArgs) {
       // and a request may carry fewer still (a partial post, another
       // client), so a field the request does not carry keeps its stored
       // value; a carried, blank field clears its column.
-      const { submittedFields, fieldsToWrite } = await import(
+      const { submittedFields, fieldsToWrite, isEmptyList } = await import(
         "~/lib/validation/update-schema"
       );
       const { has, trimmed } = submittedFields(formData);
@@ -787,6 +899,11 @@ export async function action({ params, request, context }: Route.ActionArgs) {
       if (has("repositoryId")) {
         updates.repositoryId = trimmed("repositoryId") || undefined;
       }
+      // A fragment names a place in the manifest, not another manifest.
+      if (has("iiifManifestUrl")) {
+        const { withoutFragment } = await import("~/lib/iiif.server");
+        updates.iiifManifestUrl = withoutFragment(trimmed("iiifManifestUrl")) || null;
+      }
       if (has("genre")) updates.genre = trimmed("genre") || "[]";
       if (has("resourceType")) {
         const rt = trimmed("resourceType");
@@ -801,12 +918,18 @@ export async function action({ params, request, context }: Route.ActionArgs) {
 
       // Of those, only the ones that change the stored row are written
       // and logged: an unchanged value, or a blank over a stored blank
-      // ("" or NULL, and an empty genre list over NULL), is left out.
+      // ("" or NULL, and an empty genre list over one), is left out.
       const changed: Record<string, unknown> = {};
       for (const [name, value] of Object.entries(fieldsToWrite(updates, stored))) {
-        if (name === "genre" && value === "[]" && stored.genre == null) continue;
+        if (name === "genre" && value === "[]" && isEmptyList(stored.genre)) continue;
         if (JSON.stringify(stored[name]) === JSON.stringify(value)) continue;
         changed[name] = value;
+      }
+
+      // A save that changes nothing writes nothing, and every draft on
+      // the record is left as it is.
+      if (Object.keys(changed).length === 0) {
+        return { ok: true as const, message: "updated", updatedAt: original.updatedAt };
       }
 
       // The write runs only while the description holds the version
@@ -828,8 +951,12 @@ export async function action({ params, request, context }: Route.ActionArgs) {
       )!;
       const diff = computeDiff(stored, changed);
       const commitNote = (formData.get("commitNote") as string)?.trim() || null;
+      const { composeDraftDelete, formOpenedAtOf } = await import("~/lib/drafts.server");
+      const saveApplies = sql`EXISTS (SELECT 1 FROM ${descriptions} WHERE ${saveWhere})`;
       try {
         const results = await db.batch([
+          // The saved fields supersede the person's own autosaved draft.
+          composeDraftDelete(db, { tenantId: tenant.id, recordId: id, recordType: "description", userId: user.id, upTo: receivedAt, formOpenedAt: formOpenedAtOf(formData), when: saveApplies }),
           ...(diff
             ? [
                 composeGuardedJournalEntry(
@@ -843,7 +970,7 @@ export async function action({ params, request, context }: Route.ActionArgs) {
                     note: commitNote,
                     now: savedVersion,
                   },
-                  sql`EXISTS (SELECT 1 FROM ${descriptions} WHERE ${saveWhere})`
+                  saveApplies
                 ),
               ]
             : []),
@@ -857,7 +984,7 @@ export async function action({ params, request, context }: Route.ActionArgs) {
             .where(saveWhere),
           ...("descriptionLevel" in changed ? [parentFollows(savedVersion)] : []),
         ] as unknown as [BatchItem<"sqlite">, ...BatchItem<"sqlite">[]]);
-        const result = results[diff ? 1 : 0] as { meta?: { changes?: number } };
+        const result = results[diff ? 2 : 1] as { meta?: { changes?: number } };
         if ((result.meta?.changes ?? 0) === 0) {
           const current = await db
             .select({ updatedAt: descriptions.updatedAt, updatedBy: descriptions.updatedBy })
@@ -868,13 +995,6 @@ export async function action({ params, request, context }: Route.ActionArgs) {
         }
       } catch {
         return { ok: false as const, error: "generic" };
-      }
-
-      // The saved fields supersede the autosaved draft. A request that
-      // carried none of them saved nothing, and the draft is kept.
-      if (carriesFields) {
-        const { deleteDraft } = await import("~/lib/drafts.server");
-        await deleteDraft(db, tenant.id, id, "description");
       }
 
       // The new version, which the form submits with its next save.
@@ -896,6 +1016,9 @@ export async function action({ params, request, context }: Route.ActionArgs) {
           return { ok: false as const, error: "delete_blocked", count: outcome.count };
         }
         if (outcome.reason === "has_volume") return { ok: false as const, error: "delete_has_volume" };
+        if (outcome.reason === "has_open_proposals") return { ok: false as const, error: "delete_has_open_proposals" };
+        if (outcome.reason === "has_open_thread") return { ok: false as const, error: "delete_has_open_thread" };
+        if (outcome.reason === "has_open_query") return { ok: false as const, error: "delete_has_open_query" };
         return { ok: false as const, error: "generic" };
       }
 
@@ -1226,6 +1349,30 @@ export async function action({ params, request, context }: Route.ActionArgs) {
       return { ok: true as const, message: "link_removed" };
     }
 
+    case "link_description": {
+      const toId = formData.get("toId");
+      if (typeof toId !== "string" || !toId) return { ok: false as const, error: "generic" as const };
+      const { addDescriptionLink } = await import("~/lib/description-links.server");
+      const out = await addDescriptionLink(db, { tenantId: tenant.id, fromId: id, toId, userId: user.id, now: Date.now() });
+      return out.ok ? { ok: true as const, message: "description_linked" as const } : { ok: false as const, error: out.error };
+    }
+
+    case "remove_description_link": {
+      const linkId = formData.get("linkId");
+      if (typeof linkId !== "string" || !linkId) return { ok: false as const, error: "generic" as const };
+      const { removeDescriptionLink } = await import("~/lib/description-links.server");
+      const out = await removeDescriptionLink(db, { tenantId: tenant.id, fromId: id, linkId, userId: user.id, now: Date.now() });
+      return out.ok ? { ok: true as const, message: "description_link_removed" as const } : { ok: false as const, error: out.error };
+    }
+
+    case "search_related_descriptions": {
+      const q = formData.get("q");
+      const { searchLinkableDescriptions } = await import("~/lib/description-links.server");
+      const results = typeof q === "string" ? await searchLinkableDescriptions(db, tenant.id, id, q) : [];
+      // The answer names its query, so the picker shows it only for that query.
+      return Response.json({ q: typeof q === "string" ? q.trim() : "", results });
+    }
+
     default:
       return { ok: false as const, error: "generic" };
   }
@@ -1247,6 +1394,7 @@ export default function DescriptionDetailPage({
     placeLinkCount,
     entityLinks,
     placeLinks,
+    descriptionLinks,
     roles,
     conflictDraft,
     holdingHandlists,
@@ -1256,7 +1404,16 @@ export default function DescriptionDetailPage({
     transcript,
     descriptiveStandard,
     authoritiesEnabled,
+    queriesEnabled,
+    proposals,
+    maptilerKey,
+    openThreads,
   } = loaderData;
+  const [proposing, setProposing] = useState<{ recordType: "entity" | "place"; name: string } | null>(null);
+  // A correction stays open only while its proposal is sent back (correction-selection.ts).
+  const [resend, setResending] = useCorrectionSelection(proposals?.list);
+  const pendingOf = (recordType: "entity" | "place") =>
+    (proposals?.list ?? []).filter((p) => p.recordType === recordType).map((p) => ({ taskId: p.taskId, kind: p.kind, name: p.name, state: p.state, note: p.note, mine: p.mine }));
   const actionData = useActionData<typeof action>();
   const { t } = useTranslation("descriptions_admin");
   // The handlists namespace owns every string the picker says,
@@ -1403,6 +1560,8 @@ export default function DescriptionDetailPage({
             {canQueue && queueBelow !== null ? (
               <AddToQueueButton target={{ below: description.id }} label={tq("dqueue.add_below", { count: queueBelow })} />
             ) : null}
+            <CommentsLink to={`/admin/descriptions/${description.id}/comments`} open={openThreads} />
+            <HistoryLink to={`/admin/descriptions/${description.id}/history`} />
             <Link
               to={`/admin/descriptions/new?parentId=${description.id}`}
               className="inline-flex items-center gap-2 rounded-md border border-stone-200 px-4 py-2 text-sm font-semibold text-stone-700 hover:bg-stone-50"
@@ -1507,6 +1666,12 @@ export default function DescriptionDetailPage({
               })
             : globalError === "delete_has_volume"
               ? t("error_delete_has_volume")
+              : globalError === "delete_has_open_proposals"
+              ? t("error_delete_has_open_proposals")
+              : globalError === "delete_has_open_thread"
+              ? t("error_delete_has_open_thread")
+              : globalError === "delete_has_open_query"
+              ? t("error_delete_has_open_query")
               : t("error_generic")}
         </div>
       )}
@@ -1515,6 +1680,7 @@ export default function DescriptionDetailPage({
       <div className="mt-4">
         <ResizablePane
           left={
+            <RaiseQueryArea record={{ type: "description", id: description.id }} enabled={queriesEnabled && !isEditing}>
             <Form method="post" ref={formRef} onChange={handleFormChange}>
               <input
                 type="hidden"
@@ -1529,15 +1695,61 @@ export default function DescriptionDetailPage({
                 errors={errors as Record<string, string[]> | undefined}
                 entityLinks={entityLinks}
                 placeLinks={placeLinks}
+                descriptionLinks={descriptionLinks}
                 roles={roles}
                 standard={descriptiveStandard}
                 authoritiesEnabled={authoritiesEnabled}
+                proposals={
+                  proposals
+                    ? {
+                        pending: { entity: pendingOf("entity"), place: pendingOf("place") },
+                        onPropose: proposals.mayPropose ? (recordType, name) => setProposing({ recordType, name }) : undefined,
+                        onResend: (taskId) => setResending(taskId),
+                      }
+                    : undefined
+                }
               />
             </Form>
+            </RaiseQueryArea>
           }
           right={rightPane}
         />
       </div>
+
+      {proposing && (
+        <ProposalWindow
+          recordType={proposing.recordType}
+          initialName={proposing.name}
+          description={{ id: description.id, label: `${description.referenceCode ?? ""} · ${description.title}` }}
+          roles={roles}
+          maptilerKey={maptilerKey}
+          onClose={() => setProposing(null)}
+        />
+      )}
+
+      {resend && resend.proposal.action === "new" && (
+        <ProposalWindow
+          // A new task version opens a fresh draft with its token.
+          key={`${resend.taskId}:${resend.writeId}`}
+          recordType={resend.recordType}
+          initialName={resend.name}
+          description={{ id: description.id, label: `${description.referenceCode ?? ""} · ${description.title}` }}
+          roles={roles}
+          maptilerKey={maptilerKey}
+          onClose={() => setResending(null)}
+          resend={{ taskId: resend.taskId, writeId: resend.writeId, record: resend.proposal.record as Record<string, unknown> }}
+        />
+      )}
+      {resend && resend.proposal.action === "change" && resend.record && (
+        <ProposeChangeWindow
+          key={`${resend.taskId}:${resend.writeId}`}
+          recordType={resend.recordType}
+          record={resend.record as Record<string, unknown> & { updatedAt: number }}
+          onClose={() => setResending(null)}
+          resend={{ taskId: resend.taskId, writeId: resend.writeId, changes: resend.proposal.changes as Record<string, unknown> }}
+          fixedCited={{ id: description.id, label: `${description.referenceCode ?? ""} · ${description.title}` }}
+        />
+      )}
 
       {/* Delete confirmation modal */}
       {showDeleteModal && (
@@ -1601,4 +1813,4 @@ export default function DescriptionDetailPage({
   );
 }
 
-// @version v0.11.0
+// @version v0.12.0

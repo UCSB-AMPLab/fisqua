@@ -70,10 +70,10 @@
  *                   them, checked with the editor's schemas, or the reason
  *                   they are refused. `ENTITY_RECORD` and `PLACE_RECORD`
  *                   name the cells it reads.
- *   recountStatement  the editor's recount of a vocabulary term's entity
- *                   count, over the entities the tenant can see.
+ *   recountStatement  the app's recount of a vocabulary term's entity
+ *                   count, over every entity of the federation.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 
 import { drizzle as proxyDrizzle } from "drizzle-orm/sqlite-proxy";
@@ -454,15 +454,21 @@ export function recordValuesOf(type: AuthorityType, c: Record<Column, string>): 
   return { ...given, mergedInto: null };
 }
 
-/** As the editor's create: the term's entity count, over the entities the tenant can see. */
-export function recountStatement(termId: string, federationId: string, tenantId: string, now: number): string {
+/**
+ * As the app's recount (`composeTermCounts`): the term's entity count,
+ * over every entity of the federation naming it, whichever workspace
+ * owns them, a merged or deprecated term included while entities still
+ * name it. The record the file changes stays the workspace's own; only
+ * the count is the federation's.
+ */
+export function recountStatement(termId: string, federationId: string, now: number): string {
   const F = escapeSql(federationId);
   const id = escapeSql(termId);
   return (
     `UPDATE vocabulary_terms SET entity_count = (SELECT COUNT(*) FROM entities WHERE federation_id = ${F} ` +
-    `AND (tenant_id IS NULL OR tenant_id = ${escapeSql(tenantId)}) AND primary_function_id = ${id}), updated_at = ${now} ` +
-    `WHERE id = ${id} AND federation_id = ${F} AND merged_into IS NULL;`
+    `AND primary_function_id = ${id}), updated_at = ${now} ` +
+    `WHERE id = ${id} AND federation_id = ${F};`
   );
 }
 
-// @version v0.10.0
+// @version v0.12.0

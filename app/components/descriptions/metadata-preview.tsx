@@ -10,7 +10,12 @@
  * the screen's loader computes: the digitization capability and
  * permission to manage capture work.
  *
- * @version v0.9.0
+ * A delete the server refuses because the description is a volume in
+ * cataloguing or cited by an open record proposal says so under the
+ * delete button; a move refused because a volume in the description is
+ * being published says so under the move button.
+ *
+ * @version v0.12.0
  */
 
 import { useState } from "react";
@@ -104,6 +109,13 @@ export function MetadataPreview({
     );
     setShowMoveDialog(false);
   };
+
+  // A delete the server refused for a reason the button cannot show beforehand.
+  const answer = fetcher?.data as { ok?: boolean; error?: string } | undefined;
+  const deleteRefusal =
+    answer?.ok === false && ["delete_has_volume", "delete_has_open_proposals", "delete_has_open_thread", "delete_has_open_query"].includes(answer.error ?? "") ? `error_${answer.error}` : null;
+
+  const moveRefusal = answer?.ok === false && answer.error === "move_publishing" ? "error_move_publishing" : null;
 
   const handleDelete = () => {
     if (!fetcher) return;
@@ -200,6 +212,7 @@ export function MetadataPreview({
             >
               {t("move_button")}
             </button>
+            {moveRefusal && <p role="alert" className="font-sans text-xs text-madder-deep">{t(moveRefusal)}</p>}
             <DescriptionActionButtons target={item} canQueue={canQueue} />
             {/* Reorder up/down */}
             <div className="flex gap-1">
@@ -237,6 +250,7 @@ export function MetadataPreview({
             >
               {t("delete_description")}
             </button>
+            {deleteRefusal && <p className="font-sans text-xs text-madder-deep">{t(deleteRefusal)}</p>}
           </div>
         </div>
       </div>
@@ -290,4 +304,4 @@ export function MetadataPreview({
   );
 }
 
-// @version v0.9.0
+// @version v0.12.0

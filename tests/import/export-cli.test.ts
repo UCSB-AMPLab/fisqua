@@ -46,7 +46,7 @@
  *   - the files: headers exactly those of the 9 and 14 November files,
  *     and the values formatted as they were.
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { DatabaseSync } from "node:sqlite";
@@ -115,7 +115,7 @@ CREATE TABLE entities (id TEXT PRIMARY KEY, federation_id TEXT NOT NULL, tenant_
   wikidata_id TEXT, viaf_id TEXT, dbe_id TEXT, legacy_ids TEXT NOT NULL DEFAULT '[]');
 CREATE TABLE places (id TEXT PRIMARY KEY, federation_id TEXT NOT NULL, tenant_id TEXT, place_code TEXT, label TEXT NOT NULL,
   display_name TEXT NOT NULL, place_type TEXT, name_variants TEXT DEFAULT '[]', parent_id TEXT, latitude REAL, longitude REAL,
-  coordinate_precision TEXT, merged_into TEXT, tgn_id TEXT, hgis_id TEXT, whg_id TEXT, fclass TEXT, legacy_ids TEXT NOT NULL DEFAULT '[]');
+  coordinate_precision TEXT, merged_into TEXT, tgn_id TEXT, hgis_id TEXT, whg_id TEXT, fclass TEXT, legacy_ids TEXT NOT NULL DEFAULT '[]', uncertainty_m REAL, location_text TEXT);
 CREATE TABLE description_entities (id TEXT PRIMARY KEY, description_id TEXT NOT NULL, entity_id TEXT NOT NULL, role TEXT NOT NULL,
   role_note TEXT, role_raw TEXT, sequence INTEGER NOT NULL DEFAULT 0, honorific TEXT, name_as_recorded TEXT,
   related_to TEXT REFERENCES description_entities(id) ON DELETE NO ACTION, relation_certainty TEXT, attributes TEXT NOT NULL DEFAULT '{}', attribution_certainty TEXT CHECK (attribution_certainty IS NULL OR attribution_certainty IN ('probable','possible')));
@@ -1238,4 +1238,4 @@ await exportD1("production", undefined, ${JSON.stringify(wrangler)}, {
   }, 300_000); // CI runners run this up to ten times slower than a workstation.
 });
 
-// @version v0.11.0
+// @version v0.12.0

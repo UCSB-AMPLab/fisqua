@@ -21,7 +21,10 @@
  * Every place carries `modified_at`, the UTC calendar date of its
  * `updated_at` (`modifiedAtDate`), and none when that is empty.
  *
- * @version v0.9.0
+ * `uncertainty_m` and `location_text` (migration 0153) are written as
+ * stored, null when a place has none.
+ *
+ * @version v0.12.0
  */
 
 import type { ExportPlace } from "./types";
@@ -45,6 +48,8 @@ export function formatPlace(row: {
   latitude: number | null;
   longitude: number | null;
   coordinatePrecision: string | null;
+  uncertaintyM?: number | null;
+  locationText?: string | null;
   tgnId: string | null;
   hgisId: string | null;
   whgId: string | null;
@@ -70,6 +75,8 @@ export function formatPlace(row: {
     latitude: row.latitude,
     longitude: row.longitude,
     coordinate_precision: row.coordinatePrecision,
+    uncertainty_m: row.uncertaintyM ?? null,
+    location_text: row.locationText ?? null,
     tgn_id: row.tgnId,
     hgis_id: row.hgisId,
     whg_id: row.whgId,
@@ -92,3 +99,5 @@ export function filterLinkedPlaces<T extends { id: string }>(
 ): T[] {
   return places.filter((p) => linkedPlaceIds.has(p.id));
 }
+
+// @version v0.12.0

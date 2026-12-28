@@ -17,8 +17,9 @@
  *
  * Harness mirrors tests/admin/vocab-merge-split-action.test.ts.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
+import { citedFields, placeFields, personFields, seedCitedDescription } from "../helpers/cited-description";
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
 import { drizzle } from "drizzle-orm/d1";
@@ -89,6 +90,8 @@ describe("entities update action — primaryFunctionId validation", () => {
 
   beforeEach(async () => {
     await cleanDatabase();
+    // Every new record cites a description (authority-minimum.ts).
+    await seedCitedDescription();
   });
 
   it("rejects a nonexistent primaryFunctionId with a field-scoped error and no partial write", async () => {
@@ -264,6 +267,7 @@ describe("entities update action — primaryFunctionId validation", () => {
             displayName: "Retyped Function Test",
             sortName: "Test, Retyped Function",
             entityType: "person",
+            ...personFields("Test", "Retyped Function", "Alcalde mayor"),
             primaryFunction: "Alcalde mayor",
             primaryFunctionId: alcaldeId,
           }),
@@ -395,6 +399,7 @@ describe("entities update action — primaryFunctionId validation", () => {
             displayName: "Tampered Function Test",
             sortName: "Test, Tampered Function",
             entityType: "person",
+            ...personFields("Test", "Tampered Function"),
             primaryFunction: "Escribano",
             primaryFunctionId: carpintero,
             primaryFunctionSelectedText: "Escribano",
@@ -462,6 +467,7 @@ describe("entities update action — primaryFunctionId validation", () => {
             displayName: "Foreign Function Test",
             sortName: "Test, Foreign Function",
             entityType: "person",
+            ...personFields("Test", "Foreign Function"),
             primaryFunction: "Escribano",
             primaryFunctionId: foreignTermId,
           }),
@@ -503,4 +509,4 @@ describe("entities update action — primaryFunctionId validation", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.12.0

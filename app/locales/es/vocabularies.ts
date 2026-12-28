@@ -7,7 +7,7 @@
  * the merge/split workflow labels that authority editors use to keep
  * the function and subject vocabularies tidy.
  *
- * @version v0.7.0
+ * @version v0.12.0
  */
 export default {
   // Page
@@ -48,8 +48,6 @@ export default {
     invalid_input: "Entrada no v\u00e1lida",
     term_not_found: "No se encontr\u00f3 el t\u00e9rmino",
     missing_target: "Falta el t\u00e9rmino de destino",
-    merge_into_self: "No se puede fusionar un t\u00e9rmino consigo mismo",
-    target_not_found: "No se encontr\u00f3 el t\u00e9rmino de destino",
     source_not_found: "No se encontr\u00f3 el t\u00e9rmino de origen",
     name_required: "El nuevo nombre del t\u00e9rmino es obligatorio",
     invalid_name: "El nombre no es v\u00e1lido",
@@ -91,7 +89,6 @@ export default {
   n_terms: "{{count}} t\u00e9rminos",
   n_proposed: "{{count}} propuestos",
   linked_entities: "Entidades vinculadas",
-  review_queue: "Cola de revisi\u00f3n",
   all_filter: "Todos",
   search_placeholder: "Buscar funciones...",
 

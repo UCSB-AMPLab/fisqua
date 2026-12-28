@@ -27,9 +27,10 @@
  *     that is linked to another term is not reassigned; and an edit to an
  *     entity they reassign, or an entity linked to the source term, that
  *     lands between their reads and their batch makes them return the
- *     conflict, with nothing written.
+ *     conflict, with nothing written. The decisions surface merges the
+ *     proposed term-a into an approved term, the pairing its card shows.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach, vi } from "vitest";
 import { env } from "cloudflare:test";
@@ -43,11 +44,12 @@ import {
   DEFAULT_TEST_FEDERATION_ID,
   DEFAULT_TEST_TENANT_ID,
 } from "../helpers/db";
+import { asShown } from "../helpers/vocabulary-shown";
 import { createTestUser } from "../helpers/auth";
 import { createTestEntity } from "../helpers/entities";
 import { tenantContext, userContext, type User } from "../../app/context";
 import { makeTenantContext, makeUserContext } from "../helpers/context";
-import { rulePairMerge } from "../../app/lib/pair-merge.server";
+import { mergePair } from "../helpers/pair-merge";
 import { mergeWithEvidence } from "../helpers/merge-evidence";
 // Warm the route module graph so the in-test `await import()` resolves
 // from cache (see the note in vocab-merge-split-action.test.ts).
@@ -331,10 +333,20 @@ describe("the vocabulary function merge and split move an entity's version up, i
 
   async function termPage(termId: string, fields: Record<string, string>) {
     const { action } = await import("../../app/routes/_auth.admin.vocabularies.functions.$id");
-    return action({ request: form(fields), context: buildContext(admin), params: { id: termId } } as any).then(
+    return action({ request: form(await asShown(env.DB, "function-page", termId, fields)), context: buildContext(admin), params: { id: termId } } as any).then(
       (r) => r as any,
       (thrown) => thrown,
     );
+  }
+
+  /** The function page merges only into an approved term, so term-c is approved where it is a target there. */
+  async function approveTermC() {
+    await env.DB.prepare("UPDATE vocabulary_terms SET status = 'approved' WHERE id = 'term-c'").run();
+  }
+
+  /** The decisions surface merges a proposed term into an approved one, so term-a is proposed there. */
+  async function proposeTermA() {
+    await env.DB.prepare("UPDATE vocabulary_terms SET status = 'proposed' WHERE id = 'term-a'").run();
   }
 
   async function decisionsMerge(sourceId: string, targetId: string) {
@@ -358,7 +370,7 @@ describe("the vocabulary function merge and split move an entity's version up, i
 
   it("the term page's split gives each entity it moves a version in milliseconds past the one it held", async () => {
     await linked();
-    const res = await termPage("term-a", { intent: "split", newName: "Notario mayor", linkIds: JSON.stringify([S]) });
+    const res = await termPage("term-a", { intent: "split", newName: "Notario mayor", linkIds: JSON.stringify([S]), statusAsRead: "approved" });
     expect((res as Response).status).toBe(302);
     const after = await entity(S);
     expect(after!.primaryFunctionId).not.toBe("term-a");
@@ -367,6 +379,7 @@ describe("the vocabulary function merge and split move an entity's version up, i
 
   it("the decisions surface's merge gives each entity it reassigns a version in milliseconds past the one it held", async () => {
     await linked();
+    await proposeTermA();
     const res = await decisionsMerge("term-a", "term-b");
     expect(res).toMatchObject({ ok: true, action: "merged" });
     const after = await entity(S);
@@ -377,6 +390,7 @@ describe("the vocabulary function merge and split move an entity's version up, i
 
   it("two term-page merges in one second leave a form that read the first one stale", async () => {
     await linked();
+    await approveTermC();
     const clock = vi.spyOn(Date, "now").mockReturnValue(CLOCK);
     try {
       await termPage("term-a", { intent: "merge", targetId: "term-b", linkIds: JSON.stringify([S]) });
@@ -393,6 +407,7 @@ describe("the vocabulary function merge and split move an entity's version up, i
 
   it("two decisions-surface merges in one second leave a form that read the first one stale", async () => {
     await linked();
+    await proposeTermA();
     const clock = vi.spyOn(Date, "now").mockReturnValue(CLOCK);
     try {
       await decisionsMerge("term-a", "term-b");
@@ -415,7 +430,7 @@ describe("the vocabulary function merge and split move an entity's version up, i
 
   async function termPageOn(DB: D1Database, termId: string, fields: Record<string, string>) {
     const { action } = await import("../../app/routes/_auth.admin.vocabularies.functions.$id");
-    return action({ request: form(fields), context: buildContext(admin, DB), params: { id: termId } } as any).then(
+    return action({ request: form(await asShown(env.DB, "function-page", termId, fields)), context: buildContext(admin, DB), params: { id: termId } } as any).then(
       (r) => r as any,
       (thrown) => thrown,
     );
@@ -456,7 +471,7 @@ describe("the vocabulary function merge and split move an entity's version up, i
 
   it("an edit between the term page split's reads and its batch returns the conflict and writes nothing", async () => {
     await linked();
-    const res = await termPageOn(editS(), "term-a", { intent: "split", newName: "Notario mayor", linkIds: JSON.stringify([S]) });
+    const res = await termPageOn(editS(), "term-a", { intent: "split", newName: "Notario mayor", linkIds: JSON.stringify([S]), statusAsRead: "approved" });
     expect(res).toMatchObject({ error: "conflict" });
     const s = await entity(S);
     expect(s!.displayName).toBe("Survivor (edited)");
@@ -468,6 +483,7 @@ describe("the vocabulary function merge and split move an entity's version up, i
 
   it("an edit between the decisions surface merge's reads and its batch returns the conflict and writes nothing", async () => {
     await linked();
+    await proposeTermA();
     const res = await decisionsMergeOn(editS(), "term-a", "term-b");
     expect(res).toMatchObject({ ok: false, error: "conflict" });
     const s = await entity(S);
@@ -479,6 +495,7 @@ describe("the vocabulary function merge and split move an entity's version up, i
 
   it("an entity linked to the source term between the decisions surface merge's reads and its batch returns the conflict", async () => {
     await linked();
+    await proposeTermA();
     const res = await decisionsMergeOn(
       d1Interleaving(/update "entities" set "primary_function_id"/i, () =>
         env.DB.prepare("UPDATE entities SET primary_function_id = 'term-a', updated_at = 6 WHERE id = ?").bind(L).run(),
@@ -495,6 +512,7 @@ describe("the vocabulary function merge and split move an entity's version up, i
 
   it("the term page's merge leaves alone an entity the form names that is linked to another term", async () => {
     await linked();
+    await approveTermC();
     // L was listed for term-a's merge but is linked to term-b.
     await termPage("term-a", { intent: "merge", targetId: "term-c", linkIds: JSON.stringify([S, L]) });
     const l = await entity(L);
@@ -504,4 +522,4 @@ describe("the vocabulary function merge and split move an entity's version up, i
   });
 });
 
-/* @version v0.9.0 */
+/* @version v0.12.0 */

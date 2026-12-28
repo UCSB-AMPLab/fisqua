@@ -18,7 +18,7 @@
  *
  * Every value here is a test value.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -155,7 +155,7 @@ describe("updated_by on the app's entity and place updates", () => {
     await seedTerm("term-tgt", "Escribano");
     await createTestEntity({ id: S, entityCode: "ne-ub0001" });
     await db().update(schema.entities).set({ primaryFunctionId: "term-src", updatedBy: previous }).where(eq(schema.entities.id, S));
-    const res = (await post(termAction, "term-src", { intent: "merge", targetId: "term-tgt", linkIds: JSON.stringify([S]) })) as Response;
+    const res = (await post(termAction, "term-src", { intent: "merge", targetId: "term-tgt", linkIds: JSON.stringify([S]), statusAsRead: "approved", targetStatusAsRead: "approved" })) as Response;
     expect(res.status).toBe(302);
     expect(await entity(S)).toMatchObject({ primaryFunctionId: "term-tgt", updatedBy: admin.id });
   });
@@ -164,7 +164,7 @@ describe("updated_by on the app's entity and place updates", () => {
     await seedTerm("term-src", "Notario");
     await createTestEntity({ id: S, entityCode: "ne-ub0001" });
     await db().update(schema.entities).set({ primaryFunctionId: "term-src", updatedBy: previous, updatedAt: 5 }).where(eq(schema.entities.id, S));
-    await post(termAction, "term-src", { intent: "save", canonical: "Notario público", status: "approved" });
+    await post(termAction, "term-src", { intent: "save", canonical: "Notario público", status: "approved", asRead: "{\"canonical\": \"Notario\", \"category\": null, \"status\": \"approved\", \"notes\": null}" });
     expect((await db().select().from(schema.vocabularyTerms).where(eq(schema.vocabularyTerms.id, "term-src")).get())!.canonical).toBe("Notario público");
     const e = await entity(S);
     expect(e.updatedAt).toBeGreaterThan(5);
@@ -172,4 +172,4 @@ describe("updated_by on the app's entity and place updates", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.12.0

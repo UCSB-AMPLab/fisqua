@@ -4,16 +4,26 @@
  * This dialog deals with splitting one record into two for vocabulary
  * terms. Walks the operator through picking which linked descriptions
  * follow which side of the split, validates both halves are non-empty,
- * and emits the split payload.
+ * and emits the split payload. Its name and selection reset whenever it
+ * opens or is shown for another source, and a consumer can add hidden
+ * fields to the submission (`hiddenFields`, as they were when the
+ * dialog opened or was shown for its source) and its address
+ * (`formAction`). "Select all" chooses every link of the record, loaded
+ * or not (`useLinkSelection`, with `totalLinks`). With
+ * `requireSelection`, the confirmation stays disabled while no link is
+ * chosen. The confirmation is disabled from submission until the
+ * navigation it started ends, so it cannot be submitted twice.
  *
- * @version v0.4.1
+ * @version v0.12.0
  */
 
-import { useState, useEffect, useCallback, useRef } from "react";
-import { Form } from "react-router";
+import { useState, useEffect, useRef } from "react";
+import { Form, useNavigation } from "react-router";
 import { useTranslation } from "react-i18next";
 import {
   LinkReassignmentList,
+  SelectionFields,
+  useLinkSelection,
   type DescriptionLink,
 } from "./link-reassignment-list";
 
@@ -47,6 +57,18 @@ interface SplitDialogProps {
    * vocabulary terms, whose action does not carry the guard.
    */
   recordUpdatedAt?: number | string;
+  /**
+   * Further fields the split submits as hidden inputs, such as the state
+   * of the source the page showed, for a server that refuses a split of
+   * a source changed since.
+   */
+  hiddenFields?: Record<string, string>;
+  /** The record's full number of links, when `links` is only the loaded page of them. */
+  totalLinks?: number;
+  /** The address the split submits to; the current address when omitted. */
+  formAction?: string;
+  /** Whether the split needs at least one link chosen. */
+  requireSelection?: boolean;
 }
 
 export function SplitDialog({
@@ -59,22 +81,41 @@ export function SplitDialog({
   i18nNamespace,
   splitNameField,
   recordUpdatedAt,
+  hiddenFields,
+  totalLinks,
+  formAction,
+  requireSelection,
 }: SplitDialogProps) {
   const { t } = useTranslation(i18nNamespace);
   const dialogRef = useRef<HTMLDivElement>(null);
 
-  const [selectedLinkIds, setSelectedLinkIds] = useState<Set<string>>(
-    () => new Set()
-  );
+  const total = totalLinks ?? links.length;
+  // defaultChecked=false: no links selected by default
+  const linkSelection = useLinkSelection(links, total, false);
+  const { reset: resetSelection } = linkSelection;
+  // The page's fields (`hiddenFields`, such as the source's status) as
+  // they were when the dialog opened or was shown for this source: a
+  // revalidation while it is open does not change what it submits.
+  const latestFields = useRef(hiddenFields);
+  latestFields.current = hiddenFields;
+  const [fieldsAsOpened, setFieldsAsOpened] = useState(hiddenFields);
   const [newName, setNewName] = useState("");
 
-  // Reset when dialog opens/closes
+  const navigation = useNavigation();
+  const [submitted, setSubmitted] = useState(false);
   useEffect(() => {
-    if (isOpen) {
-      setSelectedLinkIds(new Set()); // defaultChecked=false: no links selected by default
-      setNewName("");
-    }
-  }, [isOpen]);
+    if (navigation.state === "idle") setSubmitted(false);
+  }, [navigation.state]);
+
+  // Reset when the dialog opens, and when it is shown for another
+  // source, so no name or selection made for one record is submitted
+  // for another.
+  useEffect(() => {
+    resetSelection();
+    setNewName("");
+    setSubmitted(false);
+    setFieldsAsOpened(latestFields.current);
+  }, [isOpen, sourceId, resetSelection]);
 
   // Focus trap
   useEffect(() => {
@@ -92,26 +133,6 @@ export function SplitDialog({
     document.addEventListener("keydown", handleKey);
     return () => document.removeEventListener("keydown", handleKey);
   }, [isOpen, onClose]);
-
-  const handleToggleLink = useCallback((id: string) => {
-    setSelectedLinkIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) {
-        next.delete(id);
-      } else {
-        next.add(id);
-      }
-      return next;
-    });
-  }, []);
-
-  const handleSelectAll = useCallback(() => {
-    setSelectedLinkIds(new Set(links.map((l) => l.id)));
-  }, [links]);
-
-  const handleDeselectAll = useCallback(() => {
-    setSelectedLinkIds(new Set());
-  }, []);
 
   if (!isOpen) return null;
 
@@ -163,14 +184,14 @@ export function SplitDialog({
           <div className="mt-4">
             <LinkReassignmentList
               links={links}
-              selectedIds={selectedLinkIds}
-              onToggle={handleToggleLink}
+              selectedIds={linkSelection.selectedIds}
+              onToggle={linkSelection.toggle}
               defaultChecked={false}
               loadMoreLabel={t("loadMore")}
               selectAllLabel={t("selectAll")}
               deselectAllLabel={t("deselectAll")}
-              onSelectAll={handleSelectAll}
-              onDeselectAll={handleDeselectAll}
+              onSelectAll={linkSelection.selectAll}
+              onDeselectAll={linkSelection.deselectAll}
             />
           </div>
         )}
@@ -183,7 +204,7 @@ export function SplitDialog({
           >
             {t("splitCancel")}
           </button>
-          <Form method="post">
+          <Form method="post" action={formAction} onSubmit={() => setSubmitted(true)}>
             <input type="hidden" name="_action" value="split" />
             {recordUpdatedAt != null && (
               <input
@@ -192,17 +213,20 @@ export function SplitDialog({
                 value={String(recordUpdatedAt)}
               />
             )}
-            <input
-              type="hidden"
-              name="linkIds"
-              value={JSON.stringify(Array.from(selectedLinkIds))}
-            />
+            {Object.entries(fieldsAsOpened ?? {}).map(([name, value]) => (
+              <input key={name} type="hidden" name={name} value={value} />
+            ))}
+            <SelectionFields selection={linkSelection.selection} total={total} />
             {splitNameField && (
               <input type="hidden" name="newName" value={newName} />
             )}
             <button
               type="submit"
-              disabled={splitNameField ? !newName.trim() : undefined}
+              disabled={
+                submitted ||
+                (splitNameField ? !newName.trim() : false) ||
+                (requireSelection ? linkSelection.count === 0 : false)
+              }
               className="rounded-md bg-indigo px-4 py-2 text-sm font-semibold text-parchment hover:bg-indigo-deep disabled:cursor-not-allowed disabled:opacity-50"
             >
               {t("splitConfirm")}
@@ -213,3 +237,5 @@ export function SplitDialog({
     </div>
   );
 }
+
+// @version v0.12.0

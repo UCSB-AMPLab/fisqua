@@ -18,7 +18,7 @@
  *
  * Every value here is a test value.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -33,6 +33,7 @@ import { tenantContext, userContext, type User } from "../../app/context";
 import { makeTenantContext, makeUserContext } from "../helpers/context";
 import { action as vocabularyReview } from "../../app/routes/_auth.admin.decisions.vocabulary";
 import { action as functionPage } from "../../app/routes/_auth.admin.vocabularies.functions.$id";
+import { asShown } from "../helpers/vocabulary-shown";
 import { ENTITIES_PER_STATEMENT } from "../../app/lib/entity-functions.server";
 
 const db = () => drizzle(env.DB, { schema });
@@ -58,7 +59,9 @@ function binding(before?: string): D1Database {
   });
 }
 
-async function post(action: (args: any) => Promise<unknown>, params: Record<string, string>, fields: Record<string, string>, DB: D1Database = env.DB): Promise<any> {
+async function post(action: (args: any) => Promise<unknown>, params: Record<string, string>, given: Record<string, string>, DB: D1Database = env.DB): Promise<any> {
+  // The state the page showed, read just now (`asShown`).
+  const fields = action === functionPage ? await asShown(env.DB, "function-page", params.id, given) : given;
   const ctx = new RouterContextProvider();
   ctx.set(userContext, admin);
   ctx.set(tenantContext, makeTenantContext({ id: admin.tenantId }));
@@ -118,7 +121,8 @@ beforeEach(async () => {
   await cleanDatabase();
   const u = await createTestUser({ isAdmin: true });
   admin = makeUserContext({ id: u.id, isAdmin: true });
-  await term("src", "Notario");
+  // The review merges a proposed term into an approved one; the function page merges either into an approved one.
+  await term("src", "Notario", "proposed");
   await term("tgt", "Escribano");
 });
 
@@ -148,7 +152,7 @@ describe("a function-term remap", () => {
 
   it("a split on the function page writes one row per entity moved to the new term", async () => {
     const ids = await onTerm("src", 3, "sp");
-    const res = await post(functionPage, { id: "src" }, { intent: "split", newName: "Notario de número", linkIds: JSON.stringify(ids.slice(0, 2)) });
+    const res = await post(functionPage, { id: "src" }, { intent: "split", newName: "Notario de número", linkIds: JSON.stringify(ids.slice(0, 2)), statusAsRead: "proposed" });
     expect(res).toBeInstanceOf(Response);
     const newId = (res as Response).headers.get("Location")!.split("/").pop()!;
     const rows = await entityRows();
@@ -165,10 +169,10 @@ describe("a function-term remap", () => {
 
   it("a rename moves versions and writes no entity row", async () => {
     const ids = await onTerm("src", 2, "rn");
-    await post(functionPage, { id: "src" }, { intent: "save", canonical: "Notario público", category: "", status: "approved" });
+    await post(functionPage, { id: "src" }, { intent: "save", canonical: "Notario público", category: "", status: "proposed", asRead: "{\"canonical\": \"Notario\", \"category\": null, \"status\": \"proposed\", \"notes\": null}" });
     expect((await db().select().from(schema.entities).where(eq(schema.entities.id, ids[0])).get())!.updatedAt).toBeGreaterThan(1);
     expect(await entityRows()).toEqual([]);
   });
 });
 
-// @version v0.10.0
+// @version v0.12.0

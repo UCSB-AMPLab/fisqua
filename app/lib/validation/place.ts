@@ -26,7 +26,11 @@
  * `updatePlaceSchema` carries no defaults, so a field the edit form
  * does not submit (`legacyIds` among them) never reaches the UPDATE.
  *
- * @version v0.9.0
+ * Migration 0153 added the radius of uncertainty in metres
+ * (`uncertaintyM`) and the written location of a place whose
+ * coordinates are not known (`locationText`).
+ *
+ * @version v0.12.0
  */
 
 import { z } from "zod/v4";
@@ -49,6 +53,11 @@ export const placeSchema = z.object({
   // form boundary coerces the select's empty value to null before this
   // runs, so an unset precision arrives as null, never "".
   coordinatePrecision: z.enum(COORDINATE_PRECISIONS).nullable().optional(),
+  // The radius of uncertainty around the coordinates, in metres, and
+  // where the place is in words when its coordinates are not known
+  // (migration 0153). Both nullable: absent = none recorded.
+  uncertaintyM: z.number().positive().max(500_000).nullable().optional(),
+  locationText: z.string().max(1000).nullable().optional(),
   mergedInto: z.string().uuid().nullable().optional(),
   tgnId: z.string().max(20).nullable().optional(),
   hgisId: z.string().max(50).nullable().optional(),
@@ -78,3 +87,5 @@ export const createPlaceSchema = placeSchema.omit({
 export const updatePlaceSchema = updateSchemaFrom(placeSchema);
 
 export const importPlaceSchema = placeSchema;
+
+// @version v0.12.0
