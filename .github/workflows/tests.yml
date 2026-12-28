@@ -1,7 +1,7 @@
 # Tests
 #
-# This workflow runs the full test suite (`npm test` — all three vitest
-# configs: Workers pool, node, import) plus the TypeScript type-check.
+# This workflow runs the full test suite (all three vitest configs:
+# Workers pool, node, import, as `npm test` does) plus the TypeScript type-check.
 #
 # It runs every night at 08:00 UTC on `main`, instead of on every push
 # to `main`. Every PR already runs the same suites in preview.yml before
@@ -18,12 +18,12 @@
 # Runner: Ubicloud (`ubicloud-standard-4`, 4 vCPU / 16 GB) — comfortable
 # headroom for the Workers vitest pool. Requires the Ubicloud GitHub
 # App installed on the account; without it, runs queue indefinitely.
-# The job's limit is 60 minutes: a normal run of the three suites takes
-# about 20, and on a slow runner every file can take three to four times
-# as long, which a 25-minute limit cut off before the Workers suite ended.
+# The Workers suite is split into three jobs that run at the same time,
+# because on a slow runner the whole suite passed the 60-minute limit. The
+# node and import suites and the type-check run in a fourth job.
 # Bump to `ubicloud-standard-8` if runs on this runner stay slow.
 #
-# @version v0.11.0
+# @version v0.12.0
 
 name: Tests
 
@@ -37,6 +37,23 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  workers:
+    name: workers (${{ matrix.shard }}/3)
+    runs-on: ubicloud-standard-4
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run test:workers -- --shard=${{ matrix.shard }}/3
+
   test:
     runs-on: ubicloud-standard-4
     timeout-minutes: 60
@@ -47,7 +64,8 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      - run: npm test
+      - run: npm run test:node
+      - run: npm run test:import
       - run: npm run typecheck
         env:
           # The type check peaks above Node's default heap on the runner.

@@ -26,19 +26,34 @@
  *   - `tests/lib/task-policy.test.ts` — the task envelope's pure rules,
  *     which read no database and so need no Workers runtime.
  *
+ *   - `tests/mounted/**` — pages mounted with React DOM in a LinkeDOM
+ *     document, to pin what happens across re-renders (fresh loader data,
+ *     results arriving out of order), which a static render cannot show.
+ *     They resolve the app's `~/` imports through the alias below.
+ *
  * Tests not matching these globs belong with the main `vitest.config.ts`
  * (Workers pool). The corresponding entries in `vitest.config.ts`'s
  * `exclude` list keep the Workers pool from also picking these up.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 
 import { defineConfig } from "vitest/config";
+import { fileURLToPath } from "node:url";
 
 export default defineConfig({
+  resolve: {
+    alias: {
+      "~": fileURLToPath(new URL("./app", import.meta.url)),
+    },
+  },
   test: {
     // The development machine is shared; cap the worker pool.
     maxWorkers: 2,
+    // As in vitest.config.ts: a slow runner takes several times as long, and
+    // some tests here build a database from every migration.
+    testTimeout: 60000,
+    hookTimeout: 60000,
     include: [
       "tests/schema/migrations.test.ts",
       "tests/export/ead/schema-*.test.ts",
@@ -54,6 +69,8 @@ export default defineConfig({
       "tests/media-pipeline-node/**/*.test.ts",
       // The task envelope's pure rules: no database.
       "tests/lib/task-policy.test.ts",
+      // Pages mounted in a LinkeDOM document.
+      "tests/mounted/**/*.test.tsx",
     ],
   },
 });
