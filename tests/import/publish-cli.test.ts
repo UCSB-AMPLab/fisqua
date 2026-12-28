@@ -33,7 +33,7 @@
  * The wrangler providers and the production read lock they use are
  * pinned in `publish-cli-wrangler.test.ts`.
  *
- * @version v0.11.1
+ * @version v0.12.0
  */
 
 import { readFileSync } from "node:fs";
@@ -429,8 +429,8 @@ describe("publish start: the gate", () => {
     const insert = writes(h)[0];
     expect(insert).toContain(`'["fa","fb","fc"]'`);
     expect(insert).toContain(`'["descriptions","repositories","entities","places"]'`);
-    // 3 fonds × 4 + index + repositories + entities + places + 2 link files.
-    expect(insert).toMatch(/, 18, /);
+    // 3 fonds × 4 + index + repositories + entities + places + 3 link files.
+    expect(insert).toMatch(/, 19, /);
   });
 
   it("counts entities and places only with the authorities capability", async () => {
@@ -438,7 +438,8 @@ describe("publish start: the gate", () => {
     w.tenant!.authorities_enabled = 0;
     const h = harness(w);
     await runPublishStart(startArgs({ fonds: ["fa"], types: ["descriptions", "entities", "places"] }), h.p);
-    expect(writes(h)[0]).toMatch(/, 5, /);
+    // 1 fonds × 4 + index + the description links file.
+    expect(writes(h)[0]).toMatch(/, 6, /);
   });
 });
 
@@ -454,11 +455,11 @@ describe("publish start: the insert", () => {
       selectedFonds: ["fa", "fb"],
       selectedTypes: ["descriptions", "repositories"],
       federationId: "fed-1",
-      totalSteps: 10,
+      totalSteps: 11,
       now: NOW,
     });
     expect(binds).toEqual([
-      exportId, "u-1", '["fa","fb"]', '["descriptions","repositories"]', "fed-1", 10, NOW, "t-lead", NOW - PUBLISH_STALE_AFTER_MS,
+      exportId, "u-1", '["fa","fb"]', '["descriptions","repositories"]', "fed-1", 11, NOW, "t-lead", NOW - PUBLISH_STALE_AFTER_MS,
     ]);
     expect(writes(h)[0]).toBe(inlineBinds(INSERT_PUBLISH_RUN_SQL, binds));
   });
@@ -793,7 +794,7 @@ describe("publish start: production", () => {
       selectedFonds: ["fa"],
       selectedTypes: ["descriptions"],
       federationId: "fed-1",
-      totalSteps: 5,
+      totalSteps: 6,
       now: NOW,
     });
     expect(writes(h)[0]).toBe(inlineBinds(INSERT_PUBLISH_RUN_ANY_TENANT_SQL, binds));
@@ -874,6 +875,7 @@ describe("the keys a run wrote", () => {
         places: 3,
         entity_links: 7,
         place_links: 6,
+        description_links: 2,
         skipped: ["ead:co-a.b"],
       },
     });
@@ -887,6 +889,7 @@ describe("the keys a run wrote", () => {
       "lead/places.json",
       "lead/entity_links.json",
       "lead/place_links.json",
+      "lead/description_links.json",
       "lead/publisher.json",
       "lead/vocabulary.json",
     ]);
@@ -897,4 +900,4 @@ describe("the keys a run wrote", () => {
   });
 });
 
-// @version v0.11.1
+// @version v0.12.0

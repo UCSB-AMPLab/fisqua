@@ -149,14 +149,14 @@
  * and a create, a delete or a former code of one row is seen by the
  * others.
  *
- * ## decision
+ * ## task
  *
- * A row may name, in `decision`, the cataloguing query whose ruling it
- * carries out. No decision can be cited until cataloguing queries return
- * as tasks: once every row is planned, `planDescriptionCitations`
- * (`./decisions.ts`) refuses every row whose `decision` is not empty,
- * and no decision is read. A file whose `decision` cells are all empty
- * plans as before, and its changelog rows carry no decision.
+ * A row may name, in `task`, the reading or name-form query task whose
+ * approved ruling it carries out. The tasks the rows cite are read once
+ * (`readCitedTasks`), and once every row is planned,
+ * `planDescriptionCitations` (`./decisions.ts`) checks each citing row
+ * against its task. A file whose `task` cells are all empty plans as
+ * before, and its changelog rows cite no task.
  *
  * ## The rerun contract
  *
@@ -172,6 +172,12 @@
  * with the same message, naming the row. A row's own evidence of being
  * done (this file's changelog rows) is therefore never weighed against
  * new work in the same file.
+ *
+ * A link row of `add-description-link` or `drop-description-link`
+ * counts as done only when this file's changelog row for its pair is
+ * there: a pair linked or unlinked by hand reads "already linked" or
+ * "already unlinked", but is no evidence that the file was applied
+ * (`./description-links.ts`).
  *
  * ## Reads
  *
@@ -197,8 +203,9 @@
  * `delete-description` rows and the survivors a delete names are looked
  * up with the others, and the parents of the descriptions to delete are
  * read by id as well; `readOpsState` (`./images.ts`) reads the rest.
+ * `readLinkState` (`./description-links.ts`) reads what link rows need.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 
 import { getTableColumns } from "drizzle-orm";
@@ -220,6 +227,7 @@ import {
   FIELDS,
   FLAG_VALUES,
   OPS,
+  REVIEWER_COLUMNS,
   UPDATE_ONLY_COLUMNS,
   changedSince,
   fieldSpec,
@@ -241,8 +249,9 @@ import {
   type OpsState,
 } from "./images";
 import { appendAll, maxOf } from "../arrays";
-import { noCitedDecisions, type CitedDecision } from "../cli/decision-citations";
+import { citedIds, readCitedTasks, type CitedTask } from "../cli/task-citations";
 import { planDescriptionCitations, type DescriptionCitations } from "./decisions";
+import { doneByThisFile, isLinkRow, LINK_OPS, planLinks, readLinkState, type LinkRowPlan, type LinkState } from "./description-links";
 
 export { changedSince };
 
@@ -340,7 +349,7 @@ export interface DescriptionsState {
   /** Of this file's changelog rows (updates and creates), those the changelog holds, by id. */
   journalFound: Map<string, Journaled>;
   /** Autosaved drafts of the descriptions read, by description. */
-  drafts: Map<string, { userId: string; updatedAt: number }>;
+  drafts: Map<string, Array<{ userId: string; updatedAt: number }>>;
   /** The children of each parent a row creates under, by the parent's id, in position order. */
   children: Map<string, StoredDescription[]>;
   /** For each code to create: the record's id and its changelog row's id. */
@@ -351,8 +360,10 @@ export interface DescriptionsState {
   repositories: Map<string, StoredDescription>;
   /** What set-images, add-former-code and delete-description rows need (`./images.ts`); null when the file has none. */
   ops: OpsState | null;
-  /** The decisions the rows cite, by id: those found (`../cli/decision-citations.ts`). */
-  decisions: Map<string, CitedDecision>;
+  /** What link rows need (`./description-links.ts`); null when the file has none. */
+  links: LinkState | null;
+  /** The tasks the rows cite, by id: those found in the workspace (`../cli/task-citations.ts`). */
+  decisions: Map<string, CitedTask>;
   /** The tenant's federation, as read, which a cited decision must belong to. */
   federationId: string | null;
 }
@@ -470,6 +481,8 @@ export async function readDescriptionsState(
     const d = stored(r, ["id", "tenant_id", "reference_code"]);
     idsTaken.set(text(d.id), d);
   }
+  // What link rows need: the descriptions they name, the pairs and this file's changelog rows for them.
+  const links = input.rows.some(isLinkRow) ? await readLinkState(rows, input, scope.tenantId) : null;
   // What set-images, add-former-code and delete-description rows need besides.
   const hasOps = input.rows.some((x) => IMAGE_OPS.includes(opOf(x.cells) as Op));
   const ops = hasOps
@@ -495,11 +508,12 @@ export async function readDescriptionsState(
     }
     journalFound.set(String(r.id), { recordId: String(r.record_id), recordType: text(r.record_type), kind: text(r.kind), diff });
   }
-  const drafts = new Map<string, { userId: string; updatedAt: number }>();
+  const drafts = new Map<string, Array<{ userId: string; updatedAt: number }>>();
   for (const r of await readIn(rows, ids, (p) =>
     `SELECT record_id, user_id, updated_at FROM drafts WHERE tenant_id = ${T} AND record_type = 'description' AND record_id IN (${p})`,
   )) {
-    drafts.set(text(r.record_id), { userId: text(r.user_id), updatedAt: Number(r.updated_at) });
+    const id = text(r.record_id);
+    drafts.set(id, [...(drafts.get(id) ?? []), { userId: text(r.user_id), updatedAt: Number(r.updated_at) }]);
   }
   // The repositories update-field rows name, of the tenant.
   const named = [
@@ -510,11 +524,11 @@ export async function readDescriptionsState(
     const d = stored(r, ["id", "tenant_id"]);
     repositories.set(text(d.id), d);
   }
-  // The decisions the rows cite: none is read, as none can be cited (`../cli/decision-citations.ts`).
-  const decisions = noCitedDecisions();
+  // The query tasks the rows cite, in the workspace (`../cli/task-citations.ts`).
+  const decisions = await readCitedTasks(rows, scope.tenantId, citedIds(input.rows));
   return {
     tenantId: scope.tenantId, tenantSlug: scope.tenantSlug, standard: t && !blank(t.descriptive_standard) ? text(t.descriptive_standard) : null,
-    byId, byCode, unsettledCodes, journalIds, journalFound, drafts, children, createIds, idsTaken, repositories, ops, decisions,
+    byId, byCode, unsettledCodes, journalIds, journalFound, drafts, children, createIds, idsTaken, repositories, ops, links, decisions,
     federationId: t && !blank(t.federation_id) ? text(t.federation_id) : null,
   };
 }
@@ -582,12 +596,16 @@ export interface Refusal {
   reason: string;
 }
 
-export type RowStatus = "update" | "already updated" | "same" | "create" | "already created" | "delete" | "already deleted" | "refused";
+export type RowStatus =
+  | "update" | "already updated" | "same" | "create" | "already created" | "delete" | "already deleted"
+  | "link" | "already linked" | "unlink" | "already unlinked" | "refused";
 
 /** The statuses that write. */
-export const WRITES: readonly RowStatus[] = ["update", "create", "delete"];
+export const WRITES: readonly RowStatus[] = ["update", "create", "delete", "link", "unlink"];
 /** What each writing status reads back as. */
-export const DONE: Partial<Record<RowStatus, RowStatus>> = { update: "already updated", create: "already created", delete: "already deleted" };
+export const DONE: Partial<Record<RowStatus, RowStatus>> = {
+  update: "already updated", create: "already created", delete: "already deleted", link: "already linked", unlink: "already unlinked",
+};
 
 /** A description a row creates. */
 export interface CreatePlan {
@@ -643,6 +661,8 @@ export interface RowPlan {
   formerCode?: string;
   /** A delete-description row's record, once planned. */
   deletion?: DeletePlan;
+  /** An add- or drop-description-link row's pair, once planned (`./description-links.ts`). */
+  descriptionLink?: LinkRowPlan;
 }
 
 export interface DescriptionsPlan {
@@ -727,6 +747,7 @@ export function planDescriptions(input: { file: string; rows: DescriptionChangeR
     if (!(OPS as readonly string[]).includes(op)) { no(`op ${JSON.stringify(c.op)} is not ${OPS.join(", ")}`); continue; }
     if (op === "create-description") { createRows.push(plan); continue; }
     if (IMAGE_OPS.includes(op as Op)) continue;
+    if (LINK_OPS.includes(op as Op)) continue;
 
     const given = CREATE_ONLY_COLUMNS.filter((col) => c[col] !== "");
     if (given.length > 0) { no(`an update-field row leaves the create-description columns blank; this one gives ${given.join(", ")}`); continue; }
@@ -876,6 +897,13 @@ export function planDescriptions(input: { file: string; rows: DescriptionChangeR
   const ops: OpsPlan = state.ops
     ? planOps(plans, createByCode, state, refuse)
     : { uploads: [], images: [], deletes: [], formerCodes: new Map(), lostChildren: new Map() };
+  // Links between related descriptions, once the creates and deletes are known.
+  const lineOf = (op: string) => {
+    const out = new Map<string, number>();
+    for (const r of input.rows) if (opOf(r.cells) === op && r.cells.reference_code && !out.has(r.cells.reference_code)) out.set(r.cells.reference_code, r.line);
+    return out;
+  };
+  planLinks(plans, state.links, { tenantSlug: state.tenantSlug, created: lineOf("create-description"), deleted: lineOf("delete-description") }, refuse);
 
   // A child the file moves, read again as a record it writes, must be the same snapshot.
   for (const m of moves) {
@@ -893,7 +921,8 @@ export function planDescriptions(input: { file: string; rows: DescriptionChangeR
   // The rerun contract: a file applies whole, so a run of it again finds every row done. A file with
   // some rows done and others to write was applied before and has changed since: it is refused whole.
   const byLine = [...plans].sort((a, b) => a.row.line - b.row.line);
-  const done = byLine.find((p) => p.status.startsWith("already"));
+  // A link row counts as done only when this file's changelog row for its pair is there (`./description-links.ts`).
+  const done = byLine.find((p) => p.status.startsWith("already") && doneByThisFile(p));
   const pending = byLine.find((p) => WRITES.includes(p.status));
   if (done && pending) {
     refusals.push({
@@ -948,7 +977,7 @@ function planCreates(
       no(p, `reference code ${JSON.stringify(code)} does not match the reference-code pattern (letters, digits and hyphens, 1 to 50 characters)`);
       continue;
     }
-    if (Object.entries(c).some(([k, v]) => k !== "rule" && k !== "evidence" && /[�\u0000]/.test(v))) {
+    if (Object.entries(c).some(([k, v]) => !(REVIEWER_COLUMNS as readonly string[]).includes(k) && /[�\u0000]/.test(v))) {
       no(p, `${code}: a value holds U+FFFD (the replacement character) or NUL, the trace of a file read in the wrong encoding`);
       continue;
     }
@@ -1131,4 +1160,4 @@ export function hasWrites(plan: DescriptionsPlan): boolean {
   return plan.rows.some((r) => WRITES.includes(r.status));
 }
 
-// @version v0.10.0
+// @version v0.12.0

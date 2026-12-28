@@ -27,8 +27,9 @@
  * records written, for each field written a compact before and after
  * (the changed span with up to 40 characters either side), each record
  * created with its id, parent, position and local identifier, each
- * child an `after` moves down with its old and new position, how many
- * rows cite each decision, and apart the rows citing a ruling that is
+ * child an `after` moves down with its old and new position, each link
+ * row's pair and status, how many
+ * rows cite each query task, and apart the rows citing a ruling that is
  * not settled (`./decisions.ts`).
  *
  * Who acts: the user of `--actor-email`, who must be a user of
@@ -44,7 +45,7 @@
  * read still holds (`../cli/access-guards.ts`): the user, the tenant and
  * how the user acts there, the tenant not disabled, and the area flags.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 
 import { actedAsPhrase, changelogActedAsOf, reportActorOf, resolveActor, type ReportActor } from "../authority-links";
@@ -77,7 +78,7 @@ import {
 } from "./plan";
 import { buildDescriptionStatements, type BuildResult } from "./statements";
 import { maxOf } from "../arrays";
-import { decisionsMarkdown, type DecisionTally, type UnsettledRow } from "../cli/decision-citations";
+import { tasksMarkdown, type TaskTally, type UnsettledRow } from "../cli/task-citations";
 
 export { descriptionCreateId, descriptionCreateJournalId, descriptionJournalId } from "./plan";
 export { descriptionDeleteJournalId } from "./images";
@@ -111,6 +112,11 @@ export interface DescriptionsReport {
     alreadyCreated: number;
     delete: number;
     alreadyDeleted: number;
+    /** Links between related descriptions added and dropped, and those already so. */
+    link: number;
+    alreadyLinked: number;
+    unlink: number;
+    alreadyUnlinked: number;
     /** Manifests set-images rows give, those to upload, and those whose address holds the manifest built. */
     manifests: number;
     uploads: number;
@@ -135,14 +141,16 @@ export interface DescriptionsReport {
   manifests: Array<{
     line: number; code: string; url: string; canvases: number; held: "absent" | "same"; bytes: "same" | "differ" | null; upload: boolean;
   }>;
-  deletes: Array<{ line: number; code: string; id: string; mergedInto: string; links: { entities: number; places: number } }>;
+  deletes: Array<{ line: number; code: string; id: string; mergedInto: string; links: { entities: number; places: number; descriptions: number } }>;
+  /** The link rows planned: the two codes as the row names them, and the status. */
+  descriptionLinks: Array<{ line: number; code: string; relatedCode: string; status: RowStatus }>;
   /** The federation's manifest address and bucket, when the file gives images. */
   manifestBaseUrl: string | null;
   bucket: string | null;
   versions: Array<{ code: string; id: string; from: number; to: number }>;
   drafts: Array<{ code: string; id: string; userId: string; updatedAt: number }>;
   /** Per decision the file cites: how many rows cite it. */
-  decisions: DecisionTally[];
+  decisions: TaskTally[];
   /** The rows citing a ruling that is not settled, for the operator. */
   unsettled: UnsettledRow[];
 }
@@ -152,7 +160,7 @@ const text = (v: unknown) => (v === null || v === undefined ? "" : String(v));
 function reportOf(
   plan: DescriptionsPlan,
   built: BuildResult | null,
-  drafts: Map<string, { userId: string; updatedAt: number }>,
+  drafts: Map<string, Array<{ userId: string; updatedAt: number }>>,
   base: Pick<DescriptionsReport, "stamp" | "target" | "tenant" | "actor" | "file" | "standard">,
 ): DescriptionsReport {
   const count = (s: RowStatus) => plan.rows.filter((r) => r.status === s).length;
@@ -173,6 +181,10 @@ function reportOf(
       alreadyCreated: count("already created"),
       delete: count("delete"),
       alreadyDeleted: count("already deleted"),
+      link: count("link"),
+      alreadyLinked: count("already linked"),
+      unlink: count("unlink"),
+      alreadyUnlinked: count("already unlinked"),
       manifests: plan.ops.images.length,
       uploads: plan.ops.uploads.length,
       manifestsSame: plan.ops.images.filter((m) => m.held === "same").length,
@@ -204,12 +216,15 @@ function reportOf(
       upload: r.images!.upload,
     })),
     deletes: plan.ops.deletes.map((x) => ({ line: x.row.line, code: x.code, id: x.id, mergedInto: x.survivorCode, links: x.links })),
+    descriptionLinks: plan.rows.filter((r) => r.descriptionLink).map((r) => ({
+      line: r.row.line, code: r.descriptionLink!.fromCode, relatedCode: r.descriptionLink!.toCode, status: r.status,
+    })),
     manifestBaseUrl: null,
     bucket: null,
     versions: (built?.records ?? []).map((w) => ({ code: w.code || codeOf.get(w.id) || "", id: w.id, from: w.from, to: w.to })),
-    drafts: writtenIds.filter((id) => drafts.has(id)).map((id) => ({
-      code: text(written.find((r) => text(r.description!.id) === id)!.description!.reference_code), id, ...drafts.get(id)!,
-    })),
+    drafts: writtenIds.flatMap((id) => (drafts.get(id) ?? []).map((draft) => ({
+      code: text(written.find((r) => text(r.description!.id) === id)!.description!.reference_code), id, ...draft,
+    }))),
     decisions: plan.citations.tally,
     unsettled: plan.citations.unsettled,
   };
@@ -243,6 +258,10 @@ function markdownOf(r: DescriptionsReport): string {
     `| Already created | ${t.alreadyCreated} |`,
     `| Delete | ${t.delete} |`,
     `| Already deleted | ${t.alreadyDeleted} |`,
+    `| Link related descriptions | ${t.link} |`,
+    `| Already linked | ${t.alreadyLinked} |`,
+    `| Unlink related descriptions | ${t.unlink} |`,
+    `| Already unlinked | ${t.alreadyUnlinked} |`,
     `| Manifests | ${t.manifests} (to upload: ${t.uploads}; held at their address: ${t.manifestsSame}, byte for byte: ${t.manifestBytesSame}) |`,
     `| Children moved down by an after | ${t.moved} |`,
     `| Refusals | ${t.refused} (near misses: ${t.nearMisses}) |`,
@@ -283,9 +302,13 @@ function markdownOf(r: DescriptionsReport): string {
     "## Deletes",
     "",
     ...(r.deletes.length === 0 ? ["None."] : r.deletes.map((x) =>
-      `- ${x.code} (line ${x.line}), id ${x.id}: joined into ${x.mergedInto}; ${x.links.entities} entity and ${x.links.places} place links go with it`)),
+      `- ${x.code} (line ${x.line}), id ${x.id}: joined into ${x.mergedInto}; ${x.links.entities} entity and ${x.links.places} place links go with it; ${x.links.descriptions} related description links go with it`)),
     "",
-    ...decisionsMarkdown(r.decisions, r.unsettled, cell),
+    "## Related descriptions",
+    "",
+    ...(r.descriptionLinks.length === 0 ? ["None."] : r.descriptionLinks.map((x) => `- ${x.code} and ${x.relatedCode} (line ${x.line}): ${x.status}`)),
+    "",
+    ...tasksMarkdown(r.decisions, r.unsettled, cell),
     "## Children moved down",
     "",
     ...(r.moves.length === 0 ? ["None."] : r.moves.map((m) => `- ${m.code}: position ${m.from} to ${m.to}`)),
@@ -366,12 +389,13 @@ export async function runDescriptions(
   const t = report.totals;
   log(`Descriptions in ${actor.tenantSlug} on ${options.target}, acting as ${actor.email}${actedAsPhrase(reportActorOf(actor))}${options.apply ? "" : " (dry run)"}`);
   log(`  ${t.rows} rows: ${t.update} update, ${t.alreadyUpdated} already updated, ${t.same} same, ${t.create} create, ` +
-    `${t.alreadyCreated} already created, ${t.delete} delete, ${t.alreadyDeleted} already deleted, ${t.refused} refused ` +
+    `${t.alreadyCreated} already created, ${t.delete} delete, ${t.alreadyDeleted} already deleted, ` +
+    `${t.link} link, ${t.alreadyLinked} already linked, ${t.unlink} unlink, ${t.alreadyUnlinked} already unlinked, ${t.refused} refused ` +
     `(${t.nearMisses} near misses); ${t.moved} children moved down`);
   if (t.manifests > 0) {
     log(`  ${t.manifests} manifests: ${t.uploads} to upload, ${t.manifestsSame} held at their address (${t.manifestBytesSame} byte for byte)`);
   }
-  log(`  ${t.descriptionsVersioned} descriptions take a new version; ${report.drafts.length} of them have an autosaved draft, left as it is`);
+  log(`  ${t.descriptionsVersioned} descriptions take a new version; ${new Set(report.drafts.map((d) => d.id)).size} of them have an autosaved draft, left as it is`);
   log(`  ${t.statements} statements, ${(t.sqlBytes / 1_048_576).toFixed(2)} MiB, largest ${t.largestStatement} bytes`);
   for (const f of plan.refusals) log(`  refused ${f.ref}: ${f.reason}`);
 
@@ -421,4 +445,4 @@ export async function runDescriptions(
   return finish();
 }
 
-// @version v0.10.0
+// @version v0.12.0

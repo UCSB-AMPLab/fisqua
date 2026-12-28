@@ -23,7 +23,7 @@
  * The `changelog` labels and `detail.childrenFilesTotal` follow a
  * number, so they carry `_one` / `_other` forms.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 export default {
   title: "Publish",
@@ -119,6 +119,7 @@ export default {
       index: "Descriptions index",
       entity_links: "Entity links file",
       place_links: "Place links file",
+      description_links: "Description links file",
     },
   },
   history: {

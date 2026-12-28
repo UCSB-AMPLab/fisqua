@@ -78,7 +78,8 @@
  *
  * The description is one the tenant holds, deleted as the description
  * editor's delete deletes it: the record and, by the schema's cascade,
- * its links; the parent's child count down one and its version moved;
+ * its links (to people, places and related descriptions, which are not
+ * moved to the survivor: the plan counts each kind that goes); the parent's child count down one and its version moved;
  * the descriptions recording the code as a former one moved
  * (`formerCodeHoldersFollow`). One changelog row of kind `delete` records
  * every value the record held (`deleteSnapshotDiff`), under an id made
@@ -91,6 +92,9 @@
  *   - a pipeline volume, recipe declaration or entry names it;
  *   - it is a volume in cataloguing (a `volumes` row is anchored to it):
  *     the volume has to leave its projects first;
+ *   - someone has an open comment thread on it (its resolved threads are
+ *     deleted with it);
+ *   - it, or one of its links to people, has an open query;
  *   - `merged_into` is blank, is the record itself, is not a description
  *     of the tenant, or is deleted by the file;
  *   - the survivor does not record the code as a former one, already or
@@ -112,10 +116,11 @@
  * (an address with a query that differs at every run, so no cache
  * answers for it); the descriptions of the federation holding a former
  * code as their reference code; for every description to delete, every
- * column, the pipeline records that name it, its entity and place links,
+ * column, the pipeline records that name it, its entity and place links
+ * and its links to related descriptions (on either side of the pair),
  * and this file's delete changelog rows.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 
 import { getTableColumns } from "drizzle-orm";
@@ -144,6 +149,7 @@ import {
   type Place,
 } from "./manifests";
 import type { CreatePlan, DescriptionsState, Journaled, RowPlan, StoredDescription } from "./plan";
+import { openQueryOn } from "../../../app/lib/tasks/open-query";
 import { appendAll } from "../arrays";
 
 /** The namespace of the ids of the delete changelog rows a file writes. */
@@ -169,6 +175,9 @@ const truthy = (v: unknown) => v === 1 || v === "1" || v === true || v === "true
 /** GETs an address: its status and, for a 200, its body as text. */
 export type FetchManifest = (url: string) => Promise<Fetched>;
 
+/** True on the first comment of an open thread. */
+export const OPEN_THREAD = "parent_id IS NULL AND resolved_at IS NULL AND deleted_at IS NULL";
+
 export interface OpsState {
   /** The federation's manifest address and bucket; null when the file has no set-images row. */
   place: Place | null;
@@ -187,9 +196,13 @@ export interface OpsState {
   pipelineNames: Map<string, number>;
   /** The cataloguing volumes anchored to each description to delete. */
   volumeAnchors: Map<string, number>;
+  /** The open comment threads on each description to delete. */
+  openThreads: Map<string, number>;
+  /** The descriptions to delete that have an open query. */
+  openQueries: Map<string, number>;
   /** The descriptions whose parent is each description to delete, counted, whatever its child count says. */
   children: Map<string, number>;
-  links: Map<string, { entities: number; places: number }>;
+  links: Map<string, { entities: number; places: number; descriptions: number }>;
   /** For each code a row deletes: the id of this file's delete changelog row. */
   deleteJournalIds: Map<string, string>;
 }
@@ -306,15 +319,26 @@ export async function readOpsState(
        ) GROUP BY id`,
   );
   const volumeAnchors = await counted((p) => `SELECT description_id AS id, COUNT(*) AS n FROM volumes WHERE description_id IN (${p}) GROUP BY description_id`);
+  const openThreads = await counted((p) => `SELECT description_id AS id, COUNT(*) AS n FROM comments WHERE description_id IN (${p}) AND ${OPEN_THREAD} GROUP BY description_id`);
+  const openQueries = await counted((p) => `SELECT id, 1 AS n FROM descriptions WHERE id IN (${p}) AND ${openQueryOn("descriptions.id")}`);
   const entityLinks = await counted((p) => `SELECT description_id AS id, COUNT(*) AS n FROM description_entities WHERE description_id IN (${p}) GROUP BY description_id`);
   const placeLinks = await counted((p) => `SELECT description_id AS id, COUNT(*) AS n FROM description_places WHERE description_id IN (${p}) GROUP BY description_id`);
-  const links = new Map(deleteIds.map((id) => [id, { entities: entityLinks.get(id) ?? 0, places: placeLinks.get(id) ?? 0 }]));
+  const descriptionLinks = await counted(
+    (p) =>
+      `SELECT id, SUM(n) AS n FROM (
+         SELECT description_a_id AS id, COUNT(*) AS n FROM description_links WHERE tenant_id = ${T} AND description_a_id IN (${p}) GROUP BY description_a_id
+         UNION ALL SELECT description_b_id, COUNT(*) FROM description_links WHERE tenant_id = ${T} AND description_b_id IN (${p}) GROUP BY description_b_id
+       ) GROUP BY id`,
+  );
+  const links = new Map(
+    deleteIds.map((id) => [id, { entities: entityLinks.get(id) ?? 0, places: placeLinks.get(id) ?? 0, descriptions: descriptionLinks.get(id) ?? 0 }]),
+  );
 
   const deleteJournalIds = new Map<string, string>();
   for (const code of new Set(deletes.map((r) => r.cells.reference_code).filter(Boolean))) {
     deleteJournalIds.set(code, await descriptionDeleteJournalId(state.tenantId, input.file, code));
   }
-  return { place, federationId, repositories, sources, destinations, formerHolders, full, pipelineNames, volumeAnchors, children, links, deleteJournalIds };
+  return { place, federationId, repositories, sources, destinations, formerHolders, full, pipelineNames, volumeAnchors, openThreads, openQueries, children, links, deleteJournalIds };
 }
 
 // ---------------------------------------------------------------------------
@@ -357,7 +381,8 @@ export interface DeletePlan {
   survivorId: string;
   survivorCode: string;
   journalId: string;
-  links: { entities: number; places: number };
+  /** The links that go with it: to people, to places, and to related descriptions. */
+  links: { entities: number; places: number; descriptions: number };
 }
 
 export interface OpsPlan {
@@ -655,12 +680,14 @@ export function planOps(
       no(p, `${code} is a volume in cataloguing: remove the volume from its projects before deleting the description`);
       continue;
     }
+    if ((ops.openThreads.get(id) ?? 0) > 0) { no(p, `${code} has an open comment thread: resolve it before deleting the description`); continue; }
+    if ((ops.openQueries.get(id) ?? 0) > 0) { no(p, `${code} has an open query: close it before deleting the description`); continue; }
     const read = ops.full.get(id);
     if (!read || read.updated_at !== d.updated_at) { no(p, `${code} changed while the plan read it; plan again`); continue; }
     p.status = "delete";
     const plan: DeletePlan = {
       row: p.row, code, id, read, parentId: blank(d.parent_id) ? null : text(d.parent_id), survivorId: text(survivor.id), survivorCode: into,
-      journalId, links: ops.links.get(id) ?? { entities: 0, places: 0 },
+      journalId, links: ops.links.get(id) ?? { entities: 0, places: 0, descriptions: 0 },
     };
     p.deletion = plan;
     out.deletes.push(plan);
@@ -777,4 +804,4 @@ export function deleteDiffOf(read: StoredDescription): Record<string, { old: unk
   return deleteSnapshotDiff(Object.fromEntries(FULL_READ.map((column) => [COLUMN_KEYS[column] ?? column, read[column]])));
 }
 
-// @version v0.10.0
+// @version v0.12.0

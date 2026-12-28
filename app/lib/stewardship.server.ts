@@ -44,6 +44,10 @@
  *     `onlyIfJournal` it writes only when an earlier row of the same
  *     batch exists, which pairs the `link` half of an edit with its
  *     `unlink` half. `UUID_V4_SQL` gives each row its own id in SQL.
+ *   - `composeStoredDescriptionLinkJournal` does the same for links
+ *     between related descriptions (`description_links`), whose row
+ *     names two descriptions: the caller says which description the row
+ *     is against (`recordId`), the one being edited or deleted.
  *   - `composeGuardedJournalEntry` writes the row `composeJournalEntry`
  *     would, as `INSERT … SELECT … WHERE <guard>`, so it lands only when
  *     the guard holds at that point of the batch.
@@ -94,7 +98,8 @@
  * waived; both are NULL for every write that is not a task's. Every
  * composer takes them, and `journalFor` gives them from the task, so a
  * hook spreads one object into any composer. `task_id` sits beside
- * `decision_id`, which the move of the decisions queue to tasks retires.
+ * `decision_id`, which rows written before the decisions were tasks
+ * carry; it is the id of the task each decision became.
  *
  * ## Helper owns the id and the clock
  *
@@ -113,7 +118,7 @@
  * lifecycle/linkage columns are ever mutated (by the Workflow and the
  * revert stamp), and only through dedicated update paths — never here.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 
 import type { DrizzleD1Database } from "drizzle-orm/d1";
@@ -123,6 +128,7 @@ import type { SQLiteTable } from "drizzle-orm/sqlite-core";
 import {
   changelog,
   descriptionEntities,
+  descriptionLinks,
   descriptionPlaces,
   descriptions,
   entities,
@@ -180,6 +186,8 @@ export interface JournalEntryParams {
   taskId?: string | null;
   /** Who approved the task's work; NULL/undefined when review was waived or there is no task. */
   reviewedBy?: string | null;
+  /** The query task a change file's row carries out (migration 0151); NULL/undefined for every other write. */
+  citedTaskId?: string | null;
 }
 
 /**
@@ -206,6 +214,7 @@ export function composeJournalEntry(
     actedAs: params.actedAs ?? null,
     taskId: params.taskId ?? null,
     reviewedBy: params.reviewedBy ?? null,
+    citedTaskId: params.citedTaskId ?? null,
   });
 }
 
@@ -248,6 +257,10 @@ export interface LinkJournal {
   /** The task whose work the link records, and who approved it (migration 0140). */
   taskId?: string | null;
   reviewedBy?: string | null;
+  /** The query task a change file's link carries out (migration 0151), or a run that applies its ruling. */
+  citedTaskId?: string | null;
+  /** The run the write belongs to; NULL for a write a person makes on a page. */
+  runId?: string | null;
   /** How a command line actor acted (migration 0127); NULL for every app write. */
   actedAs?: ChangelogActedAs | null;
 }
@@ -285,19 +298,62 @@ export function composeStoredLinkJournal(
     userId: sql`${p.userId}`,
     note: sql`${p.note ?? null}`,
     diff,
-    runId: sql`NULL`,
+    runId: sql`${p.runId ?? null}`,
     kind: sql`${p.kind}`,
     createdAt: sql`${p.now}`,
     actedAs: sql`${p.actedAs ?? null}`,
     decisionId: sql`${p.decisionId ?? null}`,
     taskId: sql`${p.taskId ?? null}`,
     reviewedBy: sql`${p.reviewedBy ?? null}`,
+    citedTaskId: sql`${p.citedTaskId ?? null}`,
   });
   const guard =
     p.onlyIfJournal === undefined
       ? p.where
       : sql`(${p.where}) AND EXISTS (SELECT 1 FROM ${changelog} WHERE ${changelog.id} = ${p.onlyIfJournal})`;
   return db.insert(changelog).select(sql`SELECT ${select} FROM ${table} WHERE ${guard}`);
+}
+
+export interface StoredDescriptionLinkJournalParams extends LinkJournal {
+  /** The pair rows to journal: the write's own condition, or the link's id. */
+  where: SQL;
+  /** The description every row is against: the one edited or deleted. */
+  recordId: string;
+  kind: "link" | "unlink";
+  /** The row's id, for a single-link use; otherwise each row gets `UUID_V4_SQL`. */
+  id?: string;
+}
+
+/**
+ * Build the journal insert of one `link` or `unlink` row per
+ * `description_links` row matching `p.where`, against `p.recordId`,
+ * its diff the stored pair row keyed by Drizzle property name (what
+ * `linkDiff` gives for a `select()` row). Matches nothing, writes
+ * nothing.
+ */
+export function composeStoredDescriptionLinkJournal(
+  db: DrizzleD1Database<any>,
+  p: StoredDescriptionLinkJournalParams,
+): BatchItem<"sqlite"> {
+  const columns: Record<string, AnyColumn> = getTableColumns(descriptionLinks);
+  const pairs = Object.entries(columns).map(([key, column]) => sql`${key}, ${column}`);
+  const select = changelogSelectList({
+    id: p.id === undefined ? UUID_V4_SQL : sql`${p.id}`,
+    recordId: sql`${p.recordId}`,
+    recordType: sql`'description'`,
+    userId: sql`${p.userId}`,
+    note: sql`${p.note ?? null}`,
+    diff: sql`json_object(${sql.join(pairs, sql`, `)})`,
+    runId: sql`${p.runId ?? null}`,
+    kind: sql`${p.kind}`,
+    createdAt: sql`${p.now}`,
+    actedAs: sql`${p.actedAs ?? null}`,
+    decisionId: sql`${p.decisionId ?? null}`,
+    taskId: sql`${p.taskId ?? null}`,
+    reviewedBy: sql`${p.reviewedBy ?? null}`,
+    citedTaskId: sql`${p.citedTaskId ?? null}`,
+  });
+  return db.insert(changelog).select(sql`SELECT ${select} FROM ${descriptionLinks} WHERE ${p.where}`);
 }
 
 /**
@@ -324,6 +380,7 @@ export function composeGuardedJournalEntry(
     decisionId: sql`NULL`,
     taskId: sql`${params.taskId ?? null}`,
     reviewedBy: sql`${params.reviewedBy ?? null}`,
+    citedTaskId: sql`${params.citedTaskId ?? null}`,
   });
   return db.insert(changelog).select(sql`SELECT ${select} WHERE ${guard}`);
 }
@@ -347,6 +404,8 @@ export interface MatchedRecordJournalParams {
   /** The task whose work the rows record, and who approved it (migration 0140). */
   taskId?: string | null;
   reviewedBy?: string | null;
+  /** The query task a change file's rows carry out (migration 0151). */
+  citedTaskId?: string | null;
 }
 
 /**
@@ -373,6 +432,7 @@ export function composeMatchedRecordJournal(
     decisionId: sql`NULL`,
     taskId: sql`${p.taskId ?? null}`,
     reviewedBy: sql`${p.reviewedBy ?? null}`,
+    citedTaskId: sql`${p.citedTaskId ?? null}`,
   });
   return db.insert(changelog).select(sql`SELECT ${select} FROM ${table} WHERE ${p.where}`);
 }
@@ -489,7 +549,7 @@ export interface RunInsertParams {
   tenantId: string;
   /** Federation scope, for federation-scoped operations. Optional. */
   federationId?: string | null;
-  /** v1 vocabulary: an import run or a compensating revert run. */
+  /** An import run or a compensating revert run; a bulk run is minted with its task (`queries/apply.server.ts`). */
   kind: "import" | "revert";
   /**
    * REQUIRED commit message — the run-level generalisation of the
@@ -559,4 +619,4 @@ export function composeRunInsert(
   return { id, statement };
 }
 
-// @version v0.10.0
+// @version v0.12.0

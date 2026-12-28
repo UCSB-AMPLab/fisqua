@@ -25,16 +25,19 @@
  * its METS batches, a finished one, and one that failed in a METS
  * batch. A run of that code that has not reached its METS steps names
  * none, and is listed against the current plan, chosen by length as
- * for any run. Plans are never told apart by length alone: a run of two
- * fonds with descriptions and entities has eleven steps both in the
- * current plan with the authorities capability and in the METS plan
- * without it, and only a METS name selects the latter.
+ * for any run. Plans are never told apart by length alone: a run of one
+ * fonds with descriptions has six steps both in the current plan (with
+ * the description links file) and in the METS plan (with a METS step),
+ * and only a METS name selects the latter. A run recorded before the
+ * description links file has one step fewer than the current plan and
+ * names no description links step; it is listed against the current
+ * plan without that step, with its authority steps.
  *
  * `renderToStaticMarkup` with an isolated i18next instance loaded with
  * the real locale bundles, inside `createRoutesStub` for the router
  * context `useFormatters` reads.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 import { describe, it, expect } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -148,10 +151,11 @@ describe("progress step list - the plan", () => {
     const groups = [...html.matchAll(/data-group="([^"]+)"/g)].map((m) => m[1]);
     expect(groups).toEqual([
       "descriptions", "index", "children", "ead", "dc",
-      "repositories", "entities", "places", "entity_links", "place_links",
+      "repositories", "entities", "places", "entity_links", "place_links", "description_links",
     ]);
     expect(html).not.toContain("METS");
     expect(html).toContain("Entity links file");
+    expect(html).toContain("Description links file");
   });
 
   it("no longer renders a pill per completed step", async () => {
@@ -311,16 +315,17 @@ describe("progress step list - a run created with METS steps", () => {
   });
 
   describe("with a total both plans share", () => {
-    // Two fonds, descriptions and entities: eleven steps in the current
-    // plan with the capability and in the METS plan without it.
-    const types = ["descriptions", "entities"];
+    // One fonds, descriptions: six steps in the current plan, with the
+    // description links file, and in the METS plan, with a METS step.
+    const types = ["descriptions"];
+    const fonds = ["co-a"];
     const shared = (overrides: Record<string, unknown>) =>
-      makeRun({ selectedTypes: JSON.stringify(types), totalSteps: 11, ...overrides });
+      makeRun({ selectedFonds: JSON.stringify(fonds), selectedTypes: JSON.stringify(types), totalSteps: 6, ...overrides });
 
     it("lists a run with no METS name against the current plan", async () => {
       const html = await render(shared({ currentStep: "ead:co-a", currentStepStartedAt: NOW - 1000 }));
-      const current = planPublishSteps({ selectedFonds: FONDS, selectedTypes: types, authoritiesEnabled: true }).map((s) => s.id);
-      expect(current).toHaveLength(11);
+      const current = planPublishSteps({ selectedFonds: fonds, selectedTypes: types, authoritiesEnabled: true }).map((s) => s.id);
+      expect(current).toHaveLength(6);
       expect(rows(html).map(([id]) => id)).toEqual(current);
     });
 
@@ -331,11 +336,38 @@ describe("progress step list - a run created with METS steps", () => {
         stepLog: JSON.stringify({ "mets:co-a": { startedAt: NOW - 5000, completedAt: NOW - 4000 } }),
       }));
       expect(rows(html).map(([id]) => id)).toEqual([
-        "descriptions:co-a", "descriptions:co-b", "descriptions:index",
-        "children:co-a", "children:co-b", "mets:co-a", "mets:co-b",
-        "ead:co-a", "ead:co-b", "dc:co-a", "dc:co-b",
+        "descriptions:co-a", "descriptions:index", "children:co-a", "mets:co-a", "ead:co-a", "dc:co-a",
       ]);
     });
+  });
+});
+
+describe("progress step list - a run recorded before the description links file", () => {
+  // The plan of the code that wrote no description links file.
+  const OLD_IDS = PLAN_IDS.filter((id) => id !== "description_links");
+
+  it("lists an authorities run's real steps, and no description links step", async () => {
+    const html = await render(makeRun({
+      status: "complete",
+      currentStep: "place_links:3",
+      totalSteps: OLD_IDS.length,
+      stepsCompleted: OLD_IDS.length,
+      completedAt: NOW,
+      recordCounts: JSON.stringify({ entities: 4, places: 3, entity_links: 7, place_links: 6 }),
+    }));
+    expect(rows(html)).toEqual(OLD_IDS.map((id) => [id, "completed"]));
+    expect(html).not.toContain('data-step="description_links"');
+  });
+
+  it("lists one part-way through against the same plan", async () => {
+    const html = await render(makeRun({
+      currentStep: "entities",
+      currentStepStartedAt: NOW - 1000,
+      totalSteps: OLD_IDS.length,
+      stepsCompleted: OLD_IDS.indexOf("entities"),
+    }));
+    expect(rows(html).map(([id]) => id)).toEqual(OLD_IDS);
+    expect(stateOf(html, "entities")).toBe("running");
   });
 });
 
@@ -355,16 +387,16 @@ describe("progress step list - a tenant without the authorities capability", () 
       totalSteps: withoutAuthorities.length,
       currentStep: "repositories",
       currentStepStartedAt: NOW - 2000,
-      stepsCompleted: withoutAuthorities.length - 1,
+      stepsCompleted: withoutAuthorities.length - 2,
     }));
     const groups = [...html.matchAll(/data-group="([^"]+)"/g)].map((m) => m[1]);
-    expect(groups).toEqual(["descriptions", "index", "children", "ead", "dc", "repositories"]);
+    expect(groups).toEqual(["descriptions", "index", "children", "ead", "dc", "repositories", "description_links"]);
     for (const absent of ["entities", "places", "entity_links", "place_links"]) {
       expect(html).not.toContain(`data-step="${absent}"`);
     }
     expect(html).not.toContain("Entity links file");
     expect(rows(html)).toEqual(
-      withoutAuthorities.map((id) => [id, id === "repositories" ? "running" : "completed"]),
+      withoutAuthorities.map((id) => [id, id === "repositories" ? "running" : id === "description_links" ? "pending" : "completed"]),
     );
   });
 });
@@ -417,4 +449,4 @@ describe("progress step list - durations", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.12.0

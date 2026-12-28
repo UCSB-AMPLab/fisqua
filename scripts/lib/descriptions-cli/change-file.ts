@@ -2,7 +2,7 @@
  * Scripts — the change file of the command line's descriptions
  *
  * This module reads the file `scripts/fisqua.ts descriptions` takes: one
- * CSV, one row per operation, applied whole or not at all. Five
+ * CSV, one row per operation, applied whole or not at all. Seven
  * operations, named in `op`:
  *
  *   update-field        one field of one description changed: the
@@ -35,17 +35,23 @@
  *   delete-description  a description deleted because it was joined into
  *                       another: `reference_code`, `merged_into` (the
  *                       code of the description it was joined into).
+ *   add-description-link   a link between two related descriptions of
+ *   drop-description-link  the tenant, added or dropped:
+ *                       `reference_code` and `related_code`
+ *                       (`./description-links.ts`).
  *
  * Each operation fills only its own columns (`OP_COLUMNS`) besides
  * `op`, `reference_code` and the note and reviewer columns; `./plan.ts`
  * refuses a row that fills another operation's.
  *
- * `changelog_note` is the note of the record's changelog row; `rule` and
- * `evidence` are for the reviewer, read and never written. `decision`
- * names the cataloguing query whose ruling an `update-field` row carries
+ * `changelog_note` is the note of the record's changelog row; `rule`,
+ * `evidence`, `flag`, `source_text`, `title_a` and `title_b` are for the
+ * reviewer, read and never written. `task` names
+ * the query task whose approved ruling an `update-field` row carries
  * out, kept apart from the reviewer's `evidence`; `./decisions.ts`
  * checks the row against the ruling, and the record's changelog row
- * carries it in `decision_id`. The columns an
+ * carries it in `cited_task_id`. The retired `decision` column refuses
+ * the file whole, with a message naming `task`. The columns an
  * operation needs (`REQUIRED_UPDATE_COLUMNS` and the other `REQUIRED_*`)
  * must be in the header when a row of that operation is in the file; a
  * column not named here refuses the file whole.
@@ -54,13 +60,13 @@
  * exactly as the file has them, spaces at either end included; every
  * other cell is trimmed, as the editor's forms trim what they store.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 
 import { getTableColumns } from "drizzle-orm";
 import { descriptions } from "../../../app/db/schema";
 import { parseCsv, CsvParseError } from "../../../app/lib/import/csv";
-import { DECISION_COLUMN } from "../cli/decision-citations";
+import { RETIRED_DECISION_COLUMN, TASK_COLUMN, retiredColumnProblem } from "../cli/task-citations";
 
 /** A problem that stops the whole run before anything is written. */
 export class DescriptionsStop extends Error {
@@ -70,7 +76,9 @@ export class DescriptionsStop extends Error {
   }
 }
 
-export const OPS = ["update-field", "create-description", "set-images", "add-former-code", "delete-description"] as const;
+export const OPS = [
+  "update-field", "create-description", "set-images", "add-former-code", "delete-description", "add-description-link", "drop-description-link",
+] as const;
 export type Op = (typeof OPS)[number];
 
 /** The operation a row's `op` names; blank is `update-field`. */
@@ -148,14 +156,16 @@ export const CREATE_ONLY_COLUMNS: readonly string[] = [
 export const IMAGES_COLUMNS = ["images", "source_manifest", "first_image", "last_image", "n_images"] as const;
 export const FORMER_CODE_COLUMNS = ["former_code"] as const;
 export const DELETE_COLUMNS = ["merged_into"] as const;
+export const LINK_COLUMNS = ["related_code"] as const;
 export const REQUIRED_IMAGES_COLUMNS = ["op", "reference_code", ...IMAGES_COLUMNS] as const;
 export const REQUIRED_FORMER_CODE_COLUMNS = ["op", "reference_code", ...FORMER_CODE_COLUMNS] as const;
 export const REQUIRED_DELETE_COLUMNS = ["op", "reference_code", ...DELETE_COLUMNS] as const;
+export const REQUIRED_LINK_COLUMNS = ["op", "reference_code", ...LINK_COLUMNS] as const;
 /** Columns read and never written. */
-export const REVIEWER_COLUMNS = ["rule", "evidence"] as const;
+export const REVIEWER_COLUMNS = ["rule", "evidence", "flag", "source_text", "title_a", "title_b"] as const;
 export const CHANGE_COLUMNS: readonly string[] = [
-  "op", ...REQUIRED_UPDATE_COLUMNS, ...CREATE_ONLY_COLUMNS, ...IMAGES_COLUMNS, ...FORMER_CODE_COLUMNS, ...DELETE_COLUMNS,
-  "changelog_note", DECISION_COLUMN, ...REVIEWER_COLUMNS,
+  "op", ...REQUIRED_UPDATE_COLUMNS, ...CREATE_ONLY_COLUMNS, ...IMAGES_COLUMNS, ...FORMER_CODE_COLUMNS, ...DELETE_COLUMNS, ...LINK_COLUMNS,
+  "changelog_note", TASK_COLUMN, ...REVIEWER_COLUMNS,
 ];
 /** The columns each operation fills besides `op`, `reference_code`, `changelog_note` and the reviewer's. */
 export const OP_COLUMNS: Record<Op, readonly string[]> = {
@@ -164,6 +174,8 @@ export const OP_COLUMNS: Record<Op, readonly string[]> = {
   "set-images": IMAGES_COLUMNS,
   "add-former-code": FORMER_CODE_COLUMNS,
   "delete-description": DELETE_COLUMNS,
+  "add-description-link": LINK_COLUMNS,
+  "drop-description-link": LINK_COLUMNS,
 };
 /** The columns an operation leaves blank: every other operation's own. */
 export function foreignColumns(op: Op): string[] {
@@ -197,7 +209,9 @@ export function parseDescriptionChangeFile(text: string, file: string): Descript
   }
   const columns = CHANGE_COLUMNS;
   const header = parsed.headers.map((h) => h.trim());
-  const unknown = header.filter((h) => !columns.includes(h));
+  const retired = retiredColumnProblem(header);
+  if (retired) throw new DescriptionsStop(`${file} is refused whole: ${retired}`);
+  const unknown = header.filter((h) => !columns.includes(h) && h !== RETIRED_DECISION_COLUMN);
   const repeated = header.filter((h, i) => header.indexOf(h) !== i);
   const rows: DescriptionChangeRow[] = [];
   const problems: string[] = [];
@@ -223,6 +237,7 @@ export function parseDescriptionChangeFile(text: string, file: string): Descript
     ...(ops.has("set-images") ? REQUIRED_IMAGES_COLUMNS : []),
     ...(ops.has("add-former-code") ? REQUIRED_FORMER_CODE_COLUMNS : []),
     ...(ops.has("delete-description") ? REQUIRED_DELETE_COLUMNS : []),
+    ...(ops.has("add-description-link") || ops.has("drop-description-link") ? REQUIRED_LINK_COLUMNS : []),
   ];
   const missing = [...new Set(required)].filter((c) => !header.includes(c));
   if (missing.length || unknown.length || repeated.length) {
@@ -239,4 +254,4 @@ export function parseDescriptionChangeFile(text: string, file: string): Descript
   return rows;
 }
 
-// @version v0.10.0
+// @version v0.12.0

@@ -44,7 +44,7 @@
  *     gives over the editor's keys, in `FIELDS` order and then
  *     `hasDigital` (a boolean, as the editor's diff has it) and
  *     `legacyIds`, under the id `descriptionJournalId` gives;
- *   - the changelog row carries, in `decision_id`, the decision the
+ *   - the changelog row carries, in `cited_task_id`, the query task the
  *     record's rows cite (`./decisions.ts`), or none;
  *   - for a parent the file creates under or deletes from, the child
  *     count raised by the records created and lowered by the records
@@ -76,12 +76,19 @@
  * Deletes, after every other write, as the editor's delete deletes: an
  * `unlink` changelog row for each of the record's entity and place
  * links, read from the stored junction rows (`composeStoredLinkJournal`,
- * each under an id made in SQL), a DELETE conditioned on the tenant, the
+ * each under an id made in SQL), and for each of its links to related
+ * descriptions, against it, read from the stored pair rows
+ * (`composeDescriptionLinkUnlinks`), a DELETE conditioned on the tenant, the
  * id and the version read (the links go with it by the schema's
  * cascade), and a `delete` changelog row with every value the record
  * held (`deleteSnapshotDiff`), the row's note, under the id
  * `descriptionDeleteJournalId` gives. A rerun reads no links of a record
  * already deleted, so it writes no `unlink` row.
+ *
+ * Links between related descriptions, before the deletes, as
+ * `./description-links.ts` writes them: an added link and its `link`
+ * row, a dropped link's `unlink` row and its DELETE, with their own
+ * opening and closing guards.
  *
  * Last, as the editor's create and delete do in their batches, the
  * descriptions of the federation that record a created or deleted code
@@ -97,7 +104,7 @@
  * survivor records its code as a former one; each changelog row is
  * there.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 
 import { and, eq } from "drizzle-orm";
@@ -106,11 +113,15 @@ import { computeDiff } from "../../../app/lib/changelog.server";
 import { formerCodeHoldersFollow } from "../../../app/lib/export/former-codes.server";
 import { nextVersion } from "../../../app/lib/record-version.server";
 import { composeStoredLinkJournal, createSnapshotDiff } from "../../../app/lib/stewardship.server";
+import { openQueryOn } from "../../../app/lib/tasks/open-query";
+import { composeTasksLetGo } from "../../../app/lib/description-delete.server";
+import { composeDescriptionLinkUnlinks } from "../../../app/lib/description-links.server";
 import { chunks, composer, guard, idList, matchingGuards, oversizedStatements, render } from "../authority-merges";
 import { escapeSql } from "../sql";
 import { FORMER_REFERENCE_PROVIDER } from "../../../app/lib/export/former-codes.server";
 import { FIELDS, UPDATE_FIELDS } from "./change-file";
-import { FULL_READ, deleteDiffOf, placeCheck } from "./images";
+import { FULL_READ, OPEN_THREAD, deleteDiffOf, placeCheck } from "./images";
+import { buildLinkStatements } from "./description-links";
 import { CHILD_READ, READ, type CreatePlan, type DescriptionsPlan, type DescriptionsState, type StoredDescription } from "./plan";
 import { appendAll } from "../arrays";
 
@@ -133,7 +144,7 @@ export interface RecordWrite {
   note: string | null;
   journalId: string;
   /** The decision the changelog row cites, or null. */
-  decisionId: string | null;
+  citedTaskId: string | null;
   /** The new child count, for a parent the file creates under. */
   childCount?: number;
   /** The new position, for a child an `after` moves. */
@@ -167,6 +178,8 @@ export const GUARD_MESSAGES = {
   deleted: "a description the file deletes has changed since it was read",
   pipeline: "a pipeline record names a description the file deletes",
   volume: "a description the file deletes is a volume in cataloguing; remove the volume from its projects first",
+  thread: "a description the file deletes has an open comment thread",
+  query: "a description the file deletes has an open query",
   deletedChildren: "a description the file deletes has a child",
   place: "the federation's manifest address or bucket has changed since it was read",
   formerLive: "a former code the file adds is the reference code of a description of the federation",
@@ -183,7 +196,7 @@ export function recordWritesOf(plan: DescriptionsPlan, state: DescriptionsState,
       const from = Number(read.updated_at);
       w = {
         id, code: text(read.reference_code), from, to: nextVersion(from, now), set: {}, diff: {}, note: null,
-        journalId: state.journalIds.get(id) ?? "", decisionId: plan.citations.decisionOfRecord.get(id) ?? null, read,
+        journalId: state.journalIds.get(id) ?? "", citedTaskId: plan.citations.decisionOfRecord.get(id) ?? null, read,
       };
       out.set(id, w);
     }
@@ -342,6 +355,8 @@ export function buildDescriptionStatements(plan: DescriptionsPlan, state: Descri
   }
   for (const part of chunks(deletes.map((x) => x.id), 100)) {
     before.push(guard(`NOT EXISTS (SELECT 1 FROM volumes WHERE description_id IN (${idList(part)}))`, GUARD_MESSAGES.volume));
+    before.push(guard(`NOT EXISTS (SELECT 1 FROM comments WHERE description_id IN (${idList(part)}) AND ${OPEN_THREAD})`, GUARD_MESSAGES.thread));
+    before.push(guard(`NOT EXISTS (SELECT 1 FROM descriptions WHERE id IN (${idList(part)}) AND ${openQueryOn("descriptions.id")})`, GUARD_MESSAGES.query));
   }
   for (const part of chunks(deletes.map((x) => x.id), 100)) {
     before.push(guard(`NOT EXISTS (SELECT 1 FROM descriptions WHERE parent_id IN (${idList(part)}))`, GUARD_MESSAGES.deletedChildren));
@@ -384,7 +399,7 @@ export function buildDescriptionStatements(plan: DescriptionsPlan, state: Descri
     writes.push(render(db.insert(changelog).values({
       id: r.journalId, recordId: r.id, recordType: "description", userId: opts.userId, note: r.note, diff: JSON.stringify(r.diff),
       runId: null, kind: "update", createdAt: opts.now, actedAs: opts.actedAs ?? null,
-      ...(r.decisionId ? { decisionId: r.decisionId } : {}),
+      ...(r.citedTaskId ? { citedTaskId: r.citedTaskId } : {}),
     })));
   }
 
@@ -397,7 +412,13 @@ export function buildDescriptionStatements(plan: DescriptionsPlan, state: Descri
       createdAt: opts.now, actedAs: opts.actedAs ?? null,
     })));
   }
-  // The editor's delete, after every other write: an unlink changelog row for each of the record's links, the record (its links
+  // Links between related descriptions, with their changelog rows (`./description-links.ts`).
+  const links = buildLinkStatements(plan.rows, opts);
+  appendAll(before, links.before);
+  appendAll(writes, links.writes);
+  appendAll(after, links.after);
+  // The editor's delete, after every other write: an unlink changelog row for each of the record's links, the tasks it is the volume of
+  // cleared of it, the record (its links
   // follow by the schema's cascade) and its delete changelog row.
   for (const x of deletes) {
     const linkJournal = { userId: opts.userId, now: opts.now, actedAs: opts.actedAs ?? null, kind: "unlink" as const };
@@ -406,6 +427,8 @@ export function buildDescriptionStatements(plan: DescriptionsPlan, state: Descri
       const where = junction === "entity" ? eq(descriptionEntities.descriptionId, x.id) : eq(descriptionPlaces.descriptionId, x.id);
       writes.push(render(composeStoredLinkJournal(db, { ...linkJournal, junction, where }) as unknown as Parameters<typeof render>[0]));
     }
+    writes.push(render(composeDescriptionLinkUnlinks(db, { descriptionId: x.id, tenantId: opts.tenantId }, linkJournal) as unknown as Parameters<typeof render>[0]));
+    writes.push(render(composeTasksLetGo(db, opts.tenantId, [x.id])));
     writes.push(render(db.delete(descriptions).where(
       and(eq(descriptions.tenantId, opts.tenantId), eq(descriptions.id, x.id), eq(descriptions.updatedAt, Number(x.read.updated_at))),
     )));
@@ -462,4 +485,4 @@ export function buildDescriptionStatements(plan: DescriptionsPlan, state: Descri
   return { sql, oversized: oversizedStatements(sql), records, created };
 }
 
-// @version v0.10.0
+// @version v0.12.0

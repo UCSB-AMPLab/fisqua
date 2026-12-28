@@ -35,7 +35,16 @@
  * labels (`roles`) from the page's loader; a page that passes none gets
  * empty pickers, and its links show their codes.
  *
- * @version v0.9.0
+ * The related descriptions list (`description-linker`, beside the
+ * related materials text) shows the descriptions the page passes in
+ * `descriptionLinks`; a page that passes none shows no list.
+ *
+ * Read, a text field that a query may name (`isQueryField`) marks its
+ * value with `data-query-field`, so a passage selected in it can raise a
+ * query (`RaiseQueryArea`); the value keeps its line breaks, so the
+ * passage selected is the text stored.
+ *
+ * @version v0.12.0
  */
 
 import type { ReactNode } from "react";
@@ -46,15 +55,19 @@ import { RESOURCE_TYPES } from "~/lib/validation/enums";
 import { getStandardConfig } from "~/lib/standards/registry";
 import { NO_ROLE_PICKERS, type RolePickers } from "~/lib/role-options";
 import { tStd } from "~/lib/i18n/standard-aware";
+import { isQueryField } from "~/lib/queries/fields";
+import { isEmptyList } from "~/lib/validation/update-schema";
 import type {
   DescriptionLevel,
   FieldConfig,
   Standard,
 } from "~/lib/standards/types";
 import { EntityLinker } from "./entity-linker";
+import type { PendingItem } from "~/components/authorities/pending-proposals";
 import { PlaceLinker } from "./place-linker";
 import type { DescriptionEntityLink } from "./entity-linker";
 import type { DescriptionPlaceLink } from "./place-linker";
+import { RelatedDescriptions, type RelatedDescriptionItem } from "./related-descriptions";
 
 /**
  * The form is config-driven, so it tolerates any column name from any
@@ -89,6 +102,12 @@ interface DescriptionFormProps {
   entityLinks?: DescriptionEntityLink[];
   placeLinks?: DescriptionPlaceLink[];
   /**
+   * The descriptions related to this one (`readDescriptionLinks`), for
+   * the related descriptions list. A page that does not pass it (the
+   * Reader page) shows no list.
+   */
+  descriptionLinks?: RelatedDescriptionItem[];
+  /**
    * The federation's role pickers and labels, from the parent route's
    * loader (`readRolePickers`); the entity and place linkers render them.
    */
@@ -111,6 +130,16 @@ interface DescriptionFormProps {
    * not shown even as empty fields.
    */
   hiddenColumns?: string[];
+  /**
+   * Record proposals from this description: the picker's "Propose a new
+   * record…" (`onPropose`, absent where nobody may propose), and the
+   * names proposed from it that wait for review, by record type.
+   */
+  proposals?: {
+    onPropose?: (recordType: "entity" | "place", name: string) => void;
+    onResend?: (taskId: string) => void;
+    pending: { entity: PendingItem[]; place: PendingItem[] };
+  };
 }
 
 export function DescriptionForm({
@@ -121,10 +150,12 @@ export function DescriptionForm({
   errors,
   entityLinks = [],
   placeLinks = [],
+  descriptionLinks,
   roles = NO_ROLE_PICKERS,
   standard,
   authoritiesEnabled = true,
   hiddenColumns = [],
+  proposals,
 }: DescriptionFormProps) {
   const { t } = useTranslation("descriptions_admin");
   const config = getStandardConfig(standard);
@@ -196,7 +227,9 @@ export function DescriptionForm({
                   repositories={repositories}
                   entityLinks={entityLinks}
                   placeLinks={placeLinks}
+                  descriptionLinks={descriptionLinks}
                   roles={roles}
+                  proposals={proposals}
                   t={t}
                 />
               );
@@ -254,7 +287,9 @@ interface FieldRendererProps {
   repositories: Repository[];
   entityLinks: DescriptionEntityLink[];
   placeLinks: DescriptionPlaceLink[];
+  descriptionLinks?: RelatedDescriptionItem[];
   roles: RolePickers;
+  proposals?: DescriptionFormProps["proposals"];
   t: TFn;
 }
 
@@ -269,7 +304,9 @@ function FieldRenderer({
   repositories,
   entityLinks,
   placeLinks,
+  descriptionLinks,
   roles,
+  proposals,
   t,
 }: FieldRendererProps) {
   const value = description[field.column];
@@ -279,11 +316,13 @@ function FieldRenderer({
     case "date": {
       // referenceCode is system-managed: read-only even when isEditing.
       const isReferenceCode = field.column === "referenceCode";
+      // An empty list is shown, and edited, as an empty field.
+      const isBlankList = field.column === "genre" && isEmptyList(value);
       return (
         <ReadOnlyOrInput
           name={field.column}
           label={label}
-          value={typeof value === "string" ? value : null}
+          value={typeof value === "string" && !isBlankList ? value : null}
           isEditing={isEditing && !isReferenceCode}
           required={required}
           error={error}
@@ -499,6 +538,9 @@ function FieldRenderer({
           links={entityLinks}
           roles={roles}
           isEditing={isEditing}
+          onPropose={proposals?.onPropose ? (name) => proposals.onPropose!("entity", name) : undefined}
+          pending={proposals?.pending.entity}
+          onResend={proposals?.onResend}
         />
       );
     }
@@ -510,6 +552,21 @@ function FieldRenderer({
           links={placeLinks}
           roles={roles}
           isEditing={isEditing}
+          onPropose={proposals?.onPropose ? (name) => proposals.onPropose!("place", name) : undefined}
+          pending={proposals?.pending.place}
+          onResend={proposals?.onResend}
+        />
+      );
+    }
+
+    case "description-linker": {
+      if (!descriptionLinks) return null;
+      return (
+        <RelatedDescriptions
+          descriptionId={description.id}
+          links={descriptionLinks}
+          isEditing={isEditing}
+          label={label}
         />
       );
     }
@@ -578,14 +635,20 @@ function LegacyIdsField({
 function ReadOnlyField({
   label,
   value,
+  queryField,
 }: {
   label: ReactNode;
   value: string | null | undefined;
+  /** The field's key, when a query may be raised on a passage of its value. */
+  queryField?: string;
 }) {
+  const marked = queryField && value && isQueryField("description", queryField);
   return (
     <div>
       <span className="mb-1 block text-xs text-stone-500">{label}</span>
-      <p className="text-sm text-stone-700">{value || "—"}</p>
+      <p className="whitespace-pre-wrap text-sm text-stone-700" data-query-field={marked ? queryField : undefined}>
+        {value || "—"}
+      </p>
     </div>
   );
 }
@@ -606,7 +669,7 @@ function ReadOnlyOrInput({
   error?: string;
 }) {
   if (!isEditing) {
-    return <ReadOnlyField label={label} value={value} />;
+    return <ReadOnlyField label={label} value={value} queryField={name} />;
   }
 
   const errorId = error ? `${name}-error` : undefined;
@@ -650,7 +713,7 @@ function ReadOnlyOrTextarea({
   className?: string;
 }) {
   if (!isEditing) {
-    return <ReadOnlyField label={label} value={value} />;
+    return <ReadOnlyField label={label} value={value} queryField={name} />;
   }
 
   return (
@@ -669,4 +732,4 @@ function ReadOnlyOrTextarea({
   );
 }
 
-/* @version v0.9.0 */
+/* @version v0.12.0 */

@@ -31,13 +31,15 @@
  * `slug` is the publish slug; per-type steps receive the publish tenant
  * plus the full member-tenant id list to aggregate their reads across.
  *
- * The link files (`entity_links.json`, `place_links.json`) are the one
- * artefact written across several steps: each is a multipart upload
- * that a step carries forward a bounded number of rows and hands on as
- * a small JSON state (`entity_links:0`, `entity_links:1`, ...) until
- * the file is complete. They run under the same authorities gate and
- * the same selected types as entities.json and places.json, because
- * they export the same authority junctions. The workflow keeps the
+ * The link files (`entity_links.json`, `place_links.json`,
+ * `description_links.json`) are the one artefact written across several
+ * steps: each is a multipart upload that a step carries forward a
+ * bounded number of rows and hands on as a small JSON state
+ * (`entity_links:0`, `entity_links:1`, ...) until the file is complete.
+ * The entity and place link files run under the same authorities gate
+ * and the same selected types as entities.json and places.json, because
+ * they export the same authority junctions; the description links file
+ * runs whenever descriptions are selected. The workflow keeps the
  * last state each link-file step returned; when the run fails, the
  * error handler passes those states to `abandonLinkExports`, which
  * deletes the staging objects and aborts the multipart upload of any
@@ -115,7 +117,7 @@
  * cannot be read or leaves out a published fonds whose file is in
  * storage, unless the run selected every published fonds.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 
 import {
@@ -125,7 +127,7 @@ import {
   type WorkflowStepConfig,
 } from "cloudflare:workers";
 import { drizzle, type DrizzleD1Database } from "drizzle-orm/d1";
-import { and, eq, inArray, isNull } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { descriptions, exportRuns, tenants } from "../db/schema";
 import { ExportStorage } from "../lib/export/r2-client.server";
 import {
@@ -148,6 +150,7 @@ import {
 import {
   exportEntityLinks,
   exportPlaceLinks,
+  exportDescriptionLinks,
   abandonLinkExports,
   type LinkExportState,
 } from "../lib/export/link-files.server";
@@ -159,6 +162,7 @@ import { resolveExportScope } from "../lib/export/federation-scope.server";
 import { getFondsOwners } from "../lib/export/fonds-list.server";
 import { planPublishSteps } from "../lib/export/publish-steps";
 import { refreshOwnManifests, type OwnManifestState } from "../lib/export/own-manifests.server";
+import { idsOf } from "../lib/tasks/by-id";
 import type { ExportTenant } from "../lib/export/types";
 
 /**
@@ -389,6 +393,7 @@ export class PublishExportWorkflow extends WorkflowEntrypoint<
       const linkFileRunners = {
         entity_links: exportEntityLinks,
         place_links: exportPlaceLinks,
+        description_links: exportDescriptionLinks,
       } as const;
 
       // Walk the plan: the same list the progress panel shows and
@@ -466,7 +471,7 @@ export class PublishExportWorkflow extends WorkflowEntrypoint<
                 .from(descriptions)
                 .where(
                   and(
-                    inArray(descriptions.tenantId, config.memberTenantIds),
+                    inArray(descriptions.tenantId, sql`(${idsOf(config.memberTenantIds)})`),
                     isNull(descriptions.parentId),
                     eq(descriptions.isPublished, true)
                   )
@@ -582,7 +587,8 @@ export class PublishExportWorkflow extends WorkflowEntrypoint<
             break;
 
           case "entity_links":
-          case "place_links": {
+          case "place_links":
+          case "description_links": {
             // Link files: one multipart upload each, carried across as many
             // steps as the rows need. Each step's name is its index, and its
             // input is the state the previous step returned, so a replayed
@@ -686,4 +692,4 @@ export class PublishExportWorkflow extends WorkflowEntrypoint<
   }
 }
 
-// @version v0.10.0
+// @version v0.12.0

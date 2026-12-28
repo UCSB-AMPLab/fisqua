@@ -11,14 +11,15 @@
  * them.
  *
  * The suite runs a publish of one fonds with descriptions and
- * repositories for real, keeping each step's stored result, then
+ * repositories, which brings the description links file with it, for
+ * real, keeping each step's stored result, then
  * replays the run: every step returns its stored result without
  * running, except `repositories` and `finalize`, which run again and
  * write the counts. The counts written must be the ones the first run
  * wrote. The first run's step log must hold a start and an end for
  * every step of the plan.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll } from "vitest";
 import { env } from "cloudflare:test";
@@ -107,7 +108,7 @@ describe("publish workflow replay", () => {
     const first = await read();
     const firstCounts = JSON.parse(first!.record_counts);
     expect(Object.keys(firstCounts).sort()).toEqual(
-      ["children:co-r", "dc:co-r", "descriptions:co-r", "descriptions:index", "ead:co-r", "repositories"],
+      ["children:co-r", "dc:co-r", "description_links", "descriptions:co-r", "descriptions:index", "ead:co-r", "repositories"],
     );
 
     // Replay: completed steps return their stored result without running.
@@ -132,4 +133,4 @@ describe("publish workflow replay", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.12.0

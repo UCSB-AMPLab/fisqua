@@ -39,9 +39,11 @@
  *
  * `attribution_certainty` is on every row of both files: the stored
  * value, or null when the source states the link, never the empty
- * string, and independent of `relation_certainty`.
+ * string, and independent of `relation_certainty`. `date_certainty` is
+ * on every row of both files too, copied from the description: the
+ * stored value, null when NULL or empty.
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
@@ -222,6 +224,7 @@ const ENTITY_LINK_KEYS = [
   "title",
   "date_expression",
   "date_start",
+  "date_certainty",
   "repository_code",
   "entity_code",
   "role",
@@ -252,6 +255,7 @@ const PLACE_LINK_KEYS = [
   "title",
   "date_expression",
   "date_start",
+  "date_certainty",
   "repository_code",
   "place_code",
   "place_label",
@@ -445,6 +449,7 @@ async function seedFixture(db: Db) {
   const eB = await seedEntity(db, DEFAULT_TEST_FEDERATION_ID, "ne-bbbbb");
   const eMerged = await seedEntity(db, DEFAULT_TEST_FEDERATION_ID, "ne-mmmmm", { mergedInto: eA });
   const eUncoded = await seedEntity(db, DEFAULT_TEST_FEDERATION_ID, null);
+  const eBlank = await seedEntity(db, DEFAULT_TEST_FEDERATION_ID, "");
 
   await linkEntity(db, d1, eB, "fiador", "fiador del otorgante");
   await linkEntity(db, d1, eA, "sender");
@@ -452,6 +457,7 @@ async function seedFixture(db: Db) {
   await linkEntity(db, d2, eA, "heir", "heredero");
   await linkEntity(db, d1, eMerged, "witness");
   await linkEntity(db, d1, eUncoded, "witness");
+  await linkEntity(db, d1, eBlank, "witness");
   await linkEntity(db, dUnpublished, eA, "recipient");
 
   const pA = await seedPlace(db, DEFAULT_TEST_FEDERATION_ID, "nl-mab94", "Almaguer");
@@ -459,6 +465,8 @@ async function seedFixture(db: Db) {
   await linkPlace(db, d2, pA, "subject");
   await linkPlace(db, d1, pA, "sent_from");
   await linkPlace(db, d1, pMerged, "subject");
+  await linkPlace(db, d1, await seedPlace(db, DEFAULT_TEST_FEDERATION_ID, null, "Sin código"), "subject");
+  await linkPlace(db, d1, await seedPlace(db, DEFAULT_TEST_FEDERATION_ID, "", "Código vacío"), "subject");
   await linkPlace(db, dUnpublished, pA, "subject");
 
   // Another federation's tenant: its links never appear.
@@ -507,6 +515,7 @@ describe("link files export", () => {
         title: "Title of co-cihjml-acc-00001",
         date_expression: "1630-01-04 .. 1630-04-12",
         date_start: "1630-01-04",
+        date_certainty: null,
         repository_code: "co-cihjml",
         entity_code: "ne-aaaaa",
         role: "heir",
@@ -518,6 +527,7 @@ describe("link files export", () => {
         title: "Title of co-cihjml-acc-00002",
         date_expression: "",
         date_start: null,
+        date_certainty: null,
         repository_code: "co-cihjml",
         entity_code: "ne-aaaaa",
         role: "apoderado",
@@ -529,6 +539,7 @@ describe("link files export", () => {
         title: "Title of co-cihjml-acc-00002",
         date_expression: "",
         date_start: null,
+        date_certainty: null,
         repository_code: "co-cihjml",
         entity_code: "ne-aaaaa",
         role: "sender",
@@ -540,6 +551,7 @@ describe("link files export", () => {
         title: "Title of co-cihjml-acc-00002",
         date_expression: "",
         date_start: null,
+        date_certainty: null,
         repository_code: "co-cihjml",
         entity_code: "ne-bbbbb",
         role: "fiador",
@@ -568,6 +580,7 @@ describe("link files export", () => {
         title: "Title of co-cihjml-acc-00001",
         date_expression: "1630-01-04 .. 1630-04-12",
         date_start: "1630-01-04",
+        date_certainty: null,
         repository_code: "co-cihjml",
         place_code: "nl-mab94",
         place_label: "Almaguer",
@@ -579,6 +592,7 @@ describe("link files export", () => {
         title: "Title of co-cihjml-acc-00002",
         date_expression: "",
         date_start: null,
+        date_certainty: null,
         repository_code: "co-cihjml",
         place_code: "nl-mab94",
         place_label: "Almaguer",
@@ -629,6 +643,27 @@ describe("link files export", () => {
     for (const row of [...entityRows, ...placeRows]) expect(row.attribution_certainty).not.toBe("");
   });
 
+  it("writes the description's date_certainty on every link of both files, null when NULL or empty", async () => {
+    const repo = await seedRepo(db, DEFAULT_TEST_TENANT_ID, "co-test");
+    const approx = await seedDescription(db, DEFAULT_TEST_TENANT_ID, repo, "co-test-001", { dateCertainty: "approximate" });
+    const none = await seedDescription(db, DEFAULT_TEST_TENANT_ID, repo, "co-test-002", { dateCertainty: null });
+    const blank = await seedDescription(db, DEFAULT_TEST_TENANT_ID, repo, "co-test-003", { dateCertainty: "" });
+    const e = await seedEntity(db, DEFAULT_TEST_FEDERATION_ID, "ne-dates");
+    const p = await seedPlace(db, DEFAULT_TEST_FEDERATION_ID, "nl-dates", "Dates");
+    for (const d of [approx, none, blank]) {
+      await linkEntity(db, d, e, "sender");
+      await linkPlace(db, d, p, "created");
+    }
+
+    await runToEnd(exportEntityLinks, db, storage);
+    await runToEnd(exportPlaceLinks, db, storage);
+    const expected = [["co-test-001", "approximate"], ["co-test-002", null], ["co-test-003", null]];
+    for (const key of ["neogranadina/entity_links.json", "neogranadina/place_links.json"]) {
+      const rows = JSON.parse(storage.text(key)!) as Array<Record<string, unknown>>;
+      expect(rows.map((r) => [r.reference_code, r.date_certainty])).toEqual(expected);
+    }
+  });
+
   it("names only entities and places that entities.json and places.json export", async () => {
     await seedFixture(db);
     const s = storage as unknown as ExportStorage;
@@ -645,6 +680,8 @@ describe("link files export", () => {
     );
     const entityLinks = JSON.parse(storage.text("neogranadina/entity_links.json")!);
     const placeLinks = JSON.parse(storage.text("neogranadina/place_links.json")!);
+    // A record without a code is in none of the four files.
+    expect([...entityCodes, ...placeCodes].filter((c) => !c)).toEqual([]);
     for (const l of entityLinks) expect(entityCodes.has(l.entity_code)).toBe(true);
     for (const l of placeLinks) expect(placeCodes.has(l.place_code)).toBe(true);
 
@@ -1069,6 +1106,7 @@ describe("relations in entity_links.json", () => {
       title: "Title of co-ahrb-n1-63-001",
       date_expression: "1760-07-23",
       date_start: "1760-07-23",
+      date_certainty: null,
       repository_code: "co-ahrb",
     };
     // Order: entity code, role, link id.
@@ -1222,4 +1260,4 @@ describe("relations in entity_links.json", () => {
   });
 });
 
-// @version v0.11.0
+// @version v0.12.0
