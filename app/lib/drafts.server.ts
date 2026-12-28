@@ -5,34 +5,38 @@
  * place, and repository admin pages. Every record type stores its
  * in-progress form state as a JSON blob in the `drafts` table so a
  * cataloguer's unsaved edits survive a page reload, a session timeout,
- * or a switch to another machine. The helpers upsert drafts keyed to
- * `(tenant_id, record_id, record_type)`, fetch a user's own draft on
- * page load, and surface draft-conflict state when a different user
- * already has an open draft on the same record. On explicit commit the
- * caller clears the draft through `deleteDraft`.
+ * or a switch to another machine. A draft belongs to one person: they
+ * are kept by `(tenant_id, record_id, record_type, user_id)` (migration
+ * 0172), so two people who edit one record each have their own, and a
+ * page names the latest of the others' (`getConflictDraft`). A save
+ * deletes the draft of whoever saves, in its own batch, unless a tab
+ * opened later wrote it (`composeDraftDelete`).
  *
  * Every helper takes the request-boundary session tenant
  * (`context.get(tenantContext).id`) and carries it as a predicate. The
  * draft's tenant cannot be inherited from the record: descriptions and
  * repositories are tenant-scoped but entities and places are
  * federation-SHARED (migrations 0045-0048), so two tenants of one
- * federation may legitimately hold independent drafts on the SAME
- * (record_id, record_type) -- the uniqueness domain is the tenant
- * (migration 0050), and an unscoped lookup, conflict check, or delete
- * would read, report, or destroy another tenant's in-progress edits.
+ * federation may hold independent drafts on the SAME (record_id,
+ * record_type), and an unscoped lookup, conflict check, or delete would
+ * read, report, or destroy another tenant's in-progress edits.
  *
- * @version v0.4.2
+ * @version v0.12.0
  */
 
 import type { DrizzleD1Database } from "drizzle-orm/d1";
-import { eq, and, ne } from "drizzle-orm";
+import { and, desc, eq, isNull, lte, ne, or, type SQL } from "drizzle-orm";
 import { drafts } from "../db/schema";
 
+/** When the form of a request was opened, as `useAutosaveDraft` sends it with a draft and with a save; null when it is not given. */
+export function formOpenedAtOf(formData: FormData): number | null {
+  const at = Number(formData.get("_openedAt"));
+  return Number.isSafeInteger(at) && at > 0 ? at : null;
+}
+
 /**
- * Save (or upsert) a draft snapshot for a record.
- * Uses the UNIQUE index on (tenant_id, record_id, record_type) — one
- * draft per record PER TENANT (migration 0050; see the module header
- * for why the uniqueness domain is the tenant).
+ * Saves the person's own draft of a record, in place of the one they had,
+ * unless a form opened later wrote that one; false when it was not saved.
  */
 export async function saveDraft(
   db: DrizzleD1Database,
@@ -40,48 +44,29 @@ export async function saveDraft(
   recordId: string,
   recordType: string,
   userId: string,
-  snapshot: string
-): Promise<void> {
-  const existing = await db
-    .select({ id: drafts.id })
-    .from(drafts)
-    .where(
-      and(
-        eq(drafts.tenantId, tenantId),
-        eq(drafts.recordId, recordId),
-        eq(drafts.recordType, recordType),
-      ),
-    )
-    .get();
-
-  if (existing) {
-    await db
-      .update(drafts)
-      .set({ snapshot, userId, updatedAt: Date.now() })
-      .where(and(eq(drafts.tenantId, tenantId), eq(drafts.id, existing.id)));
-  } else {
-    await db.insert(drafts).values({
-      id: crypto.randomUUID(),
-      tenantId,
-      recordId,
-      recordType,
-      userId,
-      snapshot,
-      updatedAt: Date.now(),
-    });
-  }
+  snapshot: string,
+  formOpenedAt: number | null = null
+): Promise<boolean> {
+  const updatedAt = Date.now();
+  const saved = await db
+    .insert(drafts)
+    .values({ id: crypto.randomUUID(), tenantId, recordId, recordType, userId, snapshot, updatedAt, formOpenedAt })
+    .onConflictDoUpdate({
+      target: [drafts.tenantId, drafts.recordId, drafts.recordType, drafts.userId],
+      set: { snapshot, updatedAt, formOpenedAt },
+      setWhere: formOpenedAt === null ? undefined : or(isNull(drafts.formOpenedAt), lte(drafts.formOpenedAt, formOpenedAt)),
+    })
+    .returning({ id: drafts.id });
+  return saved.length === 1;
 }
 
-/**
- * Retrieve the calling tenant's current draft for a record, or null if
- * none exists. Another tenant's draft on the same shared record is
- * invisible here.
- */
+/** The person's own draft of a record in the workspace, or null when they have none. */
 export async function getDraft(
   db: DrizzleD1Database,
   tenantId: string,
   recordId: string,
-  recordType: string
+  recordType: string,
+  userId: string
 ): Promise<{
   id: string;
   userId: string;
@@ -102,6 +87,7 @@ export async function getDraft(
           eq(drafts.tenantId, tenantId),
           eq(drafts.recordId, recordId),
           eq(drafts.recordType, recordType),
+          eq(drafts.userId, userId),
         ),
       )
       .get()) ?? null
@@ -110,9 +96,9 @@ export async function getDraft(
 
 /**
  * Check if another user IN THE SAME TENANT has an active draft on the
- * record. Returns null if no conflict (no draft, or only the current
- * user's draft). Cross-tenant drafts on a shared record are not
- * conflicts -- each tenant edits its own snapshot.
+ * record, and return the latest. Returns null if no conflict (no draft,
+ * or only the current user's draft). Cross-tenant drafts on a shared
+ * record are not conflicts -- each tenant edits its own snapshot.
  */
 export async function getConflictDraft(
   db: DrizzleD1Database,
@@ -133,28 +119,39 @@ export async function getConflictDraft(
           ne(drafts.userId, currentUserId)
         )
       )
+      .orderBy(desc(drafts.updatedAt))
+      .limit(1)
       .get()) ?? null
   );
 }
 
 /**
- * Delete the calling tenant's draft for a record (after successful
- * explicit save). Another tenant's draft on the same shared record is
- * untouched.
+ * The deletion of the person's own draft, for the batch of the save that
+ * supersedes it. `when` is the save's own condition, so the statement
+ * goes before the write that makes it false, and a save that writes
+ * nothing leaves the draft. `upTo` is when the save was received: a
+ * draft written after it (from another tab) is newer than what is saved,
+ * and stays. So does one written by a form opened after the form being
+ * saved (`formOpenedAt`): it holds edits of the later tab. A draft of an
+ * earlier form, or of one not known, is deleted.
  */
-export async function deleteDraft(
-  db: DrizzleD1Database,
-  tenantId: string,
-  recordId: string,
-  recordType: string
-): Promise<void> {
-  await db
+export function composeDraftDelete(
+  db: DrizzleD1Database<any>,
+  draft: { tenantId: string; recordId: string; recordType: string; userId: string; upTo: number; formOpenedAt?: number | null; when: SQL },
+) {
+  return db
     .delete(drafts)
     .where(
       and(
-        eq(drafts.tenantId, tenantId),
-        eq(drafts.recordId, recordId),
-        eq(drafts.recordType, recordType),
+        eq(drafts.tenantId, draft.tenantId),
+        eq(drafts.recordId, draft.recordId),
+        eq(drafts.recordType, draft.recordType),
+        eq(drafts.userId, draft.userId),
+        lte(drafts.updatedAt, draft.upTo),
+        draft.formOpenedAt ? or(isNull(drafts.formOpenedAt), lte(drafts.formOpenedAt, draft.formOpenedAt)) : undefined,
+        draft.when,
       ),
     );
 }
+
+// @version v0.12.0

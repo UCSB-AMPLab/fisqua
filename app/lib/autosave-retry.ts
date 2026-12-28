@@ -29,6 +29,10 @@
  * matching the way the two autosave reducers (and the description
  * editor's `setSaveStatus`) consume the result.
  *
+ * A failure the save function marks `terminal` (a refusal that another
+ * attempt would only repeat, or report differently) ends the attempts at
+ * once, and the result carries that failure's error.
+ *
  * AbortSignal handling: if the signal aborts (mid-backoff or before
  * the first attempt fires) the helper resolves with
  * `{ ok: false, error: "aborted", attempts: <so-far> }` — also not a
@@ -39,7 +43,7 @@
  * Pattern reference for fake-timer unit tests:
  * `tests/lib/format-date.test.ts` (pure-helper precedent).
  *
- * @version v0.4.1
+ * @version v0.12.0
  */
 
 export type SaveResult =
@@ -69,7 +73,7 @@ export interface BoundedRetryOptions {
  * header for the full contract.
  */
 export async function withBoundedRetry(
-  saveFn: () => Promise<{ ok: boolean; error?: string }>,
+  saveFn: () => Promise<{ ok: boolean; error?: string; terminal?: boolean }>,
   opts: BoundedRetryOptions = {},
 ): Promise<SaveResult> {
   const maxAttempts = opts.maxAttempts ?? 3;
@@ -89,6 +93,8 @@ export async function withBoundedRetry(
       const result = await saveFn();
       if (result.ok) return { ok: true };
       lastError = result.error ?? "unknown";
+      // A refusal no retry can change ends the attempts, with its own error.
+      if (result.terminal) return { ok: false, error: lastError, attempts: attempt };
     } catch (err) {
       lastError = err instanceof Error ? err.message : String(err);
     }
@@ -137,4 +143,4 @@ function waitOrAbort(
   });
 }
 
-/* @version v0.4.1 */
+/* @version v0.12.0 */

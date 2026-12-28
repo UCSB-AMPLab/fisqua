@@ -16,8 +16,9 @@
  * (not the sync variant — the helper awaits microtasks between timer
  * ticks, and the sync advance would deadlock). Each behaviour case is
  * one `it(...)` block; the suite is pure (no React, no D1, no fetch).
+ * A failure marked terminal ends the attempts at once.
  *
- * @version v0.4.1
+ * @version v0.12.0
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import {
@@ -40,6 +41,18 @@ describe("withBoundedRetry", () => {
     const result = await withBoundedRetry(saveFn);
 
     expect(result).toEqual({ ok: true });
+    expect(saveFn).toHaveBeenCalledTimes(1);
+  });
+
+  it("stops at a terminal failure, with that failure's error", async () => {
+    const saveFn = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: false, error: "entry_cited:[\"a\"]", terminal: true })
+      .mockResolvedValueOnce({ ok: false, error: "entry_cited:[]", terminal: true });
+
+    const result = await withBoundedRetry(saveFn);
+
+    expect(result).toEqual({ ok: false, error: "entry_cited:[\"a\"]", attempts: 1 });
     expect(saveFn).toHaveBeenCalledTimes(1);
   });
 
@@ -191,4 +204,4 @@ describe("withBoundedRetry", () => {
   });
 });
 
-/* @version v0.4.1 */
+/* @version v0.12.0 */
