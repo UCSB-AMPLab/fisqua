@@ -16,7 +16,7 @@
  * existing row rather than inserting a duplicate), and the
  * cancel-by-requester path.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -49,7 +49,9 @@ function buildUser(overrides: {
     isCollabAdmin: false,
     isArchiveUser: false,
     isUserManager: false,
-    isCataloguer: false,
+    standing: null,
+    standingSource: "workspace",
+    pronouns: null,
     isRecordsAdmin: false,
     isAuthoritiesAdmin: false,
     isImportsAdmin: false,
@@ -230,4 +232,4 @@ describe("/api/resegmentation POST (regression)", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.12.0
