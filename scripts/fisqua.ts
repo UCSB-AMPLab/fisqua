@@ -6,7 +6,8 @@
  * catalogue data, each read from a reviewed file, checked against D1 and
  * written as one unit, and for read-only exports, for starting a publish
  * run, for the files a Captua capture appliance hands over, and for the
- * preservation registry. Seven nouns:
+ * preservation registry, and for filing a list of reading queries as
+ * tasks. Eight nouns:
  *
  *   authorities   function rows, record fields and merges of entities,
  *                 new entities, document links, place links and
@@ -17,6 +18,12 @@
  *                 change file with one row per operation, so that a split
  *                 of an entity is written as create-entity, move-link and
  *                 update-entity rows (`scripts/lib/authorities-cli/`);
+ *   queries       one verb, `file`, which files a list of reading queries
+ *                 (the payload shape the filing scripts write) as
+ *                 `records.reading` tasks in the backlog of a named
+ *                 project, Fisqua (bot) their filer, each checked as a
+ *                 query raised in the app is, in writes of at most ten;
+ *                 dry run unless `--apply` (`scripts/lib/queries-cli/`);
  *   descriptions  new descriptions and fields of descriptions (any field
  *                 the description editor's save changes but the level and
  *                 the digital flag), one row per record created or field
@@ -31,14 +38,18 @@
  *   publish       a publish run started as the publish page starts it,
  *                 and followed to its end, or the state of a run started
  *                 elsewhere (`scripts/lib/publish-cli/`);
- *   capture       three verbs for Captua's files: `qc-decisions`, capture
+ *   capture       five verbs for captures: `qc-decisions`, capture
  *                 QC decisions recorded from a list as the Capture QC
  *                 screen records them; `register`, the volumes of a
  *                 capture manifest registered with the media pipeline as
- *                 the delivery endpoint registers them; and
- *                 `copy-renamed`, pre-contract captures copied within B2
+ *                 the delivery endpoint registers them; `retake`, a new
+ *                 image registered for a retake request on a volume no
+ *                 scanner handed over; `copy-renamed`, pre-contract captures copied within B2
  *                 under contract names from a rename map, which writes
- *                 nothing to D1 (`scripts/lib/capture-cli/`);
+ *                 nothing to D1; and `old-tiles`, which lists the image
+ *                 sets that later publications of a volume replaced and
+ *                 deletes those the operator confirms
+ *                 (`scripts/lib/capture-cli/`);
  *   duplicates    one verb, `rebuild`, which marks every live entity
  *                 record in `duplicate_recheck`, in batches of `--batch`
  *                 (2000 by default) with 2 s between them, so that the
@@ -143,6 +154,13 @@
  * report; its `apply` copies into the federation's masters bucket, which
  * serves both environments, and so always needs `--confirm-production`,
  * whichever database `--source-record` names (production by default).
+ * `capture retake` takes no `plan` or `apply`: without `--apply` it
+ * writes its report and SQL file only. `capture old-tiles` takes neither:
+ * it only lists, into `.import/capture-old-tiles_<target>_<stamp>-
+ * <suffix>.json` and one file beside it for the contents of each set
+ * that can be deleted, unless `--delete` names such a list; it then checks
+ * each set again and deletes it once the operator has typed the
+ * confirmation at the terminal.
  *
  * Who acts, in every noun that takes `--tenant` and `--actor-email`: a
  * user of the tenant, a platform admin, or the workspace admin of the
@@ -163,6 +181,10 @@
  * B2_APPLICATION_KEY in the operator's environment (a key that can list
  * the masters bucket, or read and write both buckets of a rename map).
  * `capture register plan` without them reports the inventory unchecked.
+ * `capture old-tiles` takes the same two, for a key that can list the
+ * tiles bucket and, with `--delete`, delete its files, and
+ * CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID, for a token that can
+ * read R2; its list says what it could not check without them.
  * For `preservation register` and `preservation check` of B2, the Keychain
  * entries `fisqua-ops` / `B2_APPLICATION_KEY_ID` and `B2_APPLICATION_KEY`
  * (a key that can list and read the preservation bucket), and `rclone` on
@@ -173,6 +195,7 @@
  *   npx tsx scripts/fisqua.ts authorities plan <file> --target staging --tenant <slug> --actor-email <email>
  *   npx tsx scripts/fisqua.ts authorities apply <file> --target staging --tenant <slug> --actor-email <email>
  *   npx tsx scripts/fisqua.ts authorities apply <file> --target production ... --confirm-production
+ *   npx tsx scripts/fisqua.ts queries file <queries.json> --project "<name>" --target staging --tenant <slug> --actor-email <email> [--apply]
  *   npx tsx scripts/fisqua.ts descriptions plan <file> --target staging --tenant <slug> --actor-email <email>
  *   npx tsx scripts/fisqua.ts descriptions apply <file> --target production ... --confirm-production
  *   npx tsx scripts/fisqua.ts export descriptions --target staging --tenant <slug> --fonds <reference code> --out <dir>
@@ -191,6 +214,12 @@
  *   npx tsx scripts/fisqua.ts capture register apply <manifest.json> --target production ... --confirm-production
  *   npx tsx scripts/fisqua.ts capture copy-renamed plan <rename-map.json> --tenant <slug> [--source-record staging]
  *   npx tsx scripts/fisqua.ts capture copy-renamed apply <rename-map.json> --tenant <slug> [--source-record staging] --confirm-production
+ *   npx tsx scripts/fisqua.ts capture retake --target staging --tenant <slug> --actor-email <email> --request <id> \
+ *     --file <image> --key <object key> --replaces <page key> [--apply]
+ *   npx tsx scripts/fisqua.ts capture retake ... --after <page key>|start [--entry <entry id>] [--apply]
+ *   npx tsx scripts/fisqua.ts capture old-tiles --target staging --tenant <slug>
+ *   npx tsx scripts/fisqua.ts capture old-tiles --target production --tenant <slug> --actor-email <email> \
+ *     --delete .import/capture-old-tiles_production_<stamp>.json --confirm-production
  *   npx tsx scripts/fisqua.ts duplicates rebuild --target staging [--batch 2000]
  *   npx tsx scripts/fisqua.ts duplicates rebuild --target production --confirm-production
  *   npx tsx scripts/fisqua.ts preservation register plan --target staging --federation <slug> \
@@ -209,23 +238,27 @@
  *   npx tsx scripts/fisqua.ts preservation intake-cleared apply --target production --federation <slug> --volume <code> \
  *     --actor-email <email> --confirm-production
  *
- * @version v0.11.1
+ * @version v0.12.0
  */
 
 import { execFileSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { createInterface } from "node:readline/promises";
 import { pathToFileURL } from "node:url";
 import { b2FromEnv, d1Args, execCommand, wranglerD1, type CommandRunner } from "./lib/tenant-storage";
 import { MANIFEST_CONTENT_TYPE } from "../app/lib/pipeline/canonical.server";
 import { exportD1 } from "./lib/export-cli/d1";
 import { parseExportArgs, runExport, type Target as ExportTarget } from "./lib/export-cli/run";
 import { RegistrationStop, wranglerRows } from "./lib/capture-registration";
-import { parseCaptureArgs, readCaptureJson } from "./lib/capture-cli/run";
+import { parseCaptureArgs, parseOldTilesArgs, parseRetakeArgs, readCaptureJson } from "./lib/capture-cli/run";
 import { runCaptureQcDecisions } from "./lib/capture-cli/qc-decisions";
 import { runCaptureRegister } from "./lib/capture-cli/register";
 import { runCaptureCopyRenamed } from "./lib/capture-cli/copy-renamed";
+import { runCaptureRetake } from "./lib/capture-cli/retake";
+import { CLOUDFLARE_ACCOUNT, runCaptureOldTiles } from "./lib/capture-cli/old-tiles";
+import { r2ObjectsFromEnv } from "./lib/r2-objects";
 import { parseDuplicatesArgs, runDuplicatesRebuild } from "./lib/duplicates-cli/run";
 import { parseChangeFile } from "./lib/authorities-cli/change-file";
 import { exitCodeOf, parseAuthoritiesArgs, runAuthorities } from "./lib/authorities-cli/run";
@@ -240,6 +273,8 @@ import {
 import { publishWrangler } from "./lib/publish-cli/wrangler";
 import { readChangeFile, type CliArgs, type RunProviders } from "./lib/cli/run-file";
 import { parseDescriptionChangeFile } from "./lib/descriptions-cli/change-file";
+import { parseQueriesArgs, queriesReportMarkdown, runQueriesFile } from "./lib/queries-cli/file";
+import { cropCheck, fetchJsonOverHttp } from "../app/lib/iiif-crops.server";
 import {
   exitCodeOf as descriptionsExitCodeOf,
   parseDescriptionsArgs,
@@ -379,8 +414,74 @@ function publishProviders(target: "staging" | "production", log: (line: string) 
   };
 }
 
-/** `fisqua capture <verb> plan|apply <file> ...`; a refusal throws, and the shell exits 1. */
+/** A local file's SHA-256 and size, read as a stream. */
+async function digestOfFile(file: string): Promise<{ sha256: string; bytes: number }> {
+  const hash = createHash("sha256");
+  let bytes = 0;
+  for await (const chunk of fs.createReadStream(file)) {
+    hash.update(chunk as Buffer);
+    bytes += (chunk as Buffer).length;
+  }
+  return { sha256: hash.digest("hex"), bytes };
+}
+
+/** Asks at the terminal; without one there is nobody to answer, and the run stops. */
+async function askAtTerminal(question: string): Promise<string> {
+  if (!process.stdin.isTTY) throw new RegistrationStop("The confirmation has to be typed at a terminal; nothing was deleted");
+  const prompt = createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    return await prompt.question(question);
+  } finally {
+    prompt.close();
+  }
+}
+
+/** `fisqua capture <verb> plan|apply <file> ...`, or `fisqua capture retake|old-tiles ...`; a refusal throws, and the shell exits 1. */
 async function capture(argv: string[], log: (line: string) => void): Promise<void> {
+  if (argv[1] === "retake") {
+    const args = parseRetakeArgs(argv);
+    await runCaptureRetake(
+      args,
+      {
+        ...providersFor(args),
+        d1: wranglerD1(args.target, execCommand),
+        b2: b2FromEnv(process.env, (input, init) => fetch(input, init)),
+        digestFile: digestOfFile,
+      },
+      log,
+    );
+    if (!args.apply) log("\nPlan only: nothing was written to D1. Add --apply to write.");
+    return;
+  }
+  if (argv[1] === "old-tiles") {
+    const args = parseOldTilesArgs(argv);
+    const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+    const send: typeof fetch = (input, init) => fetch(input, init);
+    await runCaptureOldTiles(
+      args,
+      {
+        ...providersFor(args),
+        d1: wranglerD1(args.target, execCommand),
+        b2: b2FromEnv(process.env, send),
+        r2: r2ObjectsFromEnv(process.env, send, sleep),
+        cloudflareAccount: CLOUDFLARE_ACCOUNT,
+        write: wranglerRows(args.target, runWrangler),
+        fetchPublic: async (url) => {
+          try {
+            const res = await fetch(url, { signal: AbortSignal.timeout(30_000) });
+            return res.ok ? new Uint8Array(await res.arrayBuffer()) : null;
+          } catch {
+            return null;
+          }
+        },
+        ask: askAtTerminal,
+        sleep,
+      },
+      log,
+    );
+    if (args.list === null) log("\nList only: nothing was deleted. Run it again with --delete <list> to delete the sets that can be deleted.");
+    return;
+  }
   const args = parseCaptureArgs(argv);
   const apply = args.command === "apply";
   const stop = (message: string) => new RegistrationStop(message);
@@ -555,6 +656,33 @@ async function main(): Promise<void> {
     process.exitCode = result.outcome === "complete" ? 0 : 1;
     return;
   }
+  if (argv[0] === "queries") {
+    const args = parseQueriesArgs(argv);
+    const providers = providersFor(args);
+    const stamp = new Date().toISOString().replace(/[-:]/g, "").slice(0, 15);
+    const base = path.join(".import", `queries_${args.target}_${stamp}-${randomUUID().slice(0, 8)}`);
+    const report = await runQueriesFile(
+      JSON.parse(readChangeFile(args.file)),
+      { ...args, file: path.basename(args.file) },
+      {
+        rows: providers.rows,
+        cropCheck: cropCheck(fetchJsonOverHttp),
+        now: () => Date.now(),
+        // Each batch is its own SQL file, applied as one unit.
+        applyStatements: (statements, batch) => {
+          const file = `${base}-${batch}.sql`;
+          providers.createFile(file, statements.join("\n") + "\n");
+          return providers.applyFile(file, statements);
+        },
+      },
+      log,
+    );
+    providers.writeFile(`${base}.md`, queriesReportMarkdown(report, { ...args, file: path.basename(args.file) }));
+    log(`Report: ${base}.md`);
+    if (report.outcome === "dry run") log("\nDry run: nothing was written to D1. Run it again with --apply to file.");
+    process.exitCode = report.lines.some((l) => l.status === "refused") ? 1 : 0;
+    return;
+  }
   if (argv[0] === "descriptions") {
     const args = parseDescriptionsArgs(argv);
     const file = path.basename(args.file);
@@ -605,4 +733,4 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   });
 }
 
-// @version v0.11.1
+// @version v0.12.0
