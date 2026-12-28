@@ -22,7 +22,7 @@
  * already blank ("" or NULL), which stays as stored rather than being
  * rewritten (and logged) as a change from "" to NULL.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
 import { z } from "zod/v4";
@@ -66,6 +66,11 @@ export function submittedFields(formData: FormData) {
 
 function isBlank(value: unknown): boolean {
   return value == null || value === "";
+}
+
+/** Whether a column that holds a list as JSON text (`genre`) holds none: NULL, "" or an empty list. */
+export function isEmptyList(value: unknown): boolean {
+  return isBlank(value) || (typeof value === "string" && /^\s*\[\s*\]\s*$/.test(value));
 }
 
 /**

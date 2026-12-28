@@ -6,7 +6,7 @@
  * the linker placeholders are excluded, the structural pseudo-targets
  * are appended, and DACS and ISAD(G) expose their own column sets.
  *
- * @version v0.6.0
+ * @version v0.12.0
  */
 import { describe, it, expect } from "vitest";
 import {
@@ -48,9 +48,8 @@ describe("allowedTargetFields", () => {
   });
 
   it("makes dateCertainty bindable for every standard (standard-independent)", () => {
-    // DACS has no section field for dateCertainty — it only reaches
-    // allowedTargetFields via SUPPLEMENTARY_TARGETS. ISAD(G) and RAD
-    // already declare it as a section field; either path must expose it.
+    // Every standard declares it as a section field, and
+    // SUPPLEMENTARY_TARGETS keeps it a target if one did not.
     for (const std of ["isadg", "dacs", "rad"] as const) {
       expect(isValidTarget(std, "dateCertainty")).toBe(true);
     }

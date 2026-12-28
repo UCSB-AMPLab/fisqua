@@ -20,7 +20,7 @@
  * code, since the federation's list, checked when a link is written,
  * decides which codes a link may hold.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 import { describe, it, expect } from "vitest";
 
@@ -82,6 +82,17 @@ describe("Zod validation schemas", () => {
       if (result.success) {
         expect("id" in result.data).toBe(false);
       }
+    });
+
+    it("a description is unpublished unless the input says otherwise", () => {
+      const input = {
+        repositoryId: crypto.randomUUID(),
+        descriptionLevel: "fonds",
+        referenceCode: "CO-TEST-004",
+        title: "Test Fonds",
+      };
+      expect(createDescriptionSchema.parse(input).isPublished).toBe(false);
+      expect(createDescriptionSchema.parse({ ...input, isPublished: true }).isPublished).toBe(true);
     });
 
     it("updateDescriptionSchema allows partial objects but requires id", () => {
@@ -228,4 +239,4 @@ describe("Zod validation schemas", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.12.0

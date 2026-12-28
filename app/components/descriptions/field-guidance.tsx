@@ -28,14 +28,15 @@
  * English and Spanish both take curly doubles: guillemets are kept for
  * academic prose meant for publication, never for interface text. The
  * marks are added here rather than baked into the locale strings,
- * which stay clean for reuse in exports and elsewhere.
+ * which stay clean for reuse in exports and elsewhere. A final full
+ * stop goes inside the closing mark in English and after it in Spanish.
  *
  * Hover and keyboard focus both reveal it, via `group-hover` and
  * `group-focus-within`; the trigger is a real button so it is
  * reachable by tab, and `aria-describedby` ties it to the text for
  * screen readers.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
 import { useId } from "react";
@@ -44,8 +45,9 @@ import { Info } from "lucide-react";
 import { getStandardConfig } from "~/lib/standards/registry";
 import type { Standard } from "~/lib/standards/types";
 
-/** Quotation marks for a verbatim quote (see the module header). */
-function quote(text: string): string {
+/** A verbatim quote in its marks, punctuated for `language` (see the module header). */
+export function quote(text: string, language: string): string {
+  if (language.startsWith("es") && /[^.]\.$/.test(text)) return `“${text.slice(0, -1)}”.`;
   return `“${text}”`;
 }
 
@@ -59,7 +61,7 @@ export function FieldGuidance({
   /** The element number from `FieldConfig.guidance`, e.g. "3.1.1". */
   element: string;
 }) {
-  const { t } = useTranslation("descriptions_admin");
+  const { t, i18n } = useTranslation("descriptions_admin");
   const id = useId();
 
   // Keyed `<column>.<standard>`, the house override convention the
@@ -114,7 +116,7 @@ export function FieldGuidance({
         role="tooltip"
         className="pointer-events-none invisible absolute left-0 top-full z-20 mt-1 w-64 rounded-md bg-indigo px-3 py-2 text-xs font-normal leading-snug text-parchment opacity-0 shadow-lg transition-opacity group-hover:visible group-hover:opacity-100 group-focus-within:visible group-focus-within:opacity-100"
       >
-        {verbatim ? quote(text) : text}
+        {verbatim ? quote(text, i18n.language) : text}
         {example && (
           <span className="mt-1.5 block text-parchment/85">
             {t("guidance_example_label")}{" "}
@@ -129,4 +131,4 @@ export function FieldGuidance({
   );
 }
 
-/* @version v0.9.0 */
+/* @version v0.12.0 */

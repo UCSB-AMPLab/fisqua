@@ -35,7 +35,7 @@
  * which is what makes the profile-schema's "referenceCode binding
  * required" rule satisfiable for every standard.
  *
- * @version v0.8.0
+ * @version v0.12.0
  */
 
 import { getStandardConfig } from "../standards/registry";
@@ -47,8 +47,8 @@ export const STRUCTURAL_TARGETS = ["parent", "legacyIds"] as const;
 /**
  * Supplementary targets: real `descriptions` columns that the date
  * machinery sets (`app/lib/import/date-parser.ts` spreads a parsed
- * `dateCertainty` into the assembled record — see `validate.ts`), not a
- * field any standard's section declares, but a legal bind target — a
+ * `dateCertainty` into the assembled record — see `validate.ts`), a
+ * legal bind target whether or not a standard's section declares it — a
  * migration whose dates arrive already parsed (the SBMAL master is the
  * motivating case) can land certainty directly via a vocabulary
  * transform instead of re-deriving it from free text. Standard-agnostic:
@@ -75,7 +75,7 @@ export const REQUIRED_TARGET = "referenceCode" as const;
 
 // Linker placeholders in a StandardConfig are not real description
 // columns and are out of scope for v1 imports (link-never-mint).
-const EXCLUDED_COLUMNS = new Set(["entities", "places"]);
+const EXCLUDED_COLUMNS = new Set(["entities", "places", "relatedDescriptions"]);
 
 /**
  * The ordered list of description fields bindable for a standard. The
@@ -83,7 +83,7 @@ const EXCLUDED_COLUMNS = new Set(["entities", "places"]);
  * structural pseudo-targets, then the supplementary targets.
  * Deduplicated defensively — a column appearing in two sections, or a
  * supplementary target a standard already declares as a section field
- * (ISAD(G) and RAD both declare `dateCertainty`), still yields one
+ * (all three declare `dateCertainty`), still yields one
  * target.
  */
 export function allowedTargetFields(standard: Standard): string[] {
@@ -125,4 +125,4 @@ export function isValidTarget(standard: Standard, target: string): boolean {
   return allowedTargetFields(standard).includes(target);
 }
 
-/* @version v0.8.0 */
+/* @version v0.12.0 */

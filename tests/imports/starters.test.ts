@@ -18,7 +18,7 @@
  * direct-copy projection, and a fully symmetric dry-run (zero unbound, zero
  * unrecognised).
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { describe, it, expect } from "vitest";
 import { parseCsv } from "../../app/lib/import/csv";
@@ -263,7 +263,7 @@ describe("canonical template - generated projection of the union schema", () => 
         ...CANONICAL_HEADER_SNAPSHOT[standard],
       ]);
     }
-    expect(CANONICAL_TEMPLATE_VERSION).toBe(4);
+    expect(CANONICAL_TEMPLATE_VERSION).toBe(5);
   });
 
   it("projects every header to a direct-copy binding (source === target)", () => {

@@ -30,7 +30,7 @@
  * page's own identity list is imported from the route as a value, not
  * duplicated, so a change there is a change here.
  *
- * @version v0.7.0
+ * @version v0.12.0
  */
 
 import { describe, it, expect } from "vitest";
@@ -114,36 +114,14 @@ describe("create form coverage — every level it offers is fillable", () => {
     }
   });
 
-  it("a column declared in two sections has exactly one required declaration", () => {
-    // A config may declare the same column twice on purpose — DACS
-    // puts `accessConditions` in both the conditions area and the
-    // rights area, under different labels. The edit page renders both;
-    // the create form must render ONE input per column, and it picks
-    // the declaration whose `requiredAt` is non-empty. If two
-    // declarations of the same column were both required, that pick
-    // would be arbitrary and the form would silently drop one label's
-    // meaning.
-    const ambiguous: string[] = [];
+  it("no standard declares a column twice", () => {
+    // The edit form renders an input for every declaration and the
+    // action reads the first of a name, so an edit made in a second
+    // copy would be lost.
     for (const config of CONFIGS) {
-      const requiredDecls = new Map<string, number>();
-      for (const section of config.sections) {
-        for (const field of section.fields) {
-          if (field.requiredAt.length === 0) continue;
-          requiredDecls.set(
-            field.column,
-            (requiredDecls.get(field.column) ?? 0) + 1,
-          );
-        }
-      }
-      for (const [column, n] of requiredDecls) {
-        if (n > 1) ambiguous.push(`${config.standard}.${column} (${n})`);
-      }
+      const columns = config.sections.flatMap((s) => s.fields.map((f) => f.column));
+      expect(columns.filter((c, i) => columns.indexOf(c) !== i), config.standard).toEqual([]);
     }
-    expect(
-      ambiguous,
-      `These columns carry more than one required declaration, so the create ` +
-        `form cannot tell which section owns the field:\n${ambiguous.join("\n")}`,
-    ).toEqual([]);
   });
 
   it("every level-required extra renders as a text input or a textarea", () => {
@@ -176,4 +154,4 @@ describe("create form coverage — every level it offers is fillable", () => {
   });
 });
 
-/* @version v0.7.0 */
+/* @version v0.12.0 */

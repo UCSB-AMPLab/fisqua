@@ -30,7 +30,7 @@
  * The export work reuses `generateCanonicalHeaders` / the direct-copy
  * projection here rather than re-deriving a second column contract.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 
 import type { Standard } from "../standards/types";
@@ -38,7 +38,7 @@ import type { ProfileBinding } from "./profile-schema";
 import { allowedTargetFields } from "./target-fields";
 
 /** Bumped only when a generated header set below changes (drift test guards). */
-export const CANONICAL_TEMPLATE_VERSION = 4;
+export const CANONICAL_TEMPLATE_VERSION = 5;
 
 /** The starter_key stamped on a minted canonical-template profile. */
 export const CANONICAL_STARTER_KEY = "fisqua-canonical";
@@ -93,13 +93,13 @@ export const CANONICAL_HEADER_SNAPSHOT: Readonly<Record<Standard, readonly strin
   ],
   dacs: [
     "referenceCode", "localIdentifier", "legacyIds", "title", "translatedTitle",
-    "descriptionLevel", "dateExpression", "dateStart", "dateEnd", "extent",
-    "repositoryId", "creatorDisplay", "adminBiogHistory", "provenance", "scopeContent",
+    "descriptionLevel", "dateExpression", "dateStart", "dateEnd", "dateCertainty",
+    "extent", "repositoryId", "creatorDisplay", "adminBiogHistory", "provenance", "scopeContent",
     "systemOfArrangement", "arrangement", "physicalCharacteristics", "accessConditions",
     "reproductionConditions", "language", "acquisitionInfo", "locationOfOriginals",
     "locationOfCopies", "relatedMaterials", "publicationNote", "findingAids", "notes",
     "internalNotes", "preferredCitation", "processingInfo", "iiifManifestUrl", "hasDigital",
-    "parent", "dateCertainty",
+    "parent",
   ],
   rad: [
     "title", "translatedTitle", "descriptionLevel", "referenceCode", "localIdentifier",

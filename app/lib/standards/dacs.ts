@@ -21,11 +21,10 @@
  *
  * Known limitation — DACS § 8.2 Rights Statements: Fisqua's union
  * schema dropped rights structured fields per the production audit
- * (0% populated in Neogranadina). The `rights` section in this config
- * is a pseudo-section satisfied via `accessConditions` narrative
- * free-text for v0.4. The renderer surfaces it under a rights-area
- * label override; per-standard locale overrides flag it as the
- * Rights Statements area for DACS tenants.
+ * (0% populated in Neogranadina), so this config has no rights section:
+ * rights statements are written in `accessConditions`, in the
+ * conditions of access section. A column is declared once, because the
+ * edit action reads one input per column.
  *
  * Schema-coverage note: DACS § 8.1 Description Control has no section
  * here. `descriptions` has no columns for its parts (sources used,
@@ -38,7 +37,7 @@
  *   Society of American Archivists — DACS, Chapter 1: Levels of
  *   Description and Required Elements (canonical online source).
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 
 import type { DescriptionLevel, StandardConfig } from "./types";
@@ -184,6 +183,7 @@ export const DACS_CONFIG: StandardConfig = {
         },
         { column: "dateStart", primitive: "date", requiredAt: requiredAtFor("dateStart") },
         { column: "dateEnd", primitive: "date", requiredAt: requiredAtFor("dateEnd") },
+        { column: "dateCertainty", primitive: "text", requiredAt: requiredAtFor("dateCertainty") },
         {
           column: "extent",
           primitive: "text",
@@ -306,6 +306,10 @@ export const DACS_CONFIG: StandardConfig = {
           hints: { rows: 4 },
           guidance: "6.3",
         },
+        // Links to related descriptions catalogued in Fisqua, beside the
+        // related materials text; a placeholder column like the
+        // linkers' (the links live in `description_links`).
+        { column: "relatedDescriptions", primitive: "description-linker", requiredAt: [] },
         {
           column: "publicationNote",
           primitive: "textarea",
@@ -350,20 +354,6 @@ export const DACS_CONFIG: StandardConfig = {
       ],
     },
     {
-      // DACS § 8 — Rights Statements (pseudo-section; see header
-      // known-limitation note). Renderer uses `accessConditions` here
-      // under a rights-area label override.
-      id: "rights",
-      fields: [
-        {
-          column: "accessConditions",
-          primitive: "textarea",
-          requiredAt: [],
-          hints: { rows: 4 },
-        },
-      ],
-    },
-    {
       // Project addition: ISAAR(CPF) entity linker.
       id: "entities",
       fields: [
@@ -389,4 +379,4 @@ export const DACS_CONFIG: StandardConfig = {
   requiredFieldsForLevel: (level) => DACS_REQUIRED_BY_LEVEL[level] ?? [],
 };
 
-/* @version v0.10.0 */
+/* @version v0.12.0 */
