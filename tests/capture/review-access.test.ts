@@ -18,6 +18,8 @@
  *   - the assigned reviewer, an admin and a steward each getting one
  *     token per delivery, and a federation staff grant let through, each asked for with the prefix
  *     `{tenant slug}/{deliveryId}/` read from D1, and the answer's shape;
+ *   - the person a page check is given to, or who reviews it, getting a
+ *     token for the delivery it covered only;
  *   - a query string on the request changing no prefix;
  *   - no token, key id or secret in anything logged;
  *   - a fetch that rejects before B2 answers, on the account
@@ -31,8 +33,9 @@
  *
  * Every value here is a test value: no real tenant, bucket, key or person.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
+import { giveQcReview } from "../helpers/qc-review";
 import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from "vitest";
 import { env } from "cloudflare:test";
 import { drizzle } from "drizzle-orm/d1";
@@ -47,8 +50,11 @@ import {
   DEFAULT_TEST_TENANT_ID,
   SECOND_TEST_TENANT_ID,
 } from "../helpers/db";
-import { createGrantUser, createTestUser } from "../helpers/auth";
+import { createGrantUser, createTestUser, storeAccess } from "../helpers/auth";
 import { makeUserContext } from "../helpers/context";
+import { seedProject } from "../helpers/project-volumes";
+import { racingAfter } from "../helpers/racing-d1";
+import { seedTaskRow } from "../helpers/task-envelope";
 import { insertRow, seedReceivedVolumes, seedTenantDestination, TEST_SECRET_PREFIX } from "../helpers/media-pipeline";
 import {
   ACCOUNT_TOKEN_TTL_MS,
@@ -253,7 +259,7 @@ async function reviewRun(
 
 async function person(opts: { tenantId?: string; isAdmin?: boolean; name?: string } = {}): Promise<User> {
   const row = await createTestUser({ tenantId: opts.tenantId, isAdmin: opts.isAdmin, name: opts.name });
-  return makeUserContext({ id: row.id, tenantId: row.tenantId, email: row.email, name: row.name, isAdmin: row.isAdmin });
+  return storeAccess(makeUserContext({ id: row.id, tenantId: row.tenantId, email: row.email, name: row.name, isAdmin: row.isAdmin, standing: "cataloguer" }));
 }
 
 async function tenantRow(id: string): Promise<Tenant> {
@@ -354,21 +360,9 @@ beforeEach(async () => {
     [volume.id, reviewer.id],
     [other.id, outsider.id],
   ]) {
-    await insertRow("capture_qc_reviewers", {
-      tenant_id: DEFAULT_TEST_TENANT_ID,
-      pipeline_volume_id: volumeId,
-      reviewer_id: reviewerId,
-      assigned_by: admin.id,
-      assigned_at: T0,
-    });
+    await giveQcReview({ tenantId: DEFAULT_TEST_TENANT_ID, volumeId, userId: reviewerId, assignedBy: admin.id });
   }
-  await insertRow("capture_qc_reviewers", {
-    tenant_id: SECOND_TEST_TENANT_ID,
-    pipeline_volume_id: remote.volumes[0].id,
-    reviewer_id: otherAdmin.id,
-    assigned_by: otherAdmin.id,
-    assigned_at: T0,
-  });
+  await giveQcReview({ tenantId: SECOND_TEST_TENANT_ID, volumeId: remote.volumes[0].id, userId: otherAdmin.id });
 
   world = {
     b2: fakeB2(),
@@ -412,6 +406,34 @@ describe("refusals", () => {
     expect(await access({ user: world.outsider })).toMatchObject({ status: 403, json: null });
     // The reviewer of one volume is not the reviewer of another.
     expect((await access({ user: world.reviewer, volumeId: world.otherVolumeId })).status).toBe(403);
+    expect(world.b2.calls).toEqual([]);
+  });
+
+  it("asks for no token when the access is taken away before the deliveries are chosen", async () => {
+    const statement = (q: string) => /superseded/.test(q) || /from "capture_deliveries"/.test(q);
+    const late = async (user: User, change: () => Promise<unknown>) => {
+      // The change is made once the volume has been read, with the person's access.
+      const raced = racingAfter((q) => /pipeline_volumes/.test(q) && !statement(q), async () => void (await change()));
+      const out = await access({ user, deps: { db: drizzle(raced.db) } });
+      expect(raced.fired()).toBe(true);
+      return out;
+    };
+    const run = (sql: string, id: string) => env.DB.prepare(sql).bind(id).run();
+    const steward = await createGrantUser("steward");
+    expect((await access({ user: steward })).status).toBe(200);
+    world.b2.calls.length = 0;
+    expect((await late(world.reviewer, () => run("UPDATE tasks SET assignee_id = NULL, state = 'backlog', assigned_by = NULL, assigned_at = NULL WHERE assignee_id = ?", world.reviewer.id))).status).toBe(403);
+    expect((await late(world.admin, () => run("UPDATE users SET is_admin = 0 WHERE id = ?", world.admin.id))).status).toBe(403);
+    // Named on the review, with no standing left.
+    await env.DB.prepare("UPDATE tasks SET assignee_id = ?, state = 'assigned', assigned_by = ?, assigned_at = 1 WHERE kind = 'capture.qc' AND state = 'backlog'").bind(world.reviewer.id, world.admin.id).run();
+    expect((await access({ user: world.reviewer })).status).toBe(200);
+    world.b2.calls.length = 0;
+    expect((await access({ user: { ...world.reviewer, standing: null } })).status).toBe(403);
+    await run("UPDATE tasks SET assignee_id = NULL, state = 'backlog', assigned_by = NULL, assigned_at = NULL WHERE assignee_id = ?", world.reviewer.id);
+    // The review is still theirs; their place in the federation is not.
+    const staff: User = { ...(await createGrantUser("staff")), standing: "cataloguer" };
+    await env.DB.prepare("UPDATE tasks SET assignee_id = ?, state = 'assigned', assigned_by = ?, assigned_at = 1 WHERE kind = 'capture.qc' AND state = 'backlog'").bind(staff.id, world.admin.id).run();
+    expect((await late(staff, () => run("DELETE FROM federation_memberships WHERE user_id = ?", staff.id))).status).toBe(403);
     expect(world.b2.calls).toEqual([]);
   });
 
@@ -548,6 +570,32 @@ describe("tokens", () => {
     });
   }
 
+  it("gives a person of a page check the delivery it covered only, and one who also reviews the captures every delivery", async () => {
+    const projectId = await seedProject(world.admin.id);
+    const [{ run_id: runId }] = (await env.DB.prepare("SELECT run_id FROM capture_review_runs WHERE delivery_id = ?").bind(world.current).all<Json>()).results;
+    const receivedAt = async (id: string) => Number((await env.DB.prepare("SELECT received_at AS at FROM capture_deliveries WHERE id = ?").bind(id).first<Json>())!.at);
+    const pageCheck = async (deliveryId: string, over: Json) => {
+      const id = crypto.randomUUID();
+      await insertRow("pipeline_page_checks", { id, tenant_id: DEFAULT_TEST_TENANT_ID, pipeline_volume_id: world.volumeId, run_id: runId, outcome: "accepted", finished_at: T0, created_at: await receivedAt(deliveryId) });
+      await seedTaskRow({ projectId, originUserId: world.admin.id, kind: "capture.page-check", subjectType: "page_check", subjectId: id, state: "in_review", reviewRequired: true, assigneeId: world.outsider.id, ...over } as any);
+    };
+    const given = async (user: User) => {
+      const res = await access({ user });
+      return res.status === 200 ? res.json!.deliveries.map((d: Json) => d.deliveryId) : res.status;
+    };
+    const [first, second] = [await person({ name: "First" }), await person({ name: "Second" })];
+    await pageCheck(world.older[1], { reviewerId: first.id });
+    await pageCheck(world.current, { reviewerId: second.id });
+    expect(await given(first)).toEqual([world.older[1]]);
+    expect(await given(second)).toEqual([world.current]);
+    // Who did both has both; the reviewer of the captures, and an admin, keep every one.
+    expect(await given(world.outsider)).toEqual([world.older[1], world.current]);
+    await pageCheck(world.older[0], { reviewerId: world.reviewer.id });
+    const every = [...world.older, world.current];
+    expect([await given(world.reviewer), await given(world.admin)]).toEqual([every, every]);
+    expect(await given(await person({ name: "Third" }))).toBe(403);
+  });
+
   it("counts expires from before the first download authorisation, however long the requests take", async () => {
     // Every B2 call takes ten seconds on the fake clock.
     world.b2.onCall = () => {
@@ -653,4 +701,4 @@ describe("the route", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.12.0

@@ -14,11 +14,12 @@
  *
  * Every value here is a test value.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { sqliteTable, text } from "drizzle-orm/sqlite-core";
 import { env } from "cloudflare:test";
+import { storeAccess } from "../helpers/auth";
 import { applyMigrations, cleanDatabase, DEFAULT_TEST_TENANT_ID } from "../helpers/db";
 import { fixtureAfterKind, fixtureKind, setFixtureDone } from "../helpers/task-kinds";
 import { buildRegistry, type KindRegistry } from "../../app/lib/tasks/registry.server";
@@ -363,7 +364,7 @@ describe("doing and reviewing tasks", () => {
   });
 
   it("with the volunteers switch off, a volunteer who leads the project still releases, reassigns and withdraws their own task, but cannot start it", async () => {
-    const volLead: TaskActor = { ...w.vol, leadOf: new Set([w.projectId]) };
+    const volLead = await storeAccess<TaskActor>({ ...w.vol, leadOf: new Set([w.projectId]) });
     const off = { tenant: { volunteersEnabled: false } };
     const released = await given(volLead, { descId: w.descId });
     expect(await startTask(envCtx(volLead, off), { taskId: released, expectedWriteId: await writeIdOf(released) })).toEqual({ ok: false, reason: "volunteers_off" });
@@ -384,4 +385,4 @@ describe("doing and reviewing tasks", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.12.0

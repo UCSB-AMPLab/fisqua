@@ -84,7 +84,7 @@
  * for shared records, which is still every record in every federation
  * until one is explicitly claimed.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
 import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
@@ -92,6 +92,7 @@ import type { SQL } from "drizzle-orm";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import { entities, federations, places } from "../db/schema";
 import type { Tenant, User } from "../context";
+import { idsOf } from "./tasks/by-id";
 
 /** The two authority tables that carry an optional owner. */
 export type AuthorityTable = typeof entities | typeof places;
@@ -125,7 +126,7 @@ export function authorityScope(
 ): SQL {
   const ownerArm = Array.isArray(owner)
     ? owner.length > 0
-      ? or(isNull(table.tenantId), inArray(table.tenantId, owner as string[]))
+      ? or(isNull(table.tenantId), inArray(table.tenantId, sql`(${idsOf(owner as string[])})`))
       : isNull(table.tenantId)
     : or(isNull(table.tenantId), eq(table.tenantId, owner as string));
   return and(eq(table.federationId, federationId), ownerArm) as SQL;
@@ -259,4 +260,4 @@ export async function requireAuthorityMint(
   return owner;
 }
 
-// @version v0.9.0
+// @version v0.12.0

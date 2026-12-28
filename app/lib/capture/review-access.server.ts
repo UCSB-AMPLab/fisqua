@@ -13,14 +13,22 @@
  * `GET /admin/capture/volumes/:volumeId/review-access`. Its checks, in
  * order: the tenant has the digitization capability (a bare 404
  * otherwise); the volume belongs to the tenant (404
- * `volume_not_found`); the caller is the volume's assigned reviewer or
+ * `volume_not_found`); the caller is a person of the volume's capture QC
+ * review (`qcPersonOfVolumeSql`, read with the volume: the doer or
+ * named reviewer of the open review of its current delivery), has or
+ * reviews the task of a page check of the volume (`pageCheckPersonSql`,
+ * `checksToReview`), or
  * works in capture (`isQcWorker`: an admin of the tenant, its
  * digitization admin, a steward of its federation or a staff grant), as
  * for recording decisions (a bare 403 otherwise); the federation has a
  * review-tiles bucket, a valid secret prefix and both secrets of
  * Fisqua's share key on it, named by `reviewShareSecretNames` (409
  * `no_review_bucket` otherwise); and the volume has at least one
- * delivery whose tiles can be read (404 `no_review_tiles`). The answer
+ * delivery whose tiles can be read (404 `no_review_tiles`). Someone
+ * admitted by page checks alone is given only the deliveries those
+ * checks covered (`checkedDeliveries`). The access found is asked again
+ * in the query that chooses the prefixes (`readableReviewDeliveries`), so
+ * no token is asked for on access lost since. The answer
  * is `{downloadUrl, bucket, expires, deliveries: [{deliveryId, prefix,
  * authorizationToken, current}]}`, with `Cache-Control: no-store`.
  *
@@ -76,10 +84,10 @@
  * status codes, with `transport` for a call that got no answer: never a
  * token, a key id, a response body or an error message.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
-import { and, asc, eq, sql } from "drizzle-orm";
+import { and, asc, eq, sql, type SQL } from "drizzle-orm";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import { captureDeliveries, pipelineVolumes } from "../../db/schema";
 import type { Tenant, User } from "../../context";
@@ -90,7 +98,10 @@ import {
   reviewShareSecretNames,
   SECRET_PREFIX_PATTERN,
 } from "../pipeline/tenant-destination.server";
-import { isQcWorker, readReviewerId } from "./qc.server";
+import { checksToReview } from "../pipeline/page-check.server";
+import { accessHeldSql } from "../privilege-guards.server";
+import { qcWorkerHeld } from "./qc.server";
+import { pageCheckPersonSql, qcPersonHeldSql, qcPersonOfVolumeSql } from "./qc-people.server";
 
 /** How long a download authorisation token lasts, in seconds. */
 export const REVIEW_ACCESS_SECONDS = 3600;
@@ -292,32 +303,43 @@ export async function accountFor(
 /**
  * The volume's deliveries whose review tiles can be read, oldest first:
  * the current `registered` one and the earlier `superseded` ones, each
- * with a review run that reported `review_ready` and no purge of its
- * prefix recorded.
+ * with a review run that reported `review_ready` and whose tiles no
+ * purge has been recorded for. `allowed` is `stillAllowed`, read with
+ * each.
  */
 export async function readableReviewDeliveries(
   db: DrizzleD1Database<any>,
   tenantId: string,
   volumeId: string,
-): Promise<Array<{ id: string; current: boolean }>> {
+  stillAllowed: SQL = sql`1`,
+): Promise<Array<{ id: string; current: boolean; allowed: boolean }>> {
   const rows = await db
-    .select({ id: captureDeliveries.id, state: captureDeliveries.state })
+    .select({ id: captureDeliveries.id, state: captureDeliveries.state, allowed: sql<number>`${stillAllowed}` })
     .from(captureDeliveries)
     .where(
       and(
         eq(captureDeliveries.tenantId, tenantId),
         eq(captureDeliveries.pipelineVolumeId, volumeId),
         sql`EXISTS (SELECT 1 FROM capture_review_runs rr WHERE rr.tenant_id = ${tenantId}
-          AND rr.delivery_id = ${captureDeliveries.id} AND rr.status = 'review_ready')`,
-        sql`NOT EXISTS (SELECT 1 FROM capture_review_runs pr WHERE pr.tenant_id = ${tenantId}
-          AND pr.delivery_id = ${captureDeliveries.id} AND pr.purge_status IS NOT NULL)`,
+          AND rr.delivery_id = ${captureDeliveries.id} AND rr.status = 'review_ready' AND rr.purge_status IS NULL)`,
       ),
     )
     .orderBy(asc(captureDeliveries.seq))
     .all();
   return rows
     .filter((r) => r.state === "registered" || r.state === "superseded")
-    .map((r) => ({ id: r.id, current: r.state === "registered" }));
+    .map((r) => ({ id: r.id, current: r.state === "registered", allowed: Number(r.allowed) === 1 }));
+}
+
+/** The deliveries covered by the volume's page checks that the person has, had or may review: for each, the last one received by the time it was opened. */
+async function checkedDeliveries(db: DrizzleD1Database<any>, tenant: Tenant, user: User, volumeId: string): Promise<Set<string>> {
+  const checks = await db.all<{ id: string; person: number; delivery_id: string | null }>(sql`SELECT c.id, ${pageCheckPersonSql(tenant.id, sql`c.id`, user.id)} AS person,
+      (SELECT d.id FROM capture_deliveries d WHERE d.tenant_id = c.tenant_id AND d.pipeline_volume_id = c.pipeline_volume_id
+        AND d.state IN ('registered','superseded') AND d.received_at <= c.created_at ORDER BY d.seq DESC LIMIT 1) AS delivery_id
+    FROM pipeline_page_checks c WHERE c.tenant_id = ${tenant.id} AND c.pipeline_volume_id = ${volumeId}`);
+  const others = checks.filter((c) => Number(c.person) !== 1).map((c) => c.id);
+  const reviews = others.length > 0 ? await checksToReview(db, tenant, user, others) : new Set<string>();
+  return new Set(checks.flatMap((c) => (c.delivery_id !== null && (Number(c.person) === 1 || reviews.has(c.id)) ? [c.delivery_id] : [])));
 }
 
 // ---------------------------------------------------------------------------
@@ -333,17 +355,24 @@ export async function reviewAccessLoader(
   requireCapability(tenant, "digitization");
   const { db } = deps;
 
+  // The volume, with whether the user is a person of the open review of
+  // its current delivery, read together.
   const volume = await db
-    .select({ id: pipelineVolumes.id })
+    .select({
+      id: pipelineVolumes.id,
+      person: sql<number>`${qcPersonOfVolumeSql(tenant.id, sql`${pipelineVolumes.id}`, user.id)}`,
+    })
     .from(pipelineVolumes)
     .where(and(eq(pipelineVolumes.tenantId, tenant.id), eq(pipelineVolumes.id, volumeId)))
     .get();
   if (!volume) return refusal(404, "volume_not_found");
 
-  const reviewerId = await readReviewerId(db, tenant.id, volumeId);
-  if (reviewerId !== user.id && !(await isQcWorker(db, tenant, user))) {
-    throw new Response(null, { status: 403 });
-  }
+  // Null is every delivery.
+  // Someone with no standing in effect is no longer a person of the review or of a check.
+  const person = user.standing !== null && Number(volume.person) === 1;
+  const worker = person ? null : await qcWorkerHeld(db, tenant, user);
+  const checked = person || worker ? null : await checkedDeliveries(db, tenant, user, volumeId);
+  if (checked?.size === 0) throw new Response(null, { status: 403 });
 
   const federation = await readTenantFederation(db, tenant);
   const bucket = federation?.pipelineReviewTilesBucket?.trim() || null;
@@ -356,7 +385,17 @@ export async function reviewAccessLoader(
   const secretKey = readSecret(deps.env, names.secretKey);
   if (keyId === undefined || secretKey === undefined) return refusal(409, "no_review_bucket");
 
-  const readable = await readableReviewDeliveries(db, tenant.id, volumeId);
+  // The access found above, asked again with the deliveries: the review's
+  // person or the worker, or, for page checks, still a person of the workspace.
+  const stillAllowed = person
+    ? qcPersonHeldSql(tenant, volumeId, user)
+    : accessHeldSql(tenant, worker ?? { userId: user.id, asRequester: true, standing: user.standing ?? "volunteer" });
+  const found = (await readableReviewDeliveries(db, tenant.id, volumeId, stillAllowed)).filter((d) => checked === null || checked.has(d.id));
+  if (found.some((d) => !d.allowed)) throw new Response(null, { status: 403 });
+  // Page checks are asked again too: one given to someone else since gives no tiles.
+  const still = checked === null ? null : await checkedDeliveries(db, tenant, user, volumeId);
+  const readable = found.filter((d) => still === null || still.has(d.id)).map(({ id, current }) => ({ id, current }));
+  if (found.length > 0 && readable.length === 0) throw new Response(null, { status: 403 });
   if (readable.length === 0) return refusal(404, "no_review_tiles");
   const prefixes = readable.map((d) => ({ ...d, prefix: `${tenant.slug}/${d.id}/` }));
 
@@ -406,4 +445,4 @@ export async function reviewAccessLoader(
   return unavailable();
 }
 
-// @version v0.9.0
+// @version v0.12.0
