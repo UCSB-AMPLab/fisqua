@@ -77,10 +77,10 @@
  * (`./statements.ts`, `./places.ts`); every ledger row takes the acting
  * user, and the run's clock (epoch ms) except a backfilled split's.
  *
- * The ledger row of moves that cite a decision (`./decisions.ts`)
- * carries it in its detail, as `decision`.
+ * The ledger row of moves that cite a query task (`./decisions.ts`)
+ * carries it in its detail, as `task`.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 
 import { authorityOperations } from "../../../app/db/schema";
@@ -349,17 +349,17 @@ export function buildLedgerStatements(
   plan: LedgerPlan,
   opts: {
     userId: string; now: number; federationId: string;
-    /** The decision a row cites (`./decisions.ts`): a ledger row of rows citing one carries it in its detail. */
+    /** The task a row cites (`./decisions.ts`): a ledger row of rows citing one carries it in its detail. */
     decisionOf?: (row: ChangeRow) => string | null;
   },
 ): LedgerBuild {
   const db = composer();
   const out: LedgerBuild = { before: [], writes: [], after: [], splits: 0, separates: 0 };
   const F = escapeSql(opts.federationId);
-  // A ledger row of rows that cite a decision (one decision for all, `./decisions.ts`) records it.
+  // A ledger row of rows that cite a task (one task for all, `./decisions.ts`) records it.
   const detailOf = (p: LedgerRowPlan) => {
-    const decision = opts.decisionOf?.(p.rows[0]) ?? null;
-    return decision ? { ...p.detail, decision } : p.detail;
+    const task = opts.decisionOf?.(p.rows[0]) ?? null;
+    return task ? { ...p.detail, task } : p.detail;
   };
   for (const part of chunks(plan.rows.map((p) => p.id), 200)) {
     out.before.push(guard(`NOT EXISTS (SELECT 1 FROM authority_operations WHERE id IN (${idList(part)}))`, "a ledger id the file writes is taken"));
@@ -395,4 +395,4 @@ export function buildLedgerStatements(
 /** Whether a row records a split or a separate. */
 export const isLedgerRowOp = isLedgerOp;
 
-// @version v0.10.0
+// @version v0.12.0

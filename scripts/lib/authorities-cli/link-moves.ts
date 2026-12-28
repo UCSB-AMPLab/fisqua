@@ -112,10 +112,10 @@
  * the values planned, each dropped link and relation side is gone, and
  * every changelog row is there.
  *
- * The changelog rows of a row that cites a decision carry it in
- * `decision_id` (`opts.decisionOf`, `./decisions.ts`).
+ * The changelog rows of a row that cites a query task carry it in
+ * `cited_task_id` (`opts.decisionOf`, `./decisions.ts`).
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 
 import { and, eq } from "drizzle-orm";
@@ -127,7 +127,7 @@ import { LINK_COLUMNS, junctionRowOf } from "../entity-merges";
 import { blank, sameNfc, text } from "../entity-splits";
 import { descriptionEntitySchema } from "../../../app/lib/validation/junctions";
 import { escapeSql } from "../sql";
-import { citing } from "../cli/decision-citations";
+import { citing } from "../cli/task-citations";
 import { LINK_MOVE_OPS, LINK_UPDATE_FIELDS, PLACE_LINK_UPDATE_FIELDS, targetCodes, type ChangeRow } from "./change-file";
 import { isAttributionCertainty } from "../../../app/lib/validation/enums";
 import type { JunctionRow } from "../../../app/lib/pair-merge.server";
@@ -677,7 +677,7 @@ export function buildLinkMoveStatements(
   state: LinkMovesState,
   opts: {
     userId: string; now: number; tenantId: string; actedAs?: ChangelogActedAs | null;
-    /** The decision a row cites, which the changelog rows it writes carry (`./decisions.ts`). */
+    /** The task a row cites, which the changelog rows it writes carry (`./decisions.ts`). */
     decisionOf?: (row: ChangeRow) => string | null;
   },
 ): LinkMovesBuild {
@@ -825,4 +825,4 @@ export function buildLinkMoveStatements(
 /** Whether a row is a link move or drop. */
 export const isLinkMoveOp = (op: string) => (LINK_MOVE_OPS as readonly string[]).includes(op);
 
-// @version v0.11.0
+// @version v0.12.0

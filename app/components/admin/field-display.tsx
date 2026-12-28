@@ -13,7 +13,11 @@
  * this module is the single source and `places` now shares the
  * predicate rather than duplicating the inline check.
  *
- * @version v0.4.1
+ * `queryField` names the field's column when a query may be raised on
+ * a passage of its value: the value is then marked with
+ * `data-query-field` for `RaiseQueryArea`, and keeps its line breaks.
+ *
+ * @version v0.12.0
  */
 
 /**
@@ -32,16 +36,21 @@ export function isDisplayableFieldValue(
 export function FieldDisplay({
   label,
   value,
+  queryField,
 }: {
   label: string;
   value: string | number | null | undefined;
+  /** The field's column, when a query may be raised on a passage of its value. */
+  queryField?: string;
 }) {
   return (
     <div>
       <p className="text-xs text-stone-500">{label}</p>
-      <p className="text-sm text-stone-700">
+      <p className="whitespace-pre-wrap text-sm text-stone-700" data-query-field={queryField && isDisplayableFieldValue(value) ? queryField : undefined}>
         {isDisplayableFieldValue(value) ? String(value) : "—"}
       </p>
     </div>
   );
 }
+
+// @version v0.12.0

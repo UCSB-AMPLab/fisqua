@@ -33,7 +33,7 @@
  *     value refused at plan; compared, written, journaled as a boolean,
  *     read back and run again as the other fields are.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { describe, it, expect } from "vitest";
 import { DatabaseSync } from "node:sqlite";
@@ -66,7 +66,7 @@ CREATE TABLE users (id TEXT PRIMARY KEY, email TEXT, name TEXT, tenant_id TEXT, 
 ${descriptionsDdl()}CREATE TABLE drafts (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, record_id TEXT NOT NULL, record_type TEXT NOT NULL, user_id TEXT NOT NULL,
   snapshot TEXT NOT NULL, updated_at INTEGER NOT NULL);
 CREATE TABLE changelog (id TEXT PRIMARY KEY, record_id TEXT NOT NULL, record_type TEXT NOT NULL, user_id TEXT NOT NULL, note TEXT,
-  diff TEXT NOT NULL, run_id TEXT, kind TEXT NOT NULL DEFAULT 'update', created_at INTEGER NOT NULL, acted_as TEXT, decision_id TEXT, task_id TEXT, reviewed_by TEXT);
+  diff TEXT NOT NULL, run_id TEXT, kind TEXT NOT NULL DEFAULT 'update', created_at INTEGER NOT NULL, acted_as TEXT, decision_id TEXT, task_id TEXT, reviewed_by TEXT, cited_task_id TEXT);
 CREATE VIRTUAL TABLE descriptions_fts USING fts5(reference_code, title, scope_content, notes, legacy_ids, tokenize='unicode61');
 CREATE TRIGGER descriptions_fts_ai AFTER INSERT ON descriptions BEGIN
   INSERT INTO descriptions_fts(rowid, reference_code, title, scope_content, notes, legacy_ids)
@@ -346,13 +346,13 @@ describe("the writes", () => {
     expect(desc(db, D1.id).updated_at).toBe(NOW + 11);
   });
 
-  it("leaves an autosaved draft alone and reports it", async () => {
+  it("leaves autosaved drafts alone and reports each", async () => {
     const db = database();
-    db.exec(`INSERT INTO drafts VALUES ('dr-1', '${TENANT}', '${D1.id}', 'description', 'user_002', '{}', 77)`);
+    db.exec(`INSERT INTO drafts VALUES ('dr-1', '${TENANT}', '${D1.id}', 'description', 'user_002', '{}', 77), ('dr-2', '${TENANT}', '${D1.id}', 'description', 'user_003', '{}', 78)`);
     const { report } = await run(db, [row(D1, "title", realCedula(D1.title))], { apply: true });
     expect(report.outcome).toBe("verified");
-    expect(report.drafts).toEqual([{ code: D1.code, id: D1.id, userId: "user_002", updatedAt: 77 }]);
-    expect(all(db, "SELECT count(*) AS n FROM drafts")[0].n).toBe(1);
+    expect(report.drafts).toEqual([{ code: D1.code, id: D1.id, userId: "user_002", updatedAt: 77 }, { code: D1.code, id: D1.id, userId: "user_003", updatedAt: 78 }]);
+    expect(all(db, "SELECT count(*) AS n FROM drafts")[0].n).toBe(2);
   });
 });
 
@@ -395,7 +395,7 @@ describe("refusals", () => {
     ], { header: ["op", ...HEADER] });
     expect(reasons(report)).toBe([
       `${FILE} line 2: field "description_level" is not one of the editor's fields that update-field changes`,
-      `${FILE} line 3: op "delete-field" is not update-field, create-description, set-images, add-former-code, delete-description`,
+      `${FILE} line 3: op "delete-field" is not update-field, create-description, set-images, add-former-code, delete-description, add-description-link, drop-description-link`,
     ].join("\n"));
   });
 
@@ -534,7 +534,7 @@ describe("a run made again", () => {
       [{ title: { old: D1.title, new: "Otro título" } }, "new"],
     ] as const) {
       const db = database([{ ...D1, title: done }]);
-      db.exec(`INSERT INTO changelog VALUES ('${id}', '${D1.id}', 'description', 'user_001', NULL, '${JSON.stringify(diff)}', NULL, 'update', 1, NULL, NULL, NULL, NULL)`);
+      db.exec(`INSERT INTO changelog VALUES ('${id}', '${D1.id}', 'description', 'user_001', NULL, '${JSON.stringify(diff)}', NULL, 'update', 1, NULL, NULL, NULL, NULL, NULL)`);
       const { report } = await run(db, [row(D1, "title", done)]);
       expect(report.rows[0].status, why).toBe("refused");
       expect(reasons(report), why).toBe(
@@ -547,7 +547,7 @@ describe("a run made again", () => {
     const id = await descriptionJournalId(TENANT, FILE, D1.id);
     const db = database([{ ...D1, title: realCedula(D1.title) }]);
     const diff = { scopeContent: { old: D1.scope, new: "x" } };
-    db.exec(`INSERT INTO changelog VALUES ('${id}', '${D1.id}', 'description', 'user_001', NULL, '${JSON.stringify(diff)}', NULL, 'update', 1, NULL, NULL, NULL, NULL)`);
+    db.exec(`INSERT INTO changelog VALUES ('${id}', '${D1.id}', 'description', 'user_001', NULL, '${JSON.stringify(diff)}', NULL, 'update', 1, NULL, NULL, NULL, NULL, NULL)`);
     const { report } = await run(db, [row(D1, "title", realCedula(D1.title))]);
     expect(reasons(report)).toBe("");
     expect(report.rows[0].status).toBe("same");
@@ -728,7 +728,7 @@ describe("between the plan and the write", () => {
 
   it("aborts when a changelog row the file writes appears", async () => {
     const id = await descriptionJournalId(TENANT, FILE, D1.id);
-    expect(await failingGuards(database(), (d) => d.exec(`INSERT INTO changelog VALUES ('${id}', '${D1.id}', 'description', 'user_001', NULL, '{}', NULL, 'update', 1, NULL, NULL, NULL, NULL)`)))
+    expect(await failingGuards(database(), (d) => d.exec(`INSERT INTO changelog VALUES ('${id}', '${D1.id}', 'description', 'user_001', NULL, '{}', NULL, 'update', 1, NULL, NULL, NULL, NULL, NULL)`)))
       .toEqual(["a changelog row the file writes is already there"]);
   });
 
@@ -838,4 +838,4 @@ describe("who acts on a member workspace", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.12.0

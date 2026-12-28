@@ -17,7 +17,7 @@
  *
  * Every value here is a test value.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll } from "vitest";
 import { env } from "cloudflare:test";
@@ -68,11 +68,15 @@ describe("migration 0127 under D1", () => {
     for (const statement of migrationStatements("0140_task_envelope.sql").filter((q) => /^(ALTER TABLE|CREATE INDEX) changelog|ON changelog\(/.test(q))) {
       await run(statement);
     }
+    // 0151 adds cited_task_id last; its changelog statements run here too.
+    for (const statement of migrationStatements("0151_query_tasks.sql").filter((q) => /^(ALTER TABLE|CREATE INDEX) changelog|ON changelog\(/.test(q))) {
+      await run(statement);
+    }
   });
 
   it("writes no row, and leaves the table as the test mirror creates it", async () => {
     const after = (await env.DB.prepare("SELECT * FROM changelog").all()).results;
-    expect(after).toEqual(before.map((r) => ({ ...r, acted_as: null, decision_id: null, task_id: null, reviewed_by: null })));
+    expect(after).toEqual(before.map((r) => ({ ...r, acted_as: null, decision_id: null, task_id: null, reviewed_by: null, cited_task_id: null })));
     expect(await columns()).toEqual(mirror.columns);
     expect(await tableSql()).toBe(mirror.sql);
   });
@@ -96,4 +100,4 @@ describe("migration 0127 under D1", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.12.0

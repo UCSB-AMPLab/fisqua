@@ -36,8 +36,8 @@
  *                D1, and `gender` (blank: NULL; only on a person), `qualified_name`
  *                (blank: NULL) and `known_only_from_relation` (`0`, `1`
  *                or blank for 0). It gets a `create` changelog row with
- *                the record's columns (`createSnapshotDiff`), as an
- *                accepted pending decision's mint writes it; the editor's create
+ *                the record's columns (`createSnapshotDiff`), as
+ *                every new record does; the editor's create
  *                writes no ledger row, and none is written.
  * add-link       a link from `entity` (an existing code, in scope and
  *                not merged away, or `new:<key>`) to the tenant's
@@ -142,13 +142,13 @@
  * description of the acting tenant (`tenantLinkGuards`, a constant, not
  * a value read).
  *
- * The changelog rows of a row that cites a decision carry it in
- * `decision_id` (`opts.decisionOf`, `./decisions.ts`).
+ * The changelog rows of a row that cites a query task carry it in
+ * `cited_task_id` (`opts.decisionOf`, `./decisions.ts`).
  *
  * A record created by the file takes the actor as `created_by` and
  * `updated_by` (migration 0137), and its `create` row's snapshot holds both.
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 
 import { changelog, descriptionEntities, descriptionPlaces, entities, type ChangelogActedAs } from "../../../app/db/schema";
@@ -160,7 +160,7 @@ import { newRecordId, readerDb, recordValuesOf, type RowReader } from "../author
 import { chunks, composer, guard, idList, matchingGuards, render, storedValue, typed } from "../authority-merges";
 import { blank, sameName, text } from "../entity-splits";
 import { escapeSql } from "../sql";
-import { citing } from "../cli/decision-citations";
+import { citing } from "../cli/task-citations";
 import { ADDITION_OPS, ATTRIBUTE_COLUMN, AuthoritiesStop, type ChangeRow, type Op } from "./change-file";
 import { PLACE_NAMESPACES, changedSince, tenantLinkGuards } from "./places";
 import { appendAll } from "../arrays";
@@ -953,7 +953,7 @@ export function buildAdditionStatements(
   state: AdditionsState,
   opts: {
     userId: string; now: number; tenantId: string; federationId: string; owner: string | null; recordColumns: readonly string[]; actedAs?: ChangelogActedAs | null;
-    /** The decision a row cites, which the changelog rows it writes carry (`./decisions.ts`). */
+    /** The task a row cites, which the changelog rows it writes carry (`./decisions.ts`). */
     decisionOf?: (row: ChangeRow) => string | null;
   },
 ): AdditionsBuild {
@@ -1103,4 +1103,4 @@ export function buildAdditionStatements(
 /** Whether a row is an addition. */
 export const isAdditionOp = (op: string): op is Op => (ADDITION_OPS as readonly string[]).includes(op);
 
-// @version v0.11.0
+// @version v0.12.0

@@ -1,10 +1,11 @@
 /**
- * Scripts — checking a query's crops against their manifests and images
+ * IIIF — checking a query's crops against their manifests and images
  *
  * This module deals with the crop check for a cataloguing query's crops
- * (`CropCheck`). No command calls it: the decisions queue holds no
- * queries since migration 0135, and the check is kept for the task
- * system's reading and name-form kinds, which file the same crops.
+ * (`CropCheck`). Filing a reading or name-form query task runs it, from
+ * the app (a query raised on a passage) and from the command line that
+ * files queries in bulk (`fisqua queries file`), which imports it from
+ * here.
  *
  * A crop names a page image by its manifest, its canvas and the
  * canvas's IIIF image service, and a box on the image. `cropCheck(fetchJson)` gives the check, which
@@ -51,12 +52,12 @@
  * `fetchJsonOverHttp` is the fetcher for a real run: a GET with a
  * 30-second limit, refusing a status other than 2xx.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 
-import { canvasImageServices, parseImageInfo, presentationVersion, type ImageInfo } from "../../../app/lib/iiif.server";
-import type { Region } from "../../../app/lib/iiif-region";
-import { storedCropSchema, type QueryCrop, type StoredCrop } from "../../../app/lib/decisions/queries/schemas";
+import { canvasImageServices, parseImageInfo, presentationVersion, type ImageInfo } from "./iiif.server";
+import type { Region } from "./iiif-region";
+import { storedCropSchema, type QueryCrop, type StoredCrop } from "./decisions/queries/schemas";
 
 export interface CropCheckResult {
   /** An empty list passes the crops. */
@@ -205,4 +206,4 @@ export function cropCheck(fetchJson: FetchJson): CropCheck {
   };
 }
 
-// @version v0.10.0
+// @version v0.12.0
