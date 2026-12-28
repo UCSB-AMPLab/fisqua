@@ -5,10 +5,12 @@
  * collaborative-cataloguing admin tab strip — Projects, Team, and
  * Promote — that anchors the `/admin/cataloguing/*` surface.
  *
- * @version v0.3.0
+ * @version v0.12.0
  */
 export default {
   tab_projects: "Projects",
   tab_team: "Team",
-  tab_promote: "Promote",
+  tab_promote: "Create descriptions",
 } as const;
+
+// @version v0.12.0

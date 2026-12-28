@@ -3,9 +3,9 @@
  *
  * This layout is the parent route for the cataloguing admin subsection in the sidebar.
  * Holds the guard, `requireCollabAdmin`, that admits cataloguing
- * admins, tenant admins and superadmins to Projects, Team and Promote
- * (Promote adds its own super-admin check). Renders the active child
- * route through `<Outlet />`.
+ * admins, tenant admins and superadmins to Projects and Team. Create
+ * descriptions sits outside it, with its own checks. Renders the active
+ * child route through `<Outlet />`.
  *
  * Capability gate. The first data-access action in the loader is
  * `requireWorkSystem(tenant)`, which throws a bare
@@ -18,7 +18,7 @@
  * prior tenant configuration) cannot reach the cataloguing surface
  * either.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 
 import { Outlet } from "react-router";
@@ -45,4 +45,4 @@ export default function AdminCataloguingLayout() {
   );
 }
 
-// @version v0.10.0
+// @version v0.12.0

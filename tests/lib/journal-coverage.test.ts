@@ -39,10 +39,11 @@
  *
  * Mutation sites are grouped by their enclosing handler scope, and a
  * scope is compliant only if its count of journal-composer calls is >=
- * its mutation-statement count against journaled tables. Four
+ * its mutation-statement count against journaled tables. Five
  * composers count: `composeJournalEntry(`, `composeStoredLinkJournal(`
- * (link and unlink rows read from the stored junction row inside the
- * batch), `composeGuardedJournalEntry(` (a row written only when the
+ * and `composeStoredDescriptionLinkJournal(` (link and unlink rows read
+ * from the stored junction or pair row inside the batch),
+ * `composeGuardedJournalEntry(` (a row written only when the
  * write's guard holds) and `composeMatchedRecordJournal(` (one update
  * row per record a set-based UPDATE writes), all from
  * `app/lib/stewardship.server.ts`; and, in the command line's scripts
@@ -95,11 +96,12 @@
  * is structural (a parent's child count, a subtree's cached root and
  * depth, a derived grouping key), housekeeping (the export's marks),
  * version moves that write no field of the rows they move, and the
- * promote pipeline, which is to become a run. Reviewers: adding to
+ * creation of descriptions from a volume's entries, whose set-based
+ * journal rows the scanner does not count. Reviewers: adding to
  * this list is a deliberate decision - each entry must justify why the
  * site does not journal.
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 import { describe, it, expect } from "vitest";
 
@@ -134,6 +136,7 @@ const JOURNALED_TABLES: ReadonlyArray<{ drizzle: string; raw: string }> = [
   { drizzle: "repositories", raw: "repositories" },
   { drizzle: "descriptionEntities", raw: "description_entities" },
   { drizzle: "descriptionPlaces", raw: "description_places" },
+  { drizzle: "descriptionLinks", raw: "description_links" },
 ];
 
 const DRIZZLE_TO_TABLE = new Map(
@@ -154,6 +157,7 @@ const RAW_TO_TABLE = new Map(
 const JOURNAL_MARKERS = [
   "composeJournalEntry(",
   "composeStoredLinkJournal(",
+  "composeStoredDescriptionLinkJournal(",
   "composeGuardedJournalEntry(",
   "composeMatchedRecordJournal(",
 ];
@@ -186,6 +190,9 @@ const S = "../../scripts/";
  * across app/routes + app/lib.
  */
 const ALLOWLIST: ReadonlyArray<AllowlistEntry> = [
+  // --- A proposed person's office term, named by the batch that creates
+  //     the person once the batch has written or found the term.
+  { key: `${P}lib/tasks/new-record.server.ts|update|entities`, count: 1, reason: "Links a record the same batch creates (and journals with its create row, primary function text included) to its office's term, read by subquery as the batch runs; derived. The create and update rows both leave primaryFunctionId out: the office text is journalled, the term link is not." },
   // --- The duplicate recheck's derived grouping key.
   { key: `${P}lib/duplicate-recheck.server.ts|updateRaw|entities`, count: 1, reason: "The recheck job's write of name_key, the normalised display name it groups records by - a derived index key, NOT journaled content." },
 
@@ -204,11 +211,12 @@ const ALLOWLIST: ReadonlyArray<AllowlistEntry> = [
   { key: `${P}routes/_auth.admin.vocabularies.functions.$id.tsx|update|entities`, count: 1, reason: "A save that renames the term moves its entities' versions; no entity field is written, so there is no diff to journal." },
   { key: `${P}routes/_auth.admin.vocabularies.functions.tsx|update|entities`, count: 1, reason: "A rename from the term list moves the versions of the entities whose primary function is the term; no entity field is written, so there is no diff to journal." },
 
-  // --- Promote pipeline: crowdsourced entry -> published description.
-  //     A bulk write path that predates the journal; folds into the
-  //     import/run model in stage 4 (spec §5).
-  { key: `${P}lib/promote/promote.server.ts|insert|descriptions`, count: 1, reason: "Promote creates a published description from a crowdsourced entry; no create row today. Stage 4 (becomes a run)." },
-  { key: `${P}lib/promote/promote.server.ts|update|descriptions`, count: 1, reason: "Promote back-links the source entry / structural fixup; un-journaled today. Stage 4." },
+  // --- Description creation from a volume's entries: one set-based
+  //     INSERT of every description, journalled by one set-based
+  //     `create` row per description in the same batch (an
+  //     INSERT … SELECT into changelog, which the scanner does not pair).
+  { key: `${P}lib/promote/promote.server.ts|insert|descriptions`, count: 1, reason: "Creates the descriptions of a volume's entries in one set-based INSERT; the same batch writes one create row per description through a set-based changelog INSERT … SELECT, which this scanner does not count." },
+  { key: `${P}lib/promote/promote.server.ts|update|descriptions`, count: 3, reason: "The parent's child count and version, structural and derived; and manifest_pending cleared once a manifest is written, an operational mark that is not catalogue content. The one manifest-address change in the writer journals its update row." },
 
   // --- Export: the fonds descriptions step writes last_exported_at.
   //     Housekeeping write, not editorial content - not journaled by design.
@@ -242,7 +250,10 @@ const ALLOWLIST: ReadonlyArray<AllowlistEntry> = [
 
   // --- OCR ingest: the batch that replaces a description's pages moves
   //     its version. Page text is outside the journal by design.
-  { key: `${P}lib/ocr/ingest.server.ts|update|descriptions`, count: 1, reason: "Moves a description's updated_at in the batch that replaces its ocr_pages rows (outside the journal's scope), so the publish export sees the change; no description field is written, so there is no diff to journal." },
+  { key: `${P}lib/ocr/ingest.server.ts|update|descriptions`, count: 2, reason: "Moves a description's updated_at in the batch that replaces its ocr_pages rows, for a first publication and for a later one (outside the journal's scope), so the publish export sees the change; no description field is written, so there is no diff to journal." },
+
+  // --- A retake's page change, on the descriptions made from the volume.
+  { key: `${P}lib/pages/apply.server.ts|update|descriptions`, count: 2, reason: "Moves the updated_at of descriptions whose ocr_pages rows are copied again after a volume's pages change (outside the journal's scope), and sets manifest_pending while their manifests are rebuilt, an operational mark; no description field is written, so there is no diff to journal." },
 ];
 
 interface Violation {
@@ -684,4 +695,4 @@ describe("scanner unit tests (synthetic fixtures)", () => {
   });
 });
 
-// @version v0.11.0
+// @version v0.12.0
