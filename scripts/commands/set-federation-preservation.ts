@@ -23,7 +23,10 @@
  * (`Archivos Comunes/Imagenes/Preservación`), stored as given: a
  * leading or trailing slash, an empty, `.` or `..` segment and a
  * backslash are refused, never stripped. A bucket or secret prefix another federation records is
- * refused.
+ * refused, and so is a secret prefix whose runner secret names the spec
+ * validation rejects (`preservationSecretPrefixProblem` in
+ * `app/lib/pipeline/run-spec.ts`): one the runner keeps for itself, such
+ * as `GITHUB_ARCHIVE`, or one too long.
  *
  * A Dropbox root inside a team folder lies outside the personal space
  * of the account whose token the runner holds; rclone reaches it only
@@ -84,7 +87,7 @@
  * `--target` picks the database: `staging` (`--env staging`) or
  * `production`.
  *
- * @version v0.11.1
+ * @version v0.12.0
  */
 
 import { readFileSync } from "node:fs";
@@ -98,6 +101,7 @@ import {
   type Target,
 } from "../lib/tenant-storage";
 import { wranglerRows } from "../lib/capture-registration";
+import { preservationSecretPrefixProblem } from "../../app/lib/pipeline/run-spec";
 import { DROPBOX_ROOT_NAMESPACE_PATTERN, PRESERVATION_SECOND_COPY_TYPES } from "../../app/db/schema";
 import {
   DEFAULT_PRESERVATION_POLICY,
@@ -227,6 +231,14 @@ function checkValue(flag: string, column: DestinationColumn, value: string): str
     case "preservation_secret_prefix":
       if (!SECRET_PREFIX_PATTERN.test(value)) {
         throw new ProvisionStop(`${flag} must be a secret prefix of upper-case letters, digits and underscores: ${value}`);
+      }
+      {
+        // The spec validation's own rule, so a prefix set here never gives a spec it refuses.
+        const problem = preservationSecretPrefixProblem(value);
+        if (problem !== null) {
+          const why = problem === "secret_reserved" ? "names the runner keeps for itself" : "names too long or of the wrong form";
+          throw new ProvisionStop(`${flag} gives runner secret names the spec validation rejects (${problem}: ${why}): ${value}`);
+        }
       }
       return value;
   }
@@ -531,4 +543,4 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   });
 }
 
-// @version v0.11.1
+// @version v0.12.0

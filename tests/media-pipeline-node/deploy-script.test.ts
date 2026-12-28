@@ -38,7 +38,36 @@
  * limit refuses at once, and that staging runs the bin with no helper.
  * The real port is never bound here.
  *
- * @version v0.9.0
+ * The preservation hold: with pending migrations the script refuses
+ * and names `--apply-migrations`. With the flag, the stub answers each
+ * write with the outcome the test chose, and the suite checks that the
+ * script runs the checks, applies migration 0147 on its own (`d1
+ * execute --file`) when it is pending, sets the hold, applies the
+ * migrations, deploys and lifts the hold, in that order, on the
+ * target's database with CI=1 and, on staging, `--env staging`, the
+ * writes through wrangler's bin; that the hold statement records when
+ * and by whom; that a live export run stops it before any write; that
+ * a hold statement refused as overloaded is sent again; and that on
+ * each failure it stops, leaves the hold as it is, and prints the state
+ * of the database and the Worker and the command that lifts the hold.
+ * `--lift-hold` sends the lift alone, with no build, check or deploy.
+ * With nothing pending, the script reads the hold after the checks
+ * (through the read lock on production) and refuses to deploy while it
+ * is on, saying since when and by whom and naming the lift; a read that
+ * fails is sent again, and one it cannot read refuses. `--message`
+ * takes the next argument as its value whatever it looks like, and
+ * hands it to wrangler as `--message=<value>`. `--resume-held` runs
+ * whenever the hold is on: it applies any pending migrations under that
+ * hold, deploys, and lifts the generation it found, with no hold
+ * statement before the deploy, so after a partial apply it finishes the
+ * sequence without the hold ever being lifted in between; it is refused
+ * when the hold is off. Every failure after the hold is set names
+ * `--resume-held`, and none names a lift followed by an apply; a hold
+ * is stated as `set by <who> at <time>`. Every failure message is run
+ * against the state it leaves: each deploy command it names, run in that
+ * state, succeeds.
+ *
+ * @version v0.12.0
  */
 import { afterEach, describe, it, expect } from "vitest";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -139,7 +168,11 @@ describe("scripts/deploy.mjs refusals", () => {
 });
 
 /** What the stub wrangler does for `d1 migrations list`. */
-type Listing = { stdout: string; status: number; stderr?: string };
+type Listing = { stdout: string; status: number; stderr?: string; auto?: true };
+/** A hold statement or read the stub answers from the hold row it keeps, as D1 would. */
+const AUTO: Listing = { stdout: "", status: 0, auto: true };
+/** The hold's row, as the stub keeps it. */
+type HoldState = { held: number; generation: number; changed_at: number; changed_by: string } | null;
 
 const NONE_PENDING: Listing = {
   stdout: "Resource location: remote\n\n\u2705 No migrations to apply!\n",
@@ -174,6 +207,48 @@ const OVERLOADED: Listing = {
   status: 1,
 };
 
+/** What the stub wrangler answers a write with: `d1 migrations apply`, `d1 execute --file`, the hold statement, `deploy`. */
+type Writes = {
+  apply?: Listing | Listing[];
+  file?: Listing | Listing[];
+  hold?: Listing | Listing[];
+  deploy?: Listing | Listing[];
+  /** What a read of the hold answers: one listing of a row (or none) is the hold's starting state; a sequence is read as given. */
+  holdRead?: Listing | Listing[];
+  /** The hold's starting state, when `holdRead` does not give it. */
+  holdState?: HoldState;
+};
+const APPLIED: Listing = { stdout: "Migrations applied.\n", status: 0 };
+const EXECUTED: Listing = { stdout: JSON.stringify([{ results: [], success: true, meta: {} }]) + "\n", status: 0 };
+const DEPLOYED: Listing = { stdout: "Deployed.\n", status: 0 };
+/** The read of the hold with the row `row`, or with no row. Passed alone as `holdRead`, it is the hold's starting state. */
+function holdRow(row?: { held: number; generation?: number; changed_at: number; changed_by: string }): Listing {
+  const full = row ? { generation: 3, ...row } : undefined;
+  return { stdout: JSON.stringify([{ results: full ? [full] : [], success: true, meta: {} }]) + "\n", status: 0 };
+}
+/** The hold row a read listing gives, or undefined when it is not a read of one row or none. */
+function holdStateOf(listing: Listing): HoldState | undefined {
+  if (listing.status !== 0 || listing.auto) return undefined;
+  try {
+    const parsed = JSON.parse(listing.stdout) as Array<{ results: HoldState[] }>;
+    const rows = parsed[0]?.results;
+    return Array.isArray(rows) && rows.length <= 1 ? rows[0] ?? null : undefined;
+  } catch {
+    return undefined;
+  }
+}
+const HOLD_OFF = holdRow();
+const HELD_AT = Date.UTC(2026, 11, 8, 14, 30, 0);
+const HOLD_ON = holdRow({ held: 1, changed_at: HELD_AT, changed_by: "deploy:alice" });
+const FAILED: Listing = { stdout: "", stderr: "\u2718 [ERROR] something went wrong\n", status: 1 };
+const HOLD_MIGRATION = "0147_preservation_hold.sql";
+const PENDING_WITH_HOLD: Listing = {
+  stdout:
+    "Resource location: remote\n\nMigrations to be applied:\n" +
+    "\u2502 0146_preservation_copy_namespace.sql \u2502\n\u2502 0147_preservation_hold.sql \u2502\n",
+  status: 0,
+};
+
 const sandboxes: string[] = [];
 afterEach(() => {
   for (const dir of sandboxes.splice(0)) rmSync(dir, { recursive: true, force: true });
@@ -190,6 +265,7 @@ function runGated(
   extraEnv: Record<string, string> = { FISQUA_DEPLOY_CHECK_WAITS_MS: "0,0" },
   exportCount: Listing | Listing[] = NO_EXPORT_RUNS,
   helperExits: number[] = [],
+  writes: Writes = {},
 ) {
   const dir = mkdtempSync(join(tmpdir(), "fisqua-deploy-gate-"));
   sandboxes.push(dir);
@@ -198,6 +274,16 @@ function runGated(
   writeFileSync(join(dir, "wrangler.jsonc"), "{}\n");
   writeFileSync(join(dir, "listing.json"), JSON.stringify(listing));
   writeFileSync(join(dir, "export-count.json"), JSON.stringify(exportCount));
+  writeFileSync(join(dir, "apply.json"), JSON.stringify(writes.apply ?? APPLIED));
+  writeFileSync(join(dir, "file.json"), JSON.stringify(writes.file ?? EXECUTED));
+  writeFileSync(join(dir, "hold.json"), JSON.stringify(writes.hold ?? AUTO));
+  writeFileSync(join(dir, "deploy.json"), JSON.stringify(writes.deploy ?? DEPLOYED));
+  // A single read with a row (or none) is the hold's starting state; reads and writes then answer from it.
+  const start = !Array.isArray(writes.holdRead) && writes.holdRead !== undefined ? holdStateOf(writes.holdRead) : undefined;
+  writeFileSync(join(dir, "holdread.json"), JSON.stringify(start !== undefined || writes.holdRead === undefined ? AUTO : writes.holdRead));
+  writeFileSync(join(dir, "hold-state.json"), JSON.stringify(start ?? writes.holdState ?? null));
+  mkdirSync(join(dir, "drizzle"));
+  writeFileSync(join(dir, "drizzle", HOLD_MIGRATION), "CREATE TABLE IF NOT EXISTS preservation_hold (id INTEGER);\n");
 
   mkdirSync(join(dir, "bin"));
   const npmStub = join(dir, "bin/npm");
@@ -241,12 +327,41 @@ process.exit(r.status ?? 1);
   writeFileSync(join(dir, "node_modules/wrangler/package.json"), JSON.stringify({ name: "wrangler", main: "wrangler-dist/cli.js" }));
   const stub = `const { appendFileSync, readFileSync } = require("node:fs");
 const args = process.argv.slice(2);
-appendFileSync(${JSON.stringify(join(dir, "calls.log"))}, JSON.stringify({ args, ci: process.env.CI, cloudflareEnv: process.env.CLOUDFLARE_ENV, via: require("node:path").basename(__filename) }) + "\\n");
-if (args[0] === "d1") {
-  const file = args[1] === "execute" ? "export-count.json" : "listing.json";
-  const listings = [].concat(JSON.parse(readFileSync(${JSON.stringify(dir)} + "/" + file, "utf8")));
-  const n = readFileSync(${JSON.stringify(join(dir, "calls.log"))}, "utf8").split("\\n").filter((l) => l.includes('"d1","' + args[1] + '"')).length;
-  const listing = listings[Math.min(n, listings.length) - 1];
+const command = args.includes("--command") ? args[args.indexOf("--command") + 1] : "";
+const kind = args[0] === "deploy" ? "deploy"
+  : args[1] === "migrations" ? (args[2] === "apply" ? "apply" : "list")
+  : args[1] === "execute" ? (args.includes("--file") ? "file" : command.startsWith("SELECT") && command.includes("preservation_hold") ? "holdread" : command.includes("preservation_hold") ? "hold" : "count")
+  : "other";
+const log = ${JSON.stringify(join(dir, "calls.log"))};
+appendFileSync(log, JSON.stringify({ kind, args, ci: process.env.CI, cloudflareEnv: process.env.CLOUDFLARE_ENV, via: require("node:path").basename(__filename) }) + "\\n");
+const files = { list: "listing.json", count: "export-count.json", apply: "apply.json", file: "file.json", hold: "hold.json", holdread: "holdread.json", deploy: "deploy.json" };
+if (files[kind]) {
+  const listings = [].concat(JSON.parse(readFileSync(${JSON.stringify(dir)} + "/" + files[kind], "utf8")));
+  const n = readFileSync(log, "utf8").split("\\n").filter((l) => l.startsWith('{"kind":"' + kind + '"')).length;
+  let listing = listings[Math.min(n, listings.length) - 1];
+  if (listing.auto) {
+    // The hold row, kept between calls: a read returns it, a set takes it on only while it is off, a lift only at its generation.
+    const stateFile = ${JSON.stringify(join(dir, "hold-state.json"))};
+    const state = JSON.parse(readFileSync(stateFile, "utf8"));
+    let rows = [];
+    if (kind === "holdread") rows = state ? [state] : [];
+    else if (command.startsWith("INSERT INTO preservation_hold")) {
+      const [, at, by] = command.match(/VALUES \\(1, 1, 1, (\\d+), '([^']*)'\\)/);
+      if (!state || state.held === 0) {
+        const next = { held: 1, generation: state ? state.generation + 1 : 1, changed_at: Number(at), changed_by: by };
+        require("node:fs").writeFileSync(stateFile, JSON.stringify(next));
+        rows = [{ generation: next.generation }];
+      }
+    } else if (command.startsWith("UPDATE preservation_hold")) {
+      const [, at, by] = command.match(/changed_at = (\\d+), changed_by = '([^']*)'/);
+      const generation = Number(command.match(/generation = (\\d+) RETURNING/)[1]);
+      if (state && state.held === 1 && state.generation === generation) {
+        require("node:fs").writeFileSync(stateFile, JSON.stringify({ ...state, held: 0, changed_at: Number(at), changed_by: by }));
+        rows = [{ generation }];
+      }
+    }
+    listing = { stdout: JSON.stringify([{ results: rows, success: true, meta: {} }]) + "\\n", status: 0 };
+  }
   process.stdout.write(listing.stdout);
   if (listing.stderr) process.stderr.write(listing.stderr);
   process.exit(listing.status);
@@ -277,10 +392,16 @@ if (args[0] === "d1") {
   return { ...r, calls, helperCalls, dir };
 }
 
-type Call = { args: string[]; ci?: string; cloudflareEnv?: string; via?: string };
-const deployCalls = (calls: Call[]) => calls.filter((c) => c.args[0] === "deploy");
-const listCalls = (calls: Call[]) => calls.filter((c) => c.args[0] === "d1" && c.args[1] === "migrations");
-const countCalls = (calls: Call[]) => calls.filter((c) => c.args[0] === "d1" && c.args[1] === "execute");
+type Call = { kind: string; args: string[]; ci?: string; cloudflareEnv?: string; via?: string };
+const deployCalls = (calls: Call[]) => calls.filter((c) => c.kind === "deploy");
+const listCalls = (calls: Call[]) => calls.filter((c) => c.kind === "list");
+const countCalls = (calls: Call[]) => calls.filter((c) => c.kind === "count");
+const applyCalls = (calls: Call[]) => calls.filter((c) => c.kind === "apply");
+const fileCalls = (calls: Call[]) => calls.filter((c) => c.kind === "file");
+const holdCalls = (calls: Call[]) => calls.filter((c) => c.kind === "hold");
+const holdReadCalls = (calls: Call[]) => calls.filter((c) => c.kind === "holdread");
+/** The value a hold statement writes to `held`: 1 sets the hold, 0 lifts it. */
+const heldOf = (c: Call) => (c.args[c.args.indexOf("--command") + 1].startsWith("INSERT") ? "1" : "0");
 
 describe("scripts/deploy.mjs refuses to deploy over unapplied migrations", () => {
   it("refuses while migrations are pending, names them and gives the command to apply them", () => {
@@ -289,7 +410,8 @@ describe("scripts/deploy.mjs refuses to deploy over unapplied migrations", () =>
     expect(deployCalls(r.calls)).toHaveLength(0);
     expect(r.stderr).toContain("0120_institution_records_licence_citations.sql");
     expect(r.stderr).toContain("0121_repository_credit_statements.sql");
-    expect(r.stderr).toContain("npx wrangler d1 migrations apply fisqua-db --remote");
+    expect(r.stderr).toContain("--apply-migrations");
+    expect([applyCalls(r.calls), fileCalls(r.calls), holdCalls(r.calls)]).toEqual([[], [], []]);
   });
 
   it("deploys when no migration is pending", () => {
@@ -306,7 +428,7 @@ describe("scripts/deploy.mjs refuses to deploy over unapplied migrations", () =>
 
   it("checks before it deploys", () => {
     const r = runGated("production", NONE_PENDING);
-    expect(r.calls.map((c) => c.args.slice(0, 2).join(" "))).toEqual(["d1 migrations", "d1 execute", "deploy -c"]);
+    expect(r.calls.map((c) => c.kind)).toEqual(["list", "count", "holdread", "deploy"]);
   });
 
   it.each([
@@ -342,7 +464,7 @@ describe("scripts/deploy.mjs refuses to deploy over unapplied migrations", () =>
     const r = runGated("staging", TWO_PENDING);
     expect(r.status).toBe(1);
     expect(deployCalls(r.calls)).toHaveLength(0);
-    expect(r.stderr).toContain("npx wrangler d1 migrations apply fisqua-staging-db --remote --env staging");
+    expect(r.stderr).toContain("npm run deploy:staging -- --apply-migrations");
   });
 
   it("runs the check on a dry run and refuses there too", () => {
@@ -552,10 +674,10 @@ describe("scripts/deploy.mjs refuses to deploy while an export run is pending or
 });
 
 describe("scripts/deploy.mjs reads production D1 through the production read lock", () => {
-  it("runs both production checks through the lock helper, on its port, time limit, pacing file and gap", () => {
+  it("runs every production check through the lock helper, on its port, time limit, pacing file and gap", () => {
     const r = runGated("production", NONE_PENDING);
     expect(r.status).toBe(0);
-    expect(r.helperCalls).toHaveLength(2);
+    expect(r.helperCalls).toHaveLength(3);
     const cli = join(realpathSync(r.dir), "node_modules/wrangler/wrangler-dist/cli.js");
     for (const call of r.helperCalls) {
       expect(call.slice(0, 4)).toEqual([
@@ -566,7 +688,8 @@ describe("scripts/deploy.mjs reads production D1 through the production read loc
       ]);
       expect(call.slice(4, 8)).toEqual([process.execPath, "--no-warnings", "--experimental-vm-modules", cli]);
     }
-    expect(r.helperCalls.map((c) => c.slice(8, 11).join(" "))).toEqual(["d1 migrations list", "d1 execute fisqua-db"]);
+    expect(r.helperCalls.map((c) => c.slice(8, 11).join(" "))).toEqual(["d1 migrations list", "d1 execute fisqua-db", "d1 execute fisqua-db"]);
+    expect(holdReadCalls(r.calls)[0].via).toBe("cli.js");
     // wrangler's cli.js runs the reads, so the helper's socket reaches the process that sends them.
     expect(listCalls(r.calls)[0].via).toBe("cli.js");
     expect(countCalls(r.calls)[0].via).toBe("cli.js");
@@ -576,7 +699,7 @@ describe("scripts/deploy.mjs reads production D1 through the production read loc
   it("waits while another process holds the read lock, and does not count the wait as an attempt", () => {
     const r = runGated("production", NONE_PENDING, [], { FISQUA_DEPLOY_CHECK_WAITS_MS: "0,0" }, NO_EXPORT_RUNS, [75, 75, 75]);
     expect(r.status).toBe(0);
-    expect(r.helperCalls).toHaveLength(5);
+    expect(r.helperCalls).toHaveLength(6);
     expect(listCalls(r.calls)).toHaveLength(1);
     expect(r.stderr.match(/another process is reading production D1/gi)).toHaveLength(1);
     expect(deployCalls(r.calls)).toHaveLength(1);
@@ -609,6 +732,525 @@ describe("scripts/deploy.mjs reads production D1 through the production read loc
   });
 });
 
+/** The script's last message: from its last line of its own to the end, the commands it names included. */
+const said = (stderr: string) => stderr.slice(Math.max(0, stderr.lastIndexOf("deploy: ")));
+
+describe("scripts/deploy.mjs --apply-migrations holds preservation while it applies the migrations", () => {
+  it("checks, sets the hold, applies, deploys and lifts the hold, in that order", () => {
+    const r = runGated("production", TWO_PENDING, ["--apply-migrations"]);
+    expect(r.status).toBe(0);
+    expect(r.calls.map((c) => c.kind)).toEqual(["list", "count", "hold", "apply", "deploy", "hold"]);
+    expect(holdCalls(r.calls).map(heldOf)).toEqual(["1", "0"]);
+    const [apply] = applyCalls(r.calls);
+    expect(apply.args.slice(0, 5)).toEqual(["d1", "migrations", "apply", "fisqua-db", "--remote"]);
+    expect(apply.args).toContain("--env-file");
+    expect(apply.args).not.toContain("--env");
+    expect(apply.ci).toBe("1");
+    for (const c of holdCalls(r.calls)) {
+      expect(c.args.slice(0, 4)).toEqual(["d1", "execute", "fisqua-db", "--remote"]);
+      expect(c.ci).toBe("1");
+    }
+    // Writes run wrangler's bin, not the read lock's helper.
+    expect(r.helperCalls.map((c) => c.slice(8, 11).join(" "))).toEqual(["d1 migrations list", "d1 execute fisqua-db"]);
+    for (const c of [...applyCalls(r.calls), ...holdCalls(r.calls)]) expect(c.via).toBe("wrangler.js");
+    expect(deployCalls(r.calls)[0].args).not.toContain("--apply-migrations");
+  });
+
+  it("records when the hold changed and who changed it", () => {
+    const r = runGated("production", TWO_PENDING, ["--apply-migrations"], { FISQUA_DEPLOY_CHECK_WAITS_MS: "0,0", USER: "alice" });
+    const [set, lift] = holdCalls(r.calls).map((c) => c.args[c.args.indexOf("--command") + 1]);
+    expect(set).toMatch(/^INSERT INTO preservation_hold \(id, held, generation, changed_at, changed_by\) VALUES \(1, 1, 1, \d{13}, 'deploy:alice'\) ON CONFLICT .* WHERE preservation_hold\.held = 0 RETURNING generation$/);
+    // It lifts the generation it set, and no other.
+    expect(lift).toMatch(/^UPDATE preservation_hold SET held = 0, changed_at = \d{13}, changed_by = 'deploy:alice' WHERE id = 1 AND held = 1 AND generation = 1 RETURNING generation$/);
+  });
+
+  it("applies migration 0147 on its own before it sets the hold, when it is pending", () => {
+    const r = runGated("production", PENDING_WITH_HOLD, ["--apply-migrations"]);
+    expect(r.status).toBe(0);
+    expect(r.calls.map((c) => c.kind)).toEqual(["list", "count", "file", "hold", "apply", "deploy", "hold"]);
+    const [file] = fileCalls(r.calls);
+    expect(file.args.slice(0, 4)).toEqual(["d1", "execute", "fisqua-db", "--remote"]);
+    expect(file.args[file.args.indexOf("--file") + 1]).toBe(join(realpathSync(r.dir), "drizzle", HOLD_MIGRATION));
+    expect(file.ci).toBe("1");
+    expect(file.via).toBe("wrangler.js");
+  });
+
+  it("runs the same sequence on staging, against its database with --env staging", () => {
+    const r = runGated("staging", PENDING_WITH_HOLD, ["--apply-migrations"]);
+    expect(r.status).toBe(0);
+    expect(r.calls.map((c) => c.kind)).toEqual(["list", "count", "file", "hold", "apply", "deploy", "hold"]);
+    for (const c of r.calls.filter((c) => c.kind !== "deploy")) {
+      expect(c.args[1] === "migrations" ? c.args[3] : c.args[2]).toBe("fisqua-staging-db");
+      expect(c.args.join(" ")).toContain("--env staging");
+      expect(c.cloudflareEnv).toBe("staging");
+    }
+    expect(r.helperCalls).toHaveLength(0);
+  });
+
+  it("deploys with no hold when nothing is pending", () => {
+    const r = runGated("production", NONE_PENDING, ["--apply-migrations"]);
+    expect(r.status).toBe(0);
+    expect(r.calls.map((c) => c.kind)).toEqual(["list", "count", "holdread", "deploy"]);
+  });
+
+  it("sets no hold and applies nothing while an export run is live", () => {
+    const r = runGated("production", PENDING_WITH_HOLD, ["--apply-migrations"], undefined, exportRuns(1));
+    expect(r.status).toBe(1);
+    expect(r.calls.map((c) => c.kind)).toEqual(["list", "count"]);
+    expect(r.stderr).toContain("1 export run(s) pending or running on fisqua-db");
+  });
+
+  it("refuses --apply-migrations on a dry run before it builds", () => {
+    const r = runGated("production", TWO_PENDING, ["--apply-migrations", "--dry-run"]);
+    expect(r.status).toBe(1);
+    expect(r.calls).toHaveLength(0);
+    expect(r.stderr).toContain("--dry-run");
+  });
+
+  it("leaves the hold off and deploys nothing when migration 0147 cannot be applied", () => {
+    const r = runGated("production", PENDING_WITH_HOLD, ["--apply-migrations"], undefined, NO_EXPORT_RUNS, [], { file: [FAILED, FAILED, FAILED] });
+    expect(r.status).toBe(1);
+    expect(r.calls.map((c) => c.kind)).toEqual(["list", "count", "file", "file", "file"]);
+    expect(said(r.stderr)).toContain("the hold was not set");
+    expect(said(r.stderr)).toContain("nothing was deployed");
+  });
+
+  it("sets the hold again after a refusal as overloaded, and says so when it cannot", () => {
+    const again = runGated("production", TWO_PENDING, ["--apply-migrations"], undefined, NO_EXPORT_RUNS, [], { hold: [OVERLOADED, AUTO] });
+    expect(again.status).toBe(0);
+    expect(again.calls.map((c) => c.kind)).toEqual(["list", "count", "hold", "hold", "apply", "deploy", "hold"]);
+
+    const r = runGated("production", TWO_PENDING, ["--apply-migrations"], undefined, NO_EXPORT_RUNS, [], { hold: [OVERLOADED, OVERLOADED, OVERLOADED] });
+    expect(r.status).toBe(1);
+    expect(r.calls.map((c) => c.kind)).toEqual(["list", "count", "hold", "hold", "hold"]);
+    const out = said(r.stderr);
+    expect(out).toContain("D1 is overloaded (7429)");
+    expect(out).toContain("the hold may be set");
+    expect(out).toContain("no migration was applied");
+    expect(out).toContain("nothing was deployed");
+    expect(out).toContain("npm run deploy -- --resume-held");
+    expect(out).toContain("npm run deploy -- --apply-migrations");
+    expect(out).not.toContain("--lift-hold");
+  });
+
+  it("leaves the hold on when the migrations fail, and names --resume-held as the recovery", () => {
+    const r = runGated("production", TWO_PENDING, ["--apply-migrations"], undefined, NO_EXPORT_RUNS, [], { apply: FAILED });
+    expect(r.status).toBe(1);
+    expect(r.calls.map((c) => c.kind)).toEqual(["list", "count", "hold", "apply"]);
+    const out = said(r.stderr);
+    expect(out).toContain("the preservation hold is on");
+    expect(out).toContain("some of the migrations may have been applied");
+    expect(out).toContain("the previous Worker is still deployed");
+    expect(out).toContain("npm run deploy -- --resume-held");
+    expect(out).not.toContain("--lift-hold");
+  });
+
+  it("leaves the hold on when the deploy fails, and names --resume-held as the recovery", () => {
+    const r = runGated("staging", TWO_PENDING, ["--apply-migrations"], undefined, NO_EXPORT_RUNS, [], { deploy: FAILED });
+    expect(r.status).toBe(1);
+    expect(r.calls.map((c) => c.kind)).toEqual(["list", "count", "hold", "apply", "deploy"]);
+    const out = said(r.stderr);
+    expect(out).toContain("the preservation hold is on");
+    expect(out).toContain("the migrations were applied");
+    expect(out).toContain("the previous Worker is still deployed");
+    expect(out).toContain("npm run deploy:staging -- --resume-held");
+    expect(out).not.toContain("--lift-hold");
+  });
+
+  it("says the hold is still on when it cannot be lifted after the deploy", () => {
+    const r = runGated("production", TWO_PENDING, ["--apply-migrations"], undefined, NO_EXPORT_RUNS, [], {
+      hold: [AUTO, OVERLOADED, OVERLOADED, OVERLOADED],
+    });
+    expect(r.status).toBe(1);
+    expect(r.calls.map((c) => c.kind)).toEqual(["list", "count", "hold", "apply", "deploy", "hold", "hold", "hold"]);
+    const out = said(r.stderr);
+    expect(out).toContain("the new Worker is deployed");
+    expect(out).toContain("the preservation hold may still be on");
+    expect(out).toContain("npm run deploy -- --lift-hold");
+  });
+});
+
+describe("scripts/deploy.mjs refuses to deploy over a preservation hold left on", () => {
+  it("reads the hold after the checks when nothing is pending, and deploys when it is off or has no row", () => {
+    for (const holdRead of [HOLD_OFF, holdRow({ held: 0, changed_at: HELD_AT, changed_by: "deploy:alice" })]) {
+      const r = runGated("production", NONE_PENDING, [], undefined, NO_EXPORT_RUNS, [], { holdRead });
+      expect(r.status).toBe(0);
+      expect(r.calls.map((c) => c.kind)).toEqual(["list", "count", "holdread", "deploy"]);
+      const [read] = holdReadCalls(r.calls);
+      expect(read.args.slice(0, 5)).toEqual(["d1", "execute", "fisqua-db", "--remote", "--json"]);
+      expect(read.args[read.args.indexOf("--command") + 1]).toBe(
+        "SELECT held, generation, changed_at, changed_by FROM preservation_hold WHERE id = 1",
+      );
+      expect(read.ci).toBe("1");
+    }
+  });
+
+  it("refuses while the hold is on, saying since when and by whom, and names the lift", () => {
+    const r = runGated("production", NONE_PENDING, [], undefined, NO_EXPORT_RUNS, [], { holdRead: HOLD_ON });
+    expect(r.status).toBe(1);
+    expect(r.calls.map((c) => c.kind)).toEqual(["list", "count", "holdread"]);
+    const out = said(r.stderr);
+    expect(out).toContain("the preservation hold on fisqua-db is on");
+    expect(out).toContain(`set by deploy:alice at ${new Date(HELD_AT).toISOString()}`);
+    expect(out).toContain("nothing was deployed");
+    expect(out).toContain("npm run deploy -- --lift-hold");
+  });
+
+  it("refuses with --apply-migrations and on a dry run too, and on staging names its own lift", () => {
+    expect(runGated("production", NONE_PENDING, ["--apply-migrations"], undefined, NO_EXPORT_RUNS, [], { holdRead: HOLD_ON }).status).toBe(1);
+    const dry = runGated("production", NONE_PENDING, ["--dry-run"], undefined, NO_EXPORT_RUNS, [], { holdRead: HOLD_ON });
+    expect(dry.status).toBe(1);
+    expect(deployCalls(dry.calls)).toHaveLength(0);
+    const r = runGated("staging", NONE_PENDING, [], undefined, NO_EXPORT_RUNS, [], { holdRead: HOLD_ON });
+    expect(r.status).toBe(1);
+    const [read] = holdReadCalls(r.calls);
+    expect(read.args.slice(0, 3)).toEqual(["d1", "execute", "fisqua-staging-db"]);
+    expect(read.args.join(" ")).toContain("--env staging");
+    expect(said(r.stderr)).toContain("npm run deploy:staging -- --lift-hold");
+  });
+
+  it("reads the hold again when the read fails, and refuses when it cannot be read", () => {
+    const again = runGated("production", NONE_PENDING, [], undefined, NO_EXPORT_RUNS, [], { holdRead: [OVERLOADED, HOLD_OFF] });
+    expect(again.status).toBe(0);
+    expect(holdReadCalls(again.calls)).toHaveLength(2);
+    for (const holdRead of [
+      [OVERLOADED, OVERLOADED, OVERLOADED],
+      { stdout: "not json\n", status: 0 },
+      holdRow({ held: 2, changed_at: HELD_AT, changed_by: "x" }),
+    ]) {
+      const r = runGated("production", NONE_PENDING, [], undefined, NO_EXPORT_RUNS, [], { holdRead });
+      expect(r.status).toBe(1);
+      expect(deployCalls(r.calls)).toHaveLength(0);
+      expect(said(r.stderr)).toContain("nothing was deployed");
+    }
+  });
+
+  it("refuses to set a hold that is already on, saying since when and by whom, and applies and deploys nothing", () => {
+    const r = runGated("production", TWO_PENDING, ["--apply-migrations"], undefined, NO_EXPORT_RUNS, [], { holdRead: HOLD_ON });
+    expect(r.status).toBe(1);
+    expect(r.calls.map((c) => c.kind)).toEqual(["list", "count", "hold", "holdread"]);
+    expect(holdCalls(r.calls).map(heldOf)).toEqual(["1"]);
+    const out = said(r.stderr);
+    expect(out).toContain("the preservation hold on fisqua-db is already on");
+    expect(out).toContain(`set by deploy:alice at ${new Date(HELD_AT).toISOString()}`);
+    expect(out).toContain("No migration was applied, and nothing was deployed");
+    expect(out).toContain("npm run deploy -- --resume-held");
+    expect(out).not.toContain("--lift-hold");
+  });
+
+  it("sets the hold one generation on, and lifts that generation", () => {
+    const r = runGated("production", TWO_PENDING, ["--apply-migrations"], undefined, NO_EXPORT_RUNS, [], {
+      holdState: { held: 0, generation: 6, changed_at: HELD_AT, changed_by: "deploy:alice" },
+    });
+    expect(r.status).toBe(0);
+    const [, lift] = holdCalls(r.calls).map((c) => c.args[c.args.indexOf("--command") + 1]);
+    expect(lift).toMatch(/AND generation = 7 RETURNING generation$/);
+    expect(said(r.stderr)).toContain("lifted the preservation hold on fisqua-db (generation 7)");
+  });
+
+  it("lifts nothing when the hold is at another generation by the time it lifts, and says so", () => {
+    // The lift finds no row (another deploy's generation), and the read that follows shows that hold.
+    const other = holdRow({ held: 1, generation: 9, changed_at: HELD_AT, changed_by: "deploy:bob" });
+    const r = runGated("production", TWO_PENDING, ["--apply-migrations"], undefined, NO_EXPORT_RUNS, [], {
+      hold: [AUTO, EXECUTED],
+      holdRead: [other],
+    });
+    expect(r.status).toBe(1);
+    expect(r.calls.map((c) => c.kind)).toEqual(["list", "count", "hold", "apply", "deploy", "hold", "holdread"]);
+    const out = said(r.stderr);
+    expect(out).toContain("no longer the one this deploy set (generation 1)");
+    expect(out).toContain("on at generation 9");
+    expect(out).toContain("set by deploy:bob");
+    expect(out).toContain("nothing was lifted");
+  });
+});
+
+describe("scripts/deploy.mjs refuses pending migrations by the state of the hold", () => {
+  it("names --apply-migrations when the hold is off", () => {
+    const r = runGated("production", TWO_PENDING);
+    expect(r.status).toBe(1);
+    expect(r.calls.map((c) => c.kind)).toEqual(["list", "holdread"]);
+    expect(namedCommands(r.stderr)).toEqual(["npm run deploy -- --apply-migrations"]);
+  });
+
+  it.each(["production", "staging"] as const)("names --resume-held on %s when the hold is on, with who set it and when", (target) => {
+    const r = runGated(target, TWO_PENDING, [], undefined, NO_EXPORT_RUNS, [], { holdRead: HOLD_ON });
+    expect(r.status).toBe(1);
+    expect(r.calls.map((c) => c.kind)).toEqual(["list", "holdread"]);
+    const npm = target === "production" ? "npm run deploy" : "npm run deploy:staging";
+    expect(namedCommands(r.stderr)).toEqual([`${npm} -- --resume-held`]);
+    expect(said(r.stderr)).toContain(`set by deploy:alice at ${new Date(HELD_AT).toISOString()}`);
+    expect([applyCalls(r.calls), holdCalls(r.calls), deployCalls(r.calls)]).toEqual([[], [], []]);
+  });
+
+  it("does not read the hold when migration 0147 is pending: its table may not exist, so the hold cannot be on", () => {
+    const r = runGated("production", PENDING_WITH_HOLD);
+    expect(r.status).toBe(1);
+    expect(r.calls.map((c) => c.kind)).toEqual(["list"]);
+    expect(namedCommands(r.stderr)).toEqual(["npm run deploy -- --apply-migrations"]);
+  });
+});
+
+describe("scripts/deploy.mjs --resume-held", () => {
+  it("deploys over the hold when nothing is pending, and then lifts it", () => {
+    const r = runGated("production", NONE_PENDING, ["--resume-held"], undefined, NO_EXPORT_RUNS, [], { holdRead: HOLD_ON });
+    expect(r.status).toBe(0);
+    expect(r.calls.map((c) => c.kind)).toEqual(["list", "count", "holdread", "deploy", "hold"]);
+    expect(holdCalls(r.calls).map(heldOf)).toEqual(["0"]);
+    expect(deployCalls(r.calls)[0].args).not.toContain("--resume-held");
+    expect(said(r.stderr)).toContain("lifted the preservation hold on fisqua-db");
+  });
+
+  it("runs on staging against its own database, and takes a message", () => {
+    const r = runGated("staging", NONE_PENDING, ["--resume-held", "--message", "--resume-held"], undefined, NO_EXPORT_RUNS, [], { holdRead: HOLD_ON });
+    expect(r.status).toBe(0);
+    expect(deployCalls(r.calls)[0].args.slice(-1)).toEqual(["--message=--resume-held"]);
+    expect(holdCalls(r.calls)[0].args.slice(0, 3)).toEqual(["d1", "execute", "fisqua-staging-db"]);
+  });
+
+  it("refuses when the hold is off: there is nothing to resume", () => {
+    const r = runGated("production", NONE_PENDING, ["--resume-held"], undefined, NO_EXPORT_RUNS, [], { holdRead: HOLD_OFF });
+    expect(r.status).toBe(1);
+    expect(r.calls.map((c) => c.kind)).toEqual(["list", "count", "holdread"]);
+    expect(said(r.stderr)).toContain("the preservation hold on fisqua-db is off");
+  });
+
+  it("after a partial apply, applies the rest under the hold it finds, deploys, and only then lifts that generation", () => {
+    // The first run sets the hold (generation 1) and stops part-way through the migrations.
+    const first = runGated("production", TWO_PENDING, ["--apply-migrations"], undefined, NO_EXPORT_RUNS, [], { apply: FAILED });
+    expect(first.status).toBe(1);
+    expect(first.calls.map((c) => c.kind)).toEqual(["list", "count", "hold", "apply"]);
+    expect(namedCommands(first.stderr)).toEqual(["npm run deploy -- --resume-held"]);
+    // The second run finds one migration still pending and the first run's hold on.
+    const rest: Listing = { stdout: "Migrations to be applied:\n\u2502 0121_repository_credit_statements.sql \u2502\n", status: 0 };
+    const r = runGated("production", rest, ["--resume-held"], undefined, NO_EXPORT_RUNS, [], {
+      holdState: { held: 1, generation: 1, changed_at: HELD_AT, changed_by: "deploy:alice" },
+    });
+    expect(r.status).toBe(0);
+    // No hold statement before the deploy: the hold is neither set again nor lifted in between.
+    expect(r.calls.map((c) => c.kind)).toEqual(["list", "count", "holdread", "apply", "deploy", "hold"]);
+    expect(holdCalls(r.calls).map(heldOf)).toEqual(["0"]);
+    const lift = holdCalls(r.calls)[0].args[holdCalls(r.calls)[0].args.indexOf("--command") + 1];
+    expect(lift).toMatch(/AND generation = 1 RETURNING generation$/);
+    const [apply] = applyCalls(r.calls);
+    expect(apply.args.slice(0, 5)).toEqual(["d1", "migrations", "apply", "fisqua-db", "--remote"]);
+    expect(apply.ci).toBe("1");
+    expect(said(r.stderr)).toContain("lifted the preservation hold on fisqua-db (generation 1)");
+  });
+
+  it("names --resume-held again when the apply under the found hold fails, and lifts nothing", () => {
+    const r = runGated("production", TWO_PENDING, ["--resume-held"], undefined, NO_EXPORT_RUNS, [], { holdRead: HOLD_ON, apply: FAILED });
+    expect(r.status).toBe(1);
+    expect(r.calls.map((c) => c.kind)).toEqual(["list", "count", "holdread", "apply"]);
+    expect(namedCommands(r.stderr)).toEqual(["npm run deploy -- --resume-held"]);
+  });
+
+  it("refuses with --apply-migrations, --lift-hold or --dry-run before it builds", () => {
+    for (const other of ["--apply-migrations", "--lift-hold", "--dry-run"]) {
+      const r = runGated("production", NONE_PENDING, ["--resume-held", other], undefined, NO_EXPORT_RUNS, [], { holdRead: HOLD_ON });
+      expect(r.status, other).toBe(1);
+      expect(r.calls, other).toHaveLength(0);
+    }
+  });
+});
+
+/** The deploy commands a failure message names: the npm script and, when given, the script's own flag. */
+function namedCommands(stderr: string): string[] {
+  return [...new Set([...said(stderr).matchAll(/npm run deploy(?::staging)?(?: -- --[a-z-]+)?/g)].map((m) => m[0]))];
+}
+
+/**
+ * The state a failure leaves, as the stub answers it: the migrations still pending, and the hold. Each command
+ * the message names is run in that state.
+ */
+type After = { listing: Listing; holdRead: Listing };
+const runIn = (target: "production" | "staging", command: string, state: After) =>
+  runGated(target, state.listing, command.includes(" -- ") ? [command.slice(command.indexOf(" -- ") + 4)] : [], undefined, NO_EXPORT_RUNS, [],
+    { holdRead: state.holdRead });
+
+describe("scripts/deploy.mjs names a command that works in the state each failure leaves", () => {
+  const PENDING_HOLD_OFF: After = { listing: PENDING_WITH_HOLD, holdRead: HOLD_OFF };
+  const PENDING_HOLD_ON: After = { listing: TWO_PENDING, holdRead: HOLD_ON };
+  const CURRENT_HOLD_ON: After = { listing: NONE_PENDING, holdRead: HOLD_ON };
+  const CURRENT_HOLD_OFF: After = { listing: NONE_PENDING, holdRead: HOLD_OFF };
+  const PENDING_HOLD_OFF_TWO: After = { listing: TWO_PENDING, holdRead: HOLD_OFF };
+  const cases: Array<{ name: string; target: "production" | "staging"; run: () => ReturnType<typeof runGated>; states: Record<string, After[]> }> = [
+    {
+      name: "pending migrations without the flag",
+      target: "production",
+      run: () => runGated("production", TWO_PENDING),
+      states: { "npm run deploy -- --apply-migrations": [{ listing: TWO_PENDING, holdRead: HOLD_OFF }] },
+    },
+    {
+      name: "pending migrations without the flag, under a hold left on",
+      target: "staging",
+      run: () => runGated("staging", TWO_PENDING, [], undefined, NO_EXPORT_RUNS, [], { holdRead: HOLD_ON }),
+      states: { "npm run deploy:staging -- --resume-held": [PENDING_HOLD_ON] },
+    },
+    {
+      name: "migration 0147 not applied",
+      target: "production",
+      run: () => runGated("production", PENDING_WITH_HOLD, ["--apply-migrations"], undefined, NO_EXPORT_RUNS, [], { file: [FAILED, FAILED, FAILED] }),
+      states: { "npm run deploy -- --apply-migrations": [PENDING_HOLD_OFF] },
+    },
+    {
+      name: "the hold not set",
+      target: "production",
+      run: () => runGated("production", TWO_PENDING, ["--apply-migrations"], undefined, NO_EXPORT_RUNS, [], { hold: [FAILED, FAILED, FAILED] }),
+      states: {
+        // The hold may or may not have been set: --resume-held when it is on, --apply-migrations when it is off.
+        "npm run deploy -- --resume-held": [PENDING_HOLD_ON],
+        "npm run deploy -- --apply-migrations": [PENDING_HOLD_OFF_TWO],
+      },
+    },
+    {
+      name: "a hold already on when the deploy sets it",
+      target: "production",
+      run: () => runGated("production", TWO_PENDING, ["--apply-migrations"], undefined, NO_EXPORT_RUNS, [], { holdRead: HOLD_ON }),
+      states: { "npm run deploy -- --resume-held": [PENDING_HOLD_ON] },
+    },
+    {
+      name: "the migrations failed part-way",
+      target: "production",
+      run: () => runGated("production", TWO_PENDING, ["--apply-migrations"], undefined, NO_EXPORT_RUNS, [], { apply: FAILED }),
+      // Some migrations still pending, or none: --resume-held works in both, with the hold left on.
+      states: { "npm run deploy -- --resume-held": [PENDING_HOLD_ON, CURRENT_HOLD_ON] },
+    },
+    {
+      name: "the deploy failed after the migrations",
+      target: "staging",
+      run: () => runGated("staging", TWO_PENDING, ["--apply-migrations"], undefined, NO_EXPORT_RUNS, [], { deploy: FAILED }),
+      states: { "npm run deploy:staging -- --resume-held": [CURRENT_HOLD_ON] },
+    },
+    {
+      name: "the hold not lifted after the deploy",
+      target: "production",
+      run: () => runGated("production", TWO_PENDING, ["--apply-migrations"], undefined, NO_EXPORT_RUNS, [], { hold: [AUTO, FAILED, FAILED, FAILED] }),
+      states: { "npm run deploy -- --lift-hold": [CURRENT_HOLD_ON] },
+    },
+    {
+      name: "a hold left on",
+      target: "production",
+      run: () => runGated("production", NONE_PENDING, [], undefined, NO_EXPORT_RUNS, [], { holdRead: HOLD_ON }),
+      states: { "npm run deploy -- --lift-hold": [CURRENT_HOLD_ON], "npm run deploy -- --resume-held": [CURRENT_HOLD_ON] },
+    },
+    {
+      name: "the resumed deploy failed",
+      target: "production",
+      run: () => runGated("production", NONE_PENDING, ["--resume-held"], undefined, NO_EXPORT_RUNS, [], { holdRead: HOLD_ON, deploy: FAILED }),
+      states: { "npm run deploy -- --resume-held": [CURRENT_HOLD_ON] },
+    },
+    {
+      name: "the hold not lifted after the resumed deploy",
+      target: "production",
+      run: () => runGated("production", NONE_PENDING, ["--resume-held"], undefined, NO_EXPORT_RUNS, [], { holdRead: HOLD_ON, hold: [FAILED, FAILED, FAILED] }),
+      states: { "npm run deploy -- --lift-hold": [CURRENT_HOLD_ON] },
+    },
+    {
+      name: "nothing to resume",
+      target: "production",
+      run: () => runGated("production", NONE_PENDING, ["--resume-held"], undefined, NO_EXPORT_RUNS, [], { holdRead: HOLD_OFF }),
+      states: { "npm run deploy": [CURRENT_HOLD_OFF] },
+    },
+    {
+      name: "the apply under a resumed hold failed",
+      target: "production",
+      run: () => runGated("production", TWO_PENDING, ["--resume-held"], undefined, NO_EXPORT_RUNS, [], { holdRead: HOLD_ON, apply: FAILED }),
+      states: { "npm run deploy -- --resume-held": [PENDING_HOLD_ON, CURRENT_HOLD_ON] },
+    },
+    {
+      name: "nothing to resume while migrations are pending",
+      target: "production",
+      run: () => runGated("production", TWO_PENDING, ["--resume-held"]),
+      states: { "npm run deploy -- --apply-migrations": [PENDING_HOLD_OFF_TWO] },
+    },
+    {
+      name: "a lift that failed",
+      target: "production",
+      run: () => runGated("production", NONE_PENDING, ["--lift-hold"], undefined, NO_EXPORT_RUNS, [], { holdRead: HOLD_ON, hold: [FAILED, FAILED, FAILED] }),
+      states: { "npm run deploy -- --lift-hold": [CURRENT_HOLD_ON] },
+    },
+  ];
+
+  it.each(cases.map((c) => [c.name, c] as const))("after %s", (_name, c) => {
+    const failed = c.run();
+    expect(failed.status).toBe(1);
+    expect(namedCommands(failed.stderr).sort()).toEqual(Object.keys(c.states).sort());
+    for (const [command, states] of Object.entries(c.states)) {
+      for (const state of states) expect(runIn(c.target, command, state).status, `${command} in ${state.listing.stdout}`).toBe(0);
+    }
+  });
+});
+
+describe("scripts/deploy.mjs --message", () => {
+  it("takes the next argument as its value even when it looks like a flag, and hands it to wrangler as one argument", () => {
+    for (const value of ["--apply-migrations", "--lift-hold", "--env", "--name", "--dry-run", "plain text"]) {
+      const r = runGated("production", NONE_PENDING, ["--message", value]);
+      expect(r.status, value).toBe(0);
+      expect(r.calls.map((c) => c.kind), value).toEqual(["list", "count", "holdread", "deploy"]);
+      const args = deployCalls(r.calls)[0].args;
+      expect(args.slice(-1), value).toEqual([`--message=${value}`]);
+    }
+  });
+
+  it("does not apply migrations for a message that reads --apply-migrations", () => {
+    const r = runGated("production", TWO_PENDING, ["--message", "--apply-migrations"]);
+    expect(r.status).toBe(1);
+    expect([applyCalls(r.calls), holdCalls(r.calls), deployCalls(r.calls)]).toEqual([[], [], []]);
+  });
+
+  it("still refuses --message with no value after it", () => {
+    for (const args of [["--message"], ["--apply-migrations", "--message"]]) {
+      const r = runGated("production", NONE_PENDING, args);
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain("--message needs a value");
+      expect(r.calls).toHaveLength(0);
+    }
+  });
+});
+
+describe("scripts/deploy.mjs --lift-hold", () => {
+  it("reads the hold's generation and lifts that one, and does nothing else: no build, no check, no deploy", () => {
+    const r = runGated("production", TWO_PENDING, ["--lift-hold"], undefined, NO_EXPORT_RUNS, [], { holdRead: HOLD_ON });
+    expect(r.status).toBe(0);
+    expect(r.calls.map((c) => c.kind)).toEqual(["holdread", "hold"]);
+    expect(holdCalls(r.calls).map(heldOf)).toEqual(["0"]);
+    expect(holdCalls(r.calls)[0].args.at(holdCalls(r.calls)[0].args.indexOf("--command") + 1)).toMatch(/AND generation = 3 RETURNING/);
+    expect(existsSync(join(r.dir, "build/server/wrangler.json"))).toBe(false);
+    expect(said(r.stderr)).toContain("lifted the preservation hold on fisqua-db (generation 3)");
+  });
+
+  it("writes nothing when the hold is already off", () => {
+    const r = runGated("production", TWO_PENDING, ["--lift-hold"]);
+    expect(r.status).toBe(0);
+    expect(r.calls.map((c) => c.kind)).toEqual(["holdread"]);
+    expect(said(r.stderr)).toContain("already off");
+  });
+
+  it("lifts the staging hold on the staging database", () => {
+    const r = runGated("staging", TWO_PENDING, ["--lift-hold"], undefined, NO_EXPORT_RUNS, [], { holdRead: HOLD_ON });
+    expect(r.status).toBe(0);
+    const [lift] = holdCalls(r.calls);
+    expect(lift.args.slice(0, 3)).toEqual(["d1", "execute", "fisqua-staging-db"]);
+    expect(lift.args.join(" ")).toContain("--env staging");
+  });
+
+  it("refuses other arguments with it, and a production lift while CLOUDFLARE_ENV is set", () => {
+    expect(runGated("production", TWO_PENDING, ["--lift-hold", "--apply-migrations"]).status).toBe(1);
+    expect(runGated("production", TWO_PENDING, ["--lift-hold", "--dry-run"]).status).toBe(1);
+    const r = runGated("production", TWO_PENDING, ["--lift-hold"], { FISQUA_DEPLOY_CHECK_WAITS_MS: "0,0", CLOUDFLARE_ENV: "staging" });
+    expect(r.status).toBe(1);
+    expect(r.calls).toHaveLength(0);
+  });
+
+  it("fails when the hold cannot be lifted, and says so", () => {
+    const r = runGated("production", TWO_PENDING, ["--lift-hold"], undefined, NO_EXPORT_RUNS, [], { holdRead: HOLD_ON, hold: [FAILED, FAILED, FAILED] });
+    expect(r.status).toBe(1);
+    expect(holdCalls(r.calls)).toHaveLength(3);
+    expect(said(r.stderr)).toContain("the preservation hold may still be on");
+  });
+});
+
 /** The value of `const PUBLISH_STALE_AFTER_MS = <expr>;` in a source file, evaluated. */
 function staleWindow(source: string): number {
   const m = source.match(/const PUBLISH_STALE_AFTER_MS = ([\d\s*_]+);/);
@@ -635,3 +1277,5 @@ describe("scripts/deploy.mjs counts a run as live by the publish route's rule", 
     expect(deploy).toContain("const cutoff = Date.now() - PUBLISH_STALE_AFTER_MS;");
   });
 });
+
+// @version v0.12.0

@@ -57,8 +57,9 @@
  *
  * `buildRunSpec` writes a spec from rows already read from D1, and
  * makes no query of its own. It derives nothing that has a recorded
- * source: each volume's tile root is its reference code copied
- * verbatim, page keys, master keys and master digests come from the
+ * source: each volume's tile root is the one the caller gives (its
+ * reference code, or that code with a suffix for a volume processed
+ * again after publication), page keys, master keys and master digests come from the
  * volume's page rows in `seq` order, and the source block from the
  * volume's masters columns. A reference code outside the tile-root
  * pattern is refused naming the volume rather than rewritten to fit,
@@ -107,8 +108,8 @@
  * under each volume entry's `review_prefix` (`{tenant}/{delivery}/`);
  * its pages carry digests and its entries no recipe or manifest. A
  * purge run (`review_purge`) deletes the prefixes its entries name;
- * Fisqua does not start one, and the kind is mirrored so the two
- * validators agree. A processing entry may name `review_purge`, the
+ * Fisqua starts one to delete a published volume's capture previews. A
+ * processing entry may name `review_purge`, the
  * prefixes the runner deletes once the volume's tiles are verified. A
  * spec with any of these review fields must also name every bucket as a
  * bare bucket name and every endpoint as its backend's S3 host, the
@@ -172,7 +173,10 @@
  * bucket that is not the masters', staging's, the working space's or the
  * destination's, and a canonical prefix that is empty or a relative path
  * ending in one slash; a second-copy path that is its root followed by
- * the object id; a copy-only run with a second copy.
+ * the object id; a copy-only run with a second copy. The secret-name
+ * rules sit in one place: `preservationSecretPrefixProblem` applies them
+ * to the names a federation's secret prefix gives, so a prefix the spec
+ * would refuse is refused when the operator sets it.
  *
  * `preserveObjectId` gives a reference code's object id and collection
  * prefix: for a `co-*` code, which normalisation must leave as it is,
@@ -186,7 +190,7 @@
  * the prefix one of lowercase letters, digits and hyphens; otherwise
  * there is no id.
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 
 import { z } from "zod";
@@ -219,6 +223,8 @@ import {
 const RUNNER_IMAGE_PATTERN = /^[^@\s]+@sha256:[0-9a-f]{64}$/;
 /** A tile root, and so a reference code a run can carry. */
 export const TILE_ROOT_PATTERN = /^[a-z0-9][a-z0-9._-]*$/;
+/** Whether a reference code can name a volume's folder of tiles. `ocr` cannot: it holds the page text of every volume. */
+export const isTileRoot = (code: string): boolean => TILE_ROOT_PATTERN.test(code) && code !== "ocr";
 const URL_TEMPLATE_PATTERN = /^https:\/\/.*\{volume_id\}/;
 const HTTPS_PATTERN = /^https:\/\//;
 /** A page master's digest: SHA-256, lowercase hex, as migration 0092 stores it. */
@@ -470,8 +476,8 @@ export const reviewRunSpecSchema = z
   .strict();
 
 /**
- * A purge run's spec. Fisqua does not start purge runs; the kind is
- * mirrored so this validator and the schema agree on every document.
+ * A purge run's spec: the review bucket, and the prefixes of each volume
+ * to delete there (`preview-cleanup.server.ts`).
  */
 export const purgeRunSpecSchema = z
   .object({
@@ -550,6 +556,7 @@ export type AnyRunSpec = z.infer<typeof runSpecSchema>;
 /** A processing run's spec, the one dispatch builds and publishing reads. */
 export type RunSpec = z.infer<typeof processingRunSpecSchema>;
 export type ReviewRunSpec = z.infer<typeof reviewRunSpecSchema>;
+export type PurgeRunSpec = z.infer<typeof purgeRunSpecSchema>;
 export type RunSpecVolume = RunSpec["volumes"][number];
 export type RunSpecPage = RunSpecVolume["pages"][number];
 export type RunSpecSource = RunSpecVolume["source"];
@@ -856,6 +863,8 @@ export class ManifestInputsError extends Error {
 
 export interface BuildRunSpecVolume {
   volume: PipelineVolumeRow;
+  /** Where the run writes the volume's tiles and page text, under the tenant's prefixes. */
+  tileRoot: string;
   pages: PipelineVolumePageRow[];
   recipe: RunSpecRecipe;
   description: DescriptionRow | null;
@@ -967,7 +976,7 @@ export function buildRunSpec(input: BuildRunSpecInput): RunSpec {
     if (v.restricted) {
       throw new RunSpecError([{ path: `volumes.${i}`, rule: "restricted", volumeId: v.id }]);
     }
-    if (!TILE_ROOT_PATTERN.test(v.referenceCode)) {
+    if (!isTileRoot(v.referenceCode)) {
       throw new RunSpecError([
         { path: `volumes.${i}.reference_code`, rule: "invalid_reference_code", volumeId: v.id },
       ]);
@@ -976,7 +985,7 @@ export function buildRunSpec(input: BuildRunSpecInput): RunSpec {
       volume_id: v.id,
       reference_code: v.referenceCode,
       description_id: v.descriptionId,
-      tile_root: v.referenceCode,
+      tile_root: entry.tileRoot,
       restricted: false,
       expected_count: v.expectedCount,
       pages: specPages(entry.pages, entry.rotations, entry.rotateDegs),
@@ -1055,6 +1064,17 @@ const PRESERVE_RUN_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4
 export const COLLECTION_PREFIX_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
 /** Secret names the runner keeps for itself. */
 const RESERVED_SECRET_PREFIXES = ["GITHUB_", "ACTIONS_", "RUNNER_", "RCLONE_", "PIPELINE_"];
+/** Whether the runner keeps a secret name for itself: the spec validation's `secret_reserved` rule. */
+export const isReservedSecretName = (name: string) => RESERVED_SECRET_PREFIXES.some((r) => name.startsWith(r));
+
+/** The names of a preservation run's secrets, as the spec gives them. */
+const preserveSecretsSchema = z
+  .object({
+    canonical_key_id: z.string().regex(/^[A-Z][A-Z0-9_]{0,99}_B2_KEY_ID$/),
+    canonical_key: z.string().regex(/^[A-Z][A-Z0-9_]{0,99}_B2_APPLICATION_KEY$/),
+    dropbox_token: z.string().regex(/^[A-Z][A-Z0-9_]{0,99}_DROPBOX_TOKEN$/).nullable(),
+  })
+  .strict();
 
 const storeLocation = z
   .object({
@@ -1128,13 +1148,7 @@ const preserveVolumeEntry = z
       })
       .strict()
       .nullable(),
-    secrets: z
-      .object({
-        canonical_key_id: z.string().regex(/^[A-Z][A-Z0-9_]{0,99}_B2_KEY_ID$/),
-        canonical_key: z.string().regex(/^[A-Z][A-Z0-9_]{0,99}_B2_APPLICATION_KEY$/),
-        dropbox_token: z.string().regex(/^[A-Z][A-Z0-9_]{0,99}_DROPBOX_TOKEN$/).nullable(),
-      })
-      .strict(),
+    secrets: preserveSecretsSchema,
   })
   .strict();
 
@@ -1219,7 +1233,7 @@ export function checkPreserveVolumeSpec(whole: PreserveVolumeSpec): RunSpecProbl
 
   // The secrets.
   const names = [spec.secrets.canonical_key_id, spec.secrets.canonical_key, spec.secrets.dropbox_token].filter((n): n is string => n !== null);
-  if (names.some((n) => RESERVED_SECRET_PREFIXES.some((r) => n.startsWith(r)))) report("volumes.0.secrets", "secret_reserved");
+  if (names.some(isReservedSecretName)) report("volumes.0.secrets", "secret_reserved");
   if (new Set(names).size !== names.length) report("volumes.0.secrets", "secret_unique");
   if ((spec.second_copy !== null) !== (spec.secrets.dropbox_token !== null)) report("volumes.0.secrets.dropbox_token", "dropbox_secret");
 
@@ -1342,6 +1356,21 @@ export function preservationSecretNames(prefix: string): { canonical_key_id: str
   };
 }
 
+/**
+ * Why the spec validation would refuse the secret names a federation's
+ * secret prefix gives (`preservationSecretNames`), by its own rules: a
+ * name of the wrong form (`secret_name`, a prefix too long among them)
+ * or one the runner keeps for itself (`secret_reserved`); null when it
+ * would take them. The operator's `set-federation-preservation` refuses
+ * such a prefix with it.
+ */
+export function preservationSecretPrefixProblem(prefix: string): "secret_name" | "secret_reserved" | null {
+  const names = preservationSecretNames(prefix);
+  if (!preserveSecretsSchema.safeParse(names).success) return "secret_name";
+  if (Object.values(names).some(isReservedSecretName)) return "secret_reserved";
+  return null;
+}
+
 /** A preservation run's spec from values already read; validated before it is returned. */
 export function buildPreserveVolumeSpec(input: BuildPreserveVolumeSpecInput): PreserveVolumeSpec {
   const origin = input.callback.origin.replace(/\/+$/, "");
@@ -1410,4 +1439,4 @@ export function buildPreserveVolumeSpec(input: BuildPreserveVolumeSpecInput): Pr
   return validatePreserveVolumeSpec(spec);
 }
 
-// @version v0.11.0
+// @version v0.12.0

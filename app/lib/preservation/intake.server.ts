@@ -79,6 +79,18 @@
  * The tick. `runPreservationIntakeTick` is a step of the five-minute
  * scheduled job (`workers/app.ts`). It needs the dispatch settings and a
  * runner of at least `PRESERVE_RUNNER_FROM`, and otherwise does nothing.
+ * While the preservation hold is set (`./hold.server.ts`) it does nothing
+ * either, and returns `held`, so its log line (`intakeTickLine`) says the
+ * tick was held instead of giving counts. Each claim of a run is
+ * guarded on the hold being off, so a hold set during a tick makes its
+ * later claims write nothing; and the hold is read again immediately
+ * before each dispatch (`publishAndDispatch`): a run claimed before the
+ * hold was set is not sent but taken back, so it counts as no attempt
+ * and records no decline, and the tick stops there and returns `held`.
+ * Every write after a dispatch is guarded on the hold being off, and so
+ * are the tick's closure of expired runs and its review hold of runs
+ * that never reported, so a hold set after the tick's check closes and
+ * holds nothing.
  * It reads registered deliveries, oldest first, in pages of
  * `INTAKE_CANDIDATE_PAGE`, each page past the last delivery read and
  * leaving out the federations already declined, up to
@@ -108,7 +120,12 @@
  * tick tries again with the settings it reads then: a copy-only spec
  * that does not validate (`copy_spec_invalid`; it adds the callback
  * origin, the runner, the destination and the Dropbox token's name to a
- * spec that validates) declines that version alone, and a spec store
+ * spec that validates) declines that version alone, unless every rule
+ * it breaks is one of the secret names, which the federation's secret
+ * prefix gives: that refusal is the federation's, and it leaves the
+ * federation's other copy retries out of the rest of the tick, so a
+ * federation whose prefix the runner reserves cannot use up the tick's
+ * reads; a spec store
  * that cannot be read at all (`SpecStoreUnavailable`: no `SPEC_BUCKET`
  * binding, or the store failed to read an object or its body) ends the
  * tick's copy retries, and only those, since
@@ -124,8 +141,9 @@
  * each tick reads past the versions earlier ticks declined, and every
  * version that can start is reached within a bounded number of ticks.
  * The tick first closes the
- * preservation runs whose token has expired (`expireRun`, of kind
- * `preserve_volume` only; other runs keep the sweep's schedule). A delivery whose states set
+ * preservation runs whose token has expired (`expirePreservationRuns`,
+ * which the scheduled sweep also runs, while the preservation hold is
+ * off). A delivery whose states set
  * the object's head version already records (`unchanged`), or that a
  * refusal of its own declines, is recorded as considered with the reason
  * and its capture QC set's revision
@@ -381,9 +399,29 @@
  * nothing. Ids follow the registration command's derivation: SHA-256 of
  * the parts, cut to a UUID's shape.
  *
+ * While the preservation hold is set, the callback route answers a
+ * preservation run's report 503 before it reaches the report's steps.
+ * Every statement of the report's batch is guarded on the hold being off
+ * as well, and the batch's first statement reads the hold, so a hold set
+ * after the route's check makes the batch write nothing and the report
+ * is answered 503 from the batch's own result, never a 409: the runner
+ * retries it, and it counts as no attempt. An expired token met after
+ * the check closes the run in a batch of the same form, so a hold set
+ * meanwhile closes nothing and is answered 503.
+ *
+ * Every guard on the hold here is on the hold off at the generation the
+ * operation read when it started (`holdOffAt`): the tick reads it once,
+ * and its expiry, review holds, considered marks, copy-retry declines,
+ * claims, dispatch checks and dispatch records all use it; a callback
+ * request reads it in the route. A hold set and lifted again while the
+ * operation was paused has moved the generation on, so the operation
+ * writes nothing and ends held or answers 503. A claim, a considered
+ * mark or a copy-retry decline that the hold suppressed reads so from
+ * its own batch, and the tick stops held without counting a decline.
+ *
  * Nothing here logs a token, a key or a secret's value.
  *
- * @version v0.11.1
+ * @version v0.12.0
  */
 
 import { and, eq, sql, type SQL } from "drizzle-orm";
@@ -422,10 +460,10 @@ import {
   type PipelineStoreEnv,
 } from "../pipeline/store.server";
 import { resolveTenantDestination, TenantDestinationError } from "../pipeline/tenant-destination.server";
-import { closeRunIfChunksDone, expireRun } from "../pipeline/run-state.server";
+import { closeRunIfChunksDone, expirePreservationRuns } from "../pipeline/run-state.server";
 import { mintRunToken } from "../pipeline/token.server";
-import { PIPELINE_PRESERVE_RUN_KINDS } from "../validation/enums";
 import { captureQcPendingSql } from "../capture/hold.server";
+import { heldInBatch, holdMovedFrom, holdOffAt, holdReadAt, preservationHeldResponse, readHold } from "./hold.server";
 import { scriptVersionAtLeast } from "../capture/review-run.server";
 import { hasControlCharacter } from "../capture/manifest";
 import type { PipelineEnvironment } from "../pipeline/key-store";
@@ -1610,6 +1648,8 @@ export interface IntakeDeps {
 }
 
 export interface IntakeTickCounts {
+  /** The preservation hold was set: the tick read and started nothing. */
+  held: boolean;
   started: number;
   copyRetries: number;
   considered: number;
@@ -1899,9 +1939,22 @@ async function federationsWithoutValidSecondCopy(db: DrizzleD1Database<any>): Pr
     .map((f) => f.id);
 }
 
+/** The tick's log line: that it was held, or its counts. */
+export function intakeTickLine(counts: IntakeTickCounts): string {
+  const tally = `started=${counts.started} copy_retries=${counts.copyRetries} considered=${counts.considered} declined=${counts.declined}`;
+  if (!counts.held) return `preservation intake: ${tally}`;
+  if (counts.started + counts.copyRetries + counts.considered + counts.declined === 0) return "preservation intake: held, nothing read or started";
+  return `preservation intake: held part-way, after ${tally}`;
+}
+
 /** The tick's step (module header). */
 export async function runPreservationIntakeTick(deps: IntakeDeps): Promise<IntakeTickCounts> {
-  const counts: IntakeTickCounts = { started: 0, copyRetries: 0, considered: 0, declined: 0 };
+  const counts: IntakeTickCounts = { held: false, started: 0, copyRetries: 0, considered: 0, declined: 0 };
+  // While the preservation hold is set, the tick reads and writes nothing else. Otherwise every write of the tick, its
+  // dispatches' included, is fenced to the hold's generation as read here.
+  const hold = await readHold(deps.db);
+  if (hold.held) return { ...counts, held: true };
+  const gen = hold.generation;
   let settings: DispatchSettings;
   try {
     settings = await readDispatchSettings(deps.env);
@@ -1911,8 +1964,8 @@ export async function runPreservationIntakeTick(deps: IntakeDeps): Promise<Intak
   }
   if (!scriptVersionAtLeast(settings.scriptVersion, PRESERVE_RUNNER_FROM)) return counts;
   const now = deps.now();
-  await expireRun(deps.db, { allTenants: true, kinds: PIPELINE_PRESERVE_RUN_KINDS }, now);
-  await holdUnansweredDispatches(deps.db, now);
+  await expirePreservationRuns(deps.db, { allTenants: true }, now, holdOffAt(gen));
+  await holdUnansweredDispatches(deps.db, now, gen);
 
   const skip = new Set<string>();
   // Federations whose Dropbox second copy cannot be written (no root, a root or namespace of the wrong form) start no
@@ -1923,6 +1976,8 @@ export async function runPreservationIntakeTick(deps: IntakeDeps): Promise<Intak
   // versions that stay eligible or are declined never hold back later ones.
   let copyAfter: { at: number; fullRunId: string } | null = null;
   let copiesDone = false;
+  // A hold set during the tick stops it at the start it caught.
+  let held = false;
   const startCopyRetries = async (limit: number) => {
     for (let page = 0; page < INTAKE_CANDIDATE_PAGES && !copiesDone; page++) {
       const candidates = await readCopyCandidates(deps.db, now, copyAfter, [...skip, ...copySkip]);
@@ -1933,9 +1988,12 @@ export async function runPreservationIntakeTick(deps: IntakeDeps): Promise<Intak
         const { attempts, base } = await copyAttempts(deps.db, c);
         if (attempts >= COPY_RETRY_MAX_ATTEMPTS) continue;
         if (now < base + COPY_RETRY_GAPS_MS[Math.min(attempts, COPY_RETRY_GAPS_MS.length - 1)]) continue;
-        const outcome = await startCopyRetry(deps, settings, c, attempts);
+        const outcome = await startCopyRetry(deps, settings, c, attempts, gen);
         if (outcome.started) counts.copyRetries++;
-        else {
+        else if (outcome.held) {
+          held = copiesDone = true;
+          return;
+        } else {
           counts.declined++;
           if (outcome.deployment) {
             copiesDone = true;
@@ -1949,6 +2007,7 @@ export async function runPreservationIntakeTick(deps: IntakeDeps): Promise<Intak
   };
   // One copy retry first, so new runs never take every slot of the tick.
   await startCopyRetries(1);
+  if (held) return { ...counts, held: true };
 
   // Page past every delivery read, so deliveries that stay eligible never hold back newer ones.
   let after: { receivedAt: number; id: string } | null = null;
@@ -1958,8 +2017,9 @@ export async function runPreservationIntakeTick(deps: IntakeDeps): Promise<Intak
       if (slotsUsed() >= INTAKE_STARTS_PER_TICK) break;
       after = { receivedAt: Number(c.receivedAt), id: c.deliveryId };
       if (skip.has(c.federationId)) continue;
-      const outcome = await startIntakeRun(deps, settings, c);
+      const outcome = await startIntakeRun(deps, settings, c, gen);
       if (outcome.started) counts.started++;
+      else if (outcome.held) return { ...counts, held: true };
       else if (outcome.reason === "unchanged") counts.considered++;
       else {
         counts.declined++;
@@ -1969,7 +2029,7 @@ export async function runPreservationIntakeTick(deps: IntakeDeps): Promise<Intak
     if (candidates.length < INTAKE_CANDIDATE_PAGE) break;
   }
   await startCopyRetries(INTAKE_STARTS_PER_TICK);
-  return counts;
+  return held ? { ...counts, held: true } : counts;
 }
 
 /**
@@ -1979,7 +2039,7 @@ export async function runPreservationIntakeTick(deps: IntakeDeps): Promise<Intak
  * runner may have written all or part of the version, so another run of
  * the volume waits for a person (`fisqua preservation intake-cleared`).
  */
-async function holdUnansweredDispatches(db: DrizzleD1Database<any>, now: number): Promise<void> {
+async function holdUnansweredDispatches(db: DrizzleD1Database<any>, now: number, gen: number): Promise<void> {
   const unknown = JSON.stringify({
     class: "dispatch", stage: "unknown",
     message: "the dispatch got no answer and no report arrived before the callback token expired; the runner may have run",
@@ -1991,12 +2051,19 @@ async function holdUnansweredDispatches(db: DrizzleD1Database<any>, now: number)
   await db.run(sql`UPDATE preservation_intake_runs SET status = 'needs_review',
       error = CASE status WHEN 'dispatch_unknown' THEN ${unknown} ELSE ${silent} END, reported_at = ${now}
     WHERE status IN ('dispatch_unknown', 'dispatched') AND EXISTS (SELECT 1 FROM pipeline_runs p WHERE p.id = preservation_intake_runs.run_id
-      AND p.tenant_id = preservation_intake_runs.tenant_id AND (p.token_revoked_at IS NOT NULL OR p.token_expires_at <= ${now}))`);
+      AND p.tenant_id = preservation_intake_runs.tenant_id AND (p.token_revoked_at IS NOT NULL OR p.token_expires_at <= ${now}))
+      AND ${holdOffAt(gen)}`);
 }
 
 type StartOutcome =
   | { started: true; runId: string }
-  | { started: false; considered: boolean; perDelivery: boolean; deployment?: boolean; reason: string; detail?: Record<string, unknown> };
+  | {
+      started: false; considered: boolean; perDelivery: boolean; deployment?: boolean; held?: boolean; reason: string;
+      detail?: Record<string, unknown>;
+    };
+
+/** The preservation hold was set after the claim: nothing was sent, the claim was taken back, and the tick stops. */
+const HELD: StartOutcome = { started: false, considered: false, perDelivery: false, held: true, reason: "held" };
 
 /** The declines that say something about the delivery alone. */
 const PER_DELIVERY = new Set([
@@ -2012,11 +2079,17 @@ const PER_DELIVERY = new Set([
  * to read again.
  */
 async function markConsidered(
-  db: DrizzleD1Database<any>, tenantId: string, deliveryId: string, reason: string, revision: number, now: number,
-): Promise<void> {
-  await db.run(sql`UPDATE capture_deliveries SET preservation_considered_at = ${now}, preservation_considered_reason = ${reason},
-      preservation_considered_revision = ${revision}
-    WHERE tenant_id = ${tenantId} AND id = ${deliveryId} AND state = 'registered' AND ${revisionSql(tenantId, deliveryId)} = ${revision}`);
+  db: DrizzleD1Database<any>, tenantId: string, deliveryId: string, reason: string, revision: number, now: number, gen: number,
+): Promise<boolean> {
+  // The mark is fenced to the tick's hold generation; the answer is true when the hold suppressed it.
+  const [hold] = await runBatch(db, [
+    rawBatchItem(db, holdReadAt(gen)),
+    rawBatchItem(db, sql`UPDATE capture_deliveries SET preservation_considered_at = ${now}, preservation_considered_reason = ${reason},
+        preservation_considered_revision = ${revision}
+      WHERE tenant_id = ${tenantId} AND id = ${deliveryId} AND state = 'registered' AND ${revisionSql(tenantId, deliveryId)} = ${revision}
+        AND ${holdOffAt(gen)}`),
+  ]);
+  return heldInBatch(hold);
 }
 
 interface IntakeContext {
@@ -2078,7 +2151,7 @@ async function readObjectById(
 }
 
 /** Starts the preservation run of one delivery (module header). */
-export async function startIntakeRun(deps: IntakeDeps, settings: DispatchSettings, c: DeliveryCandidate): Promise<StartOutcome> {
+export async function startIntakeRun(deps: IntakeDeps, settings: DispatchSettings, c: DeliveryCandidate, gen: number): Promise<StartOutcome> {
   const { db, env } = deps;
   const now = deps.now();
   // A decline about the delivery alone is recorded with its reason, so later ticks leave it out until its capture QC set changes.
@@ -2088,7 +2161,7 @@ export async function startIntakeRun(deps: IntakeDeps, settings: DispatchSetting
     const consider = PER_DELIVERY.has(reason) && reason !== "lost_claim";
     if (consider) {
       const at = revision ?? Number((await db.get<{ r: number }>(sql`SELECT ${revisionSql(c.tenantId, c.deliveryId)} AS r`))?.r ?? 0);
-      await markConsidered(db, c.tenantId, c.deliveryId, reason, at, now);
+      if (await markConsidered(db, c.tenantId, c.deliveryId, reason, at, now, gen)) return HELD;
     }
     return { started: false, considered: consider, perDelivery: PER_DELIVERY.has(reason), reason, ...(detail ? { detail } : {}) };
   };
@@ -2183,12 +2256,14 @@ export async function startIntakeRun(deps: IntakeDeps, settings: DispatchSetting
       AND preservation_second_copy_root IS ${ctx.federation.preservationSecondCopyRoot ?? null}
       AND preservation_second_copy_root_namespace IS ${ctx.federation.preservationSecondCopyRootNamespace ?? null})`;
   const claimed = await claimRun(deps, {
+    holdGeneration: gen,
     runId, tenantId: c.tenantId, federationId: ctx.federation.id, volumeId: c.volumeId, deliveryId: c.deliveryId,
     ocflId, version, copyOnly: false, attempt: 1, qcRevision: revision, specSha256, mastersSet: set, expect, settings,
     tokenHash: minted.hash, specUrlExpiresAt, tokenExpiresAt, now, guard,
   });
-  if (!claimed) return decline("lost_claim");
-  await publishAndDispatch(deps, { runId, tenantId: c.tenantId, specJson, specSha256, specUrlExpiresAt });
+  if (claimed === "held") return HELD;
+  if (claimed === "lost") return decline("lost_claim");
+  if (!(await publishAndDispatch(deps, { runId, tenantId: c.tenantId, specJson, specSha256, specUrlExpiresAt }, gen))) return HELD;
   return { started: true, runId };
 }
 
@@ -2198,6 +2273,7 @@ export async function startCopyRetry(
   settings: DispatchSettings,
   c: CopyCandidate,
   attempts: number,
+  gen: number,
 ): Promise<StartOutcome> {
   const { db, env } = deps;
   const now = deps.now();
@@ -2205,13 +2281,18 @@ export async function startCopyRetry(
   // A reason of the version's own data, which no tick can change (its full run or its stored spec is gone, or that
   // spec does not validate, which the spec schema's contract rules out for any spec once valid): it is recorded on the
   // full run's row, and later ticks leave the version out until a request for it.
+  // The record is fenced to the tick's hold generation: a hold that suppressed it ends the tick held.
   const declineVersion = async (reason: string): Promise<StartOutcome> => {
-    await db.run(
-      sql`UPDATE preservation_intake_runs SET error = json_set(COALESCE(error, '{}'), '$.copy_retry_declined',
-          json_object('reason', ${reason}, 'at', ${now}))
-        WHERE tenant_id = ${c.tenantId} AND run_id = ${c.fullRunId} AND copy_only = 0`,
-    );
-    return decline(reason);
+    const [hold] = await runBatch(db, [
+      rawBatchItem(db, holdReadAt(gen)),
+      rawBatchItem(
+        db,
+        sql`UPDATE preservation_intake_runs SET error = json_set(COALESCE(error, '{}'), '$.copy_retry_declined',
+            json_object('reason', ${reason}, 'at', ${now}))
+          WHERE tenant_id = ${c.tenantId} AND run_id = ${c.fullRunId} AND copy_only = 0 AND ${holdOffAt(gen)}`,
+      ),
+    ]);
+    return heldInBatch(hold) ? HELD : decline(reason);
   };
   // A reason of the federation's own: the tick starts no other copy retry of the federation.
   const declineFederation = (reason: string): StartOutcome => ({ started: false, considered: false, perDelivery: false, reason });
@@ -2297,10 +2378,16 @@ export async function startCopyRetry(
         secrets: { ...entry.secrets, dropbox_token: preservationSecretNames(federation.secretPrefix).dropbox_token },
       }],
     });
-  } catch {
+  } catch (err) {
     // The copy-only spec adds the deployment's settings (callback origin, runner) and the federation's destination and
     // secret names to a spec that validates: a refusal is of those, not of the version's data. Nothing is recorded, so
-    // the next tick tries again with the settings it then reads, and the federation's other versions are still tried.
+    // the next tick tries again with the settings it then reads. A refusal of the secret names alone is the federation's
+    // (its secret prefix gives names the runner reserves, or names too long), and would refuse every version of it, so the
+    // tick starts no other copy retry of the federation; any other refusal declines this version alone.
+    const problems = err instanceof RunSpecError ? err.problems : [];
+    if (problems.length > 0 && problems.every((p) => p.path === "volumes.0.secrets" || p.path.startsWith("volumes.0.secrets."))) {
+      return declineFederation("copy_spec_invalid");
+    }
     return decline("copy_spec_invalid");
   }
   const expect: IntakeExpectation = {
@@ -2319,12 +2406,14 @@ export async function startCopyRetry(
     AND NOT ${intakeOpenSql(c.tenantId, c.volumeId, now)}
     AND ${copyAttemptsAllowedSql(c, { path: secondCopy.path, rootNamespace: second.rootNamespace }, now)}`;
   const claimed = await claimRun(deps, {
+    holdGeneration: gen,
     runId, tenantId: c.tenantId, federationId: c.federationId, volumeId: c.volumeId, deliveryId: c.deliveryId,
     ocflId: c.ocflId, version: c.version, copyOnly: true, attempt: attempts + 1, qcRevision: Number(c.qcRevision), specSha256, mastersSet: c.mastersSetSha256, expect,
     settings, tokenHash: minted.hash, specUrlExpiresAt, tokenExpiresAt, now, guard,
   });
-  if (!claimed) return decline("lost_claim");
-  await publishAndDispatch(deps, { runId, tenantId: c.tenantId, specJson, specSha256, specUrlExpiresAt });
+  if (claimed === "held") return HELD;
+  if (claimed === "lost") return decline("lost_claim");
+  if (!(await publishAndDispatch(deps, { runId, tenantId: c.tenantId, specJson, specSha256, specUrlExpiresAt }, gen))) return HELD;
   return { started: true, runId };
 }
 
@@ -2349,13 +2438,21 @@ interface ClaimInput {
   tokenExpiresAt: number;
   now: number;
   guard: SQL;
+  /** The hold's generation the tick read, which the claim is fenced to. */
+  holdGeneration: number;
 }
 
-/** The claim batch: the run, its chunk and its intake row, each on the guard (module header). */
-async function claimRun(deps: IntakeDeps, k: ClaimInput): Promise<boolean> {
+/**
+ * The claim batch: the run, its chunk and its intake row, each on the
+ * guard (module header). The batch reads the hold first: `held` when it
+ * found the hold set or moved on (the claim wrote nothing), `lost` when
+ * the guard failed for any other reason, `claimed` otherwise.
+ */
+async function claimRun(deps: IntakeDeps, k: ClaimInput): Promise<"claimed" | "lost" | "held"> {
   const { db } = deps;
   const exists = sql`EXISTS (SELECT 1 FROM pipeline_runs WHERE tenant_id = ${k.tenantId} AND id = ${k.runId})`;
-  await runBatch(db, [
+  const [hold] = await runBatch(db, [
+    rawBatchItem(db, holdReadAt(k.holdGeneration)),
     rawBatchItem(
       db,
       sql`INSERT INTO pipeline_runs (id, tenant_id, federation_id, user_id, kind, purpose, regenerates_run_id, status,
@@ -2364,7 +2461,7 @@ async function claimRun(deps: IntakeDeps, k: ClaimInput): Promise<boolean> {
         SELECT ${k.runId}, ${k.tenantId}, ${k.federationId}, NULL, 'preserve_volume', NULL, NULL, 'pending',
           ${k.settings.runnerImage}, ${k.settings.scriptVersion}, 'x64', 1, ${pipelineKey.spec(k.tenantId, k.runId)}, ${k.specSha256},
           ${k.specUrlExpiresAt}, 1, 1, 0, ${k.tokenHash}, ${k.tokenExpiresAt}, ${k.now}
-        WHERE ${k.guard} AND NOT ${exists}`,
+        WHERE ${k.guard} AND NOT ${exists} AND ${holdOffAt(k.holdGeneration)}`,
     ),
     rawBatchItem(
       db,
@@ -2401,54 +2498,134 @@ async function claimRun(deps: IntakeDeps, k: ClaimInput): Promise<boolean> {
           AND ${exists}`,
     ),
   ]);
+  if (heldInBatch(hold)) return "held";
   const row = await db.get<{ n: number }>(
     sql`SELECT COUNT(*) AS n FROM preservation_intake_runs WHERE tenant_id = ${k.tenantId} AND run_id = ${k.runId}`,
   );
-  return Number(row?.n ?? 0) === 1;
+  return Number(row?.n ?? 0) === 1 ? "claimed" : "lost";
 }
 
 /** The intake row of a run that ended before its runner could report, recorded and counted. */
 function abortIntakeRowStatements(
   db: DrizzleD1Database<any>,
-  a: { runId: string; tenantId: string; error: Record<string, unknown>; now: number },
+  a: { runId: string; tenantId: string; error: Record<string, unknown>; now: number; gen: number },
 ): BatchItem<"sqlite">[] {
   return [
     rawBatchItem(
       db,
       sql`UPDATE pipeline_runs SET volumes_reported = volumes_reported + 1 WHERE id = ${a.runId} AND tenant_id = ${a.tenantId}
-        AND EXISTS (SELECT 1 FROM preservation_intake_runs WHERE tenant_id = ${a.tenantId} AND run_id = ${a.runId} AND status = 'dispatched')`,
+        AND EXISTS (SELECT 1 FROM preservation_intake_runs WHERE tenant_id = ${a.tenantId} AND run_id = ${a.runId} AND status = 'dispatched')
+        AND ${holdOffAt(a.gen)}`,
     ),
     rawBatchItem(
       db,
       sql`UPDATE preservation_intake_runs SET status = 'aborted', error = ${JSON.stringify(a.error)}, reported_at = ${a.now}
-        WHERE tenant_id = ${a.tenantId} AND run_id = ${a.runId} AND status = 'dispatched'`,
+        WHERE tenant_id = ${a.tenantId} AND run_id = ${a.runId} AND status = 'dispatched' AND ${holdOffAt(a.gen)}`,
     ),
   ];
 }
 
+/** An error's name, for a log line that never carries its message. */
+const errorName = (err: unknown) => (err instanceof Error ? err.name : "error");
+
+
+/**
+ * Takes back a run claimed before the preservation hold was set and not
+ * yet dispatched: its holder row, its intake row, its chunk and its run
+ * go, so it counts as no attempt, records no decline, and the next tick
+ * after the hold claims it again. The volume's earlier runs the claim
+ * closed stay closed; a full run's row whose second copy failed is still
+ * a copy-retry candidate. Nothing was sent, so no runner can report on
+ * it.
+ */
+function takeBackStatements(db: DrizzleD1Database<any>, a: { runId: string; tenantId: string }): BatchItem<"sqlite">[] {
+  return [
+    rawBatchItem(db, sql`DELETE FROM preservation_volume_holders WHERE tenant_id = ${a.tenantId} AND run_id = ${a.runId}`),
+    rawBatchItem(db, sql`DELETE FROM preservation_intake_runs WHERE tenant_id = ${a.tenantId} AND run_id = ${a.runId} AND status = 'dispatched'`),
+    rawBatchItem(db, sql`DELETE FROM pipeline_run_chunks WHERE tenant_id = ${a.tenantId} AND run_id = ${a.runId} AND status = 'pending'`),
+    rawBatchItem(db, sql`DELETE FROM pipeline_runs WHERE tenant_id = ${a.tenantId} AND id = ${a.runId} AND status = 'pending'
+      AND NOT EXISTS (SELECT 1 FROM preservation_intake_runs WHERE tenant_id = ${a.tenantId} AND run_id = ${a.runId})`),
+  ];
+}
+
+/**
+ * Publishes a claimed run's spec and dispatches it (module header).
+ * It reads the preservation hold after the spec is published, and again
+ * once the installation token is in hand, immediately before the
+ * dispatch request (`postChunkDispatch`'s `beforePost`): while the hold
+ * is set, nothing is sent, the claim is taken back
+ * (`takeBackStatements`), and the answer is false. One rule holds on
+ * every path: whenever nothing was sent and the claim cannot carry on,
+ * because the hold is set or a read of the hold failed, the claim is
+ * taken back (`takeBack`), so it counts as no attempt, and the answer is
+ * a held start or the read's error is thrown. That covers a read that
+ * fails after publication or before the request; a spec store's failure
+ * batch, or a failure batch for a token that could not be minted, that
+ * the hold suppressed (each batch reads the hold itself). When the
+ * take-back fails as well, the claim stays as claimed and both errors
+ * are logged by name. The request itself is the one window left. Every write after the
+ * dispatch, or after a spec store that failed, is guarded on the hold
+ * being off, so a hold set meanwhile leaves the rows as the claim wrote
+ * them: a dispatched run's report is taken once the hold is lifted, and
+ * one that never reports is held for review at its token's expiry.
+ */
 async function publishAndDispatch(
   deps: IntakeDeps,
   p: { runId: string; tenantId: string; specJson: string; specSha256: string; specUrlExpiresAt: number },
-): Promise<void> {
+  gen: number,
+): Promise<boolean> {
   const { db, env } = deps;
-  let specUrl: string;
+  // Every write after the claim requires the hold off at the tick's generation.
+  const off = holdOffAt(gen);
+  let specUrl: string | null = null;
+  let storeError: unknown = null;
   try {
     const published = await publishRunSpec(deps.specStore, p.tenantId, p.runId, p.specJson, p.specUrlExpiresAt, deps.now());
     if (published.sha256 !== p.specSha256) throw new Error("The stored spec's SHA-256 does not match the spec built");
     specUrl = published.url;
   } catch (err) {
-    const at = deps.now();
-    await runBatch(db, [
-      ...abortIntakeRowStatements(db, { runId: p.runId, tenantId: p.tenantId, error: { class: "dispatch", stage: "spec_store" }, now: at }),
-      ...buildAbandonStatements(db, { runId: p.runId, tenantId: p.tenantId, stage: "spec_store", now: at }),
-    ]);
-    console.warn(`preservation run ${p.runId}: the spec could not be stored (${err instanceof Error ? err.name : "error"})`);
-    return;
+    storeError = err;
   }
-  const result = await postChunkDispatch(env, deps.fetchImpl, deps.now(), { runId: p.runId, specUrl, chunkIndex: 0, chunkCount: 1 });
+  let held: boolean;
+  try {
+    held = await holdMovedFrom(db, gen);
+  } catch (err) {
+    return takeBack(db, p, err, `the hold could not be read after the claim (${errorName(err)})`);
+  }
+  if (held) return takeBack(db, p, null, "the hold was set after the claim");
+  if (specUrl === null) {
+    const at = deps.now();
+    // The abandonment reads the hold in its own batch: a hold set since the read above suppresses it, and the claim,
+    // which sent nothing, is taken back instead.
+    const [hold] = await runBatch(db, [
+      rawBatchItem(db, holdReadAt(gen)),
+      ...abortIntakeRowStatements(db, { runId: p.runId, tenantId: p.tenantId, error: { class: "dispatch", stage: "spec_store" }, now: at, gen }),
+      ...buildAbandonStatements(db, { runId: p.runId, tenantId: p.tenantId, stage: "spec_store", now: at, guard: off }),
+    ]);
+    console.warn(`preservation run ${p.runId}: the spec could not be stored (${errorName(storeError)})`);
+    if (heldInBatch(hold)) return takeBack(db, p, null, "the hold was set before the spec store's failure was recorded");
+    return true;
+  }
+  // The hold is read again once the installation token is in hand, immediately before the request: minting a token can
+  // wait on GitHub. The request itself is the one window left.
+  // A check that cannot read the hold sends nothing either: the claim is taken back, and the check's error is thrown.
+  let checkError: unknown = null;
+  const result = await postChunkDispatch(env, deps.fetchImpl, deps.now(), { runId: p.runId, specUrl, chunkIndex: 0, chunkCount: 1 },
+    async () => {
+      try {
+        return !(await holdMovedFrom(db, gen));
+      } catch (err) {
+        checkError = err;
+        return false;
+      }
+    });
+  if ("stopped" in result) {
+    return takeBack(db, p, checkError,
+      checkError === null ? "the hold was set before the dispatch" : `the hold could not be read before the dispatch (${errorName(checkError)})`);
+  }
   if (result.sent && result.httpStatus === 204) {
-    await runBatch(db, buildDispatchedStatements(db, { runId: p.runId, tenantId: p.tenantId, chunkIndex: 0, now: deps.now() }));
-    return;
+    await runBatch(db, buildDispatchedStatements(db, { runId: p.runId, tenantId: p.tenantId, chunkIndex: 0, now: deps.now(), guard: off }));
+    return true;
   }
   const at = deps.now();
   const appTokenStep = result.sent ? undefined : result.appTokenStep;
@@ -2456,24 +2633,27 @@ async function publishAndDispatch(
   const tokenFailure = appTokenStep === undefined ? {} : { app_token_step: appTokenStep };
   const error = { class: "dispatch", ...tokenFailure, chunk_index: 0, status: result.httpStatus };
   const statements: BatchItem<"sqlite">[] = [
+    // The hold, as the failure batch sees it: every write below is guarded on it being off.
+    rawBatchItem(db, holdReadAt(gen)),
     db
       .update(pipelineRunChunks)
       .set({ status: refused ? "not_sent" : "failed", dispatchError: JSON.stringify({ ...tokenFailure, status: result.httpStatus }) })
-      .where(and(eq(pipelineRunChunks.runId, p.runId), eq(pipelineRunChunks.tenantId, p.tenantId), eq(pipelineRunChunks.status, "pending"))),
+      .where(and(eq(pipelineRunChunks.runId, p.runId), eq(pipelineRunChunks.tenantId, p.tenantId), eq(pipelineRunChunks.status, "pending"),
+        off)),
     // A refusal started nothing: the row is aborted. Any other failure may
     // have reached GitHub: the row holds the volume, unknown, until its
     // callback arrives or its token expires.
     ...(refused
-      ? abortIntakeRowStatements(db, { runId: p.runId, tenantId: p.tenantId, error, now: at })
+      ? abortIntakeRowStatements(db, { runId: p.runId, tenantId: p.tenantId, error, now: at, gen })
       : [rawBatchItem(
           db,
           sql`UPDATE preservation_intake_runs SET status = 'dispatch_unknown', error = ${JSON.stringify(error)}
-            WHERE tenant_id = ${p.tenantId} AND run_id = ${p.runId} AND status = 'dispatched'`,
+            WHERE tenant_id = ${p.tenantId} AND run_id = ${p.runId} AND status = 'dispatched' AND ${off}`,
         )]),
     db
       .update(pipelineRuns)
       .set({ error: sql`COALESCE(${pipelineRuns.error}, ${JSON.stringify(error)})` })
-      .where(and(eq(pipelineRuns.id, p.runId), eq(pipelineRuns.tenantId, p.tenantId), sql`${pipelineRuns.tokenRevokedAt} IS NULL`)),
+      .where(and(eq(pipelineRuns.id, p.runId), eq(pipelineRuns.tenantId, p.tenantId), sql`${pipelineRuns.tokenRevokedAt} IS NULL`, off)),
   ];
   if (refused) {
     statements.push(
@@ -2481,11 +2661,40 @@ async function publishAndDispatch(
         .update(pipelineRuns)
         .set({ status: "error", tokenRevokedAt: at })
         .where(and(eq(pipelineRuns.id, p.runId), eq(pipelineRuns.tenantId, p.tenantId), eq(pipelineRuns.status, "pending"),
-          sql`${pipelineRuns.tokenRevokedAt} IS NULL`)),
+          sql`${pipelineRuns.tokenRevokedAt} IS NULL`, off)),
     );
   }
-  statements.push(closeRunIfChunksDone(db, { runId: p.runId, tenantId: p.tenantId, now: at }));
-  await runBatch(db, statements);
+  statements.push(closeRunIfChunksDone(db, { runId: p.runId, tenantId: p.tenantId, now: at, guard: off }));
+  const [hold] = await runBatch(db, statements);
+  // A failure batch the hold suppressed, for a request that was never sent (the installation token could not be
+  // minted): the claim is taken back. One that may have reached GitHub stays as the claim wrote it.
+  if (heldInBatch(hold) && !result.sent) return takeBack(db, p, null, "the hold was set while the installation token was fetched");
+  return true;
+}
+
+/**
+ * Takes back a claim that sent nothing and cannot carry on (module
+ * header): the hold is set (`cause` null, and the answer is false, a
+ * held start) or a read of the hold failed (`cause` is thrown). When the
+ * take-back fails too, the claim stays as claimed, one line logs both
+ * errors by name, and `cause`, or the take-back's error when there is
+ * none, is thrown.
+ */
+async function takeBack(
+  db: DrizzleD1Database<any>,
+  p: { runId: string; tenantId: string },
+  cause: unknown,
+  why: string,
+): Promise<false> {
+  try {
+    await runBatch(db, takeBackStatements(db, p));
+  } catch (takeBackError) {
+    // The claim stays as it is: its token's expiry holds it for review.
+    console.error(`preservation run ${p.runId}: ${why}, nothing was sent, and the claim could not be taken back (${errorName(takeBackError)})`);
+    throw cause ?? takeBackError;
+  }
+  if (cause !== null) throw cause;
+  return false;
 }
 
 /** The tick's dependencies from the Worker's environment. */
@@ -2563,11 +2772,14 @@ export async function handleIntakeCallback(
     bodySha256: string;
     check: "ok" | "expired";
     now: number;
+    /** The hold's generation the request read: every write of the report is fenced to it. */
+    holdGeneration: number;
   },
 ): Promise<Response> {
   const { db } = deps;
   const { run, params, now } = c;
   const tenantId = run.tenantId;
+  const gen = c.holdGeneration;
 
   // 5. Row and exact replay.
   const row = await readIntakeRow(db, run);
@@ -2577,10 +2789,11 @@ export async function handleIntakeCallback(
     return stored(row.storedResponse);
   }
 
-  // 6. Expiry closes the run.
+  // 6. Expiry closes the run, unless the preservation hold was set after the route's check: the batch reads the hold
+  // and closes the run only while it is off.
   if (c.check === "expired") {
-    await expireRun(db, { runId: run.id, tenantId }, now);
-    return tokenExpired();
+    const [hold] = await runBatch(db, [rawBatchItem(db, holdReadAt(gen)), expirePreservationRuns(db, { runId: run.id, tenantId }, now, holdOffAt(gen))]);
+    return heldInBatch(hold) ? preservationHeldResponse() : tokenExpired();
   }
 
   // 7. Closed run, unknown volume.
@@ -2614,10 +2827,12 @@ export async function handleIntakeCallback(
   // volume's holder and its token is open. A claim by another run that
   // commits between this check and the batch makes the batch write
   // nothing, and the answer is 409 `not_current_holder`.
+  // The preservation hold, set after the route's check, makes the batch write nothing too.
   const holds = sql`EXISTS (SELECT 1 FROM preservation_volume_holders WHERE tenant_id = ${tenantId}
       AND pipeline_volume_id = ${row.pipelineVolumeId} AND run_id = ${run.id})
-    AND EXISTS (SELECT 1 FROM pipeline_runs WHERE id = ${run.id} AND tenant_id = ${tenantId} AND token_revoked_at IS NULL)`;
-  /** The answer to a report whose batch wrote nothing: the hold lost, the run closed, or another report first. */
+    AND EXISTS (SELECT 1 FROM pipeline_runs WHERE id = ${run.id} AND tenant_id = ${tenantId} AND token_revoked_at IS NULL)
+    AND ${holdOffAt(gen)}`;
+  /** The answer to a report whose batch wrote nothing: the volume's hold lost, the run closed, or another report first. */
   const lostOrConcurrent = async (): Promise<Response> => {
     const state = await db.get<{ runId: string | null; revoked: number | null }>(
       sql`SELECT (SELECT run_id FROM preservation_volume_holders WHERE tenant_id = ${tenantId} AND pipeline_volume_id = ${row.pipelineVolumeId}) AS runId,
@@ -2679,8 +2894,10 @@ export async function handleIntakeCallback(
       },
     };
     const detail = issue.detail;
-    // The rejection is the stored answer for this key, beside it in the same statement.
-    await runBatch(db, [
+    // The rejection is the stored answer for this key, beside it in the same statement. The batch's first statement
+    // reads the preservation hold, which every write of the batch is guarded on.
+    const [hold] = await runBatch(db, [
+      rawBatchItem(db, holdReadAt(gen)),
       rawBatchItem(
         db,
         sql`UPDATE preservation_intake_runs SET status = 'needs_review', claim_id = ${newClaim}, idempotency_key = ${key},
@@ -2689,6 +2906,7 @@ export async function handleIntakeCallback(
           WHERE tenant_id = ${tenantId} AND run_id = ${run.id} AND ${observed} AND ${holds}`,
       ),
     ]);
+    if (heldInBatch(hold)) return preservationHeldResponse();
     const after = await readIntakeRow(db, run);
     if (after?.claimId === newClaim) return invalidBody(detail);
     // An identical report that got there first: its stored answer is this one's.
@@ -2724,6 +2942,8 @@ export async function handleIntakeCallback(
   const waits = body.status === "second_copy_failed" && !expect.copy_only && expect.version > 1;
   const rowError = body.error ? JSON.stringify(review ? { ...body.error, object_root: expect.canonical_locator } : body.error) : null;
   const statements: BatchItem<"sqlite">[] = [
+    // The preservation hold, as the batch sees it: every write below is guarded on it being off.
+    rawBatchItem(db, holdReadAt(gen)),
     // A rerun's row holds a registered version: it is not held, and the claim below simply does not run.
     ...(rerun ? [] : [rawBatchItem(
       db,
@@ -2801,7 +3021,8 @@ export async function handleIntakeCallback(
       ),
     );
   }
-  await runBatch(db, statements);
+  const [hold] = await runBatch(db, statements);
+  if (heldInBatch(hold)) return preservationHeldResponse();
 
   // 13. Read back: the outcome the batch stored. The registry is read
   // again only to report a disagreement, never to decide the outcome.
@@ -2827,4 +3048,4 @@ export async function handleIntakeCallback(
   return lostOrConcurrent();
 }
 
-// @version v0.11.1
+// @version v0.12.0

@@ -16,7 +16,11 @@
  *     carries it, and is never printed; an endpoint with a user name or
  *     password is refused in any URL form;
  *   - values of the wrong form are refused: a bucket name, an https
- *     endpoint with no path, a secret prefix, a second-copy type;
+ *     endpoint with no path, a secret prefix, a second-copy type; so is
+ *     a secret prefix whose runner secret names the spec validation
+ *     rejects (a prefix the runner reserves, or a name too long), by the
+ *     spec validation's own rule, and the command keeps no copy of the
+ *     reserved prefixes;
  *   - turning preservation on needs a bucket, an endpoint and a secret
  *     prefix, recorded or given; a second-copy type needs its root;
  *   - a bucket or secret prefix another federation records is refused;
@@ -47,7 +51,7 @@
  *
  * Every value here is a test value.
  *
- * @version v0.11.1
+ * @version v0.12.0
  */
 import { describe, it, expect } from "vitest";
 import { readFileSync } from "node:fs";
@@ -59,6 +63,7 @@ import {
   runSetFederationPreservation,
   type SetPreservationOptions,
 } from "../../scripts/commands/set-federation-preservation";
+import { preservationSecretPrefixProblem } from "../../app/lib/pipeline/run-spec";
 import { DEFAULT_PRESERVATION_POLICY } from "../../app/lib/preservation/policy";
 
 const migration = readFileSync(
@@ -313,6 +318,28 @@ describe("set-federation-preservation", () => {
     }
     expect(parseArgs([...base, "--second-copy-root", "Archivos Comunes/Imagenes/Preservación"])).toBeTruthy();
     expect(() => parseArgs([...base, "--enable", "--disable"])).toThrow(/--enable or --disable/);
+  });
+
+  it("refuses a secret prefix whose runner secret names the spec validation rejects, by the spec's own rule", () => {
+    const base = ["--federation", "testfed", "--target", "staging"];
+    for (const prefix of ["GITHUB_ARCHIVE", "ACTIONS_X", "RUNNER_ARCHIVE", "RCLONE_REMOTE", "PIPELINE_COPY", "GITHUB"]) {
+      expect(preservationSecretPrefixProblem(prefix), prefix).not.toBeNull();
+      expect(() => parseArgs([...base, "--secret-prefix", prefix]), prefix).toThrow(/runner secret names .* rejects/);
+    }
+    // A name too long for the spec's pattern is refused the same way.
+    const long = `P${"Q".repeat(100)}`;
+    expect(preservationSecretPrefixProblem(long)).not.toBeNull();
+    expect(() => parseArgs([...base, "--secret-prefix", long])).toThrow(/runner secret names .* rejects/);
+    for (const prefix of ["PRESERVATION_TESTFED", "ARCHIVE_GITHUB", "GITHUBARCHIVE"]) {
+      expect(preservationSecretPrefixProblem(prefix), prefix).toBeNull();
+      expect(parseArgs([...base, "--secret-prefix", prefix]).values.preservation_secret_prefix).toBe(prefix);
+    }
+  });
+
+  it("keeps the reserved prefixes in one place, the spec validation's", () => {
+    const source = readFileSync(fileURLToPath(new URL("../../scripts/commands/set-federation-preservation.ts", import.meta.url)), "utf8");
+    expect(source).not.toMatch(/"(GITHUB|ACTIONS|RUNNER|RCLONE|PIPELINE)_"/);
+    expect(source).toContain("preservationSecretPrefixProblem");
   });
 
   it("refuses to turn preservation on without a complete destination", async () => {
@@ -656,4 +683,4 @@ describe("set-federation-preservation: the Dropbox root namespace", () => {
   });
 });
 
-// @version v0.11.1
+// @version v0.12.0
