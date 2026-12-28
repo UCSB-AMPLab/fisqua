@@ -41,17 +41,15 @@
  * guardado" para el cierre y tú-form para la apertura ("Tienes
  * cambios").
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 export default {
   status: {
-    unassigned: "Sin asignar",
-    assigned: "Asignado",
+    unassigned: "Sin comenzar",
     in_progress: "En curso",
     described: "Descrito",
-    reviewed: "Revisado",
     approved: "Aprobado",
-    sent_back: "Devuelto",
+    promoted: "Descripción creada",
   },
   sections: {
     identity: "Identificación",
@@ -111,59 +109,8 @@ export default {
     campo_requerido: "Este campo es obligatorio",
     formato_fecha_invalido: "Formato de fecha no válido",
   },
-  tabs: {
-    segmentacion: "Segmentación",
-    descripcion: "Descripción",
-  },
-  dashboard: {
-    reviewer_feedback_label: "Comentarios del revisor:",
-    problem_type: {
-      incorrect_boundaries: "Límites incorrectos",
-      merged_documents: "Documentos fusionados",
-      split_document: "Documento dividido",
-      missing_pages: "Páginas faltantes",
-      other: "Otro",
-    },
-  },
   no_entries_in_volume: "No hay entradas en este volumen.",
   item_position: "Item {{position}}",
-  assignment: {
-    asignar_catalogador: "Asignar catalogador",
-    asignar_revisor: "Asignar revisor",
-    sin_asignar: "Sin asignar",
-    seleccionar_siguientes: "Seleccionar {{count}} siguientes",
-    seleccionar_no_asignados: "Seleccionar no asignados",
-    items_seleccionados_one: "{{count}} ítem seleccionado",
-    items_seleccionados_other: "{{count}} ítems seleccionados",
-    asignar: "Asignar",
-    asignar_entradas: "Asignar entradas",
-    progreso_equipo: "Progreso del equipo",
-    entradas: "entradas",
-    paginas: "Páginas",
-    item: "Item",
-    posicion: "Pos.",
-    catalogador: "Catalogador",
-    revisor: "Revisor",
-    estado: "Estado",
-    alerta_resegmentacion: "Este volumen tiene informes de re-segmentación abiertos",
-    selection_options: "Opciones de selección",
-  },
-  progress: {
-    items_approved: "{{approved}}/{{total}} ítems aprobados",
-  },
-  promote: {
-    listos_para_descripcion: "Listos para descripción",
-    entradas_aprobadas: "{{count}} entradas aprobadas",
-    pasar_a_descripcion: "Pasar a descripción",
-    volumenes_en_descripcion: "Volúmenes en descripción",
-    descripcion_no_iniciada: "Descripción no iniciada",
-    columna_volumen: "Volúmenes",
-    columna_entradas: "Entradas",
-    columna_progreso: "Progreso",
-    columna_alertas: "Alertas",
-    columna_acciones: "Acciones",
-    asignar: "Asignar",
-  },
   navigation: {
     anterior: "Anterior",
     siguiente: "Siguiente",
@@ -173,14 +120,18 @@ export default {
     seccion_completa: "Sección completa",
     seccion_incompleta: "Sección incompleta",
   },
-  locked: {
-    entities_places: "La vinculación de personas y lugares estará disponible próximamente",
+  links: {
+    people: "Personas",
+    places: "Lugares",
+    no_people: "Esta entrada no tiene personas vinculadas.",
+    no_places: "Esta entrada no tiene lugares vinculados.",
   },
   editor: {
     subtitle: "Catalogación — Descripción",
     cerrar_sesion: "Cerrar sesión",
-    readonly_unassigned: "Esta entrada aún no ha sido asignada. Asigna un catalogador desde la página de asignaciones para comenzar a describir.",
-    readonly_not_assigned: "No estás asignado como catalogador de esta entrada.",
+    readonly_unassigned: "Esta entrada aún no se ha asignado. Elige quién la cataloga en la página de asignaciones para empezar a describirla.",
+    readonly_not_assigned: "No tienes asignada la catalogación de esta entrada.",
+    readonly_in_review: "Esta entrada está en revisión. Podrás editarla de nuevo si te la devuelven.",
     readonly_status: "Esta entrada no puede editarse en su estado actual.",
     save_status_saved: "Guardado",
     save_status_saving: "Guardando...",
@@ -201,7 +152,7 @@ export default {
   },
   resegmentation: {
     reportar_problema: "Reportar problema de segmentación",
-    warning: "Al enviar este informe, se pausará la descripción de todo el volumen hasta que un revisor corrija la segmentación.",
+    warning: "Al enviar este informe, se pausará la descripción de todo el volumen hasta que quien lo revisa corrija la segmentación.",
     tipo_problema: "Tipo de problema",
     limites_incorrectos: "Límites incorrectos",
     limites_incorrectos_desc: "El documento empieza o termina en otro lugar",
@@ -224,10 +175,11 @@ export default {
   error_invalid_level:
     "Este nivel no es válido para el nivel de la descripción superior.",
   error_required_title: "El título es obligatorio",
+  error_required_resource_type: "El tipo de recurso es obligatorio",
   error_required_date_expression: "La expresión de fecha es obligatoria",
   error_required_scope: "El alcance y contenido es obligatorio",
   error_required_language: "El idioma es obligatorio",
   error_required_extent: "La extensión es obligatoria",
 } as const;
 
-/* @version v0.9.0 */
+/* @version v0.12.0 */

@@ -5,11 +5,10 @@
  * authenticated-tree chrome — the primary side-nav (Inicio, Proyectos,
  * Miembros, Mis asignaciones, Todos los volúmenes,
  * Configuración, Cerrar sesión, Administración) and the per-section
- * headings on the dashboard surface, including the admin-only "Pending
- * decisions" card (`pending_decisions`), and the stewards' count of preservation copies
+ * headings on the dashboard surface, including the stewards' count of preservation copies
  * that need a fixity check (`preservation`).
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 export default {
   nav: {
@@ -43,40 +42,10 @@ export default {
   heading: {
     dashboard: "Inicio",
     recent_activity: "Actividad reciente",
-    my_work: "Mi trabajo",
-    my_reviews: "Mis revisiones",
   },
   member_dashboard: {
     page_title: "Mis proyectos",
-    section_segmentation: "Segmentación",
-    section_description: "Descripción",
-    section_messages: "Mensajes",
-    my_work: "Mi trabajo",
-    to_review: "Por revisar",
-    empty_seg_my_work: "Aún no tienes volúmenes asignados. El coordinador del proyecto te los asignará cuando estén listos.",
-    empty_seg_to_review: "No hay volúmenes esperando revisión en este momento.",
-    empty_desc_my_work: "No tienes entradas asignadas para descripción. Revisa cuando se segmenten nuevos volúmenes.",
-    empty_desc_to_review: "No hay entradas esperando revisión en este momento.",
     empty_messages: "Aún no hay mensajes. Los comentarios y cambios de estado de tus proyectos aparecerán aquí.",
-  },
-  group: {
-    needs_attention: "Necesitan atención",
-    needs_review: "Necesitan revisión",
-    in_progress: "En curso",
-    ready_to_start: "Listas para comenzar",
-    completed: "Completadas",
-    awaiting_review: "Pendientes de revisión",
-    reviewed: "Revisadas",
-    approved: "Aprobadas",
-    projects: "Proyectos",
-    team: "Equipo",
-    volume: {
-      ready_to_start: "Listos para comenzar",
-      completed: "Completados",
-      reviewed: "Revisados",
-      approved: "Aprobados",
-    },
-    reseg_pending: "Re-segmentación pendiente",
   },
   empty: {
     records_title: "Todo listo para catalogar",
@@ -84,23 +53,11 @@ export default {
       "Crea descripciones archivísticas, administra repositorios o importa registros existentes.",
     go_to_descriptions: "Ir a descripciones",
     go_to_imports: "Ir a importaciones",
-    no_projects_title: "Aún no hay proyectos",
     no_projects_body: "Crea uno para empezar.",
-    no_projects_admin_body: "Crea un proyecto o administra los usuarios para empezar.",
-    no_projects_member_body: "Pídele a un coordinador que te agregue a un proyecto.",
     no_projects_assigned: "No tienes proyectos asignados",
-    no_projects_assigned_body: "Cuando un administrador o un coordinador te asigne a un proyecto, lo verás aquí.",
-    no_assignments_title: "No tienes asignaciones",
-    no_assignments_body: "Espera a que te asignen un volumen.",
+    no_projects_assigned_body: "Aquí verás los proyectos a los que te agreguen.",
     no_volumes_title: "Aún no hay volúmenes",
     no_volumes_body: "Agrega un manifiesto IIIF para empezar.",
-    no_review_title: "Nada que revisar",
-    no_review_body: "No hay volúmenes pendientes de revisión.",
-    no_lead_projects_body: "Crea un proyecto y agrega volúmenes para empezar.",
-    no_description_entries_title: "No tienes entradas asignadas para descripción",
-    no_description_entries_body: "Espera a que te asignen entradas para describir.",
-    no_description_review_title: "Nada que revisar",
-    no_description_review_body: "No hay entradas pendientes de revisión de descripción.",
   },
   stat_volumes: "Volúmenes por segmentar",
   stat_entries: "Entradas por describir",
@@ -112,20 +69,8 @@ export default {
   announcement: {
     dismiss: "Descartar el anuncio",
   },
-  today: "Hoy",
-  days_waiting_one: "{{count}} día en espera",
-  days_waiting_other: "{{count}} días en espera",
   new_project: "Nuevo proyecto",
   manage_users: "Administrar usuarios",
-  pending_decisions: {
-    waiting_one: "{{count}} pregunta espera tu decisión",
-    waiting_other: "{{count}} preguntas esperan tu decisión",
-    title: "Decisiones pendientes",
-    authority_proposals_one: "{{count}} propuesta de autoridad",
-    authority_proposals_other: "{{count}} propuestas de autoridad",
-    vocabulary_proposals_one: "{{count}} propuesta de vocabulario",
-    vocabulary_proposals_other: "{{count}} propuestas de vocabulario",
-  },
   preservation: {
     need_check_one: "{{count}} copia necesita una verificación de integridad",
     need_check_other: "{{count}} copias necesitan una verificación de integridad",
@@ -139,13 +84,6 @@ export default {
   },
   by: "por {{name}}",
   unnamed: "Sin nombre",
-  item_count_one: "{{count}} ítem",
-  item_count_other: "{{count}} ítems",
-  attention: {
-    reseg_flag: "Re-segmentación pendiente en “{{volume}}”",
-    unassigned_volumes: "{{volumes}} sin asignar en “{{project}}”",
-    inactive_member: "{{name}} — {{days}} sin actividad",
-  },
   activity: {
     unnamed_user: "Usuario sin nombre",
     last_active: "Última actividad {{time}}",
@@ -179,6 +117,11 @@ export default {
     },
     just_now: "Ahora",
   },
+  your_standing: "Tu rol: {{standing}}",
+  coordinates_one: "Coordinas {{count}} proyecto",
+  coordinates_other: "Coordinas {{count}} proyectos",
 } as const;
 
 // Version: v0.11.0 (2026-04-17) — page-level annotations
+
+// @version v0.12.0

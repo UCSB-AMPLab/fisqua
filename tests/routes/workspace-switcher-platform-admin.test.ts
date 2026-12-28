@@ -13,9 +13,12 @@
  *   - the same person once the flag is cleared: back to no switcher;
  *   - a person without the flag and without grants: no switcher.
  *
+ * Each link is built on the configured host suffix, which the test
+ * configuration sets to `.fisqua.org`.
+ *
  * Every value here is a test value.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -68,7 +71,7 @@ describe("workspace switcher: platform admin", () => {
     expect(names).toEqual(["DACS Test Tenant", "Neogranadina", "RAD Test Tenant", "Second Test Tenant"]);
     const current = data.workspaces.filter((w: { current: boolean }) => w.current);
     expect(current).toEqual([
-      { name: "Neogranadina", url: "https://neogranadina.fisqua.test/dashboard", current: true },
+      { name: "Neogranadina", url: "https://neogranadina.fisqua.org/dashboard", current: true },
     ]);
   });
 
@@ -86,4 +89,4 @@ describe("workspace switcher: platform admin", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.12.0

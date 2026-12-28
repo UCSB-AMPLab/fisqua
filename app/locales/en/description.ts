@@ -54,17 +54,15 @@
  * `unsaved_dialog_leave` — carry the strings for the in-app
  * `<UnsavedChangesDialog>` that replaces the native `window.confirm`.
  *
- * @version v0.7.0
+ * @version v0.12.0
  */
 export default {
   status: {
-    unassigned: "Unassigned",
-    assigned: "Assigned",
+    unassigned: "Not started",
     in_progress: "In progress",
     described: "Described",
-    reviewed: "Reviewed",
     approved: "Approved",
-    sent_back: "Sent back",
+    promoted: "Description created",
   },
   sections: {
     identity: "Identification",
@@ -124,59 +122,8 @@ export default {
     campo_requerido: "This field is required",
     formato_fecha_invalido: "Invalid date format",
   },
-  tabs: {
-    segmentacion: "Segmentation",
-    descripcion: "Description",
-  },
   no_entries_in_volume: "No entries in this volume.",
   item_position: "Item {{position}}",
-  assignment: {
-    asignar_catalogador: "Assign cataloguer",
-    asignar_revisor: "Assign reviewer",
-    sin_asignar: "Unassigned",
-    seleccionar_siguientes: "Select next {{count}}",
-    seleccionar_no_asignados: "Select unassigned",
-    items_seleccionados_one: "{{count}} item selected",
-    items_seleccionados_other: "{{count}} items selected",
-    asignar: "Assign",
-    asignar_entradas: "Assign entries",
-    progreso_equipo: "Team progress",
-    entradas: "entries",
-    paginas: "Pages",
-    item: "Item",
-    posicion: "Pos.",
-    catalogador: "Cataloguer",
-    revisor: "Reviewer",
-    estado: "Status",
-    alerta_resegmentacion: "This volume has open re-segmentation reports",
-    selection_options: "Selection options",
-  },
-  dashboard: {
-    reviewer_feedback_label: "Reviewer feedback:",
-    problem_type: {
-      incorrect_boundaries: "Incorrect boundaries",
-      merged_documents: "Merged documents",
-      split_document: "Split document",
-      missing_pages: "Missing pages",
-      other: "Other",
-    },
-  },
-  progress: {
-    items_approved: "{{approved}}/{{total}} items approved",
-  },
-  promote: {
-    listos_para_descripcion: "Ready for description",
-    entradas_aprobadas: "{{count}} approved entries",
-    pasar_a_descripcion: "Move to description",
-    volumenes_en_descripcion: "Volumes in description",
-    descripcion_no_iniciada: "Description not started",
-    columna_volumen: "Volumes",
-    columna_entradas: "Entries",
-    columna_progreso: "Progress",
-    columna_alertas: "Alerts",
-    columna_acciones: "Actions",
-    asignar: "Assign",
-  },
   navigation: {
     anterior: "Previous",
     siguiente: "Next",
@@ -186,14 +133,18 @@ export default {
     seccion_completa: "Section complete",
     seccion_incompleta: "Section incomplete",
   },
-  locked: {
-    entities_places: "People and places linking will be available soon",
+  links: {
+    people: "People",
+    places: "Places",
+    no_people: "No people are linked to this entry.",
+    no_places: "No places are linked to this entry.",
   },
   editor: {
     subtitle: "Cataloguing — Description",
     cerrar_sesion: "Log out",
     readonly_unassigned: "This entry has not been assigned yet. Assign a cataloguer from the assignments page to start describing.",
     readonly_not_assigned: "You are not assigned as the describer for this entry.",
+    readonly_in_review: "This entry is waiting for review. You can edit it again if the reviewer sends it back.",
     readonly_status: "This entry cannot be edited in its current status.",
     save_status_saved: "Saved",
     save_status_saving: "Saving...",
@@ -237,10 +188,11 @@ export default {
   error_invalid_level:
     "This level is not valid for the parent description's level.",
   error_required_title: "Title is required",
+  error_required_resource_type: "Resource type is required",
   error_required_date_expression: "Date expression is required",
   error_required_scope: "Scope and content is required",
   error_required_language: "Language is required",
   error_required_extent: "Extent is required",
 } as const;
 
-/* @version v0.7.0 */
+/* @version v0.12.0 */

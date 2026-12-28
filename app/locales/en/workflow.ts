@@ -2,19 +2,17 @@
  * English translations — workflow namespace
  *
  * This locale namespace carries the English strings for the
- * cataloguing workflow state machine — the six status labels
- * (unstarted, in progress, segmented, sent back, reviewed, approved)
- * and the action labels that drive transitions between them.
+ * volume's segmentation — the four status labels (unstarted, in
+ * progress, segmented, approved) and the action labels that move a
+ * volume's segmentation task.
  *
- * @version v0.3.0
+ * @version v0.12.0
  */
 export default {
   status: {
     unstarted: "Unstarted",
     in_progress: "In progress",
     segmented: "Segmented",
-    sent_back: "Sent back",
-    reviewed: "Reviewed",
     approved: "Approved",
   },
   action: {
@@ -22,22 +20,6 @@ export default {
     approve: "Approve",
     send_back: "Send back",
     submit_for_review: "Submit for review",
-    accept_corrections: "Accept corrections",
-    unassign: "Unassign",
-  },
-  role: {
-    lead: "Lead",
-    cataloguer: "Cataloguer",
-    reviewer: "Reviewer",
-  },
-  bulk: {
-    selected_one: "{{count}} volume selected",
-    selected_other: "{{count}} volumes selected",
-  },
-  dropdown: {
-    cataloguer_placeholder: "Cataloguer...",
-    reviewer_placeholder: "Reviewer...",
-    unassigned: "Unassigned",
   },
   dialog: {
     confirm_assign: "Assign volume",
@@ -54,3 +36,5 @@ export default {
     send_back_confirm: "Send back",
   },
 } as const;
+
+// @version v0.12.0

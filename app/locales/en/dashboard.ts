@@ -4,11 +4,10 @@
  * This locale namespace carries the English strings for the
  * authenticated-tree chrome — the primary side-nav (Home, Projects,
  * Members, My assignments, All volumes, Settings, Log out, Admin) and
- * the per-section headings on the dashboard surface, including the
- * admin-only "Pending decisions" card (`pending_decisions`), and the stewards' count of preservation copies
+ * the per-section headings on the dashboard surface, including the stewards' count of preservation copies
  * that need a fixity check (`preservation`).
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 export default {
   nav: {
@@ -42,40 +41,10 @@ export default {
   heading: {
     dashboard: "Home",
     recent_activity: "Recent activity",
-    my_work: "My work",
-    my_reviews: "My reviews",
   },
   member_dashboard: {
     page_title: "My projects",
-    section_segmentation: "Segmentation",
-    section_description: "Description",
-    section_messages: "Messages",
-    my_work: "My work",
-    to_review: "To review",
-    empty_seg_my_work: "No volumes assigned yet. Your lead will assign new work when it's ready.",
-    empty_seg_to_review: "No volumes waiting for review right now.",
-    empty_desc_my_work: "No entries assigned for description. Check back when new volumes are segmented.",
-    empty_desc_to_review: "No entries waiting for review right now.",
     empty_messages: "No messages yet. Comments and status updates from your projects will appear here.",
-  },
-  group: {
-    needs_attention: "Needs attention",
-    needs_review: "Needs review",
-    in_progress: "In progress",
-    ready_to_start: "Ready to start",
-    completed: "Completed",
-    awaiting_review: "Awaiting review",
-    reviewed: "Reviewed",
-    approved: "Approved",
-    projects: "Projects",
-    team: "Team",
-    volume: {
-      ready_to_start: "Ready to start",
-      completed: "Completed",
-      reviewed: "Reviewed",
-      approved: "Approved",
-    },
-    reseg_pending: "Re-segmentation pending",
   },
   empty: {
     records_title: "Ready to catalog",
@@ -83,23 +52,11 @@ export default {
       "Create archival descriptions, manage repositories, or import existing records.",
     go_to_descriptions: "Go to descriptions",
     go_to_imports: "Go to imports",
-    no_projects_title: "No projects yet",
     no_projects_body: "Create one to get started.",
-    no_projects_admin_body: "Get started by creating a project or managing users.",
-    no_projects_member_body: "Ask a project lead to add you.",
     no_projects_assigned: "You have no assigned projects",
     no_projects_assigned_body: "Projects appear here when an admin or lead assigns you.",
-    no_assignments_title: "No assignments",
-    no_assignments_body: "Wait to be assigned a volume.",
     no_volumes_title: "No volumes yet",
     no_volumes_body: "Add an IIIF manifest to get started.",
-    no_review_title: "Nothing to review",
-    no_review_body: "No volumes are waiting for your review.",
-    no_lead_projects_body: "Create a project and add volumes to get started.",
-    no_description_entries_title: "No entries assigned for description",
-    no_description_entries_body: "Wait for entries to be assigned to you for description.",
-    no_description_review_title: "Nothing to review",
-    no_description_review_body: "No entries are waiting for description review.",
   },
   stat_volumes: "Volumes to segment",
   stat_entries: "Entries to describe",
@@ -111,20 +68,8 @@ export default {
   announcement: {
     dismiss: "Dismiss announcement",
   },
-  today: "Today",
-  days_waiting_one: "{{count}} day waiting",
-  days_waiting_other: "{{count}} days waiting",
   new_project: "New project",
   manage_users: "Manage users",
-  pending_decisions: {
-    waiting_one: "{{count}} question waiting for a ruling",
-    waiting_other: "{{count}} questions waiting for a ruling",
-    title: "Pending decisions",
-    authority_proposals_one: "{{count}} authority proposal",
-    authority_proposals_other: "{{count}} authority proposals",
-    vocabulary_proposals_one: "{{count}} vocabulary proposal",
-    vocabulary_proposals_other: "{{count}} vocabulary proposals",
-  },
   preservation: {
     need_check_one: "{{count}} copy needs a fixity check",
     need_check_other: "{{count}} copies need a fixity check",
@@ -138,13 +83,6 @@ export default {
   },
   by: "by {{name}}",
   unnamed: "Unnamed",
-  item_count_one: "{{count}} item",
-  item_count_other: "{{count}} items",
-  attention: {
-    reseg_flag: "Re-segmentation pending on “{{volume}}”",
-    unassigned_volumes: "{{volumes}} unassigned in “{{project}}”",
-    inactive_member: "{{name}} — {{days}} inactive",
-  },
   activity: {
     unnamed_user: "Unnamed user",
     last_active: "Last active {{time}}",
@@ -176,4 +114,9 @@ export default {
     },
     just_now: "Just now",
   },
+  your_standing: "Your standing: {{standing}}",
+  coordinates_one: "You're lead on {{count}} project",
+  coordinates_other: "You're lead on {{count}} projects",
 } as const;
+
+// @version v0.12.0

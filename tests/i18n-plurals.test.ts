@@ -18,7 +18,7 @@
  * changelog labels and children-file total are pinned too, since each
  * follows a printed count.
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll } from "vitest";
 import i18next from "i18next";
@@ -62,22 +62,14 @@ describe("Spanish pluralisation", () => {
     expect(i18next.t("domain.volume_count", { count: 5 })).toBe("5 volúmenes");
   });
 
-  it("days_waiting returns correct one/other forms", () => {
-    expect(i18next.t("dashboard:days_waiting", { count: 1 })).toBe(
-      "1 día en espera",
-    );
-    expect(i18next.t("dashboard:days_waiting", { count: 3 })).toBe(
-      "3 días en espera",
-    );
+  it("the days a task has spent in its state return the correct one/other forms", () => {
+    expect(i18next.t("work:card.days_in_state", { count: 1 })).toBe("1 día en este estado");
+    expect(i18next.t("work:card.days_in_state", { count: 3 })).toBe("3 días en este estado");
   });
 
-  it("bulk.selected returns correct one/other forms", () => {
-    expect(i18next.t("workflow:bulk.selected", { count: 1 })).toBe(
-      "1 volumen seleccionado",
-    );
-    expect(i18next.t("workflow:bulk.selected", { count: 3 })).toBe(
-      "3 volúmenes seleccionados",
-    );
+  it("a backlog selection returns correct one/other forms", () => {
+    expect(i18next.t("work:backlog.selected", { count: 1 })).toBe("1 seleccionada");
+    expect(i18next.t("work:backlog.selected", { count: 3 })).toBe("3 seleccionadas");
   });
 
   it("publish changelog labels agree with the count", () => {
@@ -98,3 +90,5 @@ describe("Spanish pluralisation", () => {
     );
   });
 });
+
+// @version v0.12.0

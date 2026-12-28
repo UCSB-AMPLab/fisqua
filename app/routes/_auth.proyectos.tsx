@@ -1,23 +1,20 @@
 /**
- * Member Dashboard — /proyectos
+ * My Projects — /proyectos
  *
- * This page is the signed-in member's landing surface: a merged view
- * of their work across every project they belong to, grouped into
- * Segmentation,
- * Description, and Messages sections. Reviewers and leads see two
- * columns (My work / To review) when their role justifies it;
- * cataloguers see a single column. Project administration (create,
- * archive, delete) is deliberately absent from this surface — those
- * operations live exclusively in `/admin/cataloguing/projects`.
+ * This page lists the projects the signed-in member belongs to in this
+ * workspace, each as a card (a lead's card links to the project's
+ * Volumes, Pendientes and Settings; anyone else's opens the project),
+ * and the recent activity of those projects. The person's own tasks and
+ * the work waiting for their review are on My work and To review.
+ * Project administration (create, archive, delete) lives in
+ * `/admin/cataloguing/projects`.
  *
- * Everything the page shows is crowdsourcing-module data belonging to
- * ONE tenant: the one whose host is being served. The caller's
- * memberships and assignments span every tenant their account works
- * in, so each query joins up to `projects` or filters on the row's own
- * `tenant_id` before anything reaches the page. `_auth.dashboard.tsx`
- * is the reference for the shape.
+ * Everything the page shows belongs to ONE tenant: the one whose host
+ * is being served. The caller's memberships span every tenant their
+ * account works in, so each query joins up to `projects` or filters on
+ * the row's own `tenant_id` before anything reaches the page.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 
 import { Link } from "react-router";
@@ -26,9 +23,6 @@ import { BookOpen, ClipboardList, Settings, ArrowRight } from "lucide-react";
 import { tenantContext, userContext } from "../context";
 import { requireCapability } from "../lib/tenant";
 import { useFormatters } from "../lib/use-formatters";
-import { DashboardSection } from "../components/dashboard/dashboard-section";
-import { VolumeStatusCard } from "../components/dashboard/volume-status-card";
-import { DescriptionStatusBadge } from "../components/workflow/status-badge";
 import type { Route } from "./+types/_auth.proyectos";
 import { pageMeta, heading } from "../lib/page-title";
 
@@ -41,16 +35,8 @@ export function meta(args: Route.MetaArgs) {
 
 export async function loader({ context }: Route.LoaderArgs) {
   const { drizzle } = await import("drizzle-orm/d1");
-  const { eq, sql, inArray, and, desc } = await import("drizzle-orm");
-  const {
-    projects,
-    projectMembers,
-    volumes,
-    entries,
-    activityLog,
-    users,
-    qcFlags,
-  } = await import("../db/schema");
+  const { eq, inArray, and, desc } = await import("drizzle-orm");
+  const { projects, projectMembers, activityLog, users } = await import("../db/schema");
 
   const user = context.get(userContext);
   const tenant = context.get(tenantContext);
@@ -82,14 +68,11 @@ export async function loader({ context }: Route.LoaderArgs) {
 
   const projectIds = [...new Set(memberships.map((m) => m.projectId))];
 
-  // Determine role capabilities
-  const hasReviewerRole = memberships.some(
-    (m) => m.role === "reviewer" || m.role === "lead"
-  );
-  const isCollabAdmin = user.isCollabAdmin || user.isSuperAdmin;
+  const { heldWorkflowRoles } = await import("../lib/people");
 
-  // Build per-project role map (a user can be lead of one, cataloguer
-  // of another); each project keeps the user's highest role there.
+  // Build per-project role map (a user can be lead of one and a member
+  // of another); each project keeps the highest role the user holds
+  // there, from the row and their standing.
   const { highestProjectRole } = await import("../lib/permissions.server");
   const membershipsByProject = new Map<string, { role: string }[]>();
   for (const m of memberships) {
@@ -99,21 +82,12 @@ export async function loader({ context }: Route.LoaderArgs) {
   }
   const projectRoleMap = new Map<string, string>();
   for (const [pid, rows] of membershipsByProject) {
-    const top = highestProjectRole(rows);
+    const top = highestProjectRole(heldWorkflowRoles(rows, user.standing));
     if (top) projectRoleMap.set(pid, top);
   }
 
   if (projectIds.length === 0) {
-    return {
-      showToReview: hasReviewerRole,
-      isCollabAdmin,
-      userProjects: [],
-      segMyWork: [],
-      segToReview: [],
-      descMyWork: [],
-      descToReview: [],
-      messages: [],
-    };
+    return { userProjects: [], messages: [] };
   }
 
   // Fetch project names for labels
@@ -137,142 +111,7 @@ export async function loader({ context }: Route.LoaderArgs) {
     role: projectRoleMap.get(p.id) || "cataloguer",
   }));
 
-  // 2. Segmentation — My work: volumes assigned to me that still need work
-  //    ('unstarted' surfaces a just-assigned volume immediately; 'in_progress'
-  //    and 'sent_back' cover work resumed or returned by a reviewer).
-  const segMyWork = await db
-    .select({
-      id: volumes.id,
-      name: volumes.name,
-      status: volumes.status,
-      projectId: volumes.projectId,
-      pageCount: volumes.pageCount,
-      updatedAt: volumes.updatedAt,
-      reviewComment: volumes.reviewComment,
-    })
-    .from(volumes)
-    .where(
-      and(
-        eq(volumes.tenantId, tenant.id),
-        eq(volumes.assignedTo, user.id),
-        inArray(volumes.status, ["unstarted", "in_progress", "sent_back"])
-      )
-    )
-    .orderBy(desc(volumes.updatedAt))
-    .all();
-
-  // 3. Segmentation — To review: volumes where I'm the reviewer, status = segmented
-  const segToReview = hasReviewerRole
-    ? await db
-        .select({
-          id: volumes.id,
-          name: volumes.name,
-          status: volumes.status,
-          projectId: volumes.projectId,
-          pageCount: volumes.pageCount,
-          updatedAt: volumes.updatedAt,
-        })
-        .from(volumes)
-        .where(
-          and(
-            eq(volumes.tenantId, tenant.id),
-            eq(volumes.assignedReviewer, user.id),
-            eq(volumes.status, "segmented")
-          )
-        )
-        .orderBy(desc(volumes.updatedAt))
-        .all()
-    : [];
-
-  // 4. Description — My work: entries assigned to me for description
-  const descMyWork = await db
-    .select({
-      id: entries.id,
-      title: entries.title,
-      descriptionStatus: entries.descriptionStatus,
-      volumeId: entries.volumeId,
-      updatedAt: entries.updatedAt,
-    })
-    .from(entries)
-    .where(
-      and(
-        eq(entries.tenantId, tenant.id),
-        eq(entries.assignedDescriber, user.id),
-        inArray(entries.descriptionStatus, [
-          "assigned",
-          "in_progress",
-          "sent_back",
-        ])
-      )
-    )
-    .orderBy(desc(entries.updatedAt))
-    .all();
-
-  // 5. Description — To review: entries where I'm the description reviewer
-  const descToReview = hasReviewerRole
-    ? await db
-        .select({
-          id: entries.id,
-          title: entries.title,
-          descriptionStatus: entries.descriptionStatus,
-          volumeId: entries.volumeId,
-          updatedAt: entries.updatedAt,
-        })
-        .from(entries)
-        .where(
-          and(
-            eq(entries.tenantId, tenant.id),
-            eq(entries.assignedDescriptionReviewer, user.id),
-            eq(entries.descriptionStatus, "described")
-          )
-        )
-        .orderBy(desc(entries.updatedAt))
-        .all()
-    : [];
-
-  // Resolve volume -> project mapping for description entries
-  const allVolumeIds = [
-    ...new Set([
-      ...descMyWork.map((e) => e.volumeId),
-      ...descToReview.map((e) => e.volumeId),
-    ]),
-  ];
-  const volumeProjectMap = new Map<string, { projectId: string; volumeName: string }>();
-  if (allVolumeIds.length > 0) {
-    const volumeRows = await db
-      .select({
-        id: volumes.id,
-        projectId: volumes.projectId,
-        name: volumes.name,
-      })
-      .from(volumes)
-      .where(
-        and(
-          inArray(volumes.id, allVolumeIds),
-          eq(volumes.tenantId, tenant.id)
-        )
-      )
-      .all();
-    for (const v of volumeRows) {
-      volumeProjectMap.set(v.id, { projectId: v.projectId, volumeName: v.name });
-    }
-  }
-
-  // Enrich description entries with project info
-  const enrichDesc = (
-    items: typeof descMyWork
-  ) =>
-    items.map((e) => {
-      const vol = volumeProjectMap.get(e.volumeId);
-      return {
-        ...e,
-        projectId: vol?.projectId ?? "",
-        projectName: vol ? (projectNameMap.get(vol.projectId) ?? "") : "",
-        volumeName: vol?.volumeName ?? "",
-      };
-    });
-
-  // 6. Messages — activity log + comments from user's projects
+  // 2. Messages — activity log + comments from user's projects
   const recentActivity = await db
     .select({
       id: activityLog.id,
@@ -317,69 +156,12 @@ export async function loader({ context }: Route.LoaderArgs) {
     projectName: a.projectId ? (projectNameMap.get(a.projectId) ?? "") : "",
   }));
 
-  // 7. Open QC flag counts for the volumes shown in the Segmentation section
-  //   . One grouped query over the union of segMyWork +
-  //    segToReview volume ids keeps this cheap — a single sub-millisecond
-  //    SELECT at the current data scale.
-  const segVolumeIds = [
-    ...new Set([...segMyWork.map((v) => v.id), ...segToReview.map((v) => v.id)]),
-  ];
-  const openQcFlagCountByVolume = new Map<string, number>();
-  if (segVolumeIds.length > 0) {
-    const flagCounts = await db
-      .select({
-        volumeId: qcFlags.volumeId,
-        count: sql<number>`COUNT(*)`,
-      })
-      .from(qcFlags)
-      .where(
-        and(
-          eq(qcFlags.tenantId, tenant.id),
-          inArray(qcFlags.volumeId, segVolumeIds),
-          eq(qcFlags.status, "open")
-        )
-      )
-      .groupBy(qcFlags.volumeId)
-      .all();
-    for (const row of flagCounts) {
-      openQcFlagCountByVolume.set(row.volumeId, Number(row.count));
-    }
-  }
-
-  return {
-    showToReview: hasReviewerRole,
-    isCollabAdmin,
-    userProjects,
-    segMyWork: segMyWork.map((v) => ({
-      ...v,
-      projectName: projectNameMap.get(v.projectId) ?? "",
-      entryCount: 0,
-      openQcFlagCount: openQcFlagCountByVolume.get(v.id) ?? 0,
-    })),
-    segToReview: segToReview.map((v) => ({
-      ...v,
-      projectName: projectNameMap.get(v.projectId) ?? "",
-      entryCount: 0,
-      openQcFlagCount: openQcFlagCountByVolume.get(v.id) ?? 0,
-    })),
-    descMyWork: enrichDesc(descMyWork),
-    descToReview: enrichDesc(descToReview),
-    messages: messagesData,
-  };
+  return { userProjects, messages: messagesData };
 }
 
 export default function ProyectosPage({ loaderData }: Route.ComponentProps) {
   const { t } = useTranslation(["dashboard", "project", "workflow"]);
-  const {
-    showToReview,
-    isCollabAdmin,
-    userProjects,
-    segMyWork,
-    segToReview,
-    descMyWork,
-    descToReview,
-    messages,
-  } = loaderData;
+  const { userProjects, messages } = loaderData;
 
   return (
     <div className="mx-auto max-w-7xl px-8 py-12">
@@ -387,170 +169,26 @@ export default function ProyectosPage({ loaderData }: Route.ComponentProps) {
         {t("dashboard:member_dashboard.page_title")}
       </h1>
 
-      {/* Project management cards */}
       {userProjects.length > 0 && (
-        <div className="mt-6">
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            {userProjects.map((p: any) => (
-              <ProjectManagementCard key={p.id} project={p} />
-            ))}
-          </div>
+        <div className="mt-6 grid grid-cols-1 gap-4 sm:grid-cols-2">
+          {userProjects.map((p) => (
+            <ProjectManagementCard key={p.id} project={p} />
+          ))}
         </div>
       )}
 
-      <div className="mt-8 space-y-10">
-        {/* Segmentation section */}
-        <DashboardSection
-          id="segmentation"
-          title={t("member_dashboard.section_segmentation")}
-          myWorkLabel={t("member_dashboard.my_work")}
-          toReviewLabel={t("member_dashboard.to_review")}
-          showToReview={showToReview}
-          myWorkEmpty={t("member_dashboard.empty_seg_my_work")}
-          toReviewEmpty={t("member_dashboard.empty_seg_to_review")}
-          myWorkItems={
-            segMyWork.length > 0
-              ? segMyWork.map((v: any) => (
-                  <VolumeStatusCard
-                    key={v.id}
-                    volume={{
-                      id: v.id,
-                      name: v.name,
-                      pageCount: v.pageCount,
-                      entryCount: v.entryCount,
-                      status: v.status,
-                      projectId: v.projectId,
-                      projectName: v.projectName,
-                      updatedAt: v.updatedAt,
-                      reviewComment: v.reviewComment,
-                      openQcFlagCount: v.openQcFlagCount,
-                    }}
-                  />
-                ))
-              : null
-          }
-          toReviewItems={
-            segToReview.length > 0
-              ? segToReview.map((v: any) => (
-                  <VolumeStatusCard
-                    key={v.id}
-                    volume={{
-                      id: v.id,
-                      name: v.name,
-                      pageCount: v.pageCount,
-                      entryCount: v.entryCount,
-                      status: v.status,
-                      projectId: v.projectId,
-                      projectName: v.projectName,
-                      updatedAt: v.updatedAt,
-                    }}
-                  />
-                ))
-              : null
-          }
-        />
-
-        {/* Description section */}
-        <DashboardSection
-          id="description"
-          title={t("member_dashboard.section_description")}
-          myWorkLabel={t("member_dashboard.my_work")}
-          toReviewLabel={t("member_dashboard.to_review")}
-          showToReview={showToReview}
-          myWorkEmpty={t("member_dashboard.empty_desc_my_work")}
-          toReviewEmpty={t("member_dashboard.empty_desc_to_review")}
-          myWorkItems={
-            descMyWork.length > 0
-              ? descMyWork.map((e: any) => (
-                  <EntryCard
-                    key={e.id}
-                    entry={e}
-                    isCollabAdmin={isCollabAdmin}
-                  />
-                ))
-              : null
-          }
-          toReviewItems={
-            descToReview.length > 0
-              ? descToReview.map((e: any) => (
-                  <EntryCard
-                    key={e.id}
-                    entry={e}
-                    isCollabAdmin={isCollabAdmin}
-                  />
-                ))
-              : null
-          }
-        />
-
-        {/* Messages section */}
-        <DashboardSection
-          id="messages"
-          title={t("member_dashboard.section_messages")}
-          myWorkLabel={t("member_dashboard.my_work")}
-          toReviewLabel={t("member_dashboard.to_review")}
-          showToReview={false}
-          myWorkEmpty={t("member_dashboard.empty_messages")}
-          toReviewEmpty=""
-          myWorkItems={
-            messages.length > 0 ? <ActivityFeed items={messages} /> : null
-          }
-          toReviewItems={null}
-        />
-      </div>
-    </div>
-  );
-}
-
-// ---------------------------------------------------------------------------
-// Entry card for description section
-// ---------------------------------------------------------------------------
-
-type EntryCardData = {
-  id: string;
-  title: string | null;
-  descriptionStatus: string | null;
-  volumeId: string;
-  projectId: string;
-  projectName: string;
-  volumeName: string;
-  updatedAt: number;
-};
-
-function EntryCard({
-  entry,
-  isCollabAdmin,
-}: {
-  entry: EntryCardData;
-  isCollabAdmin: boolean;
-}) {
-  const { t } = useTranslation("dashboard");
-
-  return (
-    <div className="rounded-lg border border-stone-200 p-4 hover:shadow-sm">
-      <div className="flex items-start justify-between gap-2">
-        <div className="min-w-0">
-          <h3 className="truncate font-medium text-stone-900">
-            {entry.title || t("unnamed")}
-          </h3>
-          <p className="mt-0.5 text-xs text-stone-500">
-            {entry.projectName} — {entry.volumeName}
-          </p>
+      <section className="mt-10">
+        <h2 className="font-sans text-11 font-semibold uppercase tracking-[0.1em] text-stone-500">
+          {t("dashboard:heading.recent_activity")}
+        </h2>
+        <div className="mt-3 rounded-lg border border-stone-200 bg-white p-4">
+          {messages.length > 0 ? (
+            <ActivityFeed items={messages} />
+          ) : (
+            <p className="font-sans text-sm text-stone-500">{t("dashboard:member_dashboard.empty_messages")}</p>
+          )}
         </div>
-        {entry.descriptionStatus && (
-          <DescriptionStatusBadge status={entry.descriptionStatus} />
-        )}
-      </div>
-      <div className="mt-2 flex items-center gap-3">
-        {isCollabAdmin && (
-          <Link
-            to={`/projects/${entry.projectId}/overview`}
-            className="text-xs text-indigo-deep hover:underline"
-          >
-            Overview
-          </Link>
-        )}
-      </div>
+      </section>
     </div>
   );
 }
@@ -605,20 +243,14 @@ function ActivityFeed({ items }: { items: ActivityItem[] }) {
 // Project management card — links to volumes, assignments, settings
 // ---------------------------------------------------------------------------
 
-const ROLE_BADGE_COLORS: Record<string, string> = {
-  lead: "bg-verdigris-tint text-verdigris",
-  cataloguer: "bg-indigo-tint text-indigo",
-  reviewer: "bg-verdigris-tint text-verdigris",
-  admin: "bg-indigo-tint text-indigo",
-};
-
 function ProjectManagementCard({
   project,
 }: {
   project: { id: string; name: string; description: string | null; role: string };
 }) {
   const { t } = useTranslation(["project", "workflow"]);
-  const badgeColor = ROLE_BADGE_COLORS[project.role] || "bg-stone-100 text-stone-600";
+  // Leads get the management links; no role pill shows here (the
+  // project list is not project context).
   const isLead = project.role === "lead";
 
   return (
@@ -634,11 +266,6 @@ function ProjectManagementCard({
             </p>
           )}
         </div>
-        <span
-          className={`shrink-0 rounded-full px-2 py-0.5 text-xs font-semibold ${badgeColor}`}
-        >
-          {t(`workflow:role.${project.role}`)}
-        </span>
       </div>
       {isLead && (
         <div className="mt-3 flex items-center gap-3">
@@ -650,11 +277,11 @@ function ProjectManagementCard({
             {t("project:tab.volumes")}
           </Link>
           <Link
-            to={`/projects/${project.id}/assignments`}
+            to={`/projects/${project.id}/pendientes`}
             className="inline-flex items-center gap-1 rounded-md bg-stone-50 px-2.5 py-1.5 text-xs font-medium text-stone-700 ring-1 ring-stone-200 hover:bg-stone-100"
           >
             <ClipboardList className="h-3.5 w-3.5" />
-            {t("project:tab.assignments")}
+            {t("project:tab.backlog")}
           </Link>
           <Link
             to={`/projects/${project.id}/settings`}
@@ -680,4 +307,4 @@ function ProjectManagementCard({
   );
 }
 
-/* @version v0.10.0 */
+/* @version v0.12.0 */

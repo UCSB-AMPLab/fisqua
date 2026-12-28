@@ -24,16 +24,20 @@
  * `authMiddleware`, which resolves the user and tenant, then
  * `confineMemberAccess`, which keeps a Reader with no other role on
  * `/records` and a member with no role, project membership or grant on
- * `/no-access` (both may also open their settings). The loader passes
+ * `/no-access` (both may also open their settings), then
+ * `confineVolunteer`, which keeps a volunteer to My work, the subjects
+ * of their own tasks and their settings, every other route answering
+ * 404. The loader passes
  * the same kind of member (`access`) to the sidebar, which shows each
  * kind only what it can open.
  *
  * The loader also gives the top bar its workspace switcher: the
- * person's home workspace and every active workspace of a federation
- * they hold a grant in, or, for a platform admin outside an
- * impersonation session, every workspace of kind `tenant` that is not
- * disabled (`liveWorkspaces`, `app/lib/platform-admin.server.ts`). The
- * platform-admin flag is read from the user row for this request.
+ * workspaces the person reaches (`reachableWorkspaces`,
+ * `app/lib/tasks/reach.server.ts`): their home workspace and every live
+ * workspace of a federation they hold a grant in, or, for a platform
+ * admin outside an impersonation session, every workspace of kind
+ * `tenant` that is not disabled. The platform-admin flag is read from
+ * the user row for this request.
  *
  * Every read the loader makes, its own and those of the helpers it
  * calls, is retried while D1 refuses it as overloaded (`retryD1Read`,
@@ -43,7 +47,7 @@
  * `serviceBusyMiddleware` answers 503 with the busy page in place of the
  * router's 500.
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 
 import { useState, useEffect } from "react";
@@ -55,8 +59,9 @@ import {
   tenantContext,
   userContext,
 } from "../context";
-import { Sidebar } from "../components/layout/sidebar";
+import { Sidebar, sidebarUserFrom } from "../components/layout/sidebar";
 import { ImpersonationBanner } from "../components/layout/impersonation-banner";
+import { isStagingHost } from "../lib/tenant";
 import { WorkspaceSwitcher } from "../components/layout/workspace-switcher";
 import { FisquaMark } from "../components/landing/landing-mark";
 import type { Route } from "./+types/_auth";
@@ -71,6 +76,12 @@ export const middleware = [
   async (args: any, next: any) => {
     const { confineMemberAccess } = await import("../lib/reader.server");
     return confineMemberAccess(args, next);
+  },
+  // Keeps a volunteer to My work, the subjects of their own tasks and
+  // their settings.
+  async (args: any, next: any) => {
+    const { confineVolunteer } = await import("../lib/volunteer.server");
+    return confineVolunteer(args, next);
   },
 ];
 
@@ -134,6 +145,7 @@ export async function loader({ request, context }: Route.LoaderArgs) {
     authoritiesEnabled: tenant.authoritiesEnabled,
     importsEnabled: tenant.importsEnabled,
     digitizationEnabled: tenant.digitizationEnabled,
+    volunteersEnabled: tenant.volunteersEnabled,
   };
 
   // Who the user is to capture work, for the Digitization section: read
@@ -149,21 +161,18 @@ export async function loader({ request, context }: Route.LoaderArgs) {
   const { canOpenPreservation } = await import("../lib/preservation/access.server");
   const preservation = (await canOpenPreservation(db, user, tenant, site)) !== null;
 
-  // Pending-decisions badge for its sidebar entry: the whole open
-  // queue, not one tab — candidate duplicate pairs plus open authority
-  // proposals plus proposed vocabulary terms. Computed only for those
-  // who pass the authorities area on authorities-on tenants, and only
-  // on the duplicates worklist itself (`showsDuplicateBadge`): the
-  // duplicates part is two GROUP BY scans over lower(display_name),
-  // which no index serves, over every entity and place, plus a join
-  // over the ledger. On a federation of 82,000 records one scan reads
-  // about 164,000 rows, and running it on every page of the
-  // authorities section overloaded D1. Every other page renders the
-  // nav entry without a pill. A stored candidate list will
-  // make the count cheap enough to show everywhere.
-  // The duplicates part is the CHEAP approximation (exact
-  // lowercase-name collision pairs minus dismissed pairs), not the
-  // worklist's accent-normalised number; see `getDuplicateBadgeCounts`.
+  // The count beside Duplicates in the sidebar: the candidate pairs of
+  // entities and places. Computed only for those who pass the
+  // authorities area on authorities-on tenants, and only on the
+  // Duplicates page itself (`showsDuplicateBadge`): it is two GROUP BY
+  // scans over lower(display_name), which no index serves, over every
+  // entity and place, plus a join over the ledger. On a federation of
+  // 82,000 records one scan reads about 164,000 rows, and running it on
+  // every page of the authorities section overloaded D1. Every other
+  // page renders the nav entry without a pill. The count is the CHEAP
+  // approximation (exact lowercase-name collision pairs minus the pairs
+  // kept apart), not the page's accent-normalised number; see
+  // `getDuplicateBadgeCounts`.
   let duplicateCount = 0;
   const { canWorkInArea } = await import("../lib/user-access.server");
   const { showsDuplicateBadge } = await import("../lib/authority-duplicates.server");
@@ -176,24 +185,10 @@ export async function loader({ request, context }: Route.LoaderArgs) {
     const { getDuplicateBadgeCounts } = await import(
       "../lib/authority-duplicates.server"
     );
-    const { loadPendingDecisionCounts } = await import(
-      "../lib/pending-decisions.server"
-    );
-    // Duplicates are counted over what this tenant can see: the shared
-    // space and its own records, never another tenant's private ones.
-    // Vocabulary proposals join the count only for someone who can open
-    // the vocabulary tab (the records area, on a tenant with the hub).
-    const [counts, pending] = await Promise.all([
-      getDuplicateBadgeCounts(db, tenant.federationId, tenant.id, site),
-      loadPendingDecisionCounts(db, tenant, site),
-    ]);
-    const vocabularyTab =
-      canWorkInArea(user, "records") && tenant.vocabularyHubEnabled;
-    duplicateCount =
-      counts.entities +
-      counts.places +
-      pending.authorityProposals +
-      (vocabularyTab ? pending.vocabularyProposals : 0);
+    // Counted over what this tenant can see: the shared space and its own
+    // records, never another tenant's private ones.
+    const counts = await getDuplicateBadgeCounts(db, tenant.federationId, tenant.id, site);
+    duplicateCount = counts.entities + counts.places;
   }
 
   // Surface a narrow `impersonating` payload for the banner. Empty
@@ -214,70 +209,34 @@ export async function loader({ request, context }: Route.LoaderArgs) {
   let workspaces: Array<{ name: string; url: string; current: boolean }> | null =
     null;
   {
-    const { federationMemberships, tenants } = await import("../db/schema");
-    const { inArray, isNull, and: andOp, eq: eqOp } = await import("drizzle-orm");
-    const { liveWorkspaces, readIsPlatformAdmin } = await import(
-      "../lib/platform-admin.server"
-    );
-    let byId: Map<string, { id: string; slug: string; name: string }> | null = null;
-    if (
-      impersonating === null &&
-      (await read("layout_platform_admin", () => readIsPlatformAdmin(db, user.id)))
-    ) {
-      byId = new Map(
-        (await read("layout_live_workspaces", () => liveWorkspaces(db))).map((t) => [t.id, t]),
-      );
-    }
-    const grants = byId
-      ? []
-      : await read("layout_federation_grants", () =>
-          db
-            .select({ federationId: federationMemberships.federationId })
-            .from(federationMemberships)
-            .where(eqOp(federationMemberships.userId, user.id))
-            .all(),
-        );
-    if (grants.length > 0) {
-      const fedIds = grants.map((g) => g.federationId);
-      const reachable = await read("layout_reachable_workspaces", () =>
-        db
-          .select({ id: tenants.id, slug: tenants.slug, name: tenants.name })
-          .from(tenants)
-          .where(
-            andOp(
-              inArray(tenants.federationId, fedIds),
-              eqOp(tenants.status, "active"),
-              isNull(tenants.disabledAt),
-            ),
-          )
-          .all(),
-      );
-      const home = await read("layout_home_workspace", () =>
-        db
-          .select({ id: tenants.id, slug: tenants.slug, name: tenants.name })
-          .from(tenants)
-          .where(eqOp(tenants.id, user.tenantId))
-          .get(),
-      );
-      byId = new Map(reachable.map((t) => [t.id, t]));
-      if (home) byId.set(home.id, home);
-    }
-    if (byId && byId.size > 1) {
-      const reqUrl = new URL(request.url);
-      const hostSuffix = reqUrl.hostname.split(".").slice(1).join(".");
-      workspaces = [...byId.values()]
-        .sort((a, b) => a.name.localeCompare(b.name))
-        .map((t2) => ({
-          name: t2.name,
-          url: `${reqUrl.protocol}//${t2.slug}.${hostSuffix}${reqUrl.port ? ":" + reqUrl.port : ""}/dashboard`,
-          current: t2.id === tenant.id,
-        }));
+    const { reachableWorkspaces } = await import("../lib/tasks/reach.server");
+    const reached = await reachableWorkspaces(db, user, tenant, {
+      requestUrl: request.url,
+      impersonating: impersonating !== null,
+      read,
+      readPrefix: "layout",
+      hostSuffix: env.PUBLIC_HOST_SUFFIX,
+    });
+    if (reached.length > 1) {
+      workspaces = reached.map((w) => ({
+        name: w.name,
+        url: `${w.origin}/dashboard`,
+        current: w.current,
+      }));
     }
   }
+
+  // What besides their flags keeps a Volunteer-standing person from
+  // being only a volunteer; the confinement middleware reads the same.
+  const { loadVolunteerFacts } = await import("../lib/volunteer.server");
+  const volunteerFacts = await read("layout_volunteer_facts", () => loadVolunteerFacts(db, tenant, user));
 
   return {
     user,
     appName,
+    staging: isStagingHost(request),
+    volunteerFacts,
+    hasGrant: context.get(grantContext) !== null,
     tenantName: tenant.name,
     workspaces,
     hasAnyProjectMembership,
@@ -372,6 +331,11 @@ export default function CatalogacionLayout({ loaderData }: Route.ComponentProps)
           </span>
           <div className="mx-3 h-5 w-px bg-stone-200" aria-hidden="true" />
           <WorkspaceSwitcher />
+          {loaderData.staging ? (
+            <span className="ml-3 whitespace-nowrap rounded-full bg-saffron-tint px-2 py-0.5 font-sans text-xs font-semibold text-saffron-deep">
+              {t("test_site")}
+            </span>
+          ) : null}
         </div>
         <div className="flex items-center gap-3">
           <span className="font-sans text-sm text-stone-500">
@@ -399,23 +363,7 @@ export default function CatalogacionLayout({ loaderData }: Route.ComponentProps)
           <div className="relative w-16 shrink-0">
             <div className="absolute inset-y-0 left-0 z-30 flex">
               <Sidebar
-                user={{
-                  isAdmin: loaderData.user.isAdmin,
-                  isSuperAdmin: loaderData.user.isSuperAdmin,
-                  isCollabAdmin: loaderData.user.isCollabAdmin,
-                  isArchiveUser: loaderData.user.isArchiveUser,
-                  isUserManager: loaderData.user.isUserManager,
-                  isCataloguer: loaderData.user.isCataloguer,
-                  isRecordsAdmin: loaderData.user.isRecordsAdmin,
-                  isAuthoritiesAdmin: loaderData.user.isAuthoritiesAdmin,
-                  isImportsAdmin: loaderData.user.isImportsAdmin,
-                  worksInEveryArea: loaderData.user.worksInEveryArea,
-                  hasAnyProjectMembership: loaderData.hasAnyProjectMembership,
-                  access: loaderData.access,
-                  isCaptureWorker: loaderData.capture.worker,
-                  isCaptureReviewer: loaderData.capture.reviewer,
-                  canOpenPreservation: loaderData.preservation,
-                }}
+                user={sidebarUserFrom(loaderData)}
                 tenant={loaderData.tenant}
                 collapsed={effectiveCollapsed}
                 onToggle={toggleCollapsed}
@@ -425,23 +373,7 @@ export default function CatalogacionLayout({ loaderData }: Route.ComponentProps)
           </div>
         ) : (
           <Sidebar
-            user={{
-              isAdmin: loaderData.user.isAdmin,
-              isSuperAdmin: loaderData.user.isSuperAdmin,
-              isCollabAdmin: loaderData.user.isCollabAdmin,
-              isArchiveUser: loaderData.user.isArchiveUser,
-              isUserManager: loaderData.user.isUserManager,
-              isCataloguer: loaderData.user.isCataloguer,
-              isRecordsAdmin: loaderData.user.isRecordsAdmin,
-              isAuthoritiesAdmin: loaderData.user.isAuthoritiesAdmin,
-              isImportsAdmin: loaderData.user.isImportsAdmin,
-              worksInEveryArea: loaderData.user.worksInEveryArea,
-              hasAnyProjectMembership: loaderData.hasAnyProjectMembership,
-              access: loaderData.access,
-              isCaptureWorker: loaderData.capture.worker,
-              isCaptureReviewer: loaderData.capture.reviewer,
-              canOpenPreservation: loaderData.preservation,
-            }}
+            user={sidebarUserFrom(loaderData)}
             tenant={loaderData.tenant}
             collapsed={effectiveCollapsed}
             onToggle={toggleCollapsed}
@@ -452,7 +384,7 @@ export default function CatalogacionLayout({ loaderData }: Route.ComponentProps)
           className={
             isFocusedSurface
               ? "flex min-w-0 flex-1 flex-col"
-              : "relative flex flex-1 flex-col"
+              : "relative flex min-w-0 flex-1 flex-col"
           }
         >
           <div
@@ -470,4 +402,4 @@ export default function CatalogacionLayout({ loaderData }: Route.ComponentProps)
   );
 }
 
-// @version v0.11.0
+// @version v0.12.0
