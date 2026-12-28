@@ -32,7 +32,8 @@
  *      the operator's home on the platform host. The TLD (`.test`
  *      or `.org`) is derived from the request hostname's last two
  *      segments so dev and prod produce structurally identical
- *      redirects.
+ *      redirects. From a staging workspace it is
+ *      `https://platform.staging.fisqua.org/operator/tenants`.
  *
  * ## Route registration
  *
@@ -61,10 +62,11 @@
  * change is required — the file is naturally exempt by not being
  * matched.
  *
- * @version v0.4.0
+ * @version v0.12.0
  */
 
 import { redirect } from "react-router";
+import { isStagingHost } from "../lib/tenant";
 import { createSessionStorage } from "../sessions.server";
 import type { Route } from "./+types/end-impersonation";
 
@@ -92,11 +94,15 @@ export async function action({ request, context }: Route.ActionArgs) {
   // We deliberately don't hard-code `.test` or `.org` so the same
   // route works in dev, test, and prod identically.
   const hostname = new URL(request.url).hostname;
-  const tld = hostname.split(".").slice(-2).join(".");
+  // Staging's hosts have a label more, and without it the operator would
+  // be sent to production.
+  const tld = isStagingHost(request)
+    ? "staging.fisqua.org"
+    : hostname.split(".").slice(-2).join(".");
   const proto = new URL(request.url).protocol;
   return redirect(`${proto}//platform.${tld}/operator/tenants`, {
     headers: { "Set-Cookie": await commitSession(session) },
   });
 }
 
-// @version v0.4.0
+// @version v0.12.0

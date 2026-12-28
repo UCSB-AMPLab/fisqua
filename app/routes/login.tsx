@@ -17,7 +17,11 @@
  *      so the verify URL stays on the tenant subdomain (host-aware by
  *      construction).
  *
- * @version v0.9.0
+ * On the staging deploy the GitHub button is left out: the apex completes
+ * OAuth on production, so the button would sign the person in there and
+ * not on staging. The page says it is the test site instead.
+ *
+ * @version v0.12.0
  */
 import { redirect, data } from "react-router";
 import { useTranslation } from "react-i18next";
@@ -26,6 +30,7 @@ import { CircleCheck, CircleX, Github, Mail } from "lucide-react";
 import type { Route } from "./+types/login";
 import {
   assertNonPlatformOrAllowlisted,
+  isStagingHost,
   resolveRequestTenant,
 } from "../lib/tenant";
 import { getLocale } from "../middleware/i18next";
@@ -85,6 +90,7 @@ export async function loader({ request, context }: Route.LoaderArgs) {
   return {
     lang,
     tenantSlug: tenant.slug,
+    staging: isStagingHost(request),
     // Surface the workspace name as a subtitle under the Fisqua
     // mark/title so users know which tenant they're about to sign
     // into. Only exposed for tenant kind; platform host returns null
@@ -191,6 +197,7 @@ export default function LoginPage({
   // ?return_to=<slug>. The apex completes OAuth at the one URL the
   // GitHub OAuth App is registered with, then 302s back to this
   // tenant subdomain via the single-use handoff token.
+  const staging = loaderData?.staging ?? false;
   const tenantSlug = loaderData?.tenantSlug ?? "";
   const githubHref = tenantSlug
     ? `https://fisqua.org/auth/github?return_to=${encodeURIComponent(tenantSlug)}`
@@ -233,30 +240,34 @@ export default function LoginPage({
           </div>
         ) : (
           <div className="space-y-6">
-            {/*
-              GitHub login button — primary position. The link targets
-              the apex init route with the tenant slug as
-              ?return_to=<slug>. GitHub OAuth Apps allow exactly one
-              Authorization callback URL, so the apex completes the
-              flow on behalf of every tenant.
-            */}
-            <a
-              href={githubHref}
-              className="flex h-12 w-full items-center justify-center gap-2 rounded-lg bg-[#24292f] font-sans text-15 font-semibold text-white hover:bg-[#1b1f23] focus:outline-none focus:ring-2 focus:ring-[#24292f] focus:ring-offset-2"
-            >
-              <Github className="h-5 w-5" />
-              {t("github_login_button")}
-            </a>
+            {staging ? null : (
+              <>
+                {/*
+                  GitHub login button — primary position. The link targets
+                  the apex init route with the tenant slug as
+                  ?return_to=<slug>. GitHub OAuth Apps allow exactly one
+                  Authorization callback URL, so the apex completes the
+                  flow on behalf of every tenant.
+                */}
+                <a
+                  href={githubHref}
+                  className="flex h-12 w-full items-center justify-center gap-2 rounded-lg bg-[#24292f] font-sans text-15 font-semibold text-white hover:bg-[#1b1f23] focus:outline-none focus:ring-2 focus:ring-[#24292f] focus:ring-offset-2"
+                >
+                  <Github className="h-5 w-5" />
+                  {t("github_login_button")}
+                </a>
 
-            {/* Divider */}
-            <div className="relative">
-              <div className="absolute inset-0 flex items-center">
-                <div className="w-full border-t border-stone-300" />
-              </div>
-              <div className="relative flex justify-center text-sm">
-                <span className="bg-white px-2 text-stone-500">{t("or_divider")}</span>
-              </div>
-            </div>
+                {/* Divider */}
+                <div className="relative">
+                  <div className="absolute inset-0 flex items-center">
+                    <div className="w-full border-t border-stone-300" />
+                  </div>
+                  <div className="relative flex justify-center text-sm">
+                    <span className="bg-white px-2 text-stone-500">{t("or_divider")}</span>
+                  </div>
+                </div>
+              </>
+            )}
 
             {/* Magic link form -- secondary position */}
             <form method="post" className="space-y-4">
@@ -310,11 +321,11 @@ export default function LoginPage({
         )}
 
         <p className="text-center font-sans text-xs text-stone-400">
-          {t("footer_note")}
+          {staging ? t("footer_note_staging") : t("footer_note")}
         </p>
       </div>
     </div>
   );
 }
 
-// @version v0.9.0
+// @version v0.12.0

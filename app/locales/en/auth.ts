@@ -9,10 +9,10 @@
  * Locked copy: the "Continue with GitHub" button
  * label still applies; only the link target changed (now points at the
  * apex `/auth/github?return_to=<slug>` rather than the tenant
- * `/auth/github`). The verbatim copy, divider, and error strings are
- * unchanged.
+ * `/auth/github`). The staging deploy shows neither the button nor the
+ * divider, and `footer_note_staging` in place of `footer_note`.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 export default {
   email_label: "Email address",
@@ -40,6 +40,8 @@ export default {
   page_title: "Sign in",
   footer_note:
     "Log in with GitHub or the email address on your account.",
+  footer_note_staging:
+    "This is the test site. Log in with the email address on your account.",
   wrong_workspace: {
     page_title: "Wrong workspace",
     eyebrow: "Wrong workspace",
