@@ -26,7 +26,7 @@
  * descriptions; with it, a DACS tenant promoting an item gets a
  * DACS-validated description.
  *
- * @version v0.4.0
+ * @version v0.12.0
  */
 import type { PromotionInput, PromotionOutput } from "./types";
 import { RESOURCE_TYPE_MAP } from "./types";
@@ -107,10 +107,10 @@ export function mapEntryToDescription(
       title,
       startPage: entry.startPage,
       startY: entry.startY,
-      endPage: entry.endPage ?? null,
+      endPage: input.lastPage,
       endY: entry.endY ?? null,
     },
   };
 }
 
-/* @version v0.4.0 */
+/* @version v0.12.0 */

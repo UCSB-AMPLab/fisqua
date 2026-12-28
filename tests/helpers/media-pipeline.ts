@@ -86,7 +86,7 @@
  * Every value here is a test value: no real bucket, endpoint, digest or
  * credential.
  *
- * @version v0.8.0
+ * @version v0.12.0
  */
 import { env } from "cloudflare:test";
 import { createTestRepository } from "./repositories";
@@ -767,6 +767,79 @@ export async function sha256Hex(bytes: Uint8Array | string): Promise<string> {
   return Array.from(d, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+/** One opening of a seeded delivery: its record id, its page keys (one, or left and right) and a word its digests are made from. */
+export interface SeededOpening {
+  recordId: number;
+  pageKeys: string[];
+  /** Changes the images' digests, as a retake does; "a" by default. */
+  take?: string;
+}
+
+/**
+ * Registers a capture delivery on a seeded volume and replaces its page
+ * list with the delivery's pages, in order: one opening per page unless
+ * `openings` is given, record ids from 101. An earlier registered
+ * delivery is superseded. Returns the delivery's id.
+ */
+export async function seedDelivery(
+  volume: { tenantId: string; volumeId: string; referenceCode: string; pageKeys: string[] },
+  openings: SeededOpening[] = volume.pageKeys.map((k, i) => ({ recordId: 101 + i, pageKeys: [k] })),
+): Promise<string> {
+  const { tenantId, volumeId, referenceCode } = volume;
+  const id = crypto.randomUUID();
+  const last = await env.DB.prepare("SELECT COALESCE(MAX(seq), 0) AS n FROM capture_deliveries WHERE tenant_id = ?").bind(tenantId).first<{ n: number }>();
+  await env.DB.prepare(
+    "UPDATE capture_deliveries SET state = 'superseded', superseded_by = ?, superseded_at = 2 WHERE tenant_id = ? AND pipeline_volume_id = ? AND state = 'registered'",
+  ).bind(id, tenantId, volumeId).run();
+  await insertRow("capture_deliveries", {
+    id,
+    tenant_id: tenantId,
+    route: "file",
+    reference_code: referenceCode,
+    pipeline_volume_id: volumeId,
+    body_sha256: HEX64,
+    state: "registered",
+    answer_status: 200,
+    answer_body: "{}",
+    records: JSON.stringify(
+      openings.map((o, i) => ({ captuaRecordId: o.recordId, sequence: i + 1, status: "approved", rejectionNote: null, images: [] })),
+    ),
+    openings: openings.length,
+    received_at: 1,
+    seq: Number(last!.n) + 1,
+    contract_minor: 12,
+  });
+  await env.DB.prepare("DELETE FROM pipeline_volume_pages WHERE pipeline_volume_id = ?").bind(volumeId).run();
+  let seq = 0;
+  const statements: D1PreparedStatement[] = [];
+  for (const o of openings) {
+    for (const [i, pageKey] of o.pageKeys.entries()) {
+      const role = o.pageKeys.length === 1 ? "single" : i === 0 ? "left" : "right";
+      const master = `masters/${referenceCode}/${pageKey}.tif`;
+      const sha = await sha256Hex(`${pageKey} ${o.take ?? "a"}`);
+      statements.push(
+        env.DB.prepare(
+          "INSERT INTO pipeline_volume_pages (id, tenant_id, pipeline_volume_id, seq, page_key, master_key, sha256) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        ).bind(crypto.randomUUID(), tenantId, volumeId, ++seq, pageKey, master, sha),
+        env.DB.prepare(
+          "INSERT INTO capture_images (id, tenant_id, delivery_id, captua_record_id, capture_id, role, page_key, capture_key, capture_sha256, record_status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'approved')",
+        ).bind(crypto.randomUUID(), tenantId, id, o.recordId, `cap-${o.recordId}-${o.take ?? "a"}`, role, pageKey, master, sha),
+      );
+    }
+  }
+  await env.DB.batch(statements);
+  await env.DB.prepare("UPDATE pipeline_volumes SET expected_count = ? WHERE id = ?").bind(seq, volumeId).run();
+  return id;
+}
+
+/** An accepted check of the pages one run made of a volume. */
+export async function acceptedCheck(volume: { tenantId: string; volumeId: string; runId: string; userId: string }): Promise<void> {
+  await insertRow("pipeline_page_checks", {
+    id: crypto.randomUUID(), tenant_id: volume.tenantId, pipeline_volume_id: volume.volumeId, run_id: volume.runId, outcome: "accepted",
+    confirmed_by: volume.userId, confirmed_at: 7, finished_at: 7, created_at: 7,
+  });
+}
+
 export interface ReadyVolume {
   run: SeededRun;
   tenantId: string;
@@ -1015,9 +1088,12 @@ export async function rewriteSpec(seed: ReadyVolume, spec: Record<string, any>):
 }
 
 export interface D1Hooks {
-  before?: (sql: string) => void;
+  /** Awaited, so a test can let another request in before the statement. */
+  before?: (sql: string) => unknown;
   after?: (sql: string) => void;
   batch?: (count: number) => void;
+  /** Awaited before a batch, with the text of its statements. */
+  beforeBatch?: (sql: string[]) => unknown;
   counter?: { n: number };
 }
 
@@ -1027,11 +1103,12 @@ export function wrapD1(real: D1Database, hooks: D1Hooks): D1Database {
     new Proxy(stmt, {
       get(target, prop) {
         if (prop === "__real") return target;
+        if (prop === "__text") return text;
         if (prop === "bind") return (...args: unknown[]) => wrapStmt(target.bind(...args), text);
         if (prop === "run" || prop === "all" || prop === "first" || prop === "raw") {
           return async (...args: unknown[]) => {
             if (hooks.counter) hooks.counter.n++;
-            hooks.before?.(text);
+            await hooks.before?.(text);
             const out = await (target as any)[prop](...args);
             hooks.after?.(text);
             return out;
@@ -1048,6 +1125,7 @@ export function wrapD1(real: D1Database, hooks: D1Hooks): D1Database {
         return async (stmts: D1PreparedStatement[]) => {
           if (hooks.counter) hooks.counter.n++;
           hooks.batch?.(stmts.length);
+          await hooks.beforeBatch?.(stmts.map((x: any) => String(x.__text ?? "")));
           return target.batch(stmts.map((x: any) => x.__real ?? x));
         };
       }
@@ -1163,4 +1241,4 @@ export function withTokenExchange(
   }) as typeof fetch;
 }
 
-// @version v0.8.0
+// @version v0.12.0

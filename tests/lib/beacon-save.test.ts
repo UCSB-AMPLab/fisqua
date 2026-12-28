@@ -13,7 +13,7 @@
  * decided semantic (see `app/lib/beacon-save.ts` header): one
  * symbolic byte of headroom keeps the boundary deterministic.
  *
- * @version v0.4.1
+ * @version v0.12.0
  */
 import { describe, it, expect } from "vitest";
 import {
@@ -88,16 +88,17 @@ describe("buildDescriptionBeaconBody", () => {
 describe("buildEntriesBeaconBody", () => {
   it("returns a FormData with volumeId and serialised entries", () => {
     const entries = [{ id: "e1", startPage: 1 }];
-    const fd = buildEntriesBeaconBody("vol-1", entries);
+    const fd = buildEntriesBeaconBody("vol-1", entries, 4);
     expect(fd).toBeInstanceOf(FormData);
     expect(fd.get("volumeId")).toBe("vol-1");
+    expect(fd.get("pagesRevision")).toBe("4");
     expect(fd.get("entries")).toBe(JSON.stringify(entries));
   });
 
   it("serialises an empty entries array as '[]', not null or undefined", () => {
-    const fd = buildEntriesBeaconBody("vol-2", []);
+    const fd = buildEntriesBeaconBody("vol-2", [], 0);
     expect(fd.get("entries")).toBe("[]");
   });
 });
 
-/* @version v0.4.1 */
+/* @version v0.12.0 */

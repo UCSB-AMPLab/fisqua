@@ -41,8 +41,9 @@
  *
  * Every value here is a test value: no real tenant, bucket, key or person.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
+import { giveQcReview } from "../helpers/qc-review";
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
 import { drizzle } from "drizzle-orm/d1";
@@ -71,6 +72,7 @@ import {
   seedTenantDestination,
   TEST_MASTERS_BUCKET,
   TEST_SECRET_PREFIX,
+  wrapD1,
 } from "../helpers/media-pipeline";
 import { handleManifestDelivery, handleVolumeStatus, type CaptureLinkDeps } from "../../app/lib/capture/link.server";
 import { handleVolumeDecisions, recordDecisionsAction } from "../../app/lib/capture/qc.server";
@@ -80,7 +82,7 @@ import { applyInventory, checkCaptureManifest, planVolumes } from "../../app/lib
 import { readCaptureQcPending } from "../../app/lib/capture/hold.server";
 import { retakeStateOf, sentAt } from "../../app/lib/capture/retakes";
 import { loadRetakes } from "../../app/lib/capture/retakes.server";
-import { loadCaptureQueue } from "../../app/lib/capture/screens.server";
+import { loadCaptureQueue, loadCaptureVolumes } from "../../app/lib/capture/screens.server";
 import { mintScannerToken } from "../../app/lib/capture/token";
 import { loader as retakesLoader } from "../../app/routes/_auth.admin.capture.retakes";
 import { tenantContext, userContext, type Tenant, type User } from "../../app/context";
@@ -876,6 +878,11 @@ describe("D1's limits on a carried retake", () => {
 // The unit's fetches
 // ---------------------------------------------------------------------------
 
+/** Lets the database's clock move on. */
+const later = () => new Promise((resolve) => setTimeout(resolve, 5));
+/** When the unit first fetched the set as it stood at a revision. */
+const fetchedAt = async (revision: number) => (await sqlRows("SELECT first_fetched_at AS at FROM capture_qc_fetches WHERE set_revision = ?", revision))[0].at;
+
 describe("the unit's fetch of decisions", () => {
   it("records each decisionsId fetched, first and last, and answers as it did", async () => {
     const { volumeId, manifestId } = await deliver(manifest([volume(CODE)]));
@@ -885,9 +892,10 @@ describe("the unit's fetch of decisions", () => {
     expect(await sqlRows("SELECT * FROM capture_qc_fetches")).toEqual([]);
 
     const one = await decide(volumeId, [{ captuaRecordId: 14, decision: "rejected", reason: "blur" }]);
-    world.clock.now = T0 + 1000;
+    const before = Date.now();
     const a = await decisions(CODE);
-    world.clock.now = T0 + 2000;
+    const [first] = await sqlRows("SELECT first_fetched_at AS at FROM capture_qc_fetches");
+    await later();
     const b = await decisions(CODE);
     expect(b).toEqual(a);
     expect(a.json).toEqual({
@@ -897,16 +905,21 @@ describe("the unit's fetch of decisions", () => {
       records: [{ captuaRecordId: 14, decision: "rejected", reason: "blur", decidedBy: "Test Admin", decidedAt: new Date(T0).toISOString(), rotations: [] }],
     });
     expect(await sqlRows("SELECT tenant_id, delivery_id, decisions_id, set_revision, first_fetched_at, last_fetched_at FROM capture_qc_fetches")).toEqual([
-      { tenant_id: DEFAULT_TEST_TENANT_ID, delivery_id: manifestId, decisions_id: one.decisionsId, set_revision: 1, first_fetched_at: T0 + 1000, last_fetched_at: T0 + 2000 },
+      { tenant_id: DEFAULT_TEST_TENANT_ID, delivery_id: manifestId, decisions_id: one.decisionsId, set_revision: 1, first_fetched_at: first.at, last_fetched_at: expect.any(Number) },
     ]);
+    // The database's own clock, in milliseconds.
+    expect(first.at).toBeGreaterThanOrEqual(before - 1);
+    expect(first.at).toBeLessThanOrEqual(Date.now() + 1);
+    const [{ last }] = await sqlRows("SELECT last_fetched_at AS last FROM capture_qc_fetches");
+    expect(last).toBeGreaterThan(first.at);
 
     world.clock.now = T0 + 3000;
     const two = await decide(volumeId, [{ captuaRecordId: 11, decision: "approved" }]);
-    world.clock.now = T0 + 4000;
+    await later();
     await decisions(CODE);
-    expect(await sqlRows("SELECT decisions_id, set_revision, first_fetched_at FROM capture_qc_fetches ORDER BY first_fetched_at")).toEqual([
-      { decisions_id: one.decisionsId, set_revision: 1, first_fetched_at: T0 + 1000 },
-      { decisions_id: two.decisionsId, set_revision: 2, first_fetched_at: T0 + 4000 },
+    expect(await sqlRows("SELECT decisions_id, set_revision FROM capture_qc_fetches ORDER BY first_fetched_at")).toEqual([
+      { decisions_id: one.decisionsId, set_revision: 1 },
+      { decisions_id: two.decisionsId, set_revision: 2 },
     ]);
   });
 });
@@ -976,6 +989,7 @@ describe("retake states, as the screen reads them", () => {
         sequence: 4,
         pageKeys: [`${CODE}-img_0005_c0`],
         reason: "framing",
+        missingPage: false,
         side: null,
         note: "Bottom margin cut",
         askedBy: "Test Admin",
@@ -990,8 +1004,8 @@ describe("retake states, as the screen reads them", () => {
     world.clock.now = T0 + DAY;
     await decisions(CODE);
     [card] = await retakes();
-    expect(card.rows[0]).toMatchObject({ state: "sent", sentAt: T0 + DAY, outstandingDays: 1 });
-    expect(card.sentAt).toBe(T0 + DAY);
+    expect(card.rows[0]).toMatchObject({ state: "sent", sentAt: await fetchedAt(1), outstandingDays: 1 });
+    expect(card.sentAt).toBe(await fetchedAt(1));
 
     // Another reason: the unit does not have it yet.
     world.clock.now = T0 + 2 * DAY;
@@ -1005,7 +1019,7 @@ describe("retake states, as the screen reads them", () => {
     world.clock.now = T0 + 4 * DAY;
     await decide(volumeId, [{ captuaRecordId: 11, decision: "approved" }]);
     [card] = await retakes();
-    expect(card.rows[0]).toMatchObject({ state: "sent", sentAt: T0 + 3 * DAY });
+    expect(card.rows[0]).toMatchObject({ state: "sent", sentAt: await fetchedAt(2) });
   });
 
   it("is replaced once a new delivery brings the opening back, and leaves the list once approved there", async () => {
@@ -1074,7 +1088,7 @@ describe("retake states, as the screen reads them", () => {
     world.clock.now = T0 + 200;
     await decisions(CODE);
     [card] = await retakes();
-    expect(card.rows[0]).toMatchObject({ captuaRecordId: 14, state: "sent", sentAt: T0 + 200 });
+    expect(card.rows[0]).toMatchObject({ captuaRecordId: 14, state: "sent", sentAt: await fetchedAt(2) });
   });
 
   it("keeps a rejection brought back unchanged as the earlier delivery's, requested or sent, and not replaced", async () => {
@@ -1091,6 +1105,11 @@ describe("retake states, as the screen reads them", () => {
     const db = drizzle(env.DB);
     const queueRow = (await loadCaptureQueue(db, DEFAULT_TEST_TENANT_ID, world.admin, true, world.clock.now))[0];
     expect(queueRow).toMatchObject({ referenceCode: CODE, decided: 1, reviewAgain: 1 });
+    // The Volumes page, which does not show that count, reads no decisions for it.
+    const read: string[] = [];
+    await loadCaptureVolumes(drizzle(wrapD1(env.DB, { before: (q) => read.push(q) })), DEFAULT_TEST_TENANT_ID, world.clock.now);
+    expect(read.length).toBeGreaterThan(0);
+    expect(read.filter((q) => q.includes("capture_qc_decisions") || q.includes('"records"'))).toEqual([]);
 
     // Had the unit fetched the earlier set, it is sent.
     await insertRow("capture_qc_fetches", {
@@ -1167,13 +1186,7 @@ describe("the Retakes screen", () => {
   async function seedRetake() {
     const { volumeId } = await deliver(manifest([volume(CODE)]));
     await decide(volumeId, FIRST_DECISIONS);
-    await insertRow("capture_qc_reviewers", {
-      tenant_id: DEFAULT_TEST_TENANT_ID,
-      pipeline_volume_id: volumeId,
-      reviewer_id: world.reviewer.id,
-      assigned_by: world.admin.id,
-      assigned_at: T0,
-    });
+    await giveQcReview({ tenantId: DEFAULT_TEST_TENANT_ID, volumeId, userId: world.reviewer.id, assignedBy: world.admin.id });
     return volumeId;
   }
 
@@ -1318,4 +1331,4 @@ describe("the Retakes screen", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.12.0

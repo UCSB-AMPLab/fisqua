@@ -6,7 +6,7 @@
  * from. Writes are atomic per volume so a half-written manifest never
  * surfaces on the public site.
  *
- * @version v0.7.0
+ * @version v0.12.0
  */
 
 import type { ManifestSpec, VolumePage } from "./types";
@@ -24,7 +24,9 @@ export function manifestObjectPath(referenceCode: string): string {
 
 /**
  * Build a IIIF Presentation API v3 manifest for a single promoted document,
- * selecting the relevant pages from the parent volume's page list.
+ * selecting the pages from its first to its last from the parent
+ * volume's page list. The caller gives the last page the entry reaches
+ * (`pages/entry-ends.ts`): most entries are stored without one.
  *
  * Uses "full" region in all image URLs for Level 0 compatibility (Pitfall 3).
  * Visual cropping for partial-page boundaries is handled by the viewer client.
@@ -34,9 +36,8 @@ export function buildDocumentManifest(
   volumePages: VolumePage[],
   baseUrl: string
 ): object {
-  const effectiveEndPage = spec.endPage ?? spec.startPage;
   const selectedPages = volumePages.filter(
-    (p) => p.position >= spec.startPage && p.position <= effectiveEndPage
+    (p) => p.position >= spec.startPage && p.position <= spec.endPage
   );
 
   const canvases = selectedPages.map((page, i) => ({
@@ -84,3 +85,5 @@ export function buildDocumentManifest(
     items: canvases,
   };
 }
+
+// @version v0.12.0

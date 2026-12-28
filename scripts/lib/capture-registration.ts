@@ -62,6 +62,11 @@
  * Recorded with another digest, the volume is set aside as `id_reused`.
  * Either way the file's other volumes go on.
  *
+ * A replacement of a volume reopened after it was published keeps the
+ * openings it was published with, in their order: one that does not is
+ * set aside as `published_opening_missing` or `published_order_changed`
+ * (`setAsidePublished`), as the link refuses it.
+ *
  * The statements are built for every volume that passed, in a plan
  * too. A volume with a statement larger than D1 takes is set aside as
  * `too_large`, and the file's other volumes are written. A re-registered
@@ -75,7 +80,7 @@
  * `--file`: against a remote database `--file` is an import and returns
  * no rows. `wranglerRows` runs them through an injected command runner.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
 import { escapeSql } from "./sql";
@@ -108,6 +113,7 @@ import {
   type ExistingVolume,
   type PlannedVolume,
 } from "../../app/lib/capture/manifest";
+import { publishedOpeningProblems, replacedVolume, type PublishedSide } from "../../app/lib/capture/published-openings";
 import { appendAll } from "./arrays";
 
 // The checks live in the app, where the delivery endpoint runs them
@@ -278,7 +284,8 @@ export function existingVolumesQuery(tenantId: string, descriptionIds: string[],
     `SELECT id, description_id, reference_code, kind, state, ` +
     `CASE WHEN ${notHeldSql(tenantId, now)} THEN 0 ELSE 1 END AS held, ` +
     `EXISTS (SELECT 1 FROM pipeline_run_volumes rv WHERE rv.tenant_id = ${escapeSql(tenantId)} ` +
-    `AND rv.pipeline_volume_id = pipeline_volumes.id) AS ran ` +
+    `AND rv.pipeline_volume_id = pipeline_volumes.id ` +
+    `AND rv.created_at > COALESCE(pipeline_volumes.reopened_at, -1)) AS ran ` +
     `FROM pipeline_volumes WHERE pipeline_volumes.tenant_id = ${escapeSql(tenantId)} ` +
     `AND (description_id IN (${inList(descriptionIds)}) OR reference_code IN (${inList(codes)}));`
   );
@@ -287,6 +294,16 @@ export function existingVolumesQuery(tenantId: string, descriptionIds: string[],
 /** Where each of the tenant's pipeline volumes keeps its masters. */
 export function registeredFoldersQuery(tenantId: string): string {
   return `SELECT masters_prefix, masters_key FROM pipeline_volumes WHERE tenant_id = ${escapeSql(tenantId)};`;
+}
+
+/** The pages each of `volumeIds` was published with, in order; none for a volume never published. */
+export function publishedSidesQuery(tenantId: string, volumeIds: string[]): string {
+  return (
+    `SELECT l.pipeline_volume_id, l.captua_record_id, l.role FROM pipeline_published_pages l ` +
+    `JOIN pipeline_publications b ON b.id = l.publication_id AND b.tenant_id = l.tenant_id ` +
+    `WHERE l.tenant_id = ${escapeSql(tenantId)} AND l.pipeline_volume_id IN (${inList(volumeIds)}) ` +
+    `AND b.status = 'published' AND b.superseded_at IS NULL ORDER BY l.pipeline_volume_id, l.seq;`
+  );
 }
 
 /** IN-list chunk for the registered records read: a delivery's records column can be large. */
@@ -328,6 +345,39 @@ export function recordedDeliveriesQuery(tenantId: string, ids: string[]): string
     `SELECT id, body_sha256 FROM capture_deliveries WHERE tenant_id = ${escapeSql(tenantId)} ` +
     `AND id IN (${inList(ids)});`
   );
+}
+
+/**
+ * Sets aside a replacement that drops an opening the volume was
+ * published with, or moves one past another, as the link refuses it
+ * (`publishedOpeningProblems`). A volume already refused for its records
+ * keeps that reason, with these beside it.
+ */
+async function setAsidePublished(
+  manifest: CaptureManifest,
+  volumes: PlannedVolume[],
+  existing: ExistingVolume[],
+  tenantId: string,
+  rows: RowReader,
+): Promise<PlannedVolume[]> {
+  const published = new Map<string, PublishedSide[]>();
+  const ids = volumes.map((v) => replacedVolume(v, existing)).filter((id) => id !== null);
+  for (const part of chunks(ids, RECORDS_READ_CHUNK)) {
+    for (const r of await rows(publishedSidesQuery(tenantId, part))) {
+      const id = String(r.pipeline_volume_id);
+      published.set(id, [...(published.get(id) ?? []), { recordId: Number(r.captua_record_id), role: String(r.role) }]);
+    }
+  }
+  return volumes.map((v) => {
+    const sides = published.get(replacedVolume(v, existing) ?? "");
+    const given = sides && manifest.volumes.find((m) => m.stem === v.stem);
+    if (!given) return v;
+    const problems = publishedOpeningProblems(given, sides);
+    if (problems.length === 0) return v;
+    if (v.action === "skip") return setAside(v, "rejected", [...(v.detail ?? []), ...problems.map((p) => p.message)]);
+    const reason = problems[0].rule === "published-opening-missing" ? "published_opening_missing" : "published_order_changed";
+    return setAside(v, reason, problems.map((p) => p.message));
+  });
 }
 
 /**
@@ -541,6 +591,7 @@ export async function planRegistration(
   // repeated id before any other check.
   const digest = options.bodySha256 ?? (await bodyDigest(manifest));
   volumes = await setAsideRecorded(manifest, volumes, tenant.id, digest, providers.rows);
+  volumes = await setAsidePublished(manifest, volumes, existing, tenant.id, providers.rows);
 
   log("");
   log("Inventory");
@@ -679,4 +730,4 @@ export async function verifyRegistration(
   return verified;
 }
 
-// @version v0.9.0
+// @version v0.12.0

@@ -31,7 +31,7 @@
  *
  * Manifest values here come from a test resolver and are test values.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -126,7 +126,12 @@ function volumeEntry(
       createdAt: 0,
       updatedAt: 0,
       pagesRevision: 0,
+      reopenedAt: null,
+      reopenedFrom: null,
+      reopenedBefore: null,
+      reopenedPages: null,
     },
+    tileRoot: referenceCode,
     pages,
     recipe: recipeFor(kind),
     description: { id: `desc-${id}`, title: "Test description title" } as any,
@@ -184,6 +189,12 @@ function thrown(fn: () => unknown): RunSpecError {
 }
 
 describe("run spec builder", () => {
+  it("writes the tile root it is given beside the volume's own reference code", () => {
+    const spec = buildRunSpec(input([{ ...volumeEntry("pv", "co-m-001"), tileRoot: "co-m-001--r2" }]));
+    expect(spec.volumes[0]).toMatchObject({ reference_code: "co-m-001", tile_root: "co-m-001--r2" });
+    expect(() => validateRunSpec(spec)).not.toThrow();
+  });
+
   it("builds a spec that passes validation, with every field from its source", () => {
     const codes = ["co-ahrb-aht-008", "pe.bn_cdip-0001", "a-b.c_d"];
     const volumes = codes.map((code, i) => volumeEntry(`pv_${i}`, code));
@@ -234,7 +245,7 @@ describe("run spec builder", () => {
   });
 
   it("refuses a reference code outside the tile-root pattern and does not rewrite it", () => {
-    for (const code of ["Co-ahrb-008", "co/ahrb/008"]) {
+    for (const code of ["Co-ahrb-008", "co/ahrb/008", "ocr"]) {
       const err = thrown(() => buildRunSpec(input([volumeEntry("pv_bad", code)])));
       expect(err).toBeInstanceOf(RunSpecError);
       expect(err.problems[0].rule).toBe("invalid_reference_code");
@@ -409,4 +420,4 @@ describe("run spec builder", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.12.0

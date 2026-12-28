@@ -21,7 +21,7 @@
  * conversion between the cataloguer-side `resource_type` values
  * and the archival-standard equivalents.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { describe, it, expect } from "vitest";
 import { mapEntryToDescription } from "../../app/lib/promote/field-mapping";
@@ -78,6 +78,7 @@ function makePromotionInput(
     rootDescriptionId: "desc-root-001",
     parentDepth: 2,
     parentPathCache: "Fonds > Volume",
+    lastPage: 1,
     userId: "user-001",
     tenantId: DEFAULT_TEST_TENANT_ID,
     ...contextOverrides,
@@ -165,13 +166,13 @@ describe("mapEntryToDescription", () => {
     expect(result.description.hasDigital).toBe(true);
   });
 
-  it("populates manifestSpec with entry page coordinates", () => {
+  it("populates manifestSpec with the entry's first page and the last one it reaches", () => {
     const input = makePromotionInput({
       startPage: 5,
       startY: 0.3,
-      endPage: 7,
+      endPage: null,
       endY: 0.8,
-    });
+    }, { lastPage: 7 });
     const result = mapEntryToDescription(input, "isadg");
     expect(result.manifestSpec).toEqual({
       referenceCode: "AHRB-001-d001",

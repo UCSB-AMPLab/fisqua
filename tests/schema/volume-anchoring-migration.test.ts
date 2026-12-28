@@ -29,7 +29,7 @@
  *
  * Every value here is a test value.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll } from "vitest";
 import { env } from "cloudflare:test";
@@ -72,6 +72,8 @@ describe("migration 0139 under D1", () => {
   beforeAll(async () => {
     await applyMigrations();
     await cleanDatabase();
+    // Added after this file, by 0163.
+    await run("ALTER TABLE volumes DROP COLUMN pages_revision");
     mirror.volumeColumns = await columns("volumes");
     mirror.joinColumns = await columns("project_volumes");
     mirror.volumeIndexes = await indexes("volumes");
@@ -220,4 +222,4 @@ describe("migration 0139 under D1", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.12.0

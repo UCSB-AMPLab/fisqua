@@ -67,7 +67,7 @@
  * The run-size limits, lifetime constants, grouping target and presets
  * are passed in; the values here are test values.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach, vi } from "vitest";
 import { env } from "cloudflare:test";
@@ -107,7 +107,6 @@ import {
 } from "../helpers/media-pipeline";
 import { clearGitHubAppCaches } from "../../app/lib/pipeline/github-app.server";
 import {
-  startPipelineRun,
   buildClaimStatements,
   StartRunRefusal,
   RUN_VOLUME_INSERT_PARAMS,
@@ -115,6 +114,8 @@ import {
   type StartRunDeps,
   type StartRunInput,
 } from "../../app/lib/pipeline/dispatch.server";
+// The starter behind the media route, which puts captured volumes in their sample.
+import { startSampledRun as startPipelineRun } from "../../app/lib/pipeline/process.server";
 import { handleVolumeCallback } from "../../app/lib/pipeline/callback.server";
 import { closeRunIfChunksDone } from "../../app/lib/pipeline/run-state.server";
 import { getPipelineSpecStore, pipelineKey } from "../../app/lib/pipeline/store.server";
@@ -136,7 +137,7 @@ import {
   type RecordStatusFields,
 } from "../../app/lib/capture/manifest";
 import { fileRegistrationSql } from "../../app/lib/capture/file-route.server";
-import { CARRY_GATE_PASSES_SQL, GATE_PASS_CARRY_NOTE } from "../../scripts/lib/gate-pass-carry";
+import { CARRY_FROM_VERSION, CARRY_GATE_PASSES_SQL, CARRY_TO_VERSION, GATE_PASS_CARRY_NOTE } from "../../scripts/lib/gate-pass-carry";
 import type { Tenant, User } from "../../app/context";
 
 type Json = Record<string, any>;
@@ -808,12 +809,13 @@ describe("startPipelineRun", () => {
         const run = { runId, tenantId: DEFAULT_TEST_TENANT_ID } as SeededRun;
         const volume = { id: v.id, runVolumeId: "", referenceCode: v.referenceCode, chunkIndex: 0, pageKeys: v.pageKeys };
         const body = makeVolumeCallback(run, volume);
+        const waits: Promise<unknown>[] = [];
         const res = await handleVolumeCallback(
           {
             db: drizzle(env.DB),
             env: { DB: env.DB, PIPELINE_CALLBACK_ORIGIN: "https://fisqua.test", PIPELINE_WORKING_BUCKET: "w" },
             reader: { getText: async () => null },
-            waitUntil: () => {},
+            waitUntil: (p) => waits.push(p),
             now: () => Date.now(),
             newId: () => crypto.randomUUID(),
           },
@@ -824,6 +826,7 @@ describe("startPipelineRun", () => {
           }),
           { runId, volumeId: v.id },
         );
+        await Promise.all(waits);
         expect(res.status).toBe(200);
       }
       return 204;
@@ -1098,28 +1101,28 @@ describe("startPipelineRun", () => {
     );
   });
 
-  it("accepts a wave under runner v1.1.0 on a pass won on v1.0.0 and carried forward", async () => {
+  it("accepts a wave under runner v1.8.0 on a pass won on v1.7.0 and carried forward", async () => {
     const s = await setup({ count: 1 });
     const [declaration] = s.seeded.declarations;
     await insertRow("pipeline_gate_passes", {
       id: crypto.randomUUID(),
       tenant_id: DEFAULT_TEST_TENANT_ID,
       declaration_id: declaration.id,
-      script_version: "v1.0.0",
+      script_version: CARRY_FROM_VERSION,
       passed_by: s.user.id,
       passed_at: Date.now(),
     });
-    const v110 = deps({ envOverrides: { PIPELINE_SCRIPT_VERSION: "v1.1.0" } });
+    const next = deps({ envOverrides: { PIPELINE_SCRIPT_VERSION: CARRY_TO_VERSION } });
     const wave = { purpose: "wave" as const };
-    expect((await refusal(startPipelineRun(v110, input(s, wave)))).code).toBe("gate_not_passed");
+    expect((await refusal(startPipelineRun(next, input(s, wave)))).code).toBe("gate_not_passed");
 
     await env.DB.prepare(CARRY_GATE_PASSES_SQL).run();
-    const carried = await first("SELECT * FROM pipeline_gate_passes WHERE script_version = 'v1.1.0'");
+    const carried = await first("SELECT * FROM pipeline_gate_passes WHERE script_version = 'v1.8.0'");
     expect(carried).toMatchObject({ declaration_id: declaration.id, passed_by: s.user.id, note: GATE_PASS_CARRY_NOTE });
-    const waved = await startPipelineRun(v110, input(s, wave));
+    const waved = await startPipelineRun(next, input(s, wave));
     expect((await first("SELECT status, script_version FROM pipeline_runs WHERE id = ?", waved.runId))).toEqual({
       status: "dispatched",
-      script_version: "v1.1.0",
+      script_version: CARRY_TO_VERSION,
     });
   });
 
@@ -1424,6 +1427,15 @@ describe("startPipelineRun", () => {
     const r = await refusal(startPipelineRun(deps(), input(s)));
     expect(r.code).toBe("invalid_reference_code");
     expect(r.detail.reference_codes).toEqual(["co-Abc-1"]);
+    expect(await snapshot()).toEqual(before);
+  });
+
+  it("refuses the reference code of the page text's folder, and writes nothing", async () => {
+    const s = await setup();
+    await env.DB.prepare("UPDATE pipeline_volumes SET reference_code = 'ocr' WHERE id = ?").bind(s.seeded.volumes[0].id).run();
+    const before = await snapshot();
+    const r = await refusal(startPipelineRun(deps(), input(s)));
+    expect(r).toMatchObject({ code: "invalid_reference_code", detail: { reference_codes: ["ocr"] } });
     expect(await snapshot()).toEqual(before);
   });
 
@@ -1907,6 +1919,120 @@ describe("startPipelineRun", () => {
     expect((await decide(s, a.id, [{ captuaRecordId: 2, decision: "rejected", reason: "blur" }])).status).toBe(409);
   });
 
+  describe("a volume reopened for a retake", () => {
+    /** Puts an earlier, closed run on the volume, and reopens it when `reopened`. */
+    async function ranOnce(v: { id: string; referenceCode: string }, reopened: boolean): Promise<void> {
+      const { runId } = await seedPipelineRun({ status: "completed", tokenRevokedAt: Date.now() });
+      const declaration = await first<{ id: string }>("SELECT id FROM pipeline_recipe_declarations LIMIT 1");
+      await insertRow("pipeline_run_volumes", {
+        id: crypto.randomUUID(), run_id: runId, tenant_id: DEFAULT_TEST_TENANT_ID, pipeline_volume_id: v.id, declaration_id: declaration.id,
+        job_index: 0, chunk_index: 0, reference_code: v.referenceCode, tile_root: v.referenceCode, expected_count: 1, resolved_recipe: "{}",
+        status: "prepared", created_at: 1,
+      });
+      if (reopened) await env.DB.prepare("UPDATE pipeline_volumes SET reopened_at = 2 WHERE id = ?").bind(v.id).run();
+    }
+
+    it("runs into a tile root of its own, once every opening is approved", async () => {
+      const s = await setup({ count: 2 });
+      const [a, b] = s.seeded.volumes;
+      await captureDelivery(a.id, a.referenceCode);
+      await ranOnce(a, true);
+      await ranOnce(b, false);
+      expect((await refusal(startPipelineRun(deps(), input(s)))).code).toBe("capture_qc_pending");
+      await decide(s, a.id, [
+        { captuaRecordId: 1, decision: "approved" },
+        { captuaRecordId: 2, decision: "approved" },
+      ]);
+      const { runId } = await startPipelineRun(deps(), input(s));
+      const { json } = await storedSpec(runId);
+      const roots = [
+        [a.referenceCode, `${a.referenceCode}--r2`],
+        // Run before and never published: a second run, so a root of its own too.
+        [b.referenceCode, `${b.referenceCode}--r2`],
+      ].sort();
+      expect(json.volumes.map((v: Json) => [v.reference_code, v.tile_root]).sort()).toEqual(roots);
+      const rows = await all<Json>("SELECT reference_code, tile_root FROM pipeline_run_volumes WHERE run_id = ?", runId);
+      expect(rows.map((r) => [r.reference_code, r.tile_root]).sort()).toEqual(roots);
+    });
+
+    it("is refused, on a first run too, when another volume's run or tiles already use the root", async () => {
+      const s = await setup({ count: 2 });
+      const [a, b] = s.seeded.volumes;
+      // Volume a was published from its first run and again from a second, into a root of its own.
+      await ranOnce(a, true);
+      await env.DB.prepare("UPDATE pipeline_run_volumes SET tile_root = ? WHERE pipeline_volume_id = ?").bind(`${a.referenceCode}--r2`, a.id).run();
+      await env.DB.prepare("UPDATE pipeline_volumes SET reference_code = ? WHERE id = ?").bind(`${a.referenceCode}--r2`, b.id).run();
+      const start = () => refusal(startPipelineRun(deps(), input(s, { pipelineVolumeIds: [b.id] })));
+      const refused = { code: "invalid_reference_code", detail: { reference_codes: [`${a.referenceCode}--r2`] } };
+      expect(await start()).toMatchObject(refused);
+      // The root a callback reported counts as well.
+      await env.DB.prepare("DELETE FROM pipeline_run_volumes WHERE pipeline_volume_id = ?").bind(a.id).run();
+      await env.DB.prepare("UPDATE pipeline_volumes SET current_tile_root = ? WHERE id = ?").bind(`${a.referenceCode}--r2`, a.id).run();
+      expect(await start()).toMatchObject(refused);
+      // With no other volume at the root, the run starts.
+      await env.DB.prepare("UPDATE pipeline_volumes SET current_tile_root = NULL WHERE id = ?").bind(a.id).run();
+      expect((await startPipelineRun(deps(), input(s, { pipelineVolumeIds: [b.id] }))).runId).toBeTruthy();
+    });
+
+    it.each(["the reopened volume", "the new volume"])("leaves the root to one of two dispatches under way together, when %s goes first", async (firstOne) => {
+      const s = await setup({ count: 2 });
+      const [a, b] = s.seeded.volumes;
+      const root = `${a.referenceCode}--r2`;
+      await ranOnce(a, true);
+      // Each dispatch waits while it stores its spec, after it read the roots in use.
+      const gate = () => {
+        let open = () => {};
+        const passed = new Promise<void>((resolve) => (open = resolve));
+        return { open: () => open(), passed };
+      };
+      const waits = [gate(), gate()];
+      const reached = [gate(), gate()];
+      const start = (i: number, id: string) => {
+        const d = deps();
+        const putSpec = d.specStore.putSpec.bind(d.specStore);
+        const specStore = Object.assign(Object.create(d.specStore), {
+          putSpec: async (...args: Parameters<typeof putSpec>) => {
+            reached[i].open();
+            await waits[i].passed;
+            return putSpec(...args);
+          },
+        });
+        return startPipelineRun({ ...d, specStore }, input(s, { pipelineVolumeIds: [id] })).then(
+          () => null,
+          (e) => e,
+        );
+      };
+      const ofA = start(0, a.id);
+      await reached[0].passed;
+      await env.DB.prepare("UPDATE pipeline_volumes SET reference_code = ? WHERE id = ?").bind(root, b.id).run();
+      const ofB = start(1, b.id);
+      await reached[1].passed;
+      const order = firstOne === "the reopened volume" ? [0, 1] : [1, 0];
+      const outcomes: unknown[] = [];
+      for (const i of order) {
+        waits[i].open();
+        outcomes[i] = await [ofA, ofB][i];
+      }
+      const refused = outcomes.filter((o) => o !== null);
+      expect(refused).toHaveLength(1);
+      expect(refused[0]).toBeInstanceOf(StartRunRefusal);
+      expect(refused[0]).toMatchObject({ code: "invalid_reference_code", detail: { reference_codes: [root] } });
+      expect(await all("SELECT COUNT(*) AS n FROM pipeline_run_volumes WHERE tile_root = ?", root)).toEqual([{ n: 1 }]);
+    });
+
+    it("is refused when another volume has that root as its reference code", async () => {
+      const s = await setup({ count: 2 });
+      const [a, b] = s.seeded.volumes;
+      await ranOnce(a, true);
+      await env.DB.prepare("UPDATE pipeline_volumes SET reference_code = ? WHERE id = ?").bind(`${a.referenceCode}--r2`, b.id).run();
+      const before = await snapshot();
+      const r = await refusal(startPipelineRun(deps(), input(s, { pipelineVolumeIds: [a.id] })));
+      expect(r.code).toBe("invalid_reference_code");
+      expect(r.detail).toEqual({ reference_codes: [`${a.referenceCode}--r2`] });
+      expect(await snapshot()).toEqual(before);
+    });
+  });
+
   /** Openings 1 and 2, and record 3 rejected on the unit. */
   const WITH_REJECTED: Json[] = [
     { captuaRecordId: 1, sequence: 1, status: "approved", rejectionNote: null },
@@ -2352,4 +2478,4 @@ describe("startPipelineRun", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.12.0

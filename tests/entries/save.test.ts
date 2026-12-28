@@ -15,9 +15,15 @@
  * `position` ASC order on read), and the tenant isolation
  * contract — `saveEntries` refuses a payload whose volume belongs
  * to another tenant rather than partially writing across the
- * boundary.
+ * boundary — and the withdrawal of an open description task on an
+ * entry the save deletes, in the same batch, while a closed task is
+ * left as it is. The last cases drive the save endpoint with the
+ * revision of the volume's pages: an outline drawn on pages changed
+ * since is refused (409, `pages_changed`) and nothing is written. An
+ * entry given a range that ends before it starts is refused too, unless
+ * it was already stored with that range.
  *
- * @version v0.3.0
+ * @version v0.12.0
  */
 import {
   describe,
@@ -32,6 +38,10 @@ import * as schema from "../../app/db/schema";
 import { DEFAULT_TEST_TENANT_ID, applyMigrations, cleanDatabase } from "../helpers/db";
 import { createTestUser } from "../helpers/auth";
 import { loadEntries, saveEntries } from "../../app/lib/entries.server";
+import { RouterContextProvider } from "react-router";
+import { tenantContext, userContext } from "../../app/context";
+import { makeTenantContext, makeUserContext } from "../helpers/context";
+import { db, giveTask } from "../helpers/task-envelope";
 import type { Entry } from "../../app/lib/boundary-types";
 
 function makeEntry(overrides: Partial<Entry> = {}): Entry {
@@ -307,6 +317,43 @@ describe("entry persistence (loadEntries / saveEntries)", () => {
     ).rejects.toThrow("positive startPage");
   });
 
+  it("rejects a range that ends before it starts, unless it is the one stored", async () => {
+    const db = drizzle(env.DB, { schema });
+    const child = (over: Partial<Entry>) => [
+      makeEntry({ id: "parent", volumeId, position: 0, startPage: 4 }),
+      makeEntry({ id: "child", volumeId, parentId: "parent", position: 0, startPage: 6, endPage: 8, endY: 0.6, ...over }),
+    ];
+    await saveEntries(db, volumeId, child({}));
+    await expect(saveEntries(db, volumeId, child({ startPage: 9, startY: 0.25 }))).rejects.toThrow("ends before it starts");
+    await expect(saveEntries(db, volumeId, child({ startPage: 8, startY: 0.7 }))).rejects.toThrow("ends before it starts");
+    await expect(saveEntries(db, volumeId, [...child({}), makeEntry({ id: "new", volumeId, position: 1, startPage: 9, endPage: 8 })])).rejects.toThrow("ends before it starts");
+    expect((await loadEntries(db, volumeId)).find((e) => e.id === "child")).toMatchObject({ startPage: 6, endPage: 8 });
+    // One stored before the check does not stop the volume's other changes.
+    await env.DB.prepare("UPDATE entries SET start_page = 9 WHERE id = 'child'").run();
+    await saveEntries(db, volumeId, [...child({ startPage: 9 }), makeEntry({ id: "new", volumeId, position: 1, startPage: 10 })]);
+    expect((await loadEntries(db, volumeId)).map((e) => e.id).sort()).toEqual(["child", "new", "parent"]);
+  });
+
+  it("rejects a range whose end is left out when the one stored ends before the new start", async () => {
+    const db = drizzle(env.DB, { schema });
+    const parent = makeEntry({ id: "parent", volumeId, position: 0, startPage: 4 });
+    const child = (over: Partial<Entry>) => makeEntry({ id: "child", volumeId, parentId: "parent", position: 0, startPage: 6, endPage: 8, endY: 0.6, ...over });
+    const without = (e: Entry, ...keys: Array<keyof Entry>) => Object.fromEntries(Object.entries(e).filter(([k]) => !keys.includes(k as keyof Entry))) as unknown as Entry;
+    await saveEntries(db, volumeId, [parent, child({})]);
+    await expect(saveEntries(db, volumeId, [parent, without(child({ startPage: 9 }), "endPage", "endY")])).rejects.toThrow("ends before it starts");
+    await expect(saveEntries(db, volumeId, [parent, without(child({ startPage: 8, startY: 0.7 }), "endY")])).rejects.toThrow("ends before it starts");
+    await saveEntries(db, volumeId, [parent, without(child({ startPage: 7 }), "endPage", "endY")]);
+    expect((await loadEntries(db, volumeId)).find((e) => e.id === "child")).toMatchObject({ startPage: 7, endPage: 8, endY: 0.6 });
+  });
+
+  it("rejects an outline that names an entry twice", async () => {
+    const db = drizzle(env.DB, { schema });
+    const range = (startPage: number, endPage: number) => makeEntry({ id: "twice", volumeId, position: 0, startPage, endPage });
+    await saveEntries(db, volumeId, [range(4, 10)]);
+    await expect(saveEntries(db, volumeId, [range(4, 8), { ...range(9, 10), endPage: undefined } as unknown as Entry])).rejects.toThrow("named twice");
+    expect((await loadEntries(db, volumeId))[0]).toMatchObject({ startPage: 4, endPage: 10 });
+  });
+
   it("accept-corrections clears modifiedBy at data layer", async () => {
     const db = drizzle(env.DB, { schema });
     const revUser = await createTestUser({ email: "rev2@test.com" });
@@ -527,4 +574,121 @@ describe("entry persistence (loadEntries / saveEntries)", () => {
     // The auto-entry should have a new id (not "e1")
     expect(loaded[0].id).not.toBe("e1");
   });
+
+  it("withdraws the open description task of an entry it deletes, in the same save", async () => {
+    const keep = makeEntry({ id: crypto.randomUUID(), volumeId, position: 0 });
+    const drop = makeEntry({ id: crypto.randomUUID(), volumeId, position: 1, startPage: 2, descriptionStatus: "unassigned" });
+    await saveEntries(db(), volumeId, [keep, drop]);
+    const cat = await createTestUser();
+    const taskId = await giveTask("cataloguing.description", projectId, { type: "entry", id: drop.id }, { userId: cat.id });
+
+    await saveEntries(db(), volumeId, [keep]);
+
+    expect((await loadEntries(db(), volumeId)).map((e) => e.id)).toEqual([keep.id]);
+    const task = await env.DB.prepare("SELECT state, closed_at FROM tasks WHERE id = ?").bind(taskId).first<{ state: string; closed_at: number | null }>();
+    expect(task!.state).toBe("withdrawn");
+    expect(task!.closed_at).not.toBeNull();
+    const ev = await env.DB.prepare("SELECT actor_user_id, actor_label, from_state, note FROM task_events WHERE task_id = ? AND event = 'withdrawn'").bind(taskId).first();
+    expect(ev).toEqual({ actor_user_id: null, actor_label: "Fisqua (resegmentation)", from_state: "assigned", note: "Entry removed when the volume was resegmented" });
+  });
+
+  it("leaves a closed description task as it is when its entry is deleted", async () => {
+    const keep = makeEntry({ id: crypto.randomUUID(), volumeId, position: 0 });
+    const drop = makeEntry({ id: crypto.randomUUID(), volumeId, position: 1, startPage: 2, descriptionStatus: "unassigned" });
+    await saveEntries(db(), volumeId, [keep, drop]);
+    const cat = await createTestUser();
+    const taskId = await giveTask("cataloguing.description", projectId, { type: "entry", id: drop.id }, { userId: cat.id });
+    await env.DB.prepare("UPDATE tasks SET state = 'done', review_required = 0, closed_at = 1 WHERE id = ?").bind(taskId).run();
+
+    await saveEntries(db(), volumeId, [keep]);
+
+    const task = await env.DB.prepare("SELECT state, closed_at FROM tasks WHERE id = ?").bind(taskId).first<{ state: string; closed_at: number }>();
+    expect(task).toEqual({ state: "done", closed_at: 1 });
+    const n = await env.DB.prepare("SELECT COUNT(*) AS n FROM task_events WHERE task_id = ? AND event = 'withdrawn'").bind(taskId).first<{ n: number }>();
+    expect(n!.n).toBe(0);
+  });
+
+  it("refuses an outline drawn on pages that were changed since, and writes nothing", async () => {
+    const kept = makeEntry({ id: crypto.randomUUID(), volumeId, position: 0, startPage: 4 });
+    await saveEntries(db(), volumeId, [kept]);
+    await env.DB.prepare("UPDATE volumes SET pages_revision = 2 WHERE id = ?").bind(volumeId).run();
+    const { action } = await import("../../app/routes/api.entries.save");
+    const admin = await createTestUser({ isAdmin: true });
+    const save = async (revision: string | null, startPage: number) => {
+      const ctx = new RouterContextProvider();
+      ctx.set(userContext, makeUserContext({ id: admin.id, email: admin.email, isAdmin: true }));
+      ctx.set(tenantContext, makeTenantContext({ id: DEFAULT_TEST_TENANT_ID }));
+      (ctx as any).cloudflare = { env };
+      const body = new URLSearchParams({ volumeId, entries: JSON.stringify([{ ...kept, startPage }, makeEntry({ volumeId, position: 1, startPage: 9 })]) });
+      if (revision !== null) body.set("pagesRevision", revision);
+      const res = (await action({ request: new Request("https://fisqua.test/api/entries/save", { method: "POST", body }), context: ctx, params: {} } as any)) as Response;
+      return { status: res.status, body: await res.json() };
+    };
+    for (const old of ["1", null]) {
+      expect(await save(old, 3)).toEqual({ status: 409, body: { error: "pages_changed" } });
+      expect((await loadEntries(db(), volumeId)).map((e) => [e.id, e.startPage])).toEqual([[kept.id, 4]]);
+    }
+    expect((await save("2", 3)).status).toBe(200);
+    expect((await loadEntries(db(), volumeId)).map((e) => e.startPage)).toEqual([3, 9]);
+  });
+
+  it("sends a long outline in one batch, and writes none of it when the pages are changed as it is sent", async () => {
+    const { action } = await import("../../app/routes/api.entries.save");
+    const admin = await createTestUser({ isAdmin: true });
+    let batches = 0;
+    let changeAt = 0;
+    const racing = new Proxy(env.DB, {
+      get(target, prop) {
+        const f = (target as any)[prop];
+        if (prop !== "batch") return typeof f === "function" ? f.bind(target) : f;
+        return async (statements: D1PreparedStatement[]) => {
+          batches += 1;
+          if (batches === changeAt) await target.prepare("UPDATE volumes SET pages_revision = pages_revision + 1 WHERE id = ?").bind(volumeId).run();
+          return target.batch(statements);
+        };
+      },
+    });
+    const save = async (outline: Entry[], revision: string) => {
+      const ctx = new RouterContextProvider();
+      ctx.set(userContext, makeUserContext({ id: admin.id, email: admin.email, isAdmin: true }));
+      ctx.set(tenantContext, makeTenantContext({ id: DEFAULT_TEST_TENANT_ID }));
+      (ctx as any).cloudflare = { env: { ...env, DB: racing } };
+      const body = new URLSearchParams({ volumeId, entries: JSON.stringify(outline), pagesRevision: revision });
+      const res = (await action({ request: new Request("https://fisqua.test/api/entries/save", { method: "POST", body }), context: ctx, params: {} } as any)) as Response;
+      return { status: res.status, body: await res.json() };
+    };
+    const outline = Array.from({ length: 250 }, (_, i) => makeEntry({ volumeId, position: i, startPage: i + 1 }));
+    expect((await save(outline, "0")).status).toBe(200);
+    expect(batches).toBe(1);
+    expect(await loadEntries(db(), volumeId)).toHaveLength(250);
+
+    // Deletions, moves and new entries together, refused as they are sent.
+    batches = 0;
+    changeAt = 1;
+    const next = [...outline.slice(120).map((e, i) => ({ ...e, position: i, startPage: i + 1 })), ...Array.from({ length: 100 }, (_, i) => makeEntry({ volumeId, position: 130 + i, startPage: 200 + i }))];
+    expect(await save(next, "0")).toEqual({ status: 409, body: { error: "pages_changed" } });
+    expect(batches).toBe(1);
+    expect((await loadEntries(db(), volumeId)).map((e) => [e.id, e.startPage]).sort()).toEqual(outline.map((e) => [e.id, e.startPage]).sort());
+  });
+
+  it("keeps every field of an entry through the lists it is sent in", async () => {
+    const full = makeEntry({
+      volumeId, position: 0, startPage: 2, startY: 0.1 + 0.2, endPage: 3, endY: 1 / 3, type: "item", title: "Título \"con\" comillas y 'otras'",
+      translatedTitle: "T", dateExpression: "1700", dateStart: "1700-01-01", dateEnd: "1701", extent: "2 f.", scopeContent: "a\nb\\c", language: "spa",
+      descriptionNotes: "n", internalNotes: "i", descriptionLevel: "item", descriptionStatus: "in_progress",
+    });
+    await saveEntries(db(), volumeId, [full]);
+    const [stored] = await loadEntries(db(), volumeId);
+    const { updatedAt: _u, startY, endY, ...rest } = stored;
+    const { updatedAt: _v, startY: sy, endY: ey, ...sent } = full;
+    expect(rest).toMatchObject(sent);
+    expect(startY).toBeCloseTo(sy, 12);
+    expect(endY).toBeCloseTo(ey!, 12);
+    // Saved again with nothing changed, the heights stay as they were stored, digit for digit.
+    await env.DB.prepare("UPDATE entries SET start_y = ?, end_y = ? WHERE id = ?").bind(0.1 + 0.2, 1 / 3, full.id).run();
+    await saveEntries(db(), volumeId, [{ ...full, title: "ignored" }]);
+    expect((await loadEntries(db(), volumeId))[0]).toMatchObject({ startY: 0.1 + 0.2, endY: 1 / 3, title: full.title });
+  });
 });
+
+// @version v0.12.0

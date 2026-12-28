@@ -2,8 +2,8 @@
  * Scripts — the arguments of the command line's capture verbs
  *
  * This module deals with what `fisqua capture` takes on the command line
- * and how a capture file is read. The noun has three verbs, each with
- * `plan` and `apply`:
+ * and how a capture file is read. The noun has five verbs, the first
+ * three with `plan` and `apply`:
  *
  *   `capture qc-decisions plan|apply <list.tsv|list.json> --target
  *    staging|production --tenant <slug> --actor-email <email> [--revise]
@@ -18,7 +18,19 @@
  *    [--source-record staging|production]`, `apply` with
  *    `--confirm-production`
  *       copies pre-contract captures within B2 under contract names
- *       (`./copy-renamed.ts`).
+ *       (`./copy-renamed.ts`);
+ *   `capture retake --target staging|production --tenant <slug>
+ *    --actor-email <email> --request <id> --file <image> --key <key>
+ *    --replaces <page key> | --after <page key>|start [--entry <id>]
+ *    [--apply] [--confirm-production]`
+ *       registers a retaken or missing page for a retake request
+ *       (`./retake.ts`), and writes nothing without `--apply`; its
+ *       arguments are read by `parseRetakeArgs`;
+ *   `capture old-tiles --target staging|production --tenant <slug>
+ *    [--delete <list.json> --actor-email <email>] [--confirm-production]`
+ *       lists the image sets that later publications replaced, and with
+ *       `--delete` deletes those of a list it made (`./old-tiles.ts`);
+ *       its arguments are read by `parseOldTilesArgs`.
  *
  * `parseCaptureArgs` refuses an unknown verb, an unknown flag, a flag of
  * another verb, a missing value and a missing file, and refuses
@@ -37,10 +49,11 @@
  * before anything is read from D1 or B2, and then parses it, refusing a
  * file that is not JSON whole.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
 import { readChangeFile, type Target } from "../cli/run-file";
+import type { OldTilesOptions } from "./old-tiles";
 
 export type CaptureVerb = "qc-decisions" | "register" | "copy-renamed";
 
@@ -78,6 +91,8 @@ const USAGE = [
   "  fisqua capture register plan|apply <manifest.json> --target staging|production --tenant <slug> --actor-email <email> [--allow-captured] [--confirm-production]",
   "  fisqua capture copy-renamed plan <rename-map.json> --tenant <slug> [--source-record staging|production]",
   "  fisqua capture copy-renamed apply <rename-map.json> --tenant <slug> [--source-record staging|production] --confirm-production",
+  "  fisqua capture retake --target staging|production --tenant <slug> --actor-email <email> --request <id> --file <image> --key <object key> --replaces <page key>|--after <page key>|start [--entry <entry id>] [--apply] [--confirm-production]",
+  "  fisqua capture old-tiles --target staging|production --tenant <slug> [--delete <list.json> --actor-email <email>] [--confirm-production]",
 ].join("\n");
 
 /** The flags each verb takes, besides the file. */
@@ -129,6 +144,75 @@ export function parseCaptureArgs(argv: string[]): CaptureArgs {
   return { verb, ...common, target, actorEmail, allowCaptured };
 }
 
+export interface RetakeArgs {
+  target: Target;
+  tenant: string;
+  actorEmail: string;
+  request: string;
+  file: string;
+  key: string;
+  replaces: string | null;
+  after: string | null;
+  entry: string | null;
+  apply: boolean;
+  confirmProduction: boolean;
+}
+
+const RETAKE_VALUES = ["--target", "--tenant", "--actor-email", "--request", "--file", "--key", "--replaces", "--after", "--entry"];
+const RETAKE_SWITCHES = ["--apply", "--confirm-production"];
+
+/** The flags given, each one known; a value flag has a value. */
+function readFlags(rest: string[], valueFlags: string[], switchFlags: string[]): { values: Map<string, string>; switches: Set<string> } {
+  const values = new Map<string, string>();
+  const switches = new Set<string>();
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i];
+    if (switchFlags.includes(a)) switches.add(a);
+    else if (valueFlags.includes(a)) {
+      const v = rest[++i];
+      if (v === undefined || v.startsWith("--")) throw new Error(`${a} needs a value`);
+      values.set(a, v);
+    } else throw new Error(`Unknown argument: ${a}`);
+  }
+  return { values, switches };
+}
+
+/** `capture old-tiles ...`, as the module header gives it. */
+export function parseOldTilesArgs(argv: string[]): OldTilesOptions {
+  const [noun, verb, ...rest] = argv;
+  if (noun !== "capture" || verb !== "old-tiles") throw new Error(USAGE);
+  const { values, switches } = readFlags(rest, ["--target", "--tenant", "--delete", "--actor-email"], ["--confirm-production"]);
+  const target = values.get("--target");
+  if (target !== "staging" && target !== "production") throw new Error("--target is staging or production");
+  const tenant = values.get("--tenant");
+  if (!tenant) throw new Error("--tenant <slug> is required");
+  const list = values.get("--delete") ?? null;
+  const actorEmail = values.get("--actor-email") ?? null;
+  if (list !== null && actorEmail === null) throw new Error("--delete needs --actor-email");
+  return { target, tenant, list, actorEmail, confirmProduction: switches.has("--confirm-production") };
+}
+
+/** `capture retake ...`, as the module header gives it. */
+export function parseRetakeArgs(argv: string[]): RetakeArgs {
+  const [noun, verb, ...rest] = argv;
+  if (noun !== "capture" || verb !== "retake") throw new Error(USAGE);
+  const { values, switches } = readFlags(rest, RETAKE_VALUES, RETAKE_SWITCHES);
+  const need = (flag: string) => {
+    const v = values.get(flag);
+    if (!v) throw new Error(`${flag} is required`);
+    return v;
+  };
+  const target = need("--target");
+  if (target !== "staging" && target !== "production") throw new Error("--target is staging or production");
+  const replaces = values.get("--replaces") ?? null;
+  const after = values.get("--after") ?? null;
+  if ((replaces === null) === (after === null)) throw new Error("Name the page with --replaces or --after, and not both");
+  return {
+    target, tenant: need("--tenant"), actorEmail: need("--actor-email"), request: need("--request"), file: need("--file"), key: need("--key"),
+    replaces, after, entry: values.get("--entry") ?? null, apply: switches.has("--apply"), confirmProduction: switches.has("--confirm-production"),
+  };
+}
+
 /**
  * A JSON capture file's value: read as strict UTF-8 (`readChangeFile`),
  * then parsed; `stop` makes the error for a file that is not JSON.
@@ -147,4 +231,4 @@ export function readCaptureJson(
   }
 }
 
-// @version v0.9.0
+// @version v0.12.0

@@ -11,7 +11,7 @@
  * the request-boundary tenant from `context.get(tenantContext).id`,
  * which replaced the earlier single-tenant hard-code.
  *
- * @version v0.4.0
+ * @version v0.12.0
  */
 
 import type { entries, descriptions } from "../../db/schema";
@@ -26,6 +26,8 @@ export interface PromotionInput {
   rootDescriptionId: string;
   parentDepth: number;
   parentPathCache: string;
+  /** The last page the entry reaches (`pages/entry-ends.ts`), which the row leaves out when it has no end of its own. */
+  lastPage: number;
   userId: string;
   tenantId: string;
 }
@@ -45,7 +47,8 @@ export interface ManifestSpec {
   title: string;
   startPage: number;
   startY: number;
-  endPage: number | null;
+  /** The last page the entry reaches, never left out (`pages/entry-ends.ts`). */
+  endPage: number;
   endY: number | null;
 }
 
@@ -65,3 +68,5 @@ export const RESOURCE_TYPE_MAP: Record<string, string> = {
   cartografico: "cartographic",
   mixto: "mixed",
 } as const;
+
+// @version v0.12.0

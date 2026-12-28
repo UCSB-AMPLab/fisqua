@@ -26,7 +26,7 @@
  * run's callback token. One case pins the manifest builder against a
  * document written out by hand from the runner's builder.
  *
- * @version v0.8.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from "vitest";
 import { env } from "cloudflare:test";
@@ -510,12 +510,12 @@ describe("publish checks", () => {
     expect(a.detail).toEqual({});
     await env.DB.prepare("DELETE FROM pipeline_publications").run();
 
-    // (b) another tenant's description names the canonical URL.
-    await env.DB.prepare("UPDATE descriptions SET iiif_manifest_url = ? WHERE id = ?")
-      .bind(theirs.canonicalUrl, theirs.descriptionId)
-      .run();
-    const b = await refusedUnchanged(mine, () => load(mine), "canonical_not_owned", 409);
-    expect(b.detail).toEqual({});
+    // (b) another tenant's description names the canonical URL, with a fragment or without.
+    for (const url of [theirs.canonicalUrl, `${theirs.canonicalUrl}#page=1`]) {
+      await env.DB.prepare("UPDATE descriptions SET iiif_manifest_url = ? WHERE id = ?").bind(url, theirs.descriptionId).run();
+      const b = await refusedUnchanged(mine, () => load(mine), "canonical_not_owned", 409);
+      expect(b.detail).toEqual({});
+    }
     await env.DB.prepare("UPDATE descriptions SET iiif_manifest_url = NULL WHERE id = ?").bind(theirs.descriptionId).run();
 
     // (c) an object at the key that nothing of this volume names.

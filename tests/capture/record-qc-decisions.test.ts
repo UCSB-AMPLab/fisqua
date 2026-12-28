@@ -71,7 +71,7 @@
  *
  * Every value here is a test value: no real tenant, bucket, key or person.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -92,6 +92,7 @@ import { createTestRepository } from "../helpers/repositories";
 import { createTestUser } from "../helpers/auth";
 import { makeUserContext } from "../helpers/context";
 import { fakeS3, type FakeS3 } from "../helpers/fake-s3";
+import { catalogue, publish, type CaptureWorld } from "../helpers/capture-world";
 import { insertRow, seedDeclaration, seedTenantDestination, TEST_MASTERS_BUCKET, TEST_SECRET_PREFIX } from "../helpers/media-pipeline";
 import { handleManifestDelivery, type CaptureLinkDeps } from "../../app/lib/capture/link.server";
 import { handleVolumeDecisions, recordDecisionsAction } from "../../app/lib/capture/qc.server";
@@ -989,6 +990,35 @@ describe("exclusions", () => {
     expect(await unitAnswer(A)).toEqual(await unitAnswer(B));
   });
 
+  it("refuses to exclude an opening the volume was published with, once it is reopened", async () => {
+    const id = world.volumes[A];
+    await publish(world as unknown as CaptureWorld, id);
+    await env.DB.prepare("DELETE FROM pipeline_published_pages WHERE captua_record_id = 14").run();
+    await env.DB.prepare("UPDATE pipeline_volumes SET state = 'received', reopened_at = ? WHERE id = ?").bind(world.clock.now, id).run();
+    const { report } = await command(tsvDecisions([[A, `${A}-img_0001`, "excluded", "", "", ""], [A, `${A}-img_0004`, "excluded", "", "", ""]]));
+    expect(outcomes(report)).toEqual([[2, "conflict"], [3, "decide"]]);
+    expect(report.rows[0].detail).toBe("record 11 is an opening of the published volume, so it can be rejected and not excluded");
+  });
+
+  it("refuses to approve an opening whose retake the scanner is to bring, until the next handover", async () => {
+    const id = world.volumes[A];
+    await publish(world as unknown as CaptureWorld, id);
+    await env.DB.prepare("UPDATE pipeline_volumes SET state = 'received', reopened_at = ? WHERE id = ?").bind(world.clock.now, id).run();
+    const volume = await catalogue(world as unknown as CaptureWorld, id, 4);
+    const delivery = (await env.DB.prepare("SELECT id FROM capture_deliveries WHERE pipeline_volume_id = ? AND state = 'registered'").bind(id).first<{ id: string }>())!;
+    await insertRow("retake_requests", {
+      id: "q", tenant_id: DEFAULT_TEST_TENANT_ID, volume_id: volume, page_id: `${volume}-p1`, problem: "blur", kind: "replace", requested_by: world.admin.id, requested_at: 1,
+      state: "withdrawn", closed_at: 3, stage: "sent", sent_at: 2, sent_delivery_id: delivery.id, sent_record_id: 11,
+    });
+    const list = tsvDecisions([[A, `${A}-img_0001`, "approved", "", "", ""], [A, `${A}-img_0004`, "approved", "", "", ""]]);
+    const { report } = await command(list);
+    expect(outcomes(report)).toEqual([[2, "conflict"], [3, "decide"]]);
+    expect(report.rows[0].detail).toBe("record 11 was sent to the scanner for a retake, so it can be approved once the next handover is registered");
+    // A delivery registered from a file holds the new image itself.
+    await env.DB.prepare("UPDATE capture_deliveries SET route = 'file', scanner_id = NULL WHERE id = ?").bind(delivery.id).run();
+    expect(outcomes((await command(list)).report)).toEqual([[2, "decide"], [3, "decide"]]);
+  });
+
   it("records an exclusion's note as the decisions route stores it", async () => {
     const { report } = await command(tsvDecisions([[A, `${A}-img_0005`, "excluded", "", "", "color chart"]]), { apply: true });
     expect(report.volumes[0]).toEqual(expect.objectContaining({ verified: true }));
@@ -1613,4 +1643,4 @@ async function refusedAny(text: string, opts: CommandOpts = {}) {
   return { run, thrown: thrown as Error };
 }
 
-// @version v0.9.0
+// @version v0.12.0

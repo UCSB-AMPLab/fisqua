@@ -17,7 +17,7 @@
  * end-page slicing — a partial-volume document only includes its
  * own page range, not every page in the volume.
  *
- * @version v0.7.0
+ * @version v0.12.0
  */
 import { describe, it, expect } from "vitest";
 import { buildDocumentManifest, manifestObjectPath } from "../../app/lib/promote/manifest-builder";
@@ -45,7 +45,7 @@ function makeManifestSpec(
     title: "Test Document",
     startPage: 1,
     startY: 0,
-    endPage: null,
+    endPage: 1,
     endY: null,
     ...overrides,
   };
@@ -53,7 +53,7 @@ function makeManifestSpec(
 
 describe("buildDocumentManifest", () => {
   it("produces manifest with 1 canvas for a single-page document", () => {
-    const spec = makeManifestSpec({ startPage: 1, endPage: null });
+    const spec = makeManifestSpec({ startPage: 1, endPage: 1 });
     const pages = makeVolumePages(5);
     const manifest = buildDocumentManifest(spec, pages, BASE_URL) as any;
     expect(manifest.items).toHaveLength(1);
@@ -136,17 +136,13 @@ describe("buildDocumentManifest", () => {
     expect(service.profile).toBe("level0");
   });
 
-  it("defaults to single page when endPage is null", () => {
-    const spec = makeManifestSpec({
-      startPage: 3,
-      endPage: null,
-    });
-    const pages = makeVolumePages(5);
-    const manifest = buildDocumentManifest(spec, pages, BASE_URL) as any;
+  it("takes the last page as a number; leaving it out is a type error", () => {
+    // @ts-expect-error An entry stored without an end reaches the page the outline gives, which the caller resolves.
+    const missing: ManifestSpec = { ...makeManifestSpec({ startPage: 3 }), endPage: null };
+    expect(missing.endPage).toBeNull();
+    const manifest = buildDocumentManifest(makeManifestSpec({ startPage: 3, endPage: 3 }), makeVolumePages(5), BASE_URL) as any;
     expect(manifest.items).toHaveLength(1);
-    // The single canvas should correspond to page 3
-    const imageId = manifest.items[0].items[0].items[0].body.id;
-    expect(imageId).toContain("page-3");
+    expect(manifest.items[0].items[0].items[0].body.id).toContain("page-3");
   });
 
   it("manifestObjectPath places every manifest under the served iiif/ prefix", () => {

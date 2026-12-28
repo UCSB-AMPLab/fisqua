@@ -23,7 +23,10 @@
  * `loadPublishContext`, only reads: publishing must be switched on for
  * the environment and the tenant's destination set up; the volume must be ready in the request tenant with
  * the requested run as its current run, nothing in flight, no open
- * review and a gate pass; the run must be closed (or its token expired)
+ * review and a gate pass; a volume with a capture delivery must also have
+ * settings that are still the ones it would be processed with
+ * (`settings_changed` otherwise) and an accepted last check of the run's
+ * pages (`pages_not_checked`); the run must be closed (or its token expired)
  * and its spec URL expired, so no job of it can still write; the
  * volume must not be flagged restricted (its own `restricted` flag; the
  * description's access conditions are not read for this) and its
@@ -51,7 +54,10 @@
  * nothing a second time, and the first row keeps its record. Any other
  * row without a run id is refused by the ingest as before. Step 3 copies any previous object at the canonical key,
  * byte for byte, into the spec bucket. Step 4 records the previous
- * chain and the description as it stands, and marks the row `copying`.
+ * chain and the description as it stands, and marks the row `copying`,
+ * only while a captured volume's settings are still the run's: a
+ * description moved to another part of the archive since step 0 fails the
+ * claim with `settings_changed`.
  * Step 5 puts the held manifest at the canonical key, conditional on
  * the object step 0 read (its etag, or its absence). Step 6 commits the
  * publication, the volume and the catalogue change in one batch.
@@ -88,7 +94,25 @@
  * volume's entry and the destination block are kept from it, and
  * nothing from it is logged or returned except the canonical URL.
  *
- * @version v0.9.0
+ * A volume reopened for a retake is published again. Its earlier
+ * publication is marked superseded, and the final batch also applies the
+ * new page list to the volume's cataloguing side, if it has one
+ * (`pages/apply.server.ts`): the pages, the entries, their descriptions'
+ * page text, the open queries and the retake requests met. Step 0
+ * refuses a list that lacks an opening published before
+ * (`pages_removed`) or has two in another order (`pages_reordered`), and
+ * a cataloguing volume that shows another manifest or another number of
+ * pages (`cataloguing_volume_differs`). Its page text is shown beside the
+ * earlier manifest until then, so step 2 only stages the run's text and
+ * the final batch puts it in place; a run without OCR leaves each page's
+ * text with its page, and replaced and new pages without any. A stalled
+ * publication is finished with the same change, read from the manifest
+ * at the canonical key and the staged text.
+ * After the batch, the request starts to rebuild the manifests of the
+ * descriptions made from the volume and sends the retake requests that
+ * waited for this publication (`afterPublish`); the sweep does the rest.
+ *
+ * @version v0.12.0
  */
 
 import { and, asc, eq, inArray, isNull, lt, lte, ne, or, sql } from "drizzle-orm";
@@ -105,9 +129,14 @@ import {
   pipelineRuns,
   pipelineVolumes,
 } from "../../db/schema";
-import { parseManifestPages, ManifestError, type ParsedManifest } from "../iiif.server";
+import { parseManifestPages, ManifestError, withoutFragment, withoutFragmentSql, type ParsedManifest } from "../iiif.server";
 import {
+  discardStagedPages,
   ingestOcrPages,
+  restagePagesStatement,
+  STAGED_PAGES_MISSING,
+  stageOcrPages,
+  swapStagedStatements,
   OcrIngestError,
   type MediaObjectReader,
   type OcrPageInput,
@@ -124,15 +153,22 @@ import {
   type PipelineStoreEnv,
 } from "./store.server";
 import { requireMediaPipelineAccess } from "./access.server";
+import { isBatchGuardError } from "../batch-guard.server";
+import { isPageChangeStale, pageChangeStatements, readPageChange, resumePageChanges, standingGuard, type ListChange } from "../pages/apply.server";
+import { publishedPagesStatement } from "../pages/published-pages.server";
+import type { ManifestTarget } from "../promote/promote.server";
 import { rawBatchItem } from "./callback.server";
+import { checkEndedSql, ifCapturedSql, settingsCurrentSql } from "./settings-sql";
 import { firstDifference } from "./json-difference";
 import {
   CanonicalLocatorError,
   defaultCanonicalManifestLocator,
   prefixLocator,
   s3CanonicalManifestStore,
+  s3ManifestWriter,
   type CanonicalManifestLocator,
   type CanonicalManifestStore,
+  type ManifestWriter,
 } from "./canonical.server";
 import {
   destinationFor,
@@ -159,6 +195,8 @@ export type PublishRefusalCode =
   | "publish_in_progress"
   | "review_open"
   | "gate_missing"
+  | "settings_changed"
+  | "pages_not_checked"
   | "run_open"
   | "run_spec_live"
   | "restricted_material"
@@ -173,6 +211,9 @@ export type PublishRefusalCode =
   | "report_invalid"
   | "canonical_not_owned"
   | "canonical_unreadable"
+  | "cataloguing_volume_differs"
+  | "pages_removed"
+  | "pages_reordered"
   | "ocr_backfilled_text"
   | "ocr_missing_object"
   | "ocr_failed"
@@ -219,6 +260,8 @@ export interface PublishDeps {
   /** Injectable for failure tests; defaults to the OCR module's ingest. */
   ingest?: typeof ingestOcrPages;
   publishEnabled: boolean;
+  /** Run once a volume is published; a failure is logged and does not change the answer. */
+  afterPublish?: (published: { publicationId: string; pipelineVolumeId: string }) => Promise<void>;
   now: () => number;
   newId: () => string;
 }
@@ -244,6 +287,8 @@ export interface PublishContext {
   manifestText: string;
   manifestBytes: Uint8Array;
   manifestSha256: string;
+  /** The held manifest's canvases, in order. */
+  manifestPages: ParsedManifest["pages"];
   /** null when the recipe did not run OCR. */
   ocrPages: OcrPageInput[] | null;
   ocrBucket: string;
@@ -533,6 +578,7 @@ async function publishedPublicationId(
         eq(pipelinePublications.tenantId, tenantId),
         eq(pipelinePublications.pipelineVolumeId, volumeId),
         eq(pipelinePublications.status, "published"),
+        isNull(pipelinePublications.supersededAt),
       ),
     )
     .get();
@@ -558,6 +604,10 @@ export async function inFlightPublication(
     .get();
   return row ?? null;
 }
+
+/** The address a description holds names the canonical manifest, with a fragment or without. */
+const namesManifest = (url: string | null, canonicalUrl: string): boolean =>
+  url !== null && withoutFragment(url) === withoutFragment(canonicalUrl);
 
 /**
  * Whether another tenant holds a canonical key or URL. These two reads
@@ -587,7 +637,7 @@ export async function canonicalHeldElsewhere(
   const desc = await db
     .select({ id: descriptions.id })
     .from(descriptions)
-    .where(and(ne(descriptions.tenantId, tenantId), eq(descriptions.iiifManifestUrl, canonicalUrl)))
+    .where(and(ne(descriptions.tenantId, tenantId), eq(withoutFragmentSql(descriptions.iiifManifestUrl), withoutFragment(canonicalUrl))))
     .limit(1)
     .get();
   return Boolean(desc);
@@ -638,6 +688,23 @@ function ocrInput(
     return { seq: i + 1, textKey: p.text_key as string, altoKey: alto };
   });
 }
+
+/** What a volume with a capture delivery needs besides (module header): the present settings, and an accepted check of the run. */
+const settingsHoldSql = (tenantId: string, volumeId: string, runId: string) =>
+  ifCapturedSql(tenantId, sql`${volumeId}`, settingsCurrentSql(tenantId, sql`${volumeId}`, sql`${runId}`));
+const checkHoldsSql = (tenantId: string, volumeId: string, runId: string) =>
+  ifCapturedSql(tenantId, sql`${volumeId}`, checkEndedSql(tenantId, sql`${volumeId}`, sql`${runId}`, "accepted"));
+
+/** The refusal of a captured volume that lacks one of the two, or null. */
+const captureRefusalOf = (row: { settings: number; checked: number } | undefined): "settings_changed" | "pages_not_checked" | null =>
+  Number(row?.settings) !== 1 ? "settings_changed" : Number(row?.checked) !== 1 ? "pages_not_checked" : null;
+
+const readCaptureRefusal = async (db: DrizzleD1Database<any>, tenantId: string, volumeId: string, runId: string) =>
+  captureRefusalOf(
+    await db.get<{ settings: number; checked: number }>(
+      sql`SELECT ${settingsHoldSql(tenantId, volumeId, runId)} AS settings, ${checkHoldsSql(tenantId, volumeId, runId)} AS checked`,
+    ),
+  );
 
 /**
  * Step 0 of a publish: every read and check, and no write. Returns the
@@ -718,7 +785,11 @@ export async function loadPublishContext(
   // 6. Review closed, and a gate pass for the recipe the run applied.
   if (volume.openReviewCount !== 0) throw new PublishRefusal("review_open", {}, 409);
   const gate = await db
-    .select({ id: pipelineGatePasses.id })
+    .select({
+      id: pipelineGatePasses.id,
+      settings: sql<number>`${settingsHoldSql(tenantId, volume.id, run.id)}`,
+      checked: sql<number>`${checkHoldsSql(tenantId, volume.id, run.id)}`,
+    })
     .from(pipelineGatePasses)
     .where(
       and(
@@ -729,6 +800,8 @@ export async function loadPublishContext(
     )
     .get();
   if (!gate) throw new PublishRefusal("gate_missing", {}, 409);
+  const lacking = captureRefusalOf(gate);
+  if (lacking !== null) throw new PublishRefusal(lacking, {}, 409);
 
   // 7. Nothing of the run can still write: it is closed or its token has expired, and
   // its spec URL expired, so no re-run can fetch the spec.
@@ -849,7 +922,13 @@ export async function loadPublishContext(
   // 14. The OCR pages, with keys of the form the spec implies.
   const ocrPages = ocrInput(rPages, entry, destination, deps.tilesBucket);
 
-  // 15. The canonical key is this volume's to write.
+  // 15. For a volume published before, what this publication changes in its cataloguing volume can be applied.
+  const pageChange = await readPageChange(db, {
+    tenantId, pipelineVolumeId: volume.id, descriptionId: volume.descriptionId, canonicalUrl,
+  });
+  if (!pageChange.ok) throw new PublishRefusal(pageChange.reason, pageChange.detail, 409);
+
+  // 16. The canonical key is this volume's to write.
   if (await canonicalHeldElsewhere(db, tenantId, canonicalKey, canonicalUrl)) {
     throw new PublishRefusal("canonical_not_owned", {}, 409);
   }
@@ -881,7 +960,7 @@ export async function loadPublishContext(
         .get();
       ownEarlierCopy = Boolean(earlier);
     }
-    if (!ownEarlierCopy && description.iiifManifestUrl !== canonicalUrl) {
+    if (!ownEarlierCopy && !namesManifest(description.iiifManifestUrl, canonicalUrl)) {
       throw new PublishRefusal("canonical_not_owned", {}, 409);
     }
   }
@@ -898,6 +977,7 @@ export async function loadPublishContext(
     manifestText,
     manifestBytes,
     manifestSha256,
+    manifestPages: pages,
     ocrPages,
     ocrBucket: destination.ocr_bucket,
     newImageRoot: `${destination.image_base_url.replace(/\/+$/, "")}/${entry.tile_root}`,
@@ -924,9 +1004,11 @@ export function canonicalExpectOf(ctx: Pick<PublishContext, "current">): { absen
  * `claimed` row whose claim has expired (a `copying` row may hold a
  * canonical write and is left for `resolveStalledPublication`); (b)
  * insert the new `claimed` row, only while the volume is still ready
- * with the same run and nothing of it is in flight or published. The
- * partial unique indexes back (b) against a concurrent request and
- * against another tenant's claim on the same canonical key.
+ * with the same run, nothing of it is in flight, it has no standing
+ * publication unless it was reopened for a retake, and no other volume,
+ * of any tenant, holds the canonical key. The partial unique indexes
+ * back (b) against a concurrent request and against another tenant's
+ * claim on the same canonical key.
  */
 export function buildClaimStatements(
   db: PublishDb,
@@ -947,6 +1029,10 @@ export function buildClaimStatements(
         lte(pipelinePublications.claimedAt, now - PUBLISH_CLAIM_TTL_MS),
       ),
     );
+  // Across tenants: the canonical key space is shared.
+  const keyHeldElsewhere = sql`EXISTS (SELECT 1 FROM pipeline_publications
+    WHERE canonical_key = ${ctx.canonicalKey} AND pipeline_volume_id <> ${v}
+      AND status IN ('claimed','copying','published') AND superseded_at IS NULL)`;
   const insert = rawBatchItem(
     db,
     sql`INSERT INTO pipeline_publications
@@ -956,10 +1042,17 @@ export function buildClaimStatements(
              'claimed', ${ids.claimId}, ${ctx.canonicalUrl}, ${ctx.canonicalKey},
              ${ctx.manifestSha256}, ${JSON.stringify(canonicalExpectOf(ctx))}, ${now}
       WHERE EXISTS (SELECT 1 FROM pipeline_volumes
-                    WHERE id = ${v} AND tenant_id = ${t} AND state = 'ready' AND last_run_id = ${ctx.run.id})
+                    WHERE id = ${v} AND tenant_id = ${t} AND state = 'ready' AND restricted = 0 AND last_run_id = ${ctx.run.id})
+        AND ${settingsHoldSql(t, v, ctx.run.id)}
+        AND ${checkHoldsSql(t, v, ctx.run.id)}
         AND NOT EXISTS (SELECT 1 FROM pipeline_publications
                         WHERE pipeline_volume_id = ${v} AND tenant_id = ${t}
-                          AND status IN ('claimed','copying','published'))`,
+                          AND status IN ('claimed','copying'))
+        AND NOT EXISTS (SELECT 1 FROM pipeline_publications p
+                        JOIN pipeline_volumes w ON w.id = p.pipeline_volume_id AND w.tenant_id = ${t}
+                        WHERE p.pipeline_volume_id = ${v} AND p.tenant_id = ${t}
+                          AND p.status = 'published' AND p.superseded_at IS NULL AND w.reopened_at IS NULL)
+        AND NOT ${keyHeldElsewhere}`,
   );
   return [abandon, insert];
 }
@@ -1000,7 +1093,7 @@ export async function claimPublication(
   if (row) return ids;
 
   const volume = await db
-    .select({ state: pipelineVolumes.state, lastRunId: pipelineVolumes.lastRunId })
+    .select({ state: pipelineVolumes.state, lastRunId: pipelineVolumes.lastRunId, restricted: pipelineVolumes.restricted })
     .from(pipelineVolumes)
     .where(and(eq(pipelineVolumes.id, ctx.volume.id), eq(pipelineVolumes.tenantId, ctx.tenantId)))
     .get();
@@ -1017,6 +1110,9 @@ export async function claimPublication(
   if (volume.lastRunId !== ctx.run.id) {
     throw new PublishRefusal("stale_run", { run_id: volume.lastRunId }, 409);
   }
+  if (volume.restricted) throw new PublishRefusal("restricted_material", {}, 400);
+  const lacking = await readCaptureRefusal(db, ctx.tenantId, ctx.volume.id, ctx.run.id);
+  if (lacking !== null) throw new PublishRefusal(lacking, {}, 409);
   if (await inFlightPublication(db, ctx.tenantId, ctx.volume.id)) {
     throw new PublishRefusal("publish_in_progress", {}, 409);
   }
@@ -1051,11 +1147,12 @@ export function retirementOf(record: PublicationRecord): "none" | "pending" {
  * Step 4: one guarded update that records the previous chain, the OCR
  * counts and the description as it stands, and moves the row from
  * `claimed` to `copying`. From here on a canonical put may have
- * happened. It changes nothing when the claim was lost.
+ * happened. It changes nothing when the claim was lost, or when a
+ * captured volume's settings are no longer the ones the run applied.
  */
 export function buildRecordStatement(
   db: PublishDb,
-  ctx: Pick<PublishContext, "tenantId">,
+  ctx: Pick<PublishContext, "tenantId" | "volume" | "run">,
   pub: { id: string; claimId: string },
   record: PublicationRecord,
   now: number,
@@ -1082,6 +1179,7 @@ export function buildRecordStatement(
         eq(pipelinePublications.tenantId, ctx.tenantId),
         eq(pipelinePublications.claimId, pub.claimId),
         eq(pipelinePublications.status, "claimed"),
+        settingsHoldSql(ctx.tenantId, ctx.volume.id, ctx.run.id),
       ),
     );
 }
@@ -1116,13 +1214,14 @@ export function buildFailClaimStatement(
     );
 }
 
+/** Fails a claim; false when it was no longer this caller's. */
 export async function failClaim(
   db: PublishDb,
   pub: ClaimRef,
   error: Record<string, unknown>,
   now: number,
-): Promise<void> {
-  await buildFailClaimStatement(db, pub, error, now);
+): Promise<boolean> {
+  return changedRow(await buildFailClaimStatement(db, pub, error, now));
 }
 
 // ---------------------------------------------------------------------------
@@ -1325,12 +1424,17 @@ export async function finalInputFromRow(
  * Step 6, one batch that D1 runs as one transaction: (a) the
  * publication from `copying` to `published` (or, for the sweep, from
  * `failed` with class `copy_not_made`, see `resolveStalledPublication`,
- * clearing the error) and (b) the volume from
+ * clearing the error, and only while a captured volume still has the
+ * run's settings and an accepted check), naming the capture delivery
+ * that holds the volume, and (b) the volume from
  * `ready`, and not flagged restricted, to `published`, each written so
  * that a failed precondition sets a NOT NULL column to NULL and rolls
- * the whole batch back; then (c) the description's manifest URL and
- * digital flag and (d) its journal entry, both left out when nothing on
- * the description changes.
+ * the whole batch back; then (c) the page list the volume was processed
+ * from (`pipeline_published_pages`), and (d) the description's manifest
+ * URL and digital flag and (e) its journal entry, both left out when
+ * nothing on the description changes. The first statement marks the
+ * volume's earlier publication, if it has one, as superseded, and (b)
+ * also closes the reopening a retake made (`reopened_at`).
  */
 export function buildFinalStatements(
   db: DrizzleD1Database<any>,
@@ -1341,14 +1445,31 @@ export function buildFinalStatements(
   const publishedIf =
     from === "copying"
       ? sql`claim_id = ${input.claimId} AND status = 'copying'`
-      : sql`claim_id = ${input.claimId} AND status = 'failed' AND json_extract(error, '$.class') = ${COPY_NOT_MADE}`;
+      : sql`claim_id = ${input.claimId} AND status = 'failed' AND json_extract(error, '$.class') = ${COPY_NOT_MADE}
+          AND ${settingsHoldSql(input.tenantId, input.pipelineVolumeId, input.runId)} AND ${checkHoldsSql(input.tenantId, input.pipelineVolumeId, input.runId)}`;
   const statements: BatchItem<"sqlite">[] = [
+    // A reopened volume's earlier publication gives way to this one.
+    db
+      .update(pipelinePublications)
+      .set({ supersededAt: now })
+      .where(
+        and(
+          eq(pipelinePublications.tenantId, input.tenantId),
+          eq(pipelinePublications.pipelineVolumeId, input.pipelineVolumeId),
+          eq(pipelinePublications.status, "published"),
+          isNull(pipelinePublications.supersededAt),
+          ne(pipelinePublications.id, input.publicationId),
+        ),
+      ),
     db
       .update(pipelinePublications)
       .set({
         status: sql`CASE WHEN ${publishedIf} THEN 'published' ELSE NULL END`,
         publishedAt: now,
         finishedAt: now,
+        // The delivery the page list below is read from; none for a volume registered without one.
+        deliveryId: sql`(SELECT d.id FROM capture_deliveries d WHERE d.tenant_id = ${input.tenantId}
+          AND d.pipeline_volume_id = ${input.pipelineVolumeId} AND d.state = 'registered')`,
         ...(from === "copying" ? {} : { error: null }),
       })
       .where(
@@ -1361,11 +1482,16 @@ export function buildFinalStatements(
       .update(pipelineVolumes)
       .set({
         state: sql`CASE WHEN state = 'ready' AND last_run_id = ${input.runId} AND restricted = 0 THEN 'published' ELSE NULL END`,
+        reopenedAt: null,
+        reopenedFrom: null,
+        reopenedBefore: null,
+        reopenedPages: null,
         updatedAt: now,
       })
       .where(
         and(eq(pipelineVolumes.id, input.pipelineVolumeId), eq(pipelineVolumes.tenantId, input.tenantId)),
       ),
+    publishedPagesStatement(db, input),
   ];
   const after = { iiifManifestUrl: input.canonicalUrl, hasDigital: true };
   const diff = computeDiff(input.descriptionBefore, after);
@@ -1397,9 +1523,88 @@ function isNotNullViolation(err: unknown): boolean {
   return /NOT NULL constraint failed/i.test(text);
 }
 
-async function runFinalBatch(db: PublishDb, input: FinalInput, now: number): Promise<void> {
-  const statements = buildFinalStatements(db, input, now);
-  await db.batch(statements as [BatchItem<"sqlite">, ...BatchItem<"sqlite">[]]);
+/**
+ * The statements that bring a reopened volume's own page text to its new
+ * pages: the text staged for this publication, or, when the run made no
+ * OCR, the text it holds, moved with its pages. A description with no
+ * page text, or with a transcript that has no run, is left as it is.
+ */
+async function ownTextStatements(
+  db: DrizzleD1Database<any>,
+  input: FinalInput,
+  list: ListChange | null,
+  now: number,
+): Promise<BatchItem<"sqlite">[]> {
+  const t = input.tenantId;
+  const read = await db.get<{ reopened: number; staged: number | null; stored: number; by_hand: number }>(sql`SELECT
+      (SELECT reopened_at IS NOT NULL FROM pipeline_volumes WHERE tenant_id = ${t} AND id = ${input.pipelineVolumeId}) AS reopened,
+      (SELECT ocr_pages_written FROM pipeline_publications WHERE tenant_id = ${t} AND id = ${input.publicationId}) AS staged,
+      (SELECT COUNT(*) FROM ocr_pages WHERE tenant_id = ${t} AND description_id = ${input.descriptionId}) AS stored,
+      (SELECT COUNT(*) FROM ocr_pages WHERE tenant_id = ${t} AND description_id = ${input.descriptionId} AND run_id IS NULL) AS by_hand`);
+  if (!read || Number(read.reopened) !== 1) return [];
+  const target = { tenantId: t, descriptionId: input.descriptionId, publicationId: input.publicationId, now };
+  if (read.staged !== null) {
+    return swapStagedStatements(db, { ...target, pipelineVolumeId: input.pipelineVolumeId, pageCount: Number(read.staged) });
+  }
+  if (!list || Number(read.stored) === 0 || Number(read.by_hand) > 0) return [];
+  const pageCount = list.after.length;
+  const kept = list.change.map.filter((m) => !m.replaced).map((m): [number, number] => [m.from, m.to]);
+  return [
+    restagePagesStatement(db, { ...target, runId: input.runId, pageCount, kept }),
+    ...swapStagedStatements(db, { ...target, pipelineVolumeId: input.pipelineVolumeId, pageCount }),
+  ];
+}
+
+/**
+ * Runs step 6: the final statements, and after them, for a volume
+ * published before, those that bring its page text and its cataloguing
+ * side, when it has one, to the new pages (`pages/apply.server.ts`).
+ * `pagesOf` gives the canvases of the manifest now at the canonical key;
+ * it is called only when there is a change to apply. A change that can
+ * no longer be applied throws a `PublishRefusal`, with nothing written.
+ * One worked out from rows that changed before the batch ran is worked
+ * out once more from a fresh read.
+ */
+async function runFinalBatch(
+  db: DrizzleD1Database<any>,
+  input: FinalInput,
+  now: number,
+  pagesOf: () => Promise<ParsedManifest["pages"]>,
+  from: "copying" | "copy_not_made" = "copying",
+): Promise<void> {
+  for (let attempt = 1; ; attempt += 1) {
+    const read = await readPageChange(db, input);
+    if (!read.ok) throw new PublishRefusal(read.reason, read.detail, 409);
+    const change = read.found
+      ? await pageChangeStatements(db, { ...input, ...read.found, pages: await pagesOf(), now, newId: () => crypto.randomUUID() })
+      : { guards: [], statements: [] };
+    const statements = [
+      ...(read.list ? [standingGuard(db, { tenantId: input.tenantId, standingId: read.list.standingId })] : []),
+      ...change.guards,
+      // The text first: the volume's reopening ends with the statements after it.
+      ...(await ownTextStatements(db, input, read.list, now)),
+      ...buildFinalStatements(db, input, now, from),
+      ...change.statements,
+    ];
+    try {
+      await db.batch(statements as [BatchItem<"sqlite">, ...BatchItem<"sqlite">[]]);
+      return;
+    } catch (err) {
+      if (isBatchGuardError(err, STAGED_PAGES_MISSING)) throw new PublishRefusal("ocr_failed", {}, 503);
+      if (attempt > 1 || !isPageChangeStale(err)) throw err;
+    }
+  }
+}
+
+/** The canvases of the manifest a stalled publication left at its canonical key. */
+function storedPages(deps: StalledDeps, row: PipelinePublicationRow): () => Promise<ParsedManifest["pages"]> {
+  return async () => {
+    const stored = await deps.canonical.get(row.canonicalKey);
+    if (stored === null || (await sha256Hex(stored.bytes)) !== row.manifestSha256) {
+      throw new Error("The manifest at the canonical key changed while it was read");
+    }
+    return parseManifestPages(JSON.parse(new TextDecoder().decode(stored.bytes)));
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1440,7 +1645,7 @@ async function failCopying(
   error: Record<string, unknown>,
   now: number,
 ): Promise<void> {
-  await db
+  const failed = await db
     .update(pipelinePublications)
     .set({ status: "failed", error: JSON.stringify(error), finishedAt: now })
     .where(
@@ -1451,7 +1656,11 @@ async function failCopying(
         eq(pipelinePublications.status, "copying"),
       ),
     );
+  if (changedRow(failed)) await discardStagedPages(db, ref.tenantId, ref.id);
 }
+
+/** Whether an update of one publication changed it. When it did not, the publication has gone on elsewhere, and its staged text is not this caller's to discard. */
+const changedRow = (result: unknown) => Number((result as D1Result).meta?.changes ?? 0) > 0;
 
 /** The refusal a lost claim answers, from the volume as it stands now. */
 async function lostClaimRefusal(db: PublishDb, tenantId: string, volumeId: string): Promise<PublishRefusal> {
@@ -1473,7 +1682,8 @@ async function lostClaimRefusal(db: PublishDb, tenantId: string, volumeId: strin
 /**
  * Publishes one ready volume from the run the request names. The order:
  * read and check everything (step 0); claim the volume (1); keep any
- * migrated page-1 text and ingest the run's OCR pages (2); preserve any previous object at the canonical
+ * migrated page-1 text and ingest the run's OCR pages, or stage them for
+ * a volume published before (2); preserve any previous object at the canonical
  * key (3); record the previous chain and the description as it stands,
  * and mark the row copying (4); put the held manifest at the canonical
  * key on the condition read in step 0 (5); and commit the volume, the
@@ -1509,14 +1719,17 @@ export async function publishVolume(
       // Migrated text the run's pages replace is kept before the ingest.
       const replaceMigrated = await keepMigratedText(deps, ctx, ref);
       try {
-        ocr = await (deps.ingest ?? ingestOcrPages)(db, deps.reader, {
+        const input = {
           tenantId: ctx.tenantId,
           descriptionId: ctx.volume.descriptionId,
           runId: ctx.run.id,
           bucket: ctx.ocrBucket,
           pages: ctx.ocrPages,
           ...(replaceMigrated === null ? {} : { replaceMigrated }),
-        });
+        };
+        ocr = ctx.volume.reopenedAt === null
+          ? await (deps.ingest ?? ingestOcrPages)(db, deps.reader, input)
+          : await stageOcrPages(db, deps.reader, { ...input, attemptId: ref.id });
       } catch (err) {
         await failClaimQuietly(db, ref, ocrErrorRecord(err), now);
         throw ocrRefusal(err);
@@ -1552,7 +1765,7 @@ export async function publishVolume(
     record = {
       descriptionBefore,
       previousCatalogueUrl:
-        descriptionBefore.iiifManifestUrl !== null && descriptionBefore.iiifManifestUrl !== ctx.canonicalUrl
+        descriptionBefore.iiifManifestUrl !== null && !namesManifest(descriptionBefore.iiifManifestUrl, ctx.canonicalUrl)
           ? descriptionBefore.iiifManifestUrl
           : null,
       ...previous,
@@ -1561,6 +1774,10 @@ export async function publishVolume(
     };
     const result = await buildRecordStatement(db, ctx, { id: ref.id, claimId: ref.claimId }, record, now);
     if ((result as unknown as D1Result).meta?.changes === 0) {
+      if ((await readCaptureRefusal(db, ctx.tenantId, ctx.volume.id, ctx.run.id)) === "settings_changed") {
+        await failClaimQuietly(db, ref, { class: "settings_changed" }, now);
+        throw new PublishRefusal("settings_changed", {}, 409);
+      }
       throw new PublishRefusal("publish_in_progress", { lost_claim: true }, 409);
     }
   } catch (err) {
@@ -1617,6 +1834,7 @@ export async function publishVolume(
         descriptionBefore: record.descriptionBefore,
       }),
       now,
+      async () => ctx.manifestPages,
     );
   } catch (err) {
     if (isNotNullViolation(err)) throw await lostClaimRefusal(db, ctx.tenantId, ctx.volume.id);
@@ -1639,7 +1857,7 @@ async function failClaimQuietly(
   now: number,
 ): Promise<void> {
   try {
-    await failClaim(db, ref, error, now);
+    if (await failClaim(db, ref, error, now)) await discardStagedPages(db, ref.tenantId, ref.id);
   } catch (err) {
     logClass("failing the claim failed", err);
   }
@@ -1657,6 +1875,8 @@ export interface StalledDeps {
 
 /** Rows one sweep resolves, across tenants. */
 export const SWEEP_PUBLICATIONS = 20;
+/** The D1 queries kept for one of them: its reads and its final batch, worked out twice when the volume changed in between. */
+export const PUBLICATION_QUERIES = 160;
 /** Undecided visits after which a row is no longer selected. */
 export const SWEEP_PUBLICATION_MAX_ATTEMPTS = 8;
 /** The error class of a `copying` row failed because its key was untouched. */
@@ -1720,7 +1940,10 @@ function isUnmadeCopy(row: Pick<PipelinePublicationRow, "status" | "error">): bo
  * the manifest sits at the canonical key with the volume ready and no
  * row in flight. When the volume is still ready from this row's run and
  * the publication's own bytes are at the key, the publish is finished
- * from this row, under the same restriction check as a `copying` row.
+ * from this row, under the same restriction check as a `copying` row. The
+ * claim no longer held the volume, so its settings may have been changed
+ * or its check replaced since: then the row is held for a person. The
+ * final batch asks the same again.
  * Every other outcome counts an attempt, so the row stops being
  * selected after `SWEEP_PUBLICATION_MAX_ATTEMPTS` visits.
  */
@@ -1758,16 +1981,28 @@ async function resolveUnmadeCopy(
     await holdForPerson(db, row, "restricted_after_copy", "failed");
     return "unresolved";
   }
+  const lacking = await readCaptureRefusal(db, row.tenantId, row.pipelineVolumeId, row.runId);
+  if (lacking !== null) {
+    await holdForPerson(db, row, `${lacking}_after_copy`, "failed");
+    return "unresolved";
+  }
   const input = await finalInputFromRow(db, row);
   if (input === null) {
     await countAttempt(db, row, "failed");
     return "unresolved";
   }
   try {
-    await db.batch(
-      buildFinalStatements(db, input, now, COPY_NOT_MADE) as [BatchItem<"sqlite">, ...BatchItem<"sqlite">[]],
-    );
+    await runFinalBatch(db, input, now, storedPages(deps, row), COPY_NOT_MADE);
   } catch (err) {
+    if (err instanceof PublishRefusal) {
+      await holdForPerson(db, row, err.code, "failed");
+      return "unresolved";
+    }
+    const lost = await readCaptureRefusal(db, row.tenantId, row.pipelineVolumeId, row.runId).catch(() => null);
+    if (lost !== null) {
+      await holdForPerson(db, row, `${lost}_after_copy`, "failed");
+      return "unresolved";
+    }
     logClass("finishing a failed copy failed", err);
     await countAttempt(db, row, "failed").catch((e) => logClass("counting an attempt failed", e));
     return "unresolved";
@@ -1785,8 +2020,9 @@ async function resolveUnmadeCopy(
  * failed read counts an attempt; anything else holds the row for a
  * person. A `failed` row whose copy was judged not made is looked at
  * again by `resolveUnmadeCopy`. Every write is guarded by the row's id,
- * tenant, claim and expected status. A row that is not stale, or that
- * waits for a person, is left alone.
+ * tenant, claim and expected status. A row that is not stale, that
+ * waits for a person, or whose publisher went on after it was read, is
+ * left alone.
  */
 export async function resolveStalledPublication(
   deps: StalledDeps,
@@ -1799,10 +2035,12 @@ export async function resolveStalledPublication(
   if (!isStale(row, now)) return "not_stale";
 
   if (row.status === "claimed") {
-    await db
+    const abandoned = await db
       .update(pipelinePublications)
       .set({ status: "abandoned", finishedAt: now, error: JSON.stringify({ class: "claim_expired" }) })
       .where(and(eq(pipelinePublications.tenantId, row.tenantId), guardOf(row, "claimed")));
+    if (!changedRow(abandoned)) return "not_stale";
+    await discardStagedPages(db, row.tenantId, row.id);
     return "resolved";
   }
 
@@ -1830,8 +2068,12 @@ export async function resolveStalledPublication(
       return "unresolved";
     }
     try {
-      await db.batch(buildFinalStatements(db, input, now) as [BatchItem<"sqlite">, ...BatchItem<"sqlite">[]]);
+      await runFinalBatch(db, input, now, storedPages(deps, row));
     } catch (err) {
+      if (err instanceof PublishRefusal) {
+        await holdForPerson(db, row, err.code);
+        return "unresolved";
+      }
       logClass("finishing a stalled publication failed", err);
       return "unresolved";
     }
@@ -1898,13 +2140,17 @@ export async function selectStalledPublications(
 export interface SweepStalledDeps {
   db: DrizzleD1Database<any>;
   canonicalFor: (tenantId: string) => Promise<CanonicalManifestStore | null>;
+  /** The D1 queries the invocation has left; without it nothing is counted. */
+  queriesLeft?: () => number;
 }
 
 /**
  * The sweep's publication step: resolves up to `SWEEP_PUBLICATIONS`
  * stalled rows, each against its own tenant's canonical store. A row
  * whose tenant has no destination is left as it is and counts an
- * attempt, so it sinks below rows the sweep can decide.
+ * attempt, so it sinks below rows the sweep can decide. It stops before a
+ * row that could need more queries than the invocation has left; the rows
+ * not reached count no attempt and are first for the next sweep.
  */
 export async function resolveStalledPublications(
   deps: SweepStalledDeps,
@@ -1914,6 +2160,7 @@ export async function resolveStalledPublications(
   let unresolved = 0;
   const stores = new Map<string, CanonicalManifestStore | null>();
   for (const row of await selectStalledPublications(deps.db, now)) {
+    if (deps.queriesLeft && deps.queriesLeft() < PUBLICATION_QUERIES) break;
     if (!stores.has(row.tenantId)) stores.set(row.tenantId, await deps.canonicalFor(row.tenantId));
     const canonical = stores.get(row.tenantId) ?? null;
     if (canonical === null) {
@@ -1956,6 +2203,9 @@ function manifestTarget(destination: TenantDestination) {
   };
 }
 
+/** Whether publishing is on: only where the setting is exactly `"true"`. */
+export const publishingEnabled = (env: { PIPELINE_PUBLISH_ENABLED?: string }): boolean => env.PIPELINE_PUBLISH_ENABLED === "true";
+
 /**
  * The deps the route builds from its environment and the request's
  * tenant. Nothing here reads a setting that may be missing: the object
@@ -1981,7 +2231,7 @@ export async function publishDepsFromEnv(
     db,
     specBucket: env.SPEC_BUCKET,
     workingBucket: env.PIPELINE_WORKING_BUCKET ?? "",
-    publishEnabled: env.PIPELINE_PUBLISH_ENABLED === "true",
+    publishEnabled: publishingEnabled(env),
     now: () => Date.now(),
     newId: () => crypto.randomUUID(),
   };
@@ -2011,20 +2261,37 @@ export async function publishDepsFromEnv(
     canonical: s3CanonicalManifestStore(manifestTarget(destination), fetchImpl),
     locator: prefixLocator(destination.federationManifestBaseUrl, destination.manifestKeyPrefix),
     tilesBucket: destination.tilesBucket,
+    afterPublish: async ({ publicationId, pipelineVolumeId }) => {
+      const target = descriptionManifestTarget(destination, fetchImpl);
+      await resumePageChanges(
+        { db, destinationFor: async () => target, now: base.now },
+        { budget: PUBLISH_MANIFEST_QUERIES, publicationId },
+      );
+      // Retakes asked for while this result was on its way.
+      const { sendDueRequests } = await import("../capture/retake-requests.server");
+      await sendDueRequests({ db, now: base.now, newId: base.newId }, { limit: 1, budget: PUBLISH_RETAKE_QUERIES, pipelineVolumeId });
+    },
   };
 }
 
-/**
- * The canonical store of a tenant, for the sweep, which has no request:
- * the tenant's row and its federation's are read here. Null when the
- * tenant has no complete destination. The store takes full keys, as the
- * publication rows record them.
- */
-export async function canonicalStoreForTenant(
-  env: PublishEnv,
-  tenantId: string,
-  fetchImpl: typeof fetch = (input, init) => fetch(input, init),
-): Promise<CanonicalManifestStore | null> {
+/** D1 queries the publish request spends on the manifests of the volume's descriptions; the sweep does the rest. */
+export const PUBLISH_MANIFEST_QUERIES = 200;
+/** D1 queries the publish request spends on the retake requests that waited for it; the sweep sends the rest. */
+export const PUBLISH_RETAKE_QUERIES = 300;
+
+/** Where a tenant's description manifests go, and the writer for them. */
+function descriptionManifestTarget(destination: TenantDestination, fetchImpl: typeof fetch): ManifestTarget & { writer: ManifestWriter } {
+  return {
+    writer: s3ManifestWriter(manifestTarget(destination), fetchImpl, destination.manifestKeyPrefix),
+    endpoint: destination.manifestEndpoint,
+    bucket: destination.manifestBucket,
+    keyPrefix: destination.manifestKeyPrefix,
+    manifestBaseUrl: destination.manifestBaseUrl,
+  };
+}
+
+/** A tenant's storage destination, read with no request; null when it is not complete. */
+async function destinationOfTenant(env: PublishEnv, tenantId: string): Promise<TenantDestination | null> {
   const db = drizzle(env.DB, { schema });
   const row = await db
     .select({ id: schema.tenants.id, slug: schema.tenants.slug, federationId: schema.tenants.federationId })
@@ -2033,12 +2300,35 @@ export async function canonicalStoreForTenant(
     .get();
   if (!row) return null;
   try {
-    const destination = destinationFor(row, await readTenantFederation(db, row), env);
-    return s3CanonicalManifestStore(manifestTarget(destination), fetchImpl);
+    return destinationFor(row, await readTenantFederation(db, row), env);
   } catch (err) {
     if (err instanceof TenantDestinationError) return null;
     throw err;
   }
+}
+
+/**
+ * The canonical store of a tenant, for the sweep, which has no request.
+ * Null when the tenant has no complete destination. The store takes full
+ * keys, as the publication rows record them.
+ */
+export async function canonicalStoreForTenant(
+  env: PublishEnv,
+  tenantId: string,
+  fetchImpl: typeof fetch = (input, init) => fetch(input, init),
+): Promise<CanonicalManifestStore | null> {
+  const destination = await destinationOfTenant(env, tenantId);
+  return destination && s3CanonicalManifestStore(manifestTarget(destination), fetchImpl);
+}
+
+/** Where a tenant's description manifests go, for the sweep; null when the tenant has no complete destination. */
+export async function manifestDestinationForTenant(
+  env: PublishEnv,
+  tenantId: string,
+  fetchImpl: typeof fetch = (input, init) => fetch(input, init),
+): Promise<(ManifestTarget & { writer: ManifestWriter }) | null> {
+  const destination = await destinationOfTenant(env, tenantId);
+  return destination && descriptionManifestTarget(destination, fetchImpl);
 }
 
 const publishBodySchema = z.object({ run_id: z.string().min(1) }).strict();
@@ -2079,6 +2369,12 @@ export async function publishVolumeAction(
   }
   try {
     const result = await publishVolume(deps, tenant, user, { volumeId, runId: body.data.run_id });
+    try {
+      await deps.afterPublish?.({ publicationId: result.publicationId, pipelineVolumeId: volumeId });
+    } catch (err) {
+      // The sweep carries on with what is left.
+      logClass("work after the publication failed", err);
+    }
     return jsonResponse(200, {
       publication_id: result.publicationId,
       canonical_url: result.canonicalUrl,
@@ -2096,4 +2392,4 @@ export async function publishVolumeAction(
   }
 }
 
-// @version v0.9.0
+// @version v0.12.0

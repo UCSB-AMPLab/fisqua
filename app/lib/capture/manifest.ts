@@ -111,7 +111,7 @@
  * control-character check; the media-pipeline runner applies its own check to calibration
  * keys only. A volume that passes is registered, or, when it is
  * already registered and `received`, has its page list replaced, unless
- * a run has ever named it (`ran`): then it is left alone as
+ * a run has named it since it was last opened to capture (`ran`): then it is left alone as
  * `not_received`, since a run has started or finished on it.
  * `setAside` sets a planned volume aside afterwards, in the same shape;
  * the registration command uses it for a delivery id already recorded
@@ -143,7 +143,7 @@
  * `reference-code`), and the ids name what it found (a record, an
  * object key, a path in the manifest).
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
 import { z } from "zod";
@@ -1237,7 +1237,7 @@ export interface ExistingVolume {
   state: string;
   /** Whether an open run (token neither revoked nor expired) holds it. */
   held: boolean;
-  /** Whether any run, open or closed, has named it. */
+  /** Whether a run, open or closed, has named it since it was last opened to capture (`ranSinceOpenSql`). */
   ran?: boolean;
 }
 
@@ -1250,6 +1250,8 @@ export type SkipReason =
   | "not_volume_run"
   | "registered_otherwise"
   | "rejected"
+  | "published_opening_missing"
+  | "published_order_changed"
   | "missing_objects"
   | "missing_calibration"
   | "already_registered"
@@ -1315,6 +1317,8 @@ export const SKIP_RULES: Record<SkipReason, string> = {
   not_volume_run: "not-volume-run",
   registered_otherwise: "registered-otherwise",
   rejected: "pages",
+  published_opening_missing: "published-opening-missing",
+  published_order_changed: "published-order-changed",
   missing_objects: "missing-object",
   missing_calibration: "calibration-object",
   already_registered: "already-registered",
@@ -1331,6 +1335,8 @@ const SKIP_MESSAGES: Record<SkipReason, string> = {
   not_volume_run: "The volume is registered for an item PDF",
   registered_otherwise: "The volume is registered under another description or reference code",
   rejected: "The volume's pages fail a check",
+  published_opening_missing: "The volume lacks an opening it was published with",
+  published_order_changed: "The volume has the openings it was published with in another order",
   missing_objects: "A master object is not in the masters bucket",
   missing_calibration: "A calibration shot's object is not in the masters bucket",
   already_registered: "The manifest is already recorded as the volume's delivery; nothing is written again",
@@ -1571,4 +1577,4 @@ export function folderOf(key: string, slug: string): string | null {
   return cut > 0 ? `${slug}/${rest.slice(0, cut + 1)}` : null;
 }
 
-// @version v0.9.0
+// @version v0.12.0
