@@ -18,23 +18,35 @@
  * comment "save" but render the pin at a wrong location on the
  * read path. The full round-trip catches that.
  *
- * @version v0.10.0
+ * It also follows replies from the POST to the outline: the replies to a
+ * pin, to an entry's comment and to a QC flag's comment, and the replies
+ * to a pin stored on the pin's entry, which an earlier version wrote. A
+ * reply that names a pin of another volume or workspace is not moved.
+ *
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
+import { eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/d1";
 import { RouterContextProvider } from "react-router";
 import * as schema from "../../app/db/schema";
-import { DEFAULT_TEST_TENANT_ID, applyMigrations, cleanDatabase } from "../helpers/db";
+import { DEFAULT_TEST_TENANT_ID, SECOND_TEST_TENANT_ID, applyMigrations, cleanDatabase } from "../helpers/db";
 import { backfillProjectVolumes } from "../helpers/project-volumes";
 import { createTestUser } from "../helpers/auth";
 import { tenantContext, userContext, type User } from "../../app/context";
 import { makeTenantContext } from "../helpers/context";
 import { action as commentsAction } from "../../app/routes/api.comments";
 import {
+  getCommentsForEntry,
+  getCommentsForPage,
   getCommentsForVolume,
   getCommentsForQcFlag,
 } from "../../app/lib/comments.server";
+import { partitionComments } from "../../app/lib/comment-partition";
+import { buildOutlineItems } from "../../app/lib/outline-items";
+import { buildCommentSubmitPayload } from "../../app/components/comments/inline-comment-composer";
+import { loadEntries, saveEntries } from "../../app/lib/entries.server";
 import { getOpenFlags as getOpenResegFlags } from "../../app/lib/resegmentation.server";
 
 type Db = ReturnType<typeof drizzle>;
@@ -52,7 +64,9 @@ function buildUser(
     isCollabAdmin: overrides.isCollabAdmin ?? false,
     isArchiveUser: overrides.isArchiveUser ?? false,
     isUserManager: overrides.isUserManager ?? false,
-    isCataloguer: overrides.isCataloguer ?? false,
+    standing: overrides.standing ?? null,
+    standingSource: "workspace",
+    pronouns: null,
     isRecordsAdmin: overrides.isRecordsAdmin ?? false,
     isAuthoritiesAdmin: overrides.isAuthoritiesAdmin ?? false,
     isImportsAdmin: overrides.isImportsAdmin ?? false,
@@ -129,7 +143,7 @@ async function seedFixture(db: Db) {
       id: crypto.randomUUID(),
       projectId,
       userId: catRow.id,
-      role: "cataloguer",
+      role: "member",
       createdAt: now,
     },
   ]);
@@ -389,4 +403,124 @@ describe("region-comment roundtrip", () => {
   });
 });
 
-// @version v0.10.0
+describe("replies in the volume's outline", () => {
+  let db: Db;
+  let fx: Awaited<ReturnType<typeof seedFixture>>;
+  /** A second page, and the entry that begins on it. */
+  const page2 = crypto.randomUUID();
+  const entry2 = crypto.randomUUID();
+
+  beforeAll(applyMigrations);
+  beforeEach(async () => {
+    await cleanDatabase();
+    db = drizzle(env.DB, { schema });
+    fx = await seedFixture(db);
+    const [page] = await db.select().from(schema.volumePages);
+    await db.insert(schema.volumePages).values({ ...page, id: page2, position: page.position + 1 });
+    const [entry] = await db.select().from(schema.entries);
+    await db.insert(schema.entries).values({ ...entry, id: entry2, position: 1, startPage: 2, title: "Entry 2" });
+  });
+
+  /** What the viewer's loader reads and the outline lists: each thread under its entry, with its replies. */
+  async function load() {
+    const pages = await db.select({ id: schema.volumePages.id, position: schema.volumePages.position }).from(schema.volumePages).orderBy(schema.volumePages.position);
+    const entries = await loadEntries(db, fx.volumeId);
+    const parts = partitionComments(await getCommentsForVolume(db, fx.volumeId), pages, entries);
+    const items = buildOutlineItems(entries.map((entry) => ({ entry, depth: 0, isLast: false, hasChildren: false })), parts.commentsByEntry as any);
+    return { ...parts, threads: items.flatMap((i) => (i.kind === "comment" ? [{ entryId: i.entryId, first: i.comment.text, replies: i.replies.map((r) => r.text) }] : [])) };
+  }
+  const post = async (body: Record<string, unknown>) => {
+    const res = await postComment(fx.cat, body);
+    expect(res.status).toBe(200);
+    return (await readJson(res)).commentId as string;
+  };
+  /** The body the outline's reply form sends from a card in `entryId`. */
+  const reply = (parentId: string, entryId: string, parentPageId: string | null, text = "answer") => buildCommentSubmitPayload({ volumeId: fx.volumeId, text, entryId, region: null, parentId, parentPageId });
+  const pin = (pageId: string) => post({ volumeId: fx.volumeId, pageId, region: { x: 0.5, y: 0.5, w: 0, h: 0 }, text: "pin" });
+
+  it.each([
+    ["the entry's first page", () => fx.pageId, () => fx.entryId],
+    ["a page of a later entry", () => page2, () => entry2],
+  ])("keeps the replies to a pin on %s under it", async (_, page, entry) => {
+    const id = await pin(page());
+    await post(reply(id, entry(), page()));
+    await post(reply(id, entry(), page(), "second"));
+    const read = await load();
+    expect(read.threads).toEqual([{ entryId: entry(), first: "pin", replies: ["answer", "second"] }]);
+    expect(read.commentCountByEntry_anchored).toEqual({ [entry()]: 3 });
+    expect(read.commentCountByEntry_attached).toEqual({});
+    expect(read.regionsByPage[page()]).toHaveLength(1);
+  });
+
+  it("keeps the replies to an entry's comment under it", async () => {
+    const id = await post({ volumeId: fx.volumeId, entryId: fx.entryId, text: "on the entry" });
+    await post(reply(id, fx.entryId, null));
+    const read = await load();
+    expect(read.threads).toEqual([{ entryId: fx.entryId, first: "on the entry", replies: ["answer"] }]);
+    expect(read.commentCountByEntry_attached).toEqual({ [fx.entryId]: 2 });
+  });
+
+  it("keeps the replies to a QC flag's comment with the flag, never in the outline", async () => {
+    const id = await post({ volumeId: fx.volumeId, qcFlagId: fx.qcFlagId, text: "on the flag" });
+    await post({ volumeId: fx.volumeId, qcFlagId: fx.qcFlagId, parentId: id, text: "answer" });
+    const read = await load();
+    expect(read.threads).toEqual([]);
+    expect(read.commentsByQcFlag[fx.qcFlagId].map((c) => c.text)).toEqual(["on the flag", "answer"]);
+  });
+
+  describe("a reply to a pin stored on the entry the pin was in", () => {
+    /** Rewrites a reply to the form in which it was stored before: on the entry. */
+    async function stored() {
+      const id = await pin(page2);
+      const answer = await post(reply(id, entry2, page2));
+      await db.update(schema.comments).set({ entryId: entry2, pageId: null }).where(eq(schema.comments.id, answer));
+      return answer;
+    }
+
+    it("stays under the pin, also once the pin is in another entry", async () => {
+      await stored();
+      const read = await load();
+      expect(read.threads).toEqual([{ entryId: entry2, first: "pin", replies: ["answer"] }]);
+      expect(read.commentCountByEntry_anchored).toEqual({ [entry2]: 2 });
+      expect(read.commentCountByEntry_attached).toEqual({});
+      expect(read.commentsByPage[page2]).toHaveLength(2);
+
+      // The later entry now begins below the pin.
+      await db.update(schema.entries).set({ startY: 0.9 }).where(eq(schema.entries.id, entry2));
+      expect((await load()).threads).toEqual([{ entryId: fx.entryId, first: "pin", replies: ["answer"] }]);
+    });
+
+    it("is read with its page's comments and not with the entry's", async () => {
+      const answer = await stored();
+      expect(await getCommentsForEntry(db, entry2)).toEqual([]);
+      expect((await getCommentsForPage(db, page2)).map((c) => c.id)).toContain(answer);
+    });
+
+    it("stays where it is stored when the comment it names is in another volume or workspace", async () => {
+      const answer = await stored();
+      const [volume] = await db.select().from(schema.volumes);
+      const elsewhere = crypto.randomUUID();
+      await db.insert(schema.volumes).values({ ...volume, id: elsewhere, manifestUrl: `${volume.manifestUrl}/other` });
+      await db.delete(schema.resegmentationFlags);
+      for (const moved of [{ volumeId: elsewhere }, { volumeId: fx.volumeId, tenantId: SECOND_TEST_TENANT_ID }]) {
+        await db.update(schema.comments).set(moved).where(eq(schema.comments.pageId, page2));
+        expect((await getCommentsForPage(db, page2)).map((c) => c.id)).not.toContain(answer);
+        expect((await getCommentsForEntry(db, entry2)).map((c) => c.id)).toEqual([answer]);
+      }
+      await saveEntries(db, fx.volumeId, (await loadEntries(db, fx.volumeId)).filter((e) => e.id !== entry2));
+      expect(await db.select().from(schema.comments).where(eq(schema.comments.id, answer))).toEqual([]);
+    });
+
+    it.each([["that entry", (all: Awaited<ReturnType<typeof loadEntries>>) => all.filter((e) => e.id !== entry2)], ["every entry", () => []]])("stays with the pin when %s is deleted", async (_, kept) => {
+      const answer = await stored();
+      const own = await post({ volumeId: fx.volumeId, entryId: entry2, text: "on the entry" });
+      await db.delete(schema.resegmentationFlags);
+      await saveEntries(db, fx.volumeId, kept(await loadEntries(db, fx.volumeId)));
+      const left = (await getCommentsForVolume(db, fx.volumeId)).map((c) => [c.id, c.pageId]);
+      expect(left).toContainEqual([answer, page2]);
+      expect(left.map(([id]) => id)).not.toContain(own);
+    });
+  });
+});
+
+// @version v0.12.0

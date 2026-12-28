@@ -13,7 +13,7 @@
  * here so downstream test files share a single import surface for
  * tenant-aware fixtures.
  *
- * @version v0.11.1
+ * @version v0.12.0
  */
 import { env } from "cloudflare:test";
 import { drizzle } from "drizzle-orm/d1";
@@ -199,9 +199,13 @@ export async function applyMigrations() {
   // order), plus the three notification/language preference columns
   // migration 0074 adds: digest_frequency (default 'hourly'),
   // last_digest_at (the sweep's per-user clock) and locale, and the
-  // four area-admin flags migration 0107 adds after is_cataloguer, and
-  // the platform-admin flag migration 0114 adds.
-  await db.exec("CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY NOT NULL, tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT, email TEXT NOT NULL UNIQUE, name TEXT, is_admin INTEGER NOT NULL DEFAULT 0, is_super_admin INTEGER NOT NULL DEFAULT 0, is_collab_admin INTEGER NOT NULL DEFAULT 0, is_archive_user INTEGER NOT NULL DEFAULT 0, is_user_manager INTEGER NOT NULL DEFAULT 0, is_cataloguer INTEGER NOT NULL DEFAULT 0, is_records_admin INTEGER NOT NULL DEFAULT 0, is_authorities_admin INTEGER NOT NULL DEFAULT 0, is_imports_admin INTEGER NOT NULL DEFAULT 0, is_digitization_admin INTEGER NOT NULL DEFAULT 0, is_platform_admin INTEGER NOT NULL DEFAULT 0, digest_frequency TEXT NOT NULL DEFAULT 'hourly', last_digest_at INTEGER, locale TEXT, last_active_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, github_id TEXT UNIQUE)");
+  // four area-admin flags migration 0107 adds after is_cataloguer, the
+  // platform-admin flag migration 0114 adds, the pronouns migration
+  // 0148 adds after the last column, and the sweep's attempt clock
+  // migration 0156 adds after it. Nothing reads or writes
+  // is_cataloguer since 0148; the column stays until a later migration
+  // drops it.
+  await db.exec("CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY NOT NULL, tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT, email TEXT NOT NULL UNIQUE, name TEXT, is_admin INTEGER NOT NULL DEFAULT 0, is_super_admin INTEGER NOT NULL DEFAULT 0, is_collab_admin INTEGER NOT NULL DEFAULT 0, is_archive_user INTEGER NOT NULL DEFAULT 0, is_user_manager INTEGER NOT NULL DEFAULT 0, is_cataloguer INTEGER NOT NULL DEFAULT 0, is_records_admin INTEGER NOT NULL DEFAULT 0, is_authorities_admin INTEGER NOT NULL DEFAULT 0, is_imports_admin INTEGER NOT NULL DEFAULT 0, is_digitization_admin INTEGER NOT NULL DEFAULT 0, is_platform_admin INTEGER NOT NULL DEFAULT 0, digest_frequency TEXT NOT NULL DEFAULT 'hourly', last_digest_at INTEGER, locale TEXT, last_active_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, github_id TEXT UNIQUE, pronouns TEXT CHECK (pronouns IS NULL OR pronouns IN ('she','he','they')), digest_attempted_at INTEGER)");
 
   // federation_memberships (migration 0049): the grant join table.
   // Declared after users + federations so both FKs resolve. Both FKs are
@@ -220,9 +224,9 @@ export async function applyMigrations() {
   await db.exec("CREATE INDEX IF NOT EXISTS fed_memberships_federation_idx ON federation_memberships(federation_id)");
 
   // audit_log table mirrors drizzle/0037, with the action CHECK as
-  // 0101, 0108 and 0124 widen it (scanner_token; set_user_role,
+  // 0101, 0108, 0124 and 0148 widen it (scanner_token; set_user_role,
   // set_federation_role, set_project_membership, invite_user;
-  // capture_qc_decision) — same 12 columns,
+  // capture_qc_decision; set_standing) — same 12 columns,
   // mixed FK delete behaviours (actor_user_id ON DELETE SET NULL
   // paired with denormalised actor_user_id_text NOT NULL for
   // forensic continuity; actor_tenant_id and target_tenant_id ON
@@ -241,7 +245,7 @@ export async function applyMigrations() {
         "'create_tenant','soft_disable_tenant','reset_superadmin','login_as'," +
         "'edit_on_behalf','set_capability','set_quota','scanner_token'," +
         "'set_user_role','set_federation_role','set_project_membership','invite_user'," +
-        "'capture_qc_decision'" +
+        "'capture_qc_decision','set_standing'" +
       ")), " +
       "target_tenant_id TEXT REFERENCES tenants(id) ON DELETE RESTRICT, " +
       "target_object_kind TEXT, " +
@@ -329,14 +333,23 @@ export async function applyMigrations() {
   // here so the harness matches the post-0042 shape.
   await db.exec("CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY NOT NULL, tenant_id TEXT NOT NULL DEFAULT 'c50bfa92-1223-4f00-ba15-d50c39ae3c0b', name TEXT NOT NULL, description TEXT, conventions TEXT, settings TEXT, created_by TEXT NOT NULL REFERENCES users(id), created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, archived_at INTEGER)");
 
-  await db.exec("CREATE TABLE IF NOT EXISTS project_members (id TEXT PRIMARY KEY NOT NULL, project_id TEXT NOT NULL REFERENCES projects(id), user_id TEXT NOT NULL REFERENCES users(id), role TEXT NOT NULL CHECK(role IN ('lead', 'cataloguer', 'reviewer')), created_at INTEGER NOT NULL)");
+  // project_members as drizzle/0000 made it: no CHECK on role, which the
+  // app enum guards (`lead` or `member` since 0148). Migration 0148
+  // leaves one row per (project, user) and adds the unique index.
+  await db.exec("CREATE TABLE IF NOT EXISTS project_members (id TEXT PRIMARY KEY NOT NULL, project_id TEXT NOT NULL REFERENCES projects(id), user_id TEXT NOT NULL REFERENCES users(id), role TEXT NOT NULL, created_at INTEGER NOT NULL)");
   await db.exec("CREATE INDEX IF NOT EXISTS pm_project_idx ON project_members(project_id)");
   await db.exec("CREATE INDEX IF NOT EXISTS pm_user_idx ON project_members(user_id)");
   await db.exec("CREATE INDEX IF NOT EXISTS pm_project_user_idx ON project_members(project_id, user_id)");
+  await db.exec("CREATE UNIQUE INDEX IF NOT EXISTS pm_project_user_unique ON project_members (project_id, user_id)");
+
+  // workspace_standings (migration 0148): a person's standing in one
+  // workspace. A row with a NULL standing is "no standing", set by an
+  // admin; no row is "never set".
+  await db.prepare(WORKSPACE_STANDINGS_DDL).run();
 
   await db.exec("CREATE TABLE IF NOT EXISTS project_invites (id TEXT PRIMARY KEY NOT NULL, project_id TEXT NOT NULL REFERENCES projects(id), email TEXT NOT NULL, roles TEXT NOT NULL, invited_by TEXT NOT NULL REFERENCES users(id), token TEXT NOT NULL UNIQUE, expires_at INTEGER NOT NULL, accepted_at INTEGER, created_at INTEGER NOT NULL)");
 
-  await db.exec("CREATE TABLE IF NOT EXISTS volumes (id TEXT PRIMARY KEY NOT NULL, tenant_id TEXT NOT NULL DEFAULT 'c50bfa92-1223-4f00-ba15-d50c39ae3c0b', project_id TEXT NOT NULL REFERENCES projects(id), name TEXT NOT NULL, reference_code TEXT NOT NULL, manifest_url TEXT NOT NULL, page_count INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'unstarted' CHECK(status IN ('unstarted', 'in_progress', 'segmented', 'sent_back', 'reviewed', 'approved')), assigned_to TEXT REFERENCES users(id), assigned_reviewer TEXT REFERENCES users(id), review_comment TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, description_id TEXT REFERENCES descriptions(id) ON DELETE RESTRICT)");
+  await db.exec("CREATE TABLE IF NOT EXISTS volumes (id TEXT PRIMARY KEY NOT NULL, tenant_id TEXT NOT NULL DEFAULT 'c50bfa92-1223-4f00-ba15-d50c39ae3c0b', project_id TEXT NOT NULL REFERENCES projects(id), name TEXT NOT NULL, reference_code TEXT NOT NULL, manifest_url TEXT NOT NULL, page_count INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'unstarted' CHECK(status IN ('unstarted', 'in_progress', 'segmented', 'approved')), assigned_to TEXT REFERENCES users(id), assigned_reviewer TEXT REFERENCES users(id), review_comment TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, description_id TEXT REFERENCES descriptions(id) ON DELETE RESTRICT, pages_revision INTEGER NOT NULL DEFAULT 0)");
   await db.exec("CREATE INDEX IF NOT EXISTS vol_project_idx ON volumes(project_id)");
   await db.exec("CREATE INDEX IF NOT EXISTS vol_status_idx ON volumes(project_id, status)");
   // Volume anchoring (0139): a volume's description, unique in its
@@ -357,12 +370,13 @@ export async function applyMigrations() {
   // post-Wave-2 (migration 0032): `test_images` joins the
   // EntryType CHECK and a new nullable `subtype` column carries the
   // per-entry document subtype label (only meaningful for type='item').
-  await db.exec("CREATE TABLE entries (id TEXT PRIMARY KEY NOT NULL, tenant_id TEXT NOT NULL DEFAULT 'c50bfa92-1223-4f00-ba15-d50c39ae3c0b', volume_id TEXT NOT NULL REFERENCES volumes(id), parent_id TEXT, position INTEGER NOT NULL, start_page INTEGER NOT NULL, start_y REAL NOT NULL DEFAULT 0, end_page INTEGER, end_y REAL, type TEXT CHECK(type IN ('item', 'blank', 'front_matter', 'back_matter', 'test_images')), subtype TEXT, title TEXT, modified_by TEXT REFERENCES users(id), description_status TEXT DEFAULT 'unassigned' CHECK(description_status IN ('unassigned', 'assigned', 'in_progress', 'described', 'reviewed', 'approved', 'sent_back', 'promoted')), assigned_describer TEXT REFERENCES users(id), assigned_description_reviewer TEXT REFERENCES users(id), translated_title TEXT, resource_type TEXT CHECK(resource_type IN ('texto', 'imagen', 'cartografico', 'mixto')), date_expression TEXT, date_start TEXT, date_end TEXT, extent TEXT, scope_content TEXT, language TEXT, description_notes TEXT, internal_notes TEXT, description_level TEXT DEFAULT 'item', promoted_description_id TEXT REFERENCES descriptions(id), created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)");
+  await db.exec("CREATE TABLE entries (id TEXT PRIMARY KEY NOT NULL, tenant_id TEXT NOT NULL DEFAULT 'c50bfa92-1223-4f00-ba15-d50c39ae3c0b', volume_id TEXT NOT NULL REFERENCES volumes(id), parent_id TEXT, position INTEGER NOT NULL, start_page INTEGER NOT NULL, start_y REAL NOT NULL DEFAULT 0, end_page INTEGER, end_y REAL, type TEXT CHECK(type IN ('item', 'blank', 'front_matter', 'back_matter', 'test_images')), subtype TEXT, title TEXT, modified_by TEXT REFERENCES users(id), description_status TEXT DEFAULT 'unassigned' CHECK(description_status IN ('unassigned', 'in_progress', 'described', 'approved', 'promoted')), assigned_describer TEXT REFERENCES users(id), assigned_description_reviewer TEXT REFERENCES users(id), translated_title TEXT, resource_type TEXT CHECK(resource_type IN ('texto', 'imagen', 'cartografico', 'mixto')), date_expression TEXT, date_start TEXT, date_end TEXT, extent TEXT, scope_content TEXT, language TEXT, description_notes TEXT, internal_notes TEXT, description_level TEXT DEFAULT 'item', promoted_description_id TEXT REFERENCES descriptions(id), created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)");
   await db.exec("CREATE INDEX IF NOT EXISTS entry_promoted_idx ON entries(promoted_description_id)");
   await db.exec("CREATE INDEX IF NOT EXISTS entry_volume_idx ON entries(volume_id)");
   await db.exec("CREATE INDEX IF NOT EXISTS entry_parent_idx ON entries(parent_id)");
   await db.exec("CREATE INDEX IF NOT EXISTS entry_volume_pos_idx ON entries(volume_id, position)");
 
+  await db.exec("DROP TABLE IF EXISTS retake_requests");
   await db.exec("DROP TABLE IF EXISTS comments");
   await db.exec("DROP TABLE IF EXISTS qc_flags");
 
@@ -374,33 +388,24 @@ export async function applyMigrations() {
   // still exists in D1 (migration 0031 is NOT rolled back) and the test
   // helper preserves it so schema assertions match real DB state, but no
   // application code reads or writes it after the 2026-04-18 cleanup.
-  await db.exec("CREATE TABLE qc_flags (id TEXT PRIMARY KEY NOT NULL, tenant_id TEXT NOT NULL DEFAULT 'c50bfa92-1223-4f00-ba15-d50c39ae3c0b', volume_id TEXT NOT NULL REFERENCES volumes(id) ON DELETE CASCADE, page_id TEXT NOT NULL REFERENCES volume_pages(id) ON DELETE CASCADE, reported_by TEXT NOT NULL REFERENCES users(id), problem_type TEXT NOT NULL CHECK(problem_type IN ('damaged','repeated','out_of_order','missing','blank','other')), description TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open','resolved','wontfix')), resolution_action TEXT CHECK(resolution_action IS NULL OR resolution_action IN ('retake_requested','reordered','marked_duplicate','ignored','other')), resolver_note TEXT, resolved_by TEXT REFERENCES users(id), resolved_at INTEGER, region_comment_id TEXT, created_at INTEGER NOT NULL, CHECK ((status = 'open' AND resolution_action IS NULL AND resolved_by IS NULL AND resolved_at IS NULL) OR (status IN ('resolved','wontfix') AND resolution_action IS NOT NULL AND resolved_by IS NOT NULL AND resolved_at IS NOT NULL)), CHECK (problem_type != 'other' OR length(description) > 0), CHECK (resolution_action != 'other' OR length(COALESCE(resolver_note, '')) > 0))");
+  await db.exec("CREATE TABLE qc_flags (id TEXT PRIMARY KEY NOT NULL, tenant_id TEXT NOT NULL DEFAULT 'c50bfa92-1223-4f00-ba15-d50c39ae3c0b', volume_id TEXT NOT NULL REFERENCES volumes(id) ON DELETE CASCADE, page_id TEXT NOT NULL REFERENCES volume_pages(id) ON DELETE CASCADE, reported_by TEXT NOT NULL REFERENCES users(id), problem_type TEXT NOT NULL CHECK(problem_type IN ('damaged','repeated','out_of_order','missing','blank','other')), description TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open','resolved','wontfix')), resolution_action TEXT CHECK(resolution_action IS NULL OR resolution_action IN ('retake_requested','reordered','marked_duplicate','ignored','other')), resolver_note TEXT, resolved_by TEXT REFERENCES users(id), resolved_at INTEGER, region_comment_id TEXT, created_at INTEGER NOT NULL, problem TEXT, CHECK ((status = 'open' AND resolution_action IS NULL AND resolved_by IS NULL AND resolved_at IS NULL) OR (status IN ('resolved','wontfix') AND resolution_action IS NOT NULL AND resolved_by IS NOT NULL AND resolved_at IS NOT NULL)), CHECK (problem_type != 'other' OR length(description) > 0), CHECK (resolution_action != 'other' OR length(COALESCE(resolver_note, '')) > 0))");
   await db.exec("CREATE INDEX IF NOT EXISTS qc_flags_volume_status_idx ON qc_flags(volume_id, status)");
   await db.exec("CREATE INDEX IF NOT EXISTS qc_flags_page_idx ON qc_flags(page_id)");
+  // retake_requests (migration 0160): a page flag resolved as a retake
+  // request, listed on Retakes until met or withdrawn.
+  await db.exec("CREATE TABLE IF NOT EXISTS retake_requests (id TEXT PRIMARY KEY NOT NULL, tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT, volume_id TEXT NOT NULL REFERENCES volumes(id) ON DELETE CASCADE, page_id TEXT NOT NULL REFERENCES volume_pages(id) ON DELETE CASCADE, qc_flag_id TEXT REFERENCES qc_flags(id) ON DELETE SET NULL, problem TEXT NOT NULL CHECK (problem IN ('blur','glare','shadow','focus','exposure','dirt','framing','obstruction','damaged','repeated','out_of_order','missing','blank','other')), note TEXT CHECK (note IS NULL OR length(note) BETWEEN 1 AND 2000), requested_by TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT, requested_at INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'open' CHECK (state IN ('open','met','withdrawn')), closed_at INTEGER, kind TEXT CHECK (kind IS NULL OR kind IN ('replace','insert')), gap_after INTEGER CHECK (gap_after IS NULL OR gap_after >= 0), entry_id TEXT REFERENCES entries(id) ON DELETE SET NULL, entry_seen TEXT CHECK (entry_seen IS NULL OR json_valid(entry_seen)), sent_at INTEGER, sent_by TEXT REFERENCES users(id) ON DELETE RESTRICT, sent_delivery_id TEXT, sent_record_id INTEGER, sent_request_id TEXT, inserted_page_ids TEXT CHECK (inserted_page_ids IS NULL OR json_valid(inserted_page_ids)), closed_by TEXT REFERENCES users(id) ON DELETE RESTRICT, stage TEXT NOT NULL DEFAULT 'waiting' CHECK (stage IN ('waiting','queued','sent','needs_entry')), CHECK (problem <> 'other' OR note IS NOT NULL), CHECK ((state = 'open') = (closed_at IS NULL)))");
+  await db.exec("CREATE INDEX IF NOT EXISTS retake_requests_tenant_state_idx ON retake_requests (tenant_id, state, requested_at)");
+  await db.exec("CREATE INDEX IF NOT EXISTS retake_requests_volume_idx ON retake_requests (volume_id)");
   await db.exec("CREATE INDEX IF NOT EXISTS qc_flags_reporter_idx ON qc_flags(reported_by)");
   await db.exec("CREATE INDEX IF NOT EXISTS qc_flags_region_comment_idx ON qc_flags(region_comment_id)");
 
-  // comments (post-0071, the platform's one comment store) target
-  // exactly one of entry_id, page_id, qc_flag_id, or decision_id
-  // (four-way XOR CHECK); the author is exactly one of a user or an
-  // agency label (CHECK). tenant_id and volume_id stay required for
-  // the three volume-anchored targets (CHECKs); tenant_id keeps the
-  // harness DEFAULT so pre-0042 tests that omit it still resolve.
-  // decision_id's FK target (pending_decisions) is created further
-  // down this function — SQLite does not resolve FK targets at CREATE
-  // time, and no DML runs until applyMigrations() completes. Nullable
-  // region_x/y/w/h REAL columns carry optional image-region
-  // coordinates on page-targeted comments; quote/quote_ref/note carry
-  // one quoted passage with its reference and an epistemic qualifier;
-  // migration 0033's five nullable soft-delete/resolve/edit columns
-  // complete the shape.
-  await db.exec("CREATE TABLE comments (id TEXT PRIMARY KEY NOT NULL, tenant_id TEXT DEFAULT 'c50bfa92-1223-4f00-ba15-d50c39ae3c0b', volume_id TEXT REFERENCES volumes(id) ON DELETE CASCADE, entry_id TEXT REFERENCES entries(id) ON DELETE CASCADE, page_id TEXT REFERENCES volume_pages(id) ON DELETE CASCADE, qc_flag_id TEXT REFERENCES qc_flags(id) ON DELETE CASCADE, decision_id TEXT REFERENCES pending_decisions(id) ON DELETE RESTRICT, region_x REAL, region_y REAL, region_w REAL, region_h REAL, parent_id TEXT, author_id TEXT REFERENCES users(id), author_label TEXT, author_role TEXT, text TEXT NOT NULL, quote TEXT, quote_ref TEXT, note TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, deleted_at INTEGER, deleted_by TEXT REFERENCES users(id), resolved_at INTEGER, resolved_by TEXT REFERENCES users(id), edited_at INTEGER, CHECK ((entry_id IS NOT NULL AND page_id IS NULL AND qc_flag_id IS NULL AND decision_id IS NULL) OR (entry_id IS NULL AND page_id IS NOT NULL AND qc_flag_id IS NULL AND decision_id IS NULL) OR (entry_id IS NULL AND page_id IS NULL AND qc_flag_id IS NOT NULL AND decision_id IS NULL) OR (entry_id IS NULL AND page_id IS NULL AND qc_flag_id IS NULL AND decision_id IS NOT NULL)), CHECK ((author_id IS NULL) != (author_label IS NULL)), CHECK (decision_id IS NOT NULL OR volume_id IS NOT NULL), CHECK (decision_id IS NOT NULL OR tenant_id IS NOT NULL))");
-  await db.exec("CREATE INDEX IF NOT EXISTS comment_volume_idx ON comments(volume_id)");
-  await db.exec("CREATE INDEX IF NOT EXISTS comment_entry_idx ON comments(entry_id)");
-  await db.exec("CREATE INDEX IF NOT EXISTS comment_page_idx ON comments(page_id)");
-  await db.exec("CREATE INDEX IF NOT EXISTS comment_qc_flag_idx ON comments(qc_flag_id)");
-  await db.exec("CREATE INDEX IF NOT EXISTS comment_parent_idx ON comments(parent_id)");
-  await db.exec("CREATE INDEX IF NOT EXISTS comment_decision_idx ON comments(decision_id, created_at)");
+  // comments (migrations 0071 and 0167), the platform's one comment
+  // store. The tables its keys name that are created further down this
+  // function are resolved when rows are written, and no row is written
+  // until applyMigrations() completes.
+  for (const statement of COMMENTS_DDL) {
+    await db.prepare(statement).run();
+  }
 
   await db.exec("DROP TABLE IF EXISTS resegmentation_flags");
   await db.exec("CREATE TABLE resegmentation_flags (id TEXT PRIMARY KEY NOT NULL, tenant_id TEXT NOT NULL DEFAULT 'c50bfa92-1223-4f00-ba15-d50c39ae3c0b', volume_id TEXT NOT NULL REFERENCES volumes(id), reported_by TEXT NOT NULL REFERENCES users(id), entry_id TEXT NOT NULL REFERENCES entries(id), problem_type TEXT NOT NULL CHECK(problem_type IN ('incorrect_boundaries', 'merged_documents', 'split_document', 'missing_pages', 'other')), affected_entry_ids TEXT NOT NULL, description TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open', 'resolved')), resolved_by TEXT REFERENCES users(id), resolved_at INTEGER, created_at INTEGER NOT NULL)");
@@ -513,7 +518,7 @@ export async function applyMigrations() {
   // preferred_citation, acquisition_info, system_of_arrangement,
   // physical_characteristics), local_identifier nullable, and 0136's
   // processing_info, publication_note and related_materials.
-  await db.exec("CREATE TABLE IF NOT EXISTS descriptions (id TEXT PRIMARY KEY NOT NULL, tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT, repository_id TEXT NOT NULL REFERENCES repositories(id), parent_id TEXT, position INTEGER DEFAULT 0 NOT NULL, root_description_id TEXT, depth INTEGER DEFAULT 0 NOT NULL, child_count INTEGER DEFAULT 0 NOT NULL, path_cache TEXT DEFAULT '', description_level TEXT NOT NULL, resource_type TEXT, genre TEXT DEFAULT '[]', reference_code TEXT NOT NULL, local_identifier TEXT, title TEXT NOT NULL, translated_title TEXT, uniform_title TEXT, date_expression TEXT, date_start TEXT, date_end TEXT, date_certainty TEXT, extent TEXT, dimensions TEXT, medium TEXT, imprint TEXT, edition_statement TEXT, series_statement TEXT, volume_number TEXT, issue_number TEXT, pages TEXT, publication_title TEXT, provenance TEXT, scope_content TEXT, arrangement TEXT, access_conditions TEXT, reproduction_conditions TEXT, language TEXT, location_of_originals TEXT, location_of_copies TEXT, finding_aids TEXT, section_title TEXT, notes TEXT, internal_notes TEXT, creator_display TEXT, place_display TEXT, iiif_manifest_url TEXT, has_digital INTEGER DEFAULT 0, is_published INTEGER DEFAULT 0, last_exported_at INTEGER, admin_biog_history TEXT, preferred_citation TEXT, acquisition_info TEXT, system_of_arrangement TEXT, physical_characteristics TEXT, legacy_ids TEXT NOT NULL DEFAULT '[]', created_by TEXT REFERENCES users(id), updated_by TEXT REFERENCES users(id), created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, processing_info TEXT, publication_note TEXT, related_materials TEXT)");
+  await db.exec("CREATE TABLE IF NOT EXISTS descriptions (id TEXT PRIMARY KEY NOT NULL, tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT, repository_id TEXT NOT NULL REFERENCES repositories(id), parent_id TEXT, position INTEGER DEFAULT 0 NOT NULL, root_description_id TEXT, depth INTEGER DEFAULT 0 NOT NULL, child_count INTEGER DEFAULT 0 NOT NULL, path_cache TEXT DEFAULT '', description_level TEXT NOT NULL, resource_type TEXT, genre TEXT DEFAULT '[]', reference_code TEXT NOT NULL, local_identifier TEXT, title TEXT NOT NULL, translated_title TEXT, uniform_title TEXT, date_expression TEXT, date_start TEXT, date_end TEXT, date_certainty TEXT, extent TEXT, dimensions TEXT, medium TEXT, imprint TEXT, edition_statement TEXT, series_statement TEXT, volume_number TEXT, issue_number TEXT, pages TEXT, publication_title TEXT, provenance TEXT, scope_content TEXT, arrangement TEXT, access_conditions TEXT, reproduction_conditions TEXT, language TEXT, location_of_originals TEXT, location_of_copies TEXT, finding_aids TEXT, section_title TEXT, notes TEXT, internal_notes TEXT, creator_display TEXT, place_display TEXT, iiif_manifest_url TEXT, has_digital INTEGER DEFAULT 0, is_published INTEGER DEFAULT 0, last_exported_at INTEGER, admin_biog_history TEXT, preferred_citation TEXT, acquisition_info TEXT, system_of_arrangement TEXT, physical_characteristics TEXT, legacy_ids TEXT NOT NULL DEFAULT '[]', created_by TEXT REFERENCES users(id), updated_by TEXT REFERENCES users(id), created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, processing_info TEXT, publication_note TEXT, related_materials TEXT, manifest_pending INTEGER NOT NULL DEFAULT 0)");
   await db.exec("CREATE INDEX IF NOT EXISTS desc_parent_pos_idx ON descriptions(parent_id, position)");
   await db.exec("CREATE INDEX IF NOT EXISTS desc_root_idx ON descriptions(root_description_id)");
   await db.exec("CREATE UNIQUE INDEX IF NOT EXISTS desc_ref_code_idx ON descriptions(tenant_id, reference_code)");
@@ -604,7 +609,7 @@ export async function applyMigrations() {
   // and gains fclass (5-value GeoNames feature class with CHECK
   // enforcement at the DB layer) + legacy_ids JSON.
   // places.tenant_id (migration 0067): same optional owner as entities.
-  await db.exec("CREATE TABLE IF NOT EXISTS places (id TEXT PRIMARY KEY NOT NULL, federation_id TEXT NOT NULL REFERENCES federations(id) ON DELETE RESTRICT, tenant_id TEXT REFERENCES tenants(id) ON DELETE RESTRICT, place_code TEXT, label TEXT NOT NULL, display_name TEXT NOT NULL, place_type TEXT, name_variants TEXT DEFAULT '[]', parent_id TEXT, latitude REAL, longitude REAL, coordinate_precision TEXT, merged_into TEXT, tgn_id TEXT, hgis_id TEXT, whg_id TEXT, fclass TEXT CHECK (fclass IS NULL OR fclass IN ('P','H','A','T','S')), legacy_ids TEXT NOT NULL DEFAULT '[]', notes TEXT, internal_notes TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, created_by TEXT REFERENCES users(id) ON DELETE SET NULL, updated_by TEXT REFERENCES users(id) ON DELETE SET NULL)");
+  await db.exec("CREATE TABLE IF NOT EXISTS places (id TEXT PRIMARY KEY NOT NULL, federation_id TEXT NOT NULL REFERENCES federations(id) ON DELETE RESTRICT, tenant_id TEXT REFERENCES tenants(id) ON DELETE RESTRICT, place_code TEXT, label TEXT NOT NULL, display_name TEXT NOT NULL, place_type TEXT, name_variants TEXT DEFAULT '[]', parent_id TEXT, latitude REAL, longitude REAL, coordinate_precision TEXT, merged_into TEXT, tgn_id TEXT, hgis_id TEXT, whg_id TEXT, fclass TEXT CHECK (fclass IS NULL OR fclass IN ('P','H','A','T','S')), legacy_ids TEXT NOT NULL DEFAULT '[]', notes TEXT, internal_notes TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, created_by TEXT REFERENCES users(id) ON DELETE SET NULL, updated_by TEXT REFERENCES users(id) ON DELETE SET NULL, uncertainty_m REAL CHECK (uncertainty_m IS NULL OR uncertainty_m > 0), location_text TEXT)");
   // Migration 0137: who made the place and who last changed it.
   await db.exec("CREATE UNIQUE INDEX IF NOT EXISTS place_code_idx ON places(federation_id, place_code)");
   await db.exec("CREATE INDEX IF NOT EXISTS place_label_idx ON places(label)");
@@ -671,10 +676,9 @@ export async function applyMigrations() {
   await db.exec("CREATE INDEX IF NOT EXISTS dp_place_role_idx ON description_places(place_id, role)");
   await db.exec("CREATE UNIQUE INDEX IF NOT EXISTS dp_unique_idx ON description_places(description_id, place_id, role)");
 
-  await db.exec("CREATE TABLE IF NOT EXISTS drafts (id TEXT PRIMARY KEY NOT NULL, tenant_id TEXT NOT NULL DEFAULT 'c50bfa92-1223-4f00-ba15-d50c39ae3c0b', record_id TEXT NOT NULL, record_type TEXT NOT NULL, user_id TEXT NOT NULL REFERENCES users(id), snapshot TEXT NOT NULL, updated_at INTEGER NOT NULL)");
-  // Per-tenant unique draft index (migration 0050): two tenants may each
-  // hold a draft on the same federation-shared record.
-  await db.exec("CREATE UNIQUE INDEX IF NOT EXISTS drafts_record_idx ON drafts(tenant_id, record_id, record_type)");
+  await db.exec("CREATE TABLE IF NOT EXISTS drafts (id TEXT PRIMARY KEY NOT NULL, tenant_id TEXT NOT NULL DEFAULT 'c50bfa92-1223-4f00-ba15-d50c39ae3c0b', record_id TEXT NOT NULL, record_type TEXT NOT NULL, user_id TEXT NOT NULL REFERENCES users(id), snapshot TEXT NOT NULL, updated_at INTEGER NOT NULL, form_opened_at INTEGER)");
+  // One draft per person, record and workspace (migration 0172).
+  await db.exec("CREATE UNIQUE INDEX IF NOT EXISTS drafts_record_idx ON drafts(tenant_id, record_id, record_type, user_id)");
   await db.exec("CREATE INDEX IF NOT EXISTS drafts_user_idx ON drafts(user_id)");
 
   // changelog carries the stewardship-journal columns (migration 0063:
@@ -684,11 +688,16 @@ export async function applyMigrations() {
   // (0140: task_id, reviewed_by), and is append-only at the DB level — the harness
   // installs the same RAISE(ABORT) triggers as production so journal
   // immutability is testable.
-  await db.exec("CREATE TABLE IF NOT EXISTS changelog (id TEXT PRIMARY KEY NOT NULL, record_id TEXT NOT NULL, record_type TEXT NOT NULL, user_id TEXT NOT NULL REFERENCES users(id), note TEXT, diff TEXT NOT NULL, run_id TEXT, kind TEXT NOT NULL DEFAULT 'update' CHECK (kind IN ('create','update','delete','link','unlink')), created_at INTEGER NOT NULL, acted_as TEXT CHECK (acted_as IS NULL OR acted_as IN ('platform-admin', 'lead-admin')), decision_id TEXT, task_id TEXT, reviewed_by TEXT REFERENCES users(id))");
+  await db.exec("CREATE TABLE IF NOT EXISTS changelog (id TEXT PRIMARY KEY NOT NULL, record_id TEXT NOT NULL, record_type TEXT NOT NULL, user_id TEXT NOT NULL REFERENCES users(id), note TEXT, diff TEXT NOT NULL, run_id TEXT, kind TEXT NOT NULL DEFAULT 'update' CHECK (kind IN ('create','update','delete','link','unlink')), created_at INTEGER NOT NULL, acted_as TEXT CHECK (acted_as IS NULL OR acted_as IN ('platform-admin', 'lead-admin')), decision_id TEXT, task_id TEXT, reviewed_by TEXT REFERENCES users(id), cited_task_id TEXT)");
   await db.exec("CREATE INDEX IF NOT EXISTS changelog_record_idx ON changelog(record_id, record_type, created_at)");
   await db.exec("CREATE INDEX IF NOT EXISTS changelog_run_idx ON changelog(run_id)");
   await db.exec("CREATE INDEX IF NOT EXISTS changelog_decision_idx ON changelog(decision_id)");
   await db.exec("CREATE INDEX IF NOT EXISTS changelog_task_idx ON changelog(task_id)");
+  await db.exec("CREATE INDEX IF NOT EXISTS changelog_cited_task_idx ON changelog(cited_task_id)");
+  // The person or place a link row names (migration 0177).
+  await db.exec(
+    "CREATE INDEX IF NOT EXISTS changelog_linked_record_idx ON changelog(CASE WHEN json_valid(diff) THEN COALESCE(json_extract(diff, '$.entityId'), json_extract(diff, '$.placeId')) END, created_at) WHERE kind IN ('link', 'unlink')",
+  );
   await db.exec(
     "CREATE TRIGGER IF NOT EXISTS changelog_no_update BEFORE UPDATE ON changelog " +
       "BEGIN SELECT RAISE(ABORT, 'changelog is append-only'); END",
@@ -698,10 +707,11 @@ export async function applyMigrations() {
       "BEGIN SELECT RAISE(ABORT, 'changelog is immutable'); END",
   );
 
-  // stewardship_runs (migration 0062): the commit envelope for bulk
-  // operations (import/revert). Lifecycle columns mirror export_runs;
+  // stewardship_runs (migrations 0062, 0169): the envelope for bulk
+  // operations (import/revert/bulk). Lifecycle columns mirror export_runs;
   // revert linkage and profile pointers carry no FK by design.
-  await db.exec("CREATE TABLE IF NOT EXISTS stewardship_runs (id TEXT PRIMARY KEY NOT NULL, tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT, federation_id TEXT REFERENCES federations(id) ON DELETE RESTRICT, kind TEXT NOT NULL CHECK (kind IN ('import','revert')), message TEXT NOT NULL CHECK (length(trim(message)) > 0), justification TEXT, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT, status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','running','complete','error')), reverts_run_id TEXT, reverted_by_run_id TEXT, profile_id TEXT, profile_version INTEGER, source_artifact TEXT, report_artifact TEXT, record_counts TEXT, accepted_findings TEXT, workflow_instance_id TEXT, current_step TEXT, steps_completed INTEGER NOT NULL DEFAULT 0, total_steps INTEGER NOT NULL DEFAULT 0, current_step_started_at INTEGER, current_step_completed_at INTEGER, last_heartbeat_at INTEGER, error_message TEXT, started_at INTEGER, completed_at INTEGER, created_at INTEGER NOT NULL)");
+  await db.exec("CREATE TABLE IF NOT EXISTS stewardship_runs (id TEXT PRIMARY KEY NOT NULL, tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT, federation_id TEXT REFERENCES federations(id) ON DELETE RESTRICT, kind TEXT NOT NULL CHECK (kind IN ('import','revert','bulk')), message TEXT NOT NULL CHECK (length(trim(message)) > 0), justification TEXT, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT, status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','running','complete','error')), reverts_run_id TEXT, reverted_by_run_id TEXT, profile_id TEXT, profile_version INTEGER, source_artifact TEXT, report_artifact TEXT, record_counts TEXT, accepted_findings TEXT, workflow_instance_id TEXT, current_step TEXT, steps_completed INTEGER NOT NULL DEFAULT 0, total_steps INTEGER NOT NULL DEFAULT 0, current_step_started_at INTEGER, current_step_completed_at INTEGER, last_heartbeat_at INTEGER, error_message TEXT, started_at INTEGER, completed_at INTEGER, created_at INTEGER NOT NULL, task_id TEXT REFERENCES tasks(id) ON DELETE RESTRICT, CHECK (kind != 'bulk' OR task_id IS NOT NULL), CHECK (kind != 'import' OR task_id IS NULL))");
+  await db.exec("CREATE INDEX IF NOT EXISTS stewardship_runs_task_idx ON stewardship_runs(task_id) WHERE task_id IS NOT NULL");
   await db.exec("CREATE INDEX IF NOT EXISTS stewardship_runs_tenant_idx ON stewardship_runs(tenant_id, created_at)");
   await db.exec("CREATE INDEX IF NOT EXISTS stewardship_runs_status_idx ON stewardship_runs(status)");
   await db.exec("CREATE INDEX IF NOT EXISTS stewardship_runs_reverts_idx ON stewardship_runs(reverts_run_id)");
@@ -787,26 +797,6 @@ export async function applyMigrations() {
   );
   await db.exec(
     "CREATE INDEX IF NOT EXISTS idx_pending_decisions_queue ON pending_decisions(federation_id, status, kind)",
-  );
-
-  // notification_outbox (migration 0074): one pending row per
-  // recipient per event, coalesced into a digest by the sweep.
-  // Declared after pending_decisions and users, whose FKs it carries
-  // (RESTRICT on the decision, CASCADE on the user); cleanDatabase()
-  // therefore wipes it before both.
-  await db.exec(
-    "CREATE TABLE IF NOT EXISTS notification_outbox (" +
-      "id TEXT PRIMARY KEY, " +
-      "user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, " +
-      "kind TEXT NOT NULL, " +
-      "decision_id TEXT NOT NULL REFERENCES pending_decisions(id) ON DELETE RESTRICT, " +
-      "actor_user_id TEXT REFERENCES users(id), " +
-      "created_at INTEGER NOT NULL, " +
-      "sent_at INTEGER" +
-    ")",
-  );
-  await db.exec(
-    "CREATE INDEX IF NOT EXISTS idx_notification_outbox_pending ON notification_outbox (user_id, sent_at)",
   );
 
   // external_authority_links (migration 0076): what an outside
@@ -1029,7 +1019,57 @@ export async function applyMigrations() {
   for (const statement of TASK_ENVELOPE_DDL) {
     await db.prepare(statement).run();
   }
+  // A query task's payload (migration 0151), after the tasks it names.
+  for (const statement of QUERY_TASKS_DDL) {
+    await db.prepare(statement).run();
+  }
+  // A workspace's one standing project for authority work (migration 0152).
+  await db.prepare(STANDING_PROJECT_DDL).run();
+  // A record proposal's payload (migration 0153), after the tasks it names.
+  for (const statement of PROPOSAL_TASKS_DDL) {
+    await db.prepare(statement).run();
+  }
+  // A subject-index heading's facts (migration 0170), after the tasks it names.
+  for (const statement of HEADING_TASKS_DDL) {
+    await db.prepare(statement).run();
+  }
+  // No decision, nor a comment on one, is written (migration 0171).
+  for (const statement of DECISIONS_CLOSED_DDL) {
+    await db.prepare(statement).run();
+  }
+  // The manifests still to be written (migration 0154).
+  for (const statement of PENDING_MANIFESTS_DDL) {
+    await db.prepare(statement).run();
+  }
+  // People and places on entries, and a proposal's cited entry (migration 0155).
+  const proposalColumns = await db.prepare("SELECT name FROM pragma_table_info('proposal_tasks')").all<{ name: string }>();
+  if (!proposalColumns.results.some((c) => c.name === "cited_entry_id")) {
+    await db.prepare(PROPOSAL_CITED_ENTRY_DDL).run();
+  }
+  for (const statement of ENTRY_LINKS_DDL) {
+    await db.prepare(statement).run();
+  }
+  // Links between related descriptions (migration 0157).
+  for (const statement of DESCRIPTION_LINKS_DDL) {
+    await db.prepare(statement).run();
+  }
+  // A capture QC review's drafts (migration 0158), after the deliveries they name.
+  for (const statement of CAPTURE_QC_DRAFTS_DDL) {
+    await db.prepare(statement).run();
+  }
+  // Page checks and what hangs from them (migration 0164), after the runs and deliveries they name.
+  for (const statement of PAGE_CHECKS_DDL) {
+    await db.prepare(statement).run();
+  }
 
+  // notification_outbox (migrations 0074, 0149, 0153 and 0168): one
+  // pending row per recipient per event, naming a decision, a task or a
+  // comment thread, coalesced into a digest by the sweep. Its keys
+  // RESTRICT the decision and the task and CASCADE from the user and the
+  // comment, so cleanDatabase() wipes it before them.
+  for (const statement of NOTIFICATION_OUTBOX_DDL) {
+    await db.prepare(statement).run();
+  }
   // Preservation intake (migration 0142): the intake runs, the volume
   // holders and the copy retry requests, which reference runs, volumes,
   // deliveries, objects and versions, so they come last. cleanDatabase()
@@ -1050,7 +1090,22 @@ export async function applyMigrations() {
   for (const statement of APPEND_ONLY_NO_REPLACE_DDL) {
     await db.prepare(statement).run();
   }
+
+  // Migration 0147: the preservation hold, at most one row and no keys.
+  // cleanDatabase() deletes the row, so every test starts with the hold
+  // off. `tests/schema/preservation-hold-migration.test.ts` checks the
+  // copy against the file.
+  await db.prepare(PRESERVATION_HOLD_DDL).run();
 }
+
+/** Migration 0147's table, copied from the file word for word. */
+export const PRESERVATION_HOLD_DDL = `CREATE TABLE IF NOT EXISTS preservation_hold (
+  id INTEGER PRIMARY KEY NOT NULL CHECK (id = 1),
+  held INTEGER NOT NULL CHECK (held IN (0, 1)),
+  generation INTEGER NOT NULL DEFAULT 0 CHECK (generation >= 0),
+  changed_at INTEGER NOT NULL,
+  changed_by TEXT NOT NULL CHECK (length(changed_by) BETWEEN 1 AND 200)
+)`;
 
 /**
  * Cleans all data from tables (order matters due to foreign keys)
@@ -1107,8 +1162,10 @@ export async function cleanDatabase() {
   );
 
   // comments and notification_outbox before pending_decisions: both
-  // RESTRICT their decision (0071, 0074). The tables loop below
-  // deletes comments again, harmlessly. pending_decisions before
+  // RESTRICT their decision (0071, 0074). The outbox also RESTRICTs its
+  // task (0149), so it goes before the task tables below too, and
+  // comments RESTRICTs its task (0167). The tables loop below deletes
+  // comments again, harmlessly. pending_decisions before
   // federations/tenants/users, whose FKs are all RESTRICT.
   await db.exec("DELETE FROM notification_outbox");
   await db.exec("DELETE FROM comments");
@@ -1176,6 +1233,14 @@ export async function cleanDatabase() {
   }
   await db.exec("DELETE FROM task_events");
   await db.exec("DELETE FROM task_records");
+  await db.exec("DELETE FROM query_tasks");
+  await db.exec("DELETE FROM proposal_tasks");
+  await db.exec("DELETE FROM heading_tasks");
+  // Entry links name tasks (RESTRICT), entries, entities and places.
+  await db.exec("DELETE FROM entry_entities");
+  await db.exec("DELETE FROM entry_places");
+  await db.exec("DELETE FROM pending_manifests");
+  await db.exec("DELETE FROM manifest_write_leases");
   await db.exec("DELETE FROM tasks");
   for (const statement of TASK_ENVELOPE_DDL.filter((s) => s.startsWith("CREATE TRIGGER"))) {
     await db.prepare(statement).run();
@@ -1197,6 +1262,7 @@ export async function cleanDatabase() {
   // the loop can DELETE federations before tenants (D1 enforces FK RESTRICT
   // per-statement with no DEFERRED support, so an un-NULLed federation_id
   // would block both deletes).
+  await db.exec("DELETE FROM preservation_hold");
   await db.exec("UPDATE tenants SET federation_id = NULL");
 
   const tables = [
@@ -1214,11 +1280,16 @@ export async function cleanDatabase() {
     "preservation_objects",
     "export_runs",
     "drafts",
+    "description_links",
     "description_places",
     "description_entities",
     "entity_functions",
     "activity_log",
     "comments",
+    // Page changes and published page lists (0163) RESTRICT publications.
+    "volume_page_changes",
+    "pipeline_published_pages",
+    "retake_requests",
     "qc_flags",
     "resegmentation_flags",
     "entries",
@@ -1229,6 +1300,8 @@ export async function cleanDatabase() {
     "volumes",
     "project_invites",
     "project_members",
+    // Standings (0148) RESTRICT their tenant and name users.
+    "workspace_standings",
     // Media pipeline tables (0082-0084), children before parents. They
     // RESTRICT descriptions, users and tenants, so they go before all
     // three. Review items and gate passes RESTRICT runs and declarations,
@@ -1244,6 +1317,14 @@ export async function cleanDatabase() {
     // Queue entries and operators (0112) RESTRICT scanners.
     // Pairing (0123): codes RESTRICT tenants and SET NULL users; keys
     // RESTRICT tenants.
+    // Page checks (0164): settings, answers and requests RESTRICT their
+    // check, and samples their declaration.
+    "capture_preview_cleanups",
+    "pipeline_capture_requests",
+    "pipeline_sample_volumes",
+    "pipeline_page_settings",
+    "pipeline_page_answers",
+    "pipeline_page_checks",
     "capture_pairing_limits",
     "capture_pairing_codes",
     "capture_scanner_keys",
@@ -1252,6 +1333,10 @@ export async function cleanDatabase() {
     "capture_scanner_operators",
     "capture_review_runs",
     "capture_qc_fetches",
+    "capture_qc_cleared_requests",
+    "capture_qc_draft_versions",
+    "capture_qc_drafts",
+    "capture_qc_requests",
     "capture_qc_rotations",
     "capture_qc_decisions",
     "capture_qc_sets",
@@ -1596,8 +1681,8 @@ export async function seedOperatorUser(): Promise<void> {
  * and `carried_from` inline at the end. The runs table is as 0102 rebuilds
  * it, taking a review run with no purpose and no user, and the run
  * volumes carry 0103's `review_purge` inline at the end, where its ADD
- * COLUMN puts it. `applyMigrations()` runs them in this order, after every
- * table they reference.
+ * COLUMN puts it, then 0164's `page_digests`. `applyMigrations()` runs them in
+ * this order, after every table they reference.
  */
 const MEDIA_PIPELINE_DDL: readonly string[] = [
   // 0082
@@ -1644,6 +1729,10 @@ const MEDIA_PIPELINE_DDL: readonly string[] = [
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
   pages_revision INTEGER NOT NULL DEFAULT 0,
+  reopened_at INTEGER,
+  reopened_from TEXT CHECK (reopened_from IS NULL OR reopened_from IN ('published','prepared')),
+  reopened_before INTEGER,
+  reopened_pages TEXT CHECK (reopened_pages IS NULL OR json_valid(reopened_pages)),
   CHECK ((kind = 'volume_run' AND masters_prefix IS NOT NULL AND masters_key IS NULL)
       OR (kind = 'item_pdf'   AND masters_key IS NOT NULL AND masters_prefix IS NULL)),
   UNIQUE (tenant_id, reference_code),
@@ -1651,6 +1740,7 @@ const MEDIA_PIPELINE_DDL: readonly string[] = [
 )`,
   "CREATE INDEX IF NOT EXISTS pipeline_volumes_state_idx ON pipeline_volumes (tenant_id, state)",
   "CREATE INDEX IF NOT EXISTS pipeline_volumes_held_idx ON pipeline_volumes (tenant_id, held_by_run_id)",
+  "CREATE INDEX IF NOT EXISTS pipeline_volumes_tile_root_idx ON pipeline_volumes (tenant_id, current_tile_root)",
   `CREATE TABLE IF NOT EXISTS pipeline_volume_pages (
   id TEXT PRIMARY KEY NOT NULL,
   tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT,
@@ -1765,6 +1855,7 @@ const MEDIA_PIPELINE_DDL: readonly string[] = [
   reported_at INTEGER,
   created_at INTEGER NOT NULL,
   review_purge TEXT CHECK (review_purge IS NULL OR json_valid(review_purge)),
+  page_digests TEXT CHECK (page_digests IS NULL OR json_valid(page_digests)),
   UNIQUE (run_id, pipeline_volume_id)
 )`,
   "CREATE INDEX IF NOT EXISTS pipeline_run_volumes_volume_idx ON pipeline_run_volumes (pipeline_volume_id, created_at)",
@@ -1809,10 +1900,11 @@ const MEDIA_PIPELINE_DDL: readonly string[] = [
 /**
  * The publication ledger, statement by statement, as migrations 0088
  * and 0089 leave it (0089's two columns declared inline, last, where
- * its ADD COLUMNs put them), and the slug freeze trigger from 0091.
+ * its ADD COLUMNs put them), with 0163's `superseded_at` and the indexes
+ * it replaced, 0165's `delivery_id`, 0163's two page tables, and the slug freeze trigger from 0091.
  * `applyMigrations()` runs it last, after the run tables it references.
  */
-const PIPELINE_PUBLICATIONS_DDL: readonly string[] = [
+export const PIPELINE_PUBLICATIONS_DDL: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS pipeline_publications (
   id TEXT PRIMARY KEY NOT NULL,
   tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT,
@@ -1844,20 +1936,71 @@ const PIPELINE_PUBLICATIONS_DDL: readonly string[] = [
   finished_at INTEGER,
   previous_ocr_copy_key TEXT,
   previous_ocr_sha256 TEXT CHECK (previous_ocr_sha256 IS NULL OR length(previous_ocr_sha256) = 64),
+  superseded_at INTEGER,
+  delivery_id TEXT,
   CHECK ((status = 'published') = (published_at IS NOT NULL)),
   CHECK (status <> 'copying' OR copying_at IS NOT NULL)
 )`,
   `CREATE UNIQUE INDEX IF NOT EXISTS pipeline_publications_in_flight
   ON pipeline_publications (pipeline_volume_id) WHERE status IN ('claimed','copying')`,
   `CREATE UNIQUE INDEX IF NOT EXISTS pipeline_publications_published
-  ON pipeline_publications (pipeline_volume_id) WHERE status = 'published'`,
+  ON pipeline_publications (pipeline_volume_id) WHERE status = 'published' AND superseded_at IS NULL`,
   `CREATE UNIQUE INDEX IF NOT EXISTS pipeline_publications_canonical_key
-  ON pipeline_publications (canonical_key) WHERE status IN ('claimed','copying','published')`,
+  ON pipeline_publications (canonical_key) WHERE status IN ('claimed','copying')`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS pipeline_publications_canonical_published
+  ON pipeline_publications (canonical_key) WHERE status = 'published' AND superseded_at IS NULL`,
   `CREATE INDEX IF NOT EXISTS pipeline_publications_tenant_idx
   ON pipeline_publications (tenant_id, status, claimed_at)`,
   `CREATE INDEX IF NOT EXISTS pipeline_publications_stalled_idx
   ON pipeline_publications (needs_person, resolve_attempts, status, copying_at, claimed_at)
   WHERE status IN ('claimed','copying')`,
+  // The published page lists and page changes (0163).
+  `CREATE TABLE IF NOT EXISTS pipeline_published_pages (
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT,
+  pipeline_volume_id TEXT NOT NULL REFERENCES pipeline_volumes(id) ON DELETE RESTRICT,
+  publication_id TEXT NOT NULL REFERENCES pipeline_publications(id) ON DELETE RESTRICT,
+  seq INTEGER NOT NULL CHECK (seq >= 1),
+  page_key TEXT NOT NULL,
+  captua_record_id INTEGER NOT NULL,
+  role TEXT NOT NULL CHECK (role IN ('left','right','single')),
+  image_sha256 TEXT NOT NULL,
+  quarter_turns INTEGER NOT NULL DEFAULT 0 CHECK (quarter_turns IN (0,1,2,3)),
+  rotate_deg INTEGER,
+  PRIMARY KEY (publication_id, seq)
+)`,
+  `CREATE INDEX IF NOT EXISTS pipeline_published_pages_volume_idx ON pipeline_published_pages (tenant_id, pipeline_volume_id)`,
+  `CREATE TABLE IF NOT EXISTS pipeline_image_set_deletions (
+  id TEXT PRIMARY KEY NOT NULL,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT,
+  pipeline_volume_id TEXT NOT NULL REFERENCES pipeline_volumes(id) ON DELETE RESTRICT,
+  publication_id TEXT NOT NULL REFERENCES pipeline_publications(id) ON DELETE RESTRICT,
+  image_root TEXT NOT NULL,
+  replaced_at INTEGER NOT NULL,
+  list_sha256 TEXT NOT NULL,
+  files INTEGER NOT NULL,
+  versions INTEGER NOT NULL,
+  bytes INTEGER NOT NULL,
+  started_at INTEGER NOT NULL,
+  started_by TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+  finished_at INTEGER,
+  finished_by TEXT REFERENCES users(id) ON DELETE RESTRICT,
+  CHECK ((finished_at IS NULL) = (finished_by IS NULL))
+)`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS pipeline_image_set_deletions_root_idx ON pipeline_image_set_deletions (tenant_id, image_root)`,
+  `CREATE TABLE IF NOT EXISTS volume_page_changes (
+  id TEXT PRIMARY KEY NOT NULL,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT,
+  volume_id TEXT NOT NULL REFERENCES volumes(id) ON DELETE CASCADE,
+  publication_id TEXT NOT NULL UNIQUE REFERENCES pipeline_publications(id) ON DELETE RESTRICT,
+  page_map TEXT NOT NULL CHECK (json_valid(page_map)),
+  state TEXT NOT NULL CHECK (state IN ('manifests','done')),
+  cursor TEXT,
+  created_at INTEGER NOT NULL,
+  finished_at INTEGER,
+  CHECK ((state = 'done') = (finished_at IS NOT NULL))
+)`,
+  `CREATE INDEX IF NOT EXISTS volume_page_changes_state_idx ON volume_page_changes (state, created_at)`,
+  `CREATE INDEX IF NOT EXISTS volume_page_changes_volume_idx ON volume_page_changes (volume_id)`,
   // The slug freeze (0091), here because it reads the run tables: a
   // tenant's slug cannot change once it has a volume in any run.
   `CREATE TRIGGER IF NOT EXISTS tenants_slug_frozen
@@ -1932,6 +2075,7 @@ const CAPTURE_LINK_DDL: readonly string[] = [
   preservation_considered_at INTEGER,
   preservation_considered_reason TEXT,
   preservation_considered_revision INTEGER,
+  contract_minor INTEGER CHECK (contract_minor IS NULL OR contract_minor >= 0),
   PRIMARY KEY (tenant_id, id),
   CHECK ((route = 'link') = (scanner_id IS NOT NULL)),
   CHECK ((state = 'superseded') = (superseded_by IS NOT NULL)),
@@ -2027,19 +2171,39 @@ const CAPTURE_QC_DDL: readonly string[] = [
   tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT,
   delivery_id TEXT NOT NULL,
   captua_record_id INTEGER NOT NULL,
-  decision TEXT NOT NULL CHECK (decision IN ('approved','rejected','excluded')),
+  decision TEXT NOT NULL CHECK (decision IN ('approved','rejected','excluded','missing_page')),
   reason TEXT CHECK (reason IS NULL OR reason IN ('blur','glare','shadow','focus','exposure','dirt','framing','obstruction','other')),
   note TEXT CHECK (note IS NULL OR length(note) BETWEEN 1 AND 2000),
   decided_by TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
   decided_by_name TEXT NOT NULL CHECK (length(decided_by_name) BETWEEN 1 AND 256),
   decided_at INTEGER NOT NULL,
   set_revision INTEGER NOT NULL DEFAULT 0,
-  side TEXT CHECK (side IS NULL OR side IN ('left','right','both')) CHECK (side IS NULL OR decision = 'rejected'),
+  side TEXT CHECK (side IS NULL OR side IN ('left','right','both')),
+  problem TEXT CHECK (problem IS NULL OR problem IN ('blur','glare','shadow','focus','exposure','dirt','framing','obstruction','damaged','repeated','out_of_order','missing','blank','other')),
   PRIMARY KEY (tenant_id, delivery_id, captua_record_id),
   FOREIGN KEY (tenant_id, delivery_id) REFERENCES capture_qc_sets(tenant_id, delivery_id) ON DELETE RESTRICT,
   CHECK ((decision = 'rejected') = (reason IS NOT NULL)),
-  CHECK (reason IS NOT 'other' OR note IS NOT NULL)
+  CHECK (reason IS NOT 'other' OR note IS NOT NULL),
+  CHECK (side IS NULL OR decision = 'rejected' OR (decision = 'missing_page' AND side IN ('left','right'))),
+  CHECK (decision <> 'missing_page' OR side IS NOT NULL)
 )`,
+  `CREATE TABLE IF NOT EXISTS capture_qc_requests (
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT,
+  id TEXT NOT NULL,
+  delivery_id TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind = 'missing_opening'),
+  after_record_id INTEGER NOT NULL,
+  count INTEGER CHECK (count IS NULL OR count BETWEEN 1 AND 100),
+  expected TEXT CHECK (expected IS NULL OR length(expected) BETWEEN 1 AND 256),
+  note TEXT NOT NULL CHECK (length(note) BETWEEN 1 AND 2000),
+  requested_by TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+  requested_by_name TEXT NOT NULL CHECK (length(requested_by_name) BETWEEN 1 AND 256),
+  requested_at INTEGER NOT NULL,
+  sent_at INTEGER,
+  PRIMARY KEY (tenant_id, id),
+  FOREIGN KEY (tenant_id, delivery_id) REFERENCES capture_deliveries(tenant_id, id) ON DELETE RESTRICT
+)`,
+  `CREATE INDEX IF NOT EXISTS capture_qc_requests_delivery_idx ON capture_qc_requests (tenant_id, delivery_id)`,
   `CREATE TABLE IF NOT EXISTS capture_qc_rotations (
   tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT,
   delivery_id TEXT NOT NULL,
@@ -2072,6 +2236,7 @@ const CAPTURE_QC_DDL: readonly string[] = [
   CHECK (last_fetched_at >= first_fetched_at)
 )`,
   `CREATE INDEX IF NOT EXISTS capture_qc_fetches_delivery_idx ON capture_qc_fetches (tenant_id, delivery_id, set_revision)`,
+  `CREATE INDEX IF NOT EXISTS capture_images_page_idx ON capture_images (tenant_id, delivery_id, page_key)`,
   `CREATE INDEX IF NOT EXISTS capture_images_record_idx ON capture_images (tenant_id, delivery_id, captua_record_id)`,
   // 0103
   `CREATE TABLE IF NOT EXISTS capture_review_runs (
@@ -2094,6 +2259,7 @@ const CAPTURE_QC_DDL: readonly string[] = [
   created_at INTEGER NOT NULL,
   purge_status TEXT CHECK (purge_status IS NULL OR purge_status IN ('purged','failed')),
   purged_at INTEGER,
+  purge_attempts INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (tenant_id, run_id, pipeline_volume_id),
   FOREIGN KEY (tenant_id, delivery_id) REFERENCES capture_deliveries(tenant_id, id) ON DELETE RESTRICT,
   CHECK ((purge_status IS 'purged') = (purged_at IS NOT NULL))
@@ -2149,6 +2315,7 @@ const CAPTURE_QC_DDL: readonly string[] = [
 )`,
   `CREATE INDEX IF NOT EXISTS pipeline_run_chunks_tenant_idx ON pipeline_run_chunks (tenant_id, status)`,
   `CREATE INDEX IF NOT EXISTS pipeline_run_volumes_tenant_idx ON pipeline_run_volumes (tenant_id, status, reported_at)`,
+  `CREATE INDEX IF NOT EXISTS pipeline_run_volumes_tile_root_idx ON pipeline_run_volumes (tenant_id, tile_root)`,
   `CREATE INDEX IF NOT EXISTS descriptions_tenant_updated_idx ON descriptions (tenant_id, updated_at)`,
   // 0116
   `CREATE INDEX IF NOT EXISTS descriptions_tenant_root_id_idx ON descriptions (tenant_id, root_description_id, id)`,
@@ -2382,6 +2549,95 @@ END;`,
 
 
 /**
+ * Migration 0167's comments and their indexes, copied from the file.
+ * `tenant_id` has a default here, for the suites that leave it out.
+ * `tests/schema/record-comment-threads-migration.test.ts` checks the
+ * copy against the file.
+ */
+export const COMMENTS_DDL: readonly string[] = [
+  `CREATE TABLE comments (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT DEFAULT 'c50bfa92-1223-4f00-ba15-d50c39ae3c0b',
+  volume_id TEXT REFERENCES volumes(id) ON DELETE CASCADE,
+  entry_id TEXT REFERENCES entries(id) ON DELETE CASCADE,
+  page_id TEXT REFERENCES volume_pages(id) ON DELETE CASCADE,
+  qc_flag_id TEXT REFERENCES qc_flags(id) ON DELETE CASCADE,
+  decision_id TEXT REFERENCES pending_decisions(id) ON DELETE RESTRICT,
+  description_id TEXT REFERENCES descriptions(id) ON DELETE CASCADE,
+  entity_id TEXT REFERENCES entities(id) ON DELETE CASCADE,
+  place_id TEXT REFERENCES places(id) ON DELETE CASCADE,
+  repository_id TEXT REFERENCES repositories(id) ON DELETE CASCADE,
+  task_id TEXT REFERENCES tasks(id) ON DELETE RESTRICT,
+  region_x REAL,
+  region_y REAL,
+  region_w REAL,
+  region_h REAL,
+  parent_id TEXT,
+  author_id TEXT REFERENCES users(id),
+  author_label TEXT,
+  author_role TEXT,
+  text TEXT NOT NULL,
+  quote TEXT,
+  quote_ref TEXT,
+  note TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  deleted_at INTEGER,
+  deleted_by TEXT REFERENCES users(id),
+  resolved_at INTEGER,
+  resolved_by TEXT REFERENCES users(id),
+  edited_at INTEGER,
+  CHECK ((entry_id IS NOT NULL) + (page_id IS NOT NULL) + (qc_flag_id IS NOT NULL) + (decision_id IS NOT NULL)
+    + (description_id IS NOT NULL) + (entity_id IS NOT NULL) + (place_id IS NOT NULL) + (repository_id IS NOT NULL)
+    + (task_id IS NOT NULL) = 1),
+  CHECK ((author_id IS NULL) != (author_label IS NULL)),
+  CHECK (volume_id IS NOT NULL OR (entry_id IS NULL AND page_id IS NULL AND qc_flag_id IS NULL)),
+  CHECK (volume_id IS NULL OR (description_id IS NULL AND entity_id IS NULL AND place_id IS NULL AND repository_id IS NULL)),
+  CHECK (decision_id IS NOT NULL OR tenant_id IS NOT NULL)
+)`,
+  `CREATE INDEX comment_volume_idx ON comments(volume_id)`,
+  `CREATE INDEX comment_entry_idx ON comments(entry_id)`,
+  `CREATE INDEX comment_page_idx ON comments(page_id)`,
+  `CREATE INDEX comment_qc_flag_idx ON comments(qc_flag_id)`,
+  `CREATE INDEX comment_parent_idx ON comments(parent_id)`,
+  `CREATE INDEX comment_decision_idx ON comments(decision_id, created_at)`,
+  `CREATE INDEX comment_description_idx ON comments(description_id, created_at) WHERE description_id IS NOT NULL`,
+  `CREATE INDEX comment_entity_idx ON comments(entity_id, created_at) WHERE entity_id IS NOT NULL`,
+  `CREATE INDEX comment_place_idx ON comments(place_id, created_at) WHERE place_id IS NOT NULL`,
+  `CREATE INDEX comment_repository_idx ON comments(repository_id, created_at) WHERE repository_id IS NOT NULL`,
+  `CREATE INDEX comment_task_idx ON comments(task_id, created_at) WHERE task_id IS NOT NULL`,
+  `CREATE INDEX comment_open_threads_idx ON comments(tenant_id, created_at)
+  WHERE parent_id IS NULL AND resolved_at IS NULL AND deleted_at IS NULL
+    AND (description_id IS NOT NULL OR entity_id IS NOT NULL OR place_id IS NOT NULL OR repository_id IS NOT NULL)`,
+];
+
+/**
+ * Migration 0168's notification outbox and its indexes, copied from the
+ * file with IF NOT EXISTS added.
+ * `tests/schema/record-comment-threads-migration.test.ts` checks the
+ * copy against the file.
+ */
+export const NOTIFICATION_OUTBOX_DDL: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS notification_outbox (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL,
+  decision_id TEXT REFERENCES pending_decisions(id) ON DELETE RESTRICT,
+  task_id TEXT REFERENCES tasks(id) ON DELETE RESTRICT,
+  comment_id TEXT REFERENCES comments(id) ON DELETE CASCADE,
+  actor_user_id TEXT REFERENCES users(id),
+  created_at INTEGER NOT NULL,
+  sent_at INTEGER,
+  detail TEXT CHECK (detail IS NULL OR json_valid(detail)),
+  CHECK ((decision_id IS NOT NULL) + (task_id IS NOT NULL) + (comment_id IS NOT NULL) = 1)
+)`,
+  `CREATE INDEX IF NOT EXISTS idx_notification_outbox_pending
+  ON notification_outbox (user_id, sent_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_notification_outbox_comment
+  ON notification_outbox (comment_id) WHERE comment_id IS NOT NULL`,
+];
+
+/**
  * Migration 0140's task tables, indexes and triggers, copied from the
  * file with IF NOT EXISTS added. Its ALTER TABLE statements are folded
  * into the tenants and changelog CREATEs above, and its changelog index
@@ -2445,7 +2701,13 @@ BEGIN
 END;`,
   `CREATE TRIGGER IF NOT EXISTS tasks_closed_final
 BEFORE UPDATE ON tasks
-WHEN OLD.state IN ('done', 'withdrawn')
+WHEN OLD.state IN ('done', 'withdrawn') AND NOT (OLD.volume_description_id IS NOT NULL AND NEW.volume_description_id IS NULL
+  AND NEW.id IS OLD.id AND NEW.tenant_id IS OLD.tenant_id AND NEW.project_id IS OLD.project_id AND NEW.kind IS OLD.kind
+  AND NEW.subject_type IS OLD.subject_type AND NEW.subject_id IS OLD.subject_id AND NEW.origin_kind IS OLD.origin_kind AND NEW.origin_user_id IS OLD.origin_user_id
+  AND NEW.origin_label IS OLD.origin_label AND NEW.origin_ref IS OLD.origin_ref AND NEW.assignee_id IS OLD.assignee_id AND NEW.assigned_by IS OLD.assigned_by
+  AND NEW.assigned_at IS OLD.assigned_at AND NEW.reviewer_id IS OLD.reviewer_id AND NEW.reviewer_pool IS OLD.reviewer_pool AND NEW.review_required IS OLD.review_required
+  AND NEW.review_outcome IS OLD.review_outcome AND NEW.steward_required IS OLD.steward_required AND NEW.state IS OLD.state AND NEW.result IS OLD.result
+  AND NEW.write_id IS OLD.write_id AND NEW.created_at IS OLD.created_at AND NEW.updated_at IS OLD.updated_at AND NEW.closed_at IS OLD.closed_at)
 BEGIN
   SELECT RAISE(ABORT, 'a closed task is final');
 END;`,
@@ -2460,9 +2722,11 @@ END;`,
   record_type TEXT NOT NULL,
   record_id TEXT NOT NULL,
   access TEXT NOT NULL CHECK (access IN ('work', 'read')),
+  description_id TEXT,
   PRIMARY KEY (task_id, record_type, record_id)
 );`,
   `CREATE INDEX IF NOT EXISTS task_records_record_idx ON task_records(record_type, record_id);`,
+  `CREATE INDEX IF NOT EXISTS task_records_description_idx ON task_records(description_id) WHERE description_id IS NOT NULL;`,
   `CREATE TRIGGER IF NOT EXISTS task_records_no_update
 BEFORE UPDATE ON task_records
 BEGIN
@@ -2500,6 +2764,20 @@ BEGIN
   SELECT RAISE(ABORT, 'task_events is immutable');
 END;`,
 ];
+
+/**
+ * Migration 0148's `workspace_standings`, word for word as the file
+ * creates it. `tests/schema/people-standings-migration.test.ts` checks
+ * the copy against the file.
+ */
+export const WORKSPACE_STANDINGS_DDL = `CREATE TABLE IF NOT EXISTS workspace_standings (
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  standing TEXT CHECK (standing IS NULL OR standing IN ('volunteer','cataloguer','reviewer')),
+  set_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+  set_at INTEGER NOT NULL,
+  PRIMARY KEY (tenant_id, user_id)
+)`;
 
 /**
  * Migration 0145's triggers, copied from the file word for word: one
@@ -2547,4 +2825,400 @@ BEGIN
 END;`,
 ];
 
-// @version v0.11.1
+/**
+ * Migration 0151's query task table, index and trigger, copied from the
+ * file with IF NOT EXISTS added. Its ALTER TABLE on changelog is folded
+ * into the changelog CREATE above, and its changelog index sits with the
+ * other changelog indexes. `tests/schema/query-tasks-migration.test.ts`
+ * checks the copy against the file.
+ */
+/** Migration 0154: the manifests still to be written and the per-key write leases, copied from the file with IF NOT EXISTS added. */
+export const PENDING_MANIFESTS_DDL: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS pending_manifests (
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT,
+  description_id TEXT PRIMARY KEY NOT NULL REFERENCES descriptions(id) ON DELETE CASCADE,
+  task_id TEXT,
+  endpoint TEXT NOT NULL,
+  bucket TEXT NOT NULL,
+  key_prefix TEXT NOT NULL,
+  base_url TEXT NOT NULL,
+  object_key TEXT NOT NULL,
+  body TEXT NOT NULL CHECK (json_valid(body)),
+  last_error TEXT,
+  attempted_at INTEGER,
+  attempt_seq INTEGER NOT NULL DEFAULT 0,
+  revision TEXT NOT NULL DEFAULT (lower(hex(randomblob(16)))),
+  created_at INTEGER NOT NULL
+)`,
+  `CREATE INDEX IF NOT EXISTS pending_manifests_tenant_idx ON pending_manifests(tenant_id, created_at)`,
+  `CREATE INDEX IF NOT EXISTS pending_manifests_task_idx ON pending_manifests(task_id)`,
+  `CREATE INDEX IF NOT EXISTS pending_manifests_order_idx ON pending_manifests(tenant_id, attempted_at, object_key)`,
+  `CREATE TABLE IF NOT EXISTS manifest_write_leases (
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT,
+  object_key TEXT NOT NULL,
+  token TEXT NOT NULL,
+  expires_at INTEGER NOT NULL,
+  PRIMARY KEY (tenant_id, object_key)
+)`,
+];
+
+/** Migration 0158 (after 0152): at most one standing project of each mark per workspace. */
+export const STANDING_PROJECT_DDL = `CREATE UNIQUE INDEX IF NOT EXISTS projects_standing_idx ON projects(tenant_id, (CASE WHEN json_valid(settings) THEN json_extract(settings, '$.standing') END))
+  WHERE CASE WHEN json_valid(settings) THEN json_extract(settings, '$.standing') END IN ('authorities', 'capture')`;
+
+/** Migrations 0158 and 0162: a capture QC review's drafts, kept apart from the set the unit reads, and their version. */
+export const CAPTURE_QC_DRAFTS_DDL: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS capture_qc_drafts (
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT,
+  delivery_id TEXT NOT NULL,
+  captua_record_id INTEGER NOT NULL,
+  decision TEXT NOT NULL CHECK (decision IN ('approved','rejected','excluded','missing_page')),
+  reason TEXT CHECK (reason IS NULL OR reason IN ('blur','glare','shadow','focus','exposure','dirt','framing','obstruction','other')),
+  side TEXT CHECK (side IS NULL OR side IN ('left','right','both')),
+  note TEXT CHECK (note IS NULL OR length(note) BETWEEN 1 AND 2000),
+  problem TEXT CHECK (problem IS NULL OR problem IN ('blur','glare','shadow','focus','exposure','dirt','framing','obstruction','damaged','repeated','out_of_order','missing','blank','other')),
+  decided_by TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+  decided_by_name TEXT NOT NULL CHECK (length(decided_by_name) BETWEEN 1 AND 256),
+  decided_at INTEGER NOT NULL,
+  rotations TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(rotations)),
+  PRIMARY KEY (tenant_id, delivery_id, captua_record_id),
+  FOREIGN KEY (tenant_id, delivery_id) REFERENCES capture_deliveries(tenant_id, id) ON DELETE RESTRICT,
+  CHECK ((decision = 'rejected') = (reason IS NOT NULL)),
+  CHECK (reason IS NOT 'other' OR note IS NOT NULL),
+  CHECK (side IS NULL OR decision = 'rejected' OR (decision = 'missing_page' AND side IN ('left','right'))),
+  CHECK (decision <> 'missing_page' OR side IS NOT NULL)
+)`,
+  // Migration 0162: the version of a delivery's drafts.
+  `CREATE TABLE IF NOT EXISTS capture_qc_draft_versions (
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT,
+  delivery_id TEXT NOT NULL,
+  version INTEGER NOT NULL CHECK (version >= 1),
+  PRIMARY KEY (tenant_id, delivery_id),
+  FOREIGN KEY (tenant_id, delivery_id) REFERENCES capture_deliveries(tenant_id, id) ON DELETE RESTRICT
+)`,
+  // Migration 0173: the requests removed from a delivery's drafts.
+  `CREATE TABLE IF NOT EXISTS capture_qc_cleared_requests (
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT,
+  delivery_id TEXT NOT NULL,
+  request_id TEXT NOT NULL,
+  PRIMARY KEY (tenant_id, delivery_id, request_id),
+  FOREIGN KEY (tenant_id, delivery_id) REFERENCES capture_deliveries(tenant_id, id) ON DELETE RESTRICT
+)`,
+];
+
+/** Migration 0164: page checks, samples, requests for a new capture and clean-up runs. Its added columns are in their tables above. */
+export const PAGE_CHECKS_DDL: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS pipeline_page_checks (
+  id TEXT PRIMARY KEY NOT NULL,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT,
+  pipeline_volume_id TEXT NOT NULL REFERENCES pipeline_volumes(id) ON DELETE RESTRICT,
+  run_id TEXT NOT NULL REFERENCES pipeline_runs(id) ON DELETE RESTRICT,
+  pages TEXT CHECK (pages IS NULL OR json_valid(pages)),
+  revision INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
+  outcome TEXT CHECK (outcome IS NULL OR outcome IN ('accepted','process_again','recapture')),
+  confirmed_by TEXT REFERENCES users(id) ON DELETE RESTRICT,
+  confirmed_at INTEGER,
+  finished_at INTEGER,
+  superseded_at INTEGER,
+  created_at INTEGER NOT NULL,
+  CHECK ((outcome IS NULL) = (finished_at IS NULL)),
+  CHECK ((confirmed_by IS NULL) = (confirmed_at IS NULL)),
+  CHECK (confirmed_at IS NULL OR finished_at IS NOT NULL),
+  CHECK (finished_at IS NULL OR superseded_at IS NULL)
+)`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS pipeline_page_checks_open_idx
+  ON pipeline_page_checks (run_id, pipeline_volume_id) WHERE finished_at IS NULL AND superseded_at IS NULL`,
+  `CREATE INDEX IF NOT EXISTS pipeline_page_checks_volume_idx ON pipeline_page_checks (tenant_id, pipeline_volume_id, created_at)`,
+  `CREATE TABLE IF NOT EXISTS pipeline_page_answers (
+  check_id TEXT NOT NULL REFERENCES pipeline_page_checks(id) ON DELETE RESTRICT,
+  page_key TEXT NOT NULL,
+  answer TEXT NOT NULL CHECK (answer IN ('fine','defect','full_image','crop_again','recapture')),
+  reason TEXT CHECK (reason IS NULL OR reason IN ('blur','glare','shadow','focus','exposure','dirt','framing','obstruction','other')),
+  note TEXT CHECK (note IS NULL OR length(note) BETWEEN 1 AND 2000),
+  answered_by TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+  answered_at INTEGER NOT NULL,
+  PRIMARY KEY (check_id, page_key),
+  CHECK ((answer = 'recapture') = (reason IS NOT NULL)),
+  CHECK (answer <> 'defect' OR note IS NOT NULL),
+  CHECK (reason IS NOT 'other' OR note IS NOT NULL)
+)`,
+  `CREATE TABLE IF NOT EXISTS pipeline_page_settings (
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT,
+  pipeline_volume_id TEXT NOT NULL REFERENCES pipeline_volumes(id) ON DELETE RESTRICT,
+  page_key TEXT NOT NULL,
+  image_sha256 TEXT NOT NULL CHECK (length(image_sha256) = 64 AND image_sha256 NOT GLOB '*[^0-9a-f]*'),
+  setting TEXT NOT NULL CHECK (setting IN ('full_image')),
+  check_id TEXT NOT NULL REFERENCES pipeline_page_checks(id) ON DELETE RESTRICT,
+  set_by TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+  set_at INTEGER NOT NULL,
+  PRIMARY KEY (pipeline_volume_id, page_key)
+)`,
+  `CREATE TABLE IF NOT EXISTS pipeline_sample_volumes (
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT,
+  declaration_id TEXT NOT NULL REFERENCES pipeline_recipe_declarations(id) ON DELETE RESTRICT,
+  script_version TEXT NOT NULL,
+  pipeline_volume_id TEXT NOT NULL REFERENCES pipeline_volumes(id) ON DELETE RESTRICT,
+  added_by TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+  added_at INTEGER NOT NULL,
+  removed_by TEXT REFERENCES users(id) ON DELETE RESTRICT,
+  removed_at INTEGER,
+  PRIMARY KEY (declaration_id, script_version, pipeline_volume_id),
+  CHECK ((removed_by IS NULL) = (removed_at IS NULL))
+)`,
+  `CREATE INDEX IF NOT EXISTS pipeline_sample_volumes_volume_idx ON pipeline_sample_volumes (tenant_id, pipeline_volume_id)`,
+  `CREATE TABLE IF NOT EXISTS pipeline_capture_requests (
+  id TEXT PRIMARY KEY NOT NULL,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT,
+  pipeline_volume_id TEXT NOT NULL REFERENCES pipeline_volumes(id) ON DELETE RESTRICT,
+  check_id TEXT NOT NULL REFERENCES pipeline_page_checks(id) ON DELETE RESTRICT,
+  page_key TEXT NOT NULL,
+  position INTEGER CHECK (position IS NULL OR position >= 1),
+  captua_record_id INTEGER NOT NULL,
+  role TEXT NOT NULL CHECK (role IN ('left','right','single')),
+  image_sha256 TEXT NOT NULL,
+  delivery_id TEXT NOT NULL,
+  reason TEXT NOT NULL CHECK (reason IN ('blur','glare','shadow','focus','exposure','dirt','framing','obstruction','other')),
+  note TEXT CHECK (note IS NULL OR length(note) BETWEEN 1 AND 2000),
+  state TEXT NOT NULL DEFAULT 'open' CHECK (state IN ('open','met','withdrawn')),
+  requested_by TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+  requested_at INTEGER NOT NULL,
+  closed_by TEXT REFERENCES users(id) ON DELETE RESTRICT,
+  closed_at INTEGER,
+  taken_back INTEGER NOT NULL DEFAULT 0 CHECK (taken_back = 0 OR (taken_back = 1 AND state = 'withdrawn')),
+  FOREIGN KEY (tenant_id, delivery_id) REFERENCES capture_deliveries(tenant_id, id) ON DELETE RESTRICT,
+  UNIQUE (check_id, page_key),
+  CHECK (reason <> 'other' OR note IS NOT NULL),
+  CHECK ((state = 'open') = (closed_at IS NULL)),
+  CHECK (closed_by IS NULL OR closed_at IS NOT NULL)
+)`,
+  `CREATE INDEX IF NOT EXISTS pipeline_capture_requests_state_idx ON pipeline_capture_requests (tenant_id, state, requested_at)`,
+  `CREATE INDEX IF NOT EXISTS pipeline_capture_requests_volume_idx ON pipeline_capture_requests (tenant_id, pipeline_volume_id, state)`,
+  `CREATE TABLE IF NOT EXISTS capture_preview_cleanups (
+  id TEXT PRIMARY KEY NOT NULL,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','dispatched','completed','error')),
+  callback_token_hash TEXT NOT NULL,
+  token_expires_at INTEGER NOT NULL,
+  token_revoked_at INTEGER,
+  spec_sha256 TEXT NOT NULL,
+  volumes TEXT NOT NULL CHECK (json_valid(volumes)),
+  error TEXT CHECK (error IS NULL OR json_valid(error)),
+  created_at INTEGER NOT NULL,
+  dispatched_at INTEGER,
+  completed_at INTEGER,
+  CHECK (status NOT IN ('completed','error') OR token_revoked_at IS NOT NULL)
+)`,
+  `CREATE INDEX IF NOT EXISTS capture_preview_cleanups_open_idx ON capture_preview_cleanups (token_revoked_at, token_expires_at)`,
+];
+
+export const QUERY_TASKS_DDL: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS query_tasks (
+  task_id TEXT PRIMARY KEY NOT NULL REFERENCES tasks(id) ON DELETE RESTRICT,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT,
+  query_kind TEXT NOT NULL CHECK (query_kind IN ('reading', 'name-form')),
+  area TEXT NOT NULL CHECK (area IN ('records', 'authorities')),
+  payload TEXT NOT NULL CHECK (json_valid(payload)),
+  group_key TEXT,
+  created_at INTEGER NOT NULL,
+  ruled_with TEXT CHECK (ruled_with IS NULL OR json_valid(ruled_with))
+)`,
+  `CREATE INDEX IF NOT EXISTS query_tasks_group_idx ON query_tasks(tenant_id, area, query_kind, group_key)`,
+  `CREATE TRIGGER IF NOT EXISTS query_tasks_identity_fixed
+BEFORE UPDATE ON query_tasks
+WHEN NEW.task_id IS NOT OLD.task_id
+  OR NEW.tenant_id IS NOT OLD.tenant_id
+  OR NEW.query_kind IS NOT OLD.query_kind
+  OR NEW.area IS NOT OLD.area
+  OR NEW.group_key IS NOT OLD.group_key
+BEGIN
+  SELECT RAISE(ABORT, 'a query task keeps its kind, area and group');
+END`,
+];
+
+/**
+ * Migration 0153's record proposal table, indexes and trigger, copied
+ * from the file with IF NOT EXISTS added. Its place columns are folded
+ * into the places CREATE above, and its program user is written by
+ * `ensureProgramUser` when a suite needs it.
+ * `tests/schema/record-proposals-migration.test.ts` checks the copy
+ * against the file.
+ */
+export const PROPOSAL_TASKS_DDL: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS proposal_tasks (
+  task_id TEXT PRIMARY KEY NOT NULL REFERENCES tasks(id) ON DELETE RESTRICT,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT,
+  proposer_tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT,
+  kind TEXT NOT NULL CHECK (kind IN ('new', 'change')),
+  record_type TEXT NOT NULL CHECK (record_type IN ('entity', 'place')),
+  record_id TEXT,
+  payload TEXT NOT NULL CHECK (json_valid(payload)),
+  cited_description_id TEXT REFERENCES descriptions(id) ON DELETE SET NULL,
+  created_at INTEGER NOT NULL,
+  CHECK (kind = 'new' OR record_id IS NOT NULL)
+)`,
+  `CREATE INDEX IF NOT EXISTS proposal_tasks_cited_idx ON proposal_tasks(proposer_tenant_id, cited_description_id)`,
+  `CREATE INDEX IF NOT EXISTS proposal_tasks_record_idx ON proposal_tasks(record_type, record_id)`,
+  `CREATE TRIGGER IF NOT EXISTS proposal_tasks_identity_fixed
+BEFORE UPDATE ON proposal_tasks
+WHEN NEW.task_id IS NOT OLD.task_id
+  OR NEW.tenant_id IS NOT OLD.tenant_id
+  OR NEW.proposer_tenant_id IS NOT OLD.proposer_tenant_id
+  OR NEW.kind IS NOT OLD.kind
+  OR NEW.record_type IS NOT OLD.record_type
+  OR (NEW.cited_description_id IS NOT OLD.cited_description_id AND NEW.cited_description_id IS NOT NULL)
+  OR (OLD.record_id IS NOT NULL AND NEW.record_id IS NOT OLD.record_id)
+BEGIN
+  SELECT RAISE(ABORT, 'a proposal keeps its task, workspaces, kind, record and cited description');
+END`,
+];
+
+/**
+ * Migration 0170's `heading_tasks`, its index and its trigger, copied
+ * from the file with IF NOT EXISTS added.
+ * `tests/schema/heading-tasks-migration.test.ts` checks the copy
+ * against the file.
+ */
+export const HEADING_TASKS_DDL: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS heading_tasks (
+  task_id TEXT PRIMARY KEY NOT NULL REFERENCES tasks(id) ON DELETE RESTRICT,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT,
+  heading TEXT NOT NULL CHECK (length(trim(heading)) > 0),
+  proposed_type TEXT NOT NULL CHECK (proposed_type IN ('topic', 'corporate', 'person', 'family', 'place')),
+  proposed_name TEXT NOT NULL,
+  sort_name TEXT,
+  proposed_role TEXT,
+  cited_ref TEXT,
+  cited_description_id TEXT REFERENCES descriptions(id) ON DELETE SET NULL,
+  external_candidates TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(external_candidates)),
+  uncertain INTEGER NOT NULL DEFAULT 0 CHECK (uncertain IN (0, 1)),
+  record_type TEXT CHECK (record_type IS NULL OR record_type IN ('entity', 'place')),
+  record_id TEXT,
+  created_at INTEGER NOT NULL,
+  CHECK ((record_type IS NULL) = (record_id IS NULL))
+)`,
+  `CREATE INDEX IF NOT EXISTS heading_tasks_cited_idx ON heading_tasks(cited_description_id)`,
+  `CREATE TRIGGER IF NOT EXISTS heading_tasks_identity_fixed
+BEFORE UPDATE ON heading_tasks
+WHEN NEW.task_id IS NOT OLD.task_id
+  OR NEW.tenant_id IS NOT OLD.tenant_id
+  OR NEW.heading IS NOT OLD.heading
+  OR NEW.proposed_type IS NOT OLD.proposed_type
+  OR NEW.proposed_name IS NOT OLD.proposed_name
+  OR NEW.sort_name IS NOT OLD.sort_name
+  OR NEW.proposed_role IS NOT OLD.proposed_role
+  OR NEW.cited_ref IS NOT OLD.cited_ref
+  OR (NEW.cited_description_id IS NOT OLD.cited_description_id AND NEW.cited_description_id IS NOT NULL)
+  OR NEW.external_candidates IS NOT OLD.external_candidates
+  OR NEW.uncertain IS NOT OLD.uncertain
+  OR NEW.created_at IS NOT OLD.created_at
+  OR (OLD.record_id IS NOT NULL AND (NEW.record_id IS NOT OLD.record_id OR NEW.record_type IS NOT OLD.record_type))
+BEGIN
+  SELECT RAISE(ABORT, 'a heading keeps what the index gave and the record its answer named');
+END;`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS projects_headings_idx ON projects(tenant_id)
+  WHERE CASE WHEN json_valid(settings) THEN json_extract(settings, '$.standing') END = 'headings'`,
+];
+
+/**
+ * Migration 0171's triggers, copied from the file.
+ * `tests/schema/decisions-to-tasks-migration.test.ts` checks the copy
+ * against the file.
+ */
+export const DECISIONS_CLOSED_DDL: readonly string[] = [
+  ["pending_decisions_closed_insert", "BEFORE INSERT ON pending_decisions"],
+  ["pending_decisions_closed_update", "BEFORE UPDATE ON pending_decisions"],
+  ["comments_no_decision", "BEFORE INSERT ON comments\nWHEN NEW.decision_id IS NOT NULL"],
+].map(
+  ([name, when]) => `CREATE TRIGGER IF NOT EXISTS ${name}
+${when}
+BEGIN
+  SELECT RAISE(ABORT, 'decisions are tasks: nothing more is written to pending_decisions');
+END`,
+);
+
+/**
+ * Migration 0155's column on `proposal_tasks`, added once, and its
+ * tables, indexes and triggers, copied from the file with IF NOT EXISTS
+ * added. The identity trigger of 0153 is dropped and created again in
+ * its 0155 form. `tests/schema/entry-links-migration.test.ts` checks the
+ * copy against the file.
+ */
+export const PROPOSAL_CITED_ENTRY_DDL = `ALTER TABLE proposal_tasks ADD COLUMN cited_entry_id TEXT REFERENCES entries(id) ON DELETE SET NULL`;
+
+export const ENTRY_LINKS_DDL: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS entry_entities (
+  id TEXT PRIMARY KEY NOT NULL,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT,
+  entry_id TEXT NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+  entity_id TEXT NOT NULL REFERENCES entities(id) ON DELETE RESTRICT,
+  role TEXT NOT NULL,
+  role_note TEXT,
+  role_raw TEXT,
+  sequence INTEGER NOT NULL DEFAULT 0,
+  honorific TEXT,
+  name_as_recorded TEXT,
+  attributes TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(attributes) AND json_type(attributes) = 'object'),
+  attribution_certainty TEXT CHECK (attribution_certainty IS NULL OR attribution_certainty IN ('probable','possible')),
+  proposal_task_id TEXT REFERENCES tasks(id) ON DELETE RESTRICT,
+  created_at INTEGER NOT NULL
+)`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS entry_entities_unique_idx ON entry_entities(entry_id, entity_id, role)`,
+  `CREATE INDEX IF NOT EXISTS entry_entities_entity_idx ON entry_entities(entity_id)`,
+  `CREATE TABLE IF NOT EXISTS entry_places (
+  id TEXT PRIMARY KEY NOT NULL,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT,
+  entry_id TEXT NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+  place_id TEXT NOT NULL REFERENCES places(id) ON DELETE RESTRICT,
+  role TEXT NOT NULL,
+  role_note TEXT,
+  role_raw TEXT,
+  attribution_certainty TEXT CHECK (attribution_certainty IS NULL OR attribution_certainty IN ('probable','possible')),
+  proposal_task_id TEXT REFERENCES tasks(id) ON DELETE RESTRICT,
+  created_at INTEGER NOT NULL
+)`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS entry_places_unique_idx ON entry_places(entry_id, place_id, role)`,
+  `CREATE INDEX IF NOT EXISTS entry_places_place_idx ON entry_places(place_id)`,
+  `CREATE INDEX IF NOT EXISTS proposal_tasks_cited_entry_idx ON proposal_tasks(proposer_tenant_id, cited_entry_id)`,
+  `DROP TRIGGER IF EXISTS proposal_tasks_identity_fixed`,
+  `CREATE TRIGGER IF NOT EXISTS proposal_tasks_identity_fixed
+BEFORE UPDATE ON proposal_tasks
+WHEN NEW.task_id IS NOT OLD.task_id
+  OR NEW.tenant_id IS NOT OLD.tenant_id
+  OR NEW.proposer_tenant_id IS NOT OLD.proposer_tenant_id
+  OR NEW.kind IS NOT OLD.kind
+  OR NEW.record_type IS NOT OLD.record_type
+  OR (NEW.cited_description_id IS NOT OLD.cited_description_id AND NEW.cited_description_id IS NOT NULL)
+  OR (NEW.cited_entry_id IS NOT OLD.cited_entry_id AND NEW.cited_entry_id IS NOT NULL)
+  OR (OLD.record_id IS NOT NULL AND NEW.record_id IS NOT OLD.record_id)
+BEGIN
+  SELECT RAISE(ABORT, 'a proposal keeps its task, workspaces, kind, record and citation');
+END`,
+  `CREATE TRIGGER IF NOT EXISTS proposal_tasks_one_citation
+BEFORE INSERT ON proposal_tasks
+WHEN (NEW.cited_description_id IS NULL) = (NEW.cited_entry_id IS NULL)
+BEGIN
+  SELECT RAISE(ABORT, 'a proposal cites one description or one entry');
+END`,
+];
+
+/**
+ * Migration 0157's table of links between related descriptions and its
+ * indexes, copied from the file with IF NOT EXISTS added.
+ * `tests/schema/description-links-migration.test.ts` checks the copy
+ * against the file.
+ */
+export const DESCRIPTION_LINKS_DDL: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS description_links (
+  id TEXT PRIMARY KEY NOT NULL,
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT,
+  description_a_id TEXT NOT NULL REFERENCES descriptions(id) ON DELETE CASCADE,
+  description_b_id TEXT NOT NULL REFERENCES descriptions(id) ON DELETE CASCADE,
+  created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+  created_at INTEGER NOT NULL,
+  CHECK (description_a_id < description_b_id)
+)`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS description_links_pair_idx ON description_links(description_a_id, description_b_id)`,
+  `CREATE INDEX IF NOT EXISTS description_links_b_idx ON description_links(description_b_id)`,
+];
+
+// @version v0.12.0

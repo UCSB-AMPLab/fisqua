@@ -16,11 +16,14 @@
  *     with the record's full row as its snapshot, and no changelog row;
  *     it is refused for a record with a description link (of any
  *     tenant, a relation side among them), a function row, a child
- *     place, a merge naming it as survivor, a name that differs, and for
+ *     place, an open comment thread of any tenant, a merge naming it as
+ *     survivor, a name that differs, and for
  *     a record another row of the file names, and for a shared record
  *     when the actor is not a steward; a link added between plan
  *     and apply aborts the file with nothing written; a deleted record's
- *     primary function term is recounted;
+ *     primary function term is recounted, over every entity of the
+ *     federation naming it, whichever workspace owns them and whether
+ *     the term was merged;
  *   - an update names the stored value of each field it changes and is
  *     refused when D1 holds another, when a new role collides, and when
  *     it would change a relation side's role; a field change on a
@@ -35,7 +38,7 @@
  *
  * Every value here is a test value.
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 import { describe, it, expect } from "vitest";
 import { DatabaseSync } from "node:sqlite";
@@ -239,6 +242,17 @@ describe("delete-entity", () => {
     expect(one(db, "SELECT entity_count, updated_at FROM vocabulary_terms WHERE id = 'term-1'")).toEqual({ entity_count: 1, updated_at: NOW });
   });
 
+  it("recounts the deleted record's term over the whole federation, a merged term included", async () => {
+    const db = database();
+    db.exec(`INSERT INTO vocabulary_terms (id, federation_id, canonical, entity_count, updated_at) VALUES ('term-s', '${FED}', 'alcalde ordinario', 0, 1), ('term-1', '${FED}', 'alcalde', 3, 1);`);
+    db.exec(`UPDATE vocabulary_terms SET merged_into = 'term-s' WHERE id = 'term-1';`);
+    db.exec(`UPDATE entities SET tenant_id = '${TENANT}' WHERE id IN ('${CC.id}', '${DD.id}');`);
+    db.exec(`INSERT INTO entities (id, federation_id, tenant_id, entity_code, display_name, sort_name, entity_type, created_at, updated_at) VALUES ('e-o', '${FED}', 't-2', 'ot-oooooo', 'Otro', 'Otro', 'person', 1, 5);`);
+    db.exec(`UPDATE entities SET primary_function = 'alcalde', primary_function_id = 'term-1' WHERE id IN ('${CC.id}', '${DD.id}', 'e-o');`);
+    await appliesAndReruns(db, [deleteEntity(DD)], ["already deleted entity"]);
+    expect(one(db, "SELECT entity_count FROM vocabulary_terms WHERE id = 'term-1'")).toEqual({ entity_count: 2 });
+  });
+
   it("refuses a rerun when the deleted record's code is in use again", async () => {
     const db = database();
     await run(db, [deleteEntity(DD)], { apply: true });
@@ -268,6 +282,31 @@ describe("delete-place", () => {
       `${FILE} line 3: nl-llllll is the parent of 1 place, which would name a place that is gone`,
       `${FILE} line 4: nl-ssssss is the survivor of a merge: the records merged into it name it`,
     ].join("\n"));
+  });
+});
+
+describe("deletes of records with comment threads", () => {
+  const thread = (id: string, column: string, record: string, over = "NULL") =>
+    `INSERT INTO comments (id, tenant_id, ${column}, author_id, text, created_at, updated_at, resolved_at) VALUES ('${id}', 't-2', '${record}', 'user_001', 'Secret words', 1, 1, ${over});`;
+
+  it("are refused while a thread of any tenant is open, and take the resolved ones", async () => {
+    const db = database();
+    db.exec(thread("c-1", "entity_id", DD.id) + thread("c-2", "place_id", TUNJA.id) + thread("c-3", "entity_id", CC.id, "5") + thread("c-4", "place_id", LEIVA.id, "5"));
+    expect(await refused(db, [deleteEntity(DD), deletePlace(TUNJA)])).toBe([
+      `${FILE} line 2: ne-dddddd has an open comment thread; resolve it on the record's page first`,
+      `${FILE} line 3: nl-tttttt has an open comment thread; resolve it on the record's page first`,
+    ].join("\n"));
+    await appliesAndReruns(db, [deleteEntity(CC), deletePlace(LEIVA)], ["already deleted entity", "already deleted place"]);
+    expect(all(db, "SELECT id FROM comments ORDER BY id").map((r) => r.id)).toEqual(["c-1", "c-2"]);
+  });
+
+  it("abort with nothing written when a thread is started between plan and apply", async () => {
+    for (const [row, column, id] of [[deleteEntity(DD), "entity_id", DD.id], [deletePlace(TUNJA), "place_id", TUNJA.id]] as const) {
+      const db = database();
+      const before = snapshot(db);
+      await expect(run(db, [row], { apply: true, beforeApply: (x) => x.exec(thread("late", column, id)) })).rejects.toThrow(/ABORT|malformed JSON/);
+      expect(snapshot(db)).toBe(before);
+    }
   });
 });
 
@@ -504,4 +543,4 @@ describe("minted codes in the report", () => {
   });
 });
 
-// @version v0.11.0
+// @version v0.12.0

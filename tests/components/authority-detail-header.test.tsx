@@ -10,7 +10,7 @@
  * Rendered with `renderToStaticMarkup`, as the other component suites
  * are, inside a memory router for the merge and split links.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 import { describe, it, expect } from "vitest";
 import React from "react";
@@ -31,6 +31,9 @@ function render(props: { hasDescriptions: boolean; deleteBlockedReason?: string 
         descLinkCount={props.hasDescriptions ? 3 : 0}
         mergeTo="/merge"
         splitTo="/split"
+        commentsTo="/admin/entities/e1/comments"
+        openThreads={2}
+        historyTo="/admin/entities/e1/history"
         onEdit={() => {}}
         onDelete={() => {}}
         t={t}
@@ -67,4 +70,4 @@ describe("AuthorityDetailHeader's Delete button", () => {
   });
 });
 
-/* @version v0.9.0 */
+/* @version v0.12.0 */

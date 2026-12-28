@@ -6,12 +6,13 @@
  * Collects the body and geometry and hands the payload back to the parent
  * form so persistence and re-render route through the shared fetcher.
  *
- * @version v0.4.2
+ * @version v0.12.0
  */
 import { useEffect, useRef, useState } from "react";
 import { useFetcher } from "react-router";
 import { useTranslation } from "react-i18next";
 import { MapPin } from "lucide-react";
+import { accessRefusalKey } from "../../lib/access-refusal";
 
 export type InlineComposerRegion = {
   pageId: string;
@@ -30,6 +31,8 @@ export interface InlineCommentComposerProps {
  * traversable via `comments.parentId`.
  */
   parentId?: string | null;
+  /** The page the first comment is on, when the reply goes under one on a page. */
+  parentPageId?: string | null;
   volumeId: string;
   /** Called after a successful submit so the caller can revalidate. */
   onCreated?: () => void;
@@ -54,7 +57,8 @@ export function shouldEnableSubmit(body: string, submitting: boolean): boolean {
 /**
  * Pure helper: build the JSON payload for POST /api/comments. Three
  * arms match the Zod refine in api.comments.tsx:
- * - reply (parentId set + entryId set) → entry anchor + parentId
+ * - reply (parentId set) → its first comment's anchor + parentId: the
+ *   page when that comment is on one (parentPageId), else the entry
  * - anchored (region set) → pageId + region + optional parentId
  * - entry (entryId only) → entry anchor
  */
@@ -64,6 +68,7 @@ export function buildCommentSubmitPayload(args: {
   entryId: string;
   region: InlineComposerRegion | null;
   parentId?: string | null;
+  parentPageId?: string | null;
 }): {
   volumeId: string;
   text: string;
@@ -87,7 +92,8 @@ export function buildCommentSubmitPayload(args: {
  base.region = args.region.region;
  return base;
   }
-  base.entryId = args.entryId;
+  if (args.parentId && args.parentPageId) base.pageId = args.parentPageId;
+  else base.entryId = args.entryId;
   return base;
 }
 
@@ -107,6 +113,7 @@ export function InlineCommentComposer({
   region,
   entryId,
   parentId,
+  parentPageId,
   volumeId,
   onCreated,
   onCancel,
@@ -148,6 +155,7 @@ export function InlineCommentComposer({
  entryId,
  region,
  parentId,
+ parentPageId,
  });
  fetcher.submit(payload as unknown as Record<string, string>, {
  method: "POST",
@@ -198,7 +206,7 @@ export function InlineCommentComposer({
  />
  {serverError && (
  <p className="text-xs text-indigo">
- {t("viewer:comment_prompt.error_server")}
+ {t(accessRefusalKey(serverError) ?? "viewer:comment_prompt.error_server")}
  </p>
  )}
  <div className="flex items-center justify-end gap-2">
@@ -224,3 +232,4 @@ export function InlineCommentComposer({
   );
 }
 
+// @version v0.12.0

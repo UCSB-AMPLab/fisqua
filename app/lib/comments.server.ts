@@ -5,14 +5,44 @@
  * thread API and the comment-aware surfaces. It handles creating,
  * editing, resolving, and deleting comment threads, anchoring threads
  * to entries or regions, and joining denormalised author display
- * names so the UI renders without follow-up queries.
+ * names so the UI renders without follow-up queries. Deleting a root
+ * comment takes its replies with it, only those in the same workspace;
+ * a caller that checked the replies first passes their ids, and then
+ * only those go, in one batch with the root (their ids in parts of at
+ * most ninety, under D1's limit on bound values), so a reply added after
+ * the check stays.
  *
- * @version v0.4.2
+ * Each write takes the guards of the access it was allowed on (`held`,
+ * from `composeAccessHeld` in `./privilege-guards.server.ts`) and is one
+ * batch with them, so a role taken away since it was checked refuses the
+ * write and nothing changes. A comment written with a move that has just
+ * passed its own guards takes none.
+ *
+ * This module changes only the comments of the volume surfaces: on an
+ * entry, a page or a page flag, which all have a `volume_id`. The
+ * comments on tasks (`./tasks/task-comments.server.ts`) and on records
+ * (`./record-threads.server.ts`) have none, and are refused here.
+ *
+ * @version v0.12.0
  */
-import { and, eq, isNull, or } from "drizzle-orm";
+import { and, eq, isNull, not, or, inArray, sql } from "drizzle-orm";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
+import type { BatchItem } from "drizzle-orm/batch";
 import { comments, users, volumes } from "../db/schema";
-import type { WorkflowRole } from "./workflow";
+import type { CommentAuthorRole } from "./validation/enums";
+
+/** Runs a write in one batch after the guards of the access it was allowed on, and gives its result. */
+async function writeHeld(db: DrizzleD1Database<any>, held: readonly BatchItem<"sqlite">[], write: BatchItem<"sqlite">): Promise<any> {
+  return (await db.batch([...held, write] as [BatchItem<"sqlite">])).at(-1);
+}
+
+/**
+ * Whether a comment answers one on a page of its own volume and
+ * workspace, and so is read with it wherever it is stored. A reply that
+ * names a comment of another volume or workspace stays where it is
+ * stored.
+ */
+export const answersPin = sql`EXISTS (SELECT 1 FROM comments p WHERE p.id = ${comments.parentId} AND p.page_id IS NOT NULL AND p.volume_id = ${comments.volumeId} AND p.tenant_id IS ${comments.tenantId})`;
 
 /**
  * Image-region coordinates on a page-targeted comment.
@@ -72,6 +102,11 @@ function clamp01(n: number): number {
  * Throws a 400 `Response` if the `target.kind` field is not one of the
  * three recognised values -- a runtime belt-and-braces guard alongside
  * the DB-level CHECK constraint.
+ *
+ * A thread is a first comment and one level of replies on one entry,
+ * page or flag: a `parentId` that is not the first comment of such a
+ * thread on the same target, still there, is refused with a 400, the
+ * same whether or not a comment has that id.
  */
 export async function createComment(
   db: DrizzleD1Database<any>,
@@ -80,9 +115,10 @@ export async function createComment(
  volumeId: string;
  parentId: string | null;
  authorId: string;
- authorRole: WorkflowRole;
+ authorRole: CommentAuthorRole | null;
  text: string;
-  }
+  },
+  held: readonly BatchItem<"sqlite">[] = [],
 ): Promise<{ id: string }> {
   const id = crypto.randomUUID();
   const now = Date.now();
@@ -133,7 +169,24 @@ export async function createComment(
  }
   }
 
-  await db.insert(comments).values({
+  if (data.parentId) {
+    const parent = await db
+      .select({ id: comments.id })
+      .from(comments)
+      .where(
+        and(
+          eq(comments.id, data.parentId),
+          isNull(comments.parentId),
+          isNull(comments.deletedAt),
+          eq(comments.volumeId, data.volumeId),
+          entryId ? eq(comments.entryId, entryId) : pageId ? eq(comments.pageId, pageId) : eq(comments.qcFlagId, qcFlagId ?? ""),
+        ),
+      )
+      .get();
+    if (!parent) throw new Response("A reply goes under the first comment of a thread on the same target", { status: 400 });
+  }
+
+  await writeHeld(db, held, db.insert(comments).values({
  id,
  tenantId,
  volumeId: data.volumeId,
@@ -150,7 +203,7 @@ export async function createComment(
  text: data.text,
  createdAt: now,
  updatedAt: now,
-  });
+  }));
 
   return { id };
 }
@@ -164,6 +217,9 @@ export async function createComment(
  * without a second query. For entry-targeted rows these columns are
  * always NULL but the explicit projection keeps the return shape
  * uniform across the three sibling helpers.
+ *
+ * A reply to a comment on a page is that page's (`getCommentsForPage`),
+ * also when it is stored on the entry, as those written before 0.12.0 are.
  */
 export async function getCommentsForEntry(
   db: DrizzleD1Database<any>,
@@ -195,10 +251,11 @@ export async function getCommentsForEntry(
  resolvedBy: comments.resolvedBy,
  authorEmail: users.email,
  authorName: users.name,
+ authorPronouns: users.pronouns,
  })
  .from(comments)
  .leftJoin(users, eq(comments.authorId, users.id))
- .where(and(eq(comments.entryId, entryId), isNull(comments.deletedAt)))
+ .where(and(eq(comments.entryId, entryId), isNull(comments.deletedAt), not(answersPin)))
  .orderBy(comments.createdAt)
  .all();
 }
@@ -235,10 +292,11 @@ export async function getCommentsForPage(
  resolvedBy: comments.resolvedBy,
  authorEmail: users.email,
  authorName: users.name,
+ authorPronouns: users.pronouns,
  })
  .from(comments)
  .leftJoin(users, eq(comments.authorId, users.id))
- .where(and(eq(comments.pageId, pageId), isNull(comments.deletedAt)))
+ .where(and(or(eq(comments.pageId, pageId), and(sql`${comments.parentId} IN (SELECT p.id FROM comments p WHERE p.page_id = ${pageId})`, answersPin)), isNull(comments.deletedAt)))
  .orderBy(comments.createdAt)
  .all();
 }
@@ -275,6 +333,7 @@ export async function getCommentsForQcFlag(
  resolvedBy: comments.resolvedBy,
  authorEmail: users.email,
  authorName: users.name,
+ authorPronouns: users.pronouns,
  })
  .from(comments)
  .leftJoin(users, eq(comments.authorId, users.id))
@@ -321,13 +380,14 @@ export async function getCommentsForVolume(
  resolvedBy: comments.resolvedBy,
  authorEmail: users.email,
  authorName: users.name,
+ authorPronouns: users.pronouns,
  })
  .from(comments)
  .leftJoin(users, eq(comments.authorId, users.id))
  .where(and(eq(comments.volumeId, volumeId), isNull(comments.deletedAt)))
  .orderBy(comments.createdAt)
  .all();
-  // The eq(volume_id) filter makes decision comments (volume_id NULL)
+  // The eq(volume_id) filter makes comments on decisions and records (volume_id NULL)
   // unmatchable, so the column is non-null in every row — assert what
   // the WHERE clause already proved.
   return rows.map((r) => ({ ...r, volumeId: r.volumeId as string }));
@@ -364,6 +424,7 @@ export async function updateCommentRegion(
  regionW?: number;
  regionH?: number;
   },
+  held: readonly BatchItem<"sqlite">[] = [],
 ): Promise<{
   pageId: string | null;
   entryId: string | null;
@@ -394,9 +455,9 @@ export async function updateCommentRegion(
   if (!comment) {
  throw new Response("Comment not found", { status: 404 });
   }
-  // Decision comments (volume_id NULL) are ruled through the queue,
-  // never mutated from the volume-side surface — indistinguishable
-  // from absent here.
+  // A comment with no volume is on a decision, a record of the catalogue
+  // or a task. Each has its own surface and its own rules, so none is
+  // changed from here: a 404, as for one that does not exist.
   if (comment.volumeId === null) {
  throw new Response("Comment not found", { status: 404 });
   }
@@ -420,7 +481,8 @@ export async function updateCommentRegion(
  );
   }
 
-  await db
+  await writeHeld(db, held,
+ db
  .update(comments)
  .set({
  regionX: region.regionX,
@@ -429,7 +491,7 @@ export async function updateCommentRegion(
  regionH: region.regionH ?? null,
  updatedAt: Date.now(),
  })
- .where(eq(comments.id, commentId));
+ .where(eq(comments.id, commentId)));
 
   return {
  pageId: comment.pageId,
@@ -467,7 +529,8 @@ export async function updateCommentBody(
   db: DrizzleD1Database<any>,
   commentId: string,
   userId: string,
-  newText: string
+  newText: string,
+  held: readonly BatchItem<"sqlite">[] = [],
 ): Promise<{
   pageId: string | null;
   entryId: string | null;
@@ -499,9 +562,9 @@ export async function updateCommentBody(
  throw new Response("Comment not found", { status: 404 });
   }
 
-  // Decision comments (volume_id NULL) are ruled through the queue,
-  // never mutated from the volume-side surface — indistinguishable
-  // from absent here.
+  // A comment with no volume is on a decision, a record of the catalogue
+  // or a task. Each has its own surface and its own rules, so none is
+  // changed from here: a 404, as for one that does not exist.
   if (comment.volumeId === null) {
  throw new Response("Comment not found", { status: 404 });
   }
@@ -522,10 +585,11 @@ export async function updateCommentBody(
 
   if (changed) {
  const now = Date.now();
- await db
+ await writeHeld(db, held,
+ db
  .update(comments)
  .set({ text: trimmed, editedAt: now, updatedAt: now })
- .where(eq(comments.id, commentId));
+ .where(eq(comments.id, commentId)));
   }
 
   return {
@@ -562,11 +626,23 @@ export async function updateCommentBody(
  * @throws Response(403) when the caller is neither author nor lead.
  * @throws Response(410) when the comment is already soft-deleted.
  */
+/** At most this many reply ids are bound in one statement (D1 takes 100 values). */
+const REPLY_CHUNK = 90;
+
 export async function softDeleteComment(
   db: DrizzleD1Database<any>,
   commentId: string,
   userId: string,
-  isLead: boolean
+  isLead: boolean,
+  /** The request's workspace; the cascade touches only replies in it. */
+  tenantId?: string,
+  /**
+   * When given, the cascade touches only these replies (the ones the
+   * caller checked), written in one batch with the root's deletion, so a
+   * reply added after the check stays.
+   */
+  onlyReplies?: readonly string[],
+  held: readonly BatchItem<"sqlite">[] = [],
 ): Promise<{
   cascadedCount: number;
   parentId: string | null;
@@ -577,6 +653,7 @@ export async function softDeleteComment(
   const [comment] = await db
  .select({
  authorId: comments.authorId,
+ tenantId: comments.tenantId,
  parentId: comments.parentId,
  pageId: comments.pageId,
  entryId: comments.entryId,
@@ -592,9 +669,9 @@ export async function softDeleteComment(
  throw new Response("Comment not found", { status: 404 });
   }
 
-  // Decision comments (volume_id NULL) are ruled through the queue,
-  // never mutated from the volume-side surface — indistinguishable
-  // from absent here.
+  // A comment with no volume is on a decision, a record of the catalogue
+  // or a task. Each has its own surface and its own rules, so none is
+  // changed from here: a 404, as for one that does not exist.
   if (comment.volumeId === null) {
  throw new Response("Comment not found", { status: 404 });
   }
@@ -616,23 +693,50 @@ export async function softDeleteComment(
   // whose parent_id points back at it. The AND isNull(deletedAt) guard
   // keeps the update idempotent if a concurrent delete already
   // soft-deleted some replies.
+  // Replies count only in the workspace: the request's, else the root's.
+  const workspace = tenantId ?? comment.tenantId;
+  const sameWorkspace = workspace ? eq(comments.tenantId, workspace) : isNull(comments.tenantId);
   const where = isRoot
  ? and(
  isNull(comments.deletedAt),
- or(eq(comments.id, commentId), eq(comments.parentId, commentId))
+ or(eq(comments.id, commentId), and(eq(comments.parentId, commentId), sameWorkspace))
  )
  : and(isNull(comments.deletedAt), eq(comments.id, commentId));
 
-  const result: any = await db
+  let cascadedCount = 0;
+  if (isRoot && onlyReplies !== undefined) {
+    const set = { deletedAt: now, deletedBy: userId, updatedAt: now };
+    const root = db.update(comments).set(set).where(and(isNull(comments.deletedAt), eq(comments.id, commentId)));
+    if (onlyReplies.length === 0) {
+      await writeHeld(db, held, root);
+    } else {
+      // The reply ids go in parts of at most REPLY_CHUNK, so no statement
+      // binds more values than D1 takes; all in the root's batch.
+      const parts = [];
+      for (let i = 0; i < onlyReplies.length; i += REPLY_CHUNK) {
+        parts.push(
+          db
+            .update(comments)
+            .set(set)
+            .where(and(isNull(comments.deletedAt), eq(comments.parentId, commentId), sameWorkspace, inArray(comments.id, onlyReplies.slice(i, i + REPLY_CHUNK)))),
+        );
+      }
+      const replies: any[] = (await db.batch([...held, root, ...parts] as any)).slice(held.length + 1);
+      cascadedCount = replies.reduce((n: number, r: any) => n + Number(r?.meta?.changes ?? r?.changes ?? 0), 0);
+    }
+  } else {
+    const result: any = await writeHeld(db, held,
+ db
  .update(comments)
  .set({ deletedAt: now, deletedBy: userId, updatedAt: now })
- .where(where);
+ .where(where));
 
-  // D1 returns `{ meta: { changes } }` on run-equivalent paths. Fall
-  // back to 0 when the driver doesn't expose a changes count -- callers
-  // treat cascadedCount as best-effort, not load-bearing.
-  const affected = Number(result?.meta?.changes ?? result?.changes ?? 0);
-  const cascadedCount = isRoot ? Math.max(0, affected - 1) : 0;
+    // D1 returns `{ meta: { changes } }` on run-equivalent paths. Fall
+    // back to 0 when the driver doesn't expose a changes count -- callers
+    // treat cascadedCount as best-effort, not load-bearing.
+    const affected = Number(result?.meta?.changes ?? result?.changes ?? 0);
+    cascadedCount = isRoot ? Math.max(0, affected - 1) : 0;
+  }
 
   return {
  cascadedCount,
@@ -663,7 +767,8 @@ export async function resolveComment(
   db: DrizzleD1Database<any>,
   commentId: string,
   userId: string,
-  resolved: boolean
+  resolved: boolean,
+  held: readonly BatchItem<"sqlite">[] = [],
 ): Promise<{
   pageId: string | null;
   entryId: string | null;
@@ -688,9 +793,9 @@ export async function resolveComment(
  throw new Response("Comment not found", { status: 404 });
   }
 
-  // Decision comments (volume_id NULL) are ruled through the queue,
-  // never mutated from the volume-side surface — indistinguishable
-  // from absent here.
+  // A comment with no volume is on a decision, a record of the catalogue
+  // or a task. Each has its own surface and its own rules, so none is
+  // changed from here: a 404, as for one that does not exist.
   if (comment.volumeId === null) {
  throw new Response("Comment not found", { status: 404 });
   }
@@ -717,14 +822,15 @@ export async function resolveComment(
   }
 
   const now = Date.now();
-  await db
+  await writeHeld(db, held,
+ db
  .update(comments)
  .set({
  resolvedAt: wantResolved ? now : null,
  resolvedBy: wantResolved ? userId : null,
  updatedAt: now,
  })
- .where(eq(comments.id, commentId));
+ .where(eq(comments.id, commentId)));
 
   return {
  pageId: comment.pageId,
@@ -734,3 +840,4 @@ export async function resolveComment(
   };
 }
 
+// @version v0.12.0

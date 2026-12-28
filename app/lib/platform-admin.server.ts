@@ -32,19 +32,21 @@
  * `users.tenant_id` is not changed and neither limits nor ranks
  * anything for a platform admin. The role-flag set is typed from the
  * `User` type itself, so a flag added there fails to compile here
- * until it is set too.
+ * until it is set too. A platform admin's standing is Reviewer in every
+ * workspace; the auth middleware sets it.
  *
- * `readIsPlatformAdmin` reads the flag for one person, and
- * `liveWorkspaces` lists every workspace a platform admin is at home
- * in, for the workspace switcher.
+ * `readIsPlatformAdmin` reads the flag for one person,
+ * `platformAdminsAmong` for many, `platformAdminsAtHome` lists those
+ * whose own workspace is the one given, and `liveWorkspaces` lists every
+ * workspace a platform admin is at home in, for the workspace switcher.
  *
  * Nothing in the app writes the flag; `scripts/commands/set-platform-admin.ts`
  * sets and clears it.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
-import { and, asc, eq, isNull } from "drizzle-orm";
+import { and, asc, eq, isNull, sql } from "drizzle-orm";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import type { Tenant, User } from "../context";
 import { tenants, users } from "../db/schema";
@@ -63,7 +65,6 @@ const EVERY_ROLE_FLAG: { [K in RoleFlagKey]: true } = {
   isCollabAdmin: true,
   isArchiveUser: true,
   isUserManager: true,
-  isCataloguer: true,
   isRecordsAdmin: true,
   isAuthoritiesAdmin: true,
   isImportsAdmin: true,
@@ -112,6 +113,30 @@ export async function readIsPlatformAdmin(
   return row?.isPlatformAdmin === true;
 }
 
+/** Those of `userIds` whose row has the platform-admin flag, in one read. */
+export async function platformAdminsAmong(db: DrizzleD1Database<any>, userIds: readonly string[]): Promise<Set<string>> {
+  const rows = await db
+    .select({ id: users.id })
+    .from(users)
+    .where(and(sql`${users.id} IN (SELECT value FROM json_each(${JSON.stringify(userIds)}))`, eq(users.isPlatformAdmin, true)))
+    .all();
+  return new Set(rows.map((r) => r.id));
+}
+
+/**
+ * The platform admins whose own workspace is `tenantId`. No index serves
+ * the flag or the workspace, so the read goes through the people; only a
+ * page that offers people to its admins asks it.
+ */
+export async function platformAdminsAtHome(db: DrizzleD1Database<any>, tenantId: string): Promise<string[]> {
+  const rows = await db
+    .select({ id: users.id })
+    .from(users)
+    .where(and(eq(users.tenantId, tenantId), eq(users.isPlatformAdmin, true)))
+    .all();
+  return rows.map((r) => r.id);
+}
+
 /** Every workspace a platform admin is at home in: kind `tenant`, not disabled. */
 export async function liveWorkspaces(
   db: DrizzleD1Database<any>,
@@ -124,4 +149,4 @@ export async function liveWorkspaces(
     .all();
 }
 
-// @version v0.9.0
+// @version v0.12.0

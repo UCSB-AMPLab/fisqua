@@ -4,9 +4,10 @@
  * This component renders the breadcrumb and the title and action row that
  * the two authority detail editors (`entities.$id`, `places.$id`) share.
  * Both show the same breadcrumb (root link, chevron, current record) and
- * the same title row (serif h1 plus the merge/split/edit/delete action
- * buttons, hidden while the record is being edited or once it has been
- * merged).
+ * the same title row (serif h1, the links to the record's comments
+ * and history, and the merge/split/edit/delete action buttons). The row
+ * is hidden while the record is being edited; once the record has been
+ * merged, only the two links are left in it.
  *
  * `descriptions.$id` deliberately does NOT use these: its breadcrumb
  * renders a collapsing ancestor chain and its action row has a
@@ -21,22 +22,23 @@
  * business knowing about — the handlist picker, which carries its own
  * dialog and its own namespace. It renders FIRST, before merge, because
  * it is the one action in the row that changes nothing about the
- * record. It obeys the row's own visibility rule: while the record is
- * being edited, or once it has been merged away, the row is absent and
- * so is everything in it.
+ * record. It is absent while the record is being edited and once it has
+ * been merged away, as the action buttons are.
  *
  * Delete is disabled, with its reason as the button's title, while the
  * record has linked descriptions (the count) or the caller gives a
  * `deleteBlockedReason` (an entity others were merged into). The linked
  * descriptions take precedence.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
 import type { ReactNode } from "react";
 import { Link } from "react-router";
 import { useTranslation } from "react-i18next";
 import { ChevronRight, Pencil, Trash2, Merge, Split } from "lucide-react";
+import { CommentsLink } from "./comments-link";
+import { HistoryLink } from "./history-link";
 
 export function AdminBreadcrumb({
   rootTo,
@@ -73,6 +75,9 @@ export function AuthorityDetailHeader({
   descLinkCount,
   mergeTo,
   splitTo,
+  commentsTo,
+  openThreads,
+  historyTo,
   onEdit,
   onDelete,
   deleteBlockedReason,
@@ -86,6 +91,10 @@ export function AuthorityDetailHeader({
   descLinkCount: number;
   mergeTo: string;
   splitTo: string;
+  commentsTo: string;
+  /** The open threads the reader reads on the record; null when there is no page of comments. */
+  openThreads: number | null;
+  historyTo: string;
   onEdit: () => void;
   onDelete: () => void;
   /** Why Delete is disabled when the record has no linked descriptions; absent, it is enabled. */
@@ -101,9 +110,17 @@ export function AuthorityDetailHeader({
         {title}
       </h1>
 
+      {!isEditing && isMerged && (
+        <div className="flex gap-2">
+          <CommentsLink to={commentsTo} open={openThreads} />
+          <HistoryLink to={historyTo} />
+        </div>
+      )}
       {!isEditing && !isMerged && (
         <div className="flex gap-2">
           {extraActions}
+          <CommentsLink to={commentsTo} open={openThreads} />
+          <HistoryLink to={historyTo} />
           <Link
             to={mergeTo}
             className="inline-flex items-center gap-2 rounded-md border border-stone-200 px-4 py-2 text-sm font-semibold text-stone-700 hover:bg-stone-50"
