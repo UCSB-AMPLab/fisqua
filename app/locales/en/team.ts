@@ -3,10 +3,11 @@
  *
  * This locale namespace carries the English strings for the
  * collaborative-cataloguing team page — the cross-project member
- * table, the project-assignment dialog, and the load indicators that
- * surface active volumes and entries per cataloguer.
+ * table, the project-assignment dialog, the Set standing popover, the
+ * standings legend's counts, and the load indicators that surface
+ * active volumes and entries per person.
  *
- * @version v0.3.0
+ * @version v0.12.0
  */
 export default {
   title: "Team",
@@ -18,16 +19,8 @@ export default {
   idle: "No active assignments",
   assign_to_project: "Assign to project",
   select_project: "Select project",
-  select_role: "Select role",
   assign: "Assign",
   cancel: "Cancel",
-  role_lead: "Lead",
-  role_cataloguer: "Cataloguer",
-  role_reviewer: "Reviewer",
-  roles_legend: "Project roles",
-  role_lead_description: "Manages the project and team",
-  role_cataloguer_description: "Describes records",
-  role_reviewer_description: "Reviews and approves work",
   remove_from_project: "Remove",
   confirm_remove: "Remove {{name}} from {{project}}?",
   error_user_not_found: "User not found",
@@ -36,4 +29,15 @@ export default {
   error_membership_not_found: "Membership not found",
   success_assigned: "User assigned to project",
   success_removed: "User removed from project",
+  set_standing: "Set standing",
+  set_standing_title: "Standing of {{name}}",
+  save_standing: "Save standing",
+  standing_audited: "Fisqua records the change in this person's access history.",
+  standing_count_one: "{{count}} person",
+  standing_count_other: "{{count}} people",
+  empty_reviewer: "No one has the Reviewer standing yet.",
+  empty_volunteer: "No one has the Volunteer standing yet.",
+  success_standing_saved: "Standing saved",
 } as const;
+
+// @version v0.12.0

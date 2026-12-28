@@ -36,7 +36,7 @@
  * resolution and multi-row cases in one scope; one of the two children
  * carries the quote/comma/newline title.
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll } from "vitest";
 import { env } from "cloudflare:test";
@@ -76,7 +76,9 @@ function makeUser(overrides: Partial<User> & Pick<User, "id" | "tenantId">): Use
     isCollabAdmin: false,
     isArchiveUser: false,
     isUserManager: false,
-    isCataloguer: false,
+    standing: null,
+    standingSource: "workspace",
+    pronouns: null,
     isRecordsAdmin: false,
     isAuthoritiesAdmin: false,
     isImportsAdmin: false,
@@ -397,3 +399,5 @@ describe("canonical CSV round trip", () => {
     });
   });
 });
+
+// @version v0.12.0

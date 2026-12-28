@@ -34,12 +34,12 @@
  * overloaded (`retryD1Read`); writes get one attempt (`runD1Write`).
  * Every refusal writes a `d1_overload` log line naming the statement
  * (`user_by_session`, `tenant_by_slug`, `grant_federation`,
- * `grant_membership`, `tenant_by_id`,
+ * `grant_membership`, `tenant_by_id`, `standing`,
  * `last_active`, `grant_audit_insert`, `last_active_update`). When a
  * refusal outlasts its retries and fails the request, the root
  * `serviceBusyMiddleware` answers 503 instead of 500.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
 // --- TEMPLATE INFRASTRUCTURE --- do not modify when extending
@@ -76,6 +76,7 @@ import {
 } from "../lib/platform-admin.server";
 import { users } from "../db/schema";
 import { retryD1Read, runD1Write } from "../lib/d1-overload";
+import { loadStanding } from "../lib/standings.server";
 
 import type { MiddlewareFunction } from "react-router";
 
@@ -138,6 +139,10 @@ const IMPERSONATION_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
  *      `impersonating` is set, admitting the operator's platform-tenant
  *      user on tenant subdomains). Both are per-request; the helper stays
  *      default-deny.
+ *   6b. Load the acting person's standing in the request tenant
+ *       (`loadStanding`): a grant-holder with no row there is a
+ *       Cataloguer by the federation's default; a platform admin is a
+ *       Reviewer with no read. Attach the user with it to `userContext`.
  *   7. Attach the tenant to `tenantContext`.
  *   8. Attach the impersonation state (or null) to
  *      `impersonationContext` and the grant state (or null) to
@@ -167,7 +172,7 @@ const IMPERSONATION_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
  * session. The handoff route opts in for its own one-shot call when
  * minting the session; everything else flows through here.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 export const authMiddleware: MiddlewareFunction = async (
   { request, context },
@@ -340,6 +345,24 @@ export const authMiddleware: MiddlewareFunction = async (
     platformAdmin,
   });
 
+  // --- Standing ---
+  // The acting person's standing in the request workspace. A platform
+  // admin acts as a Reviewer with no read. Anyone else reads their row
+  // in this workspace; with no row, a grant-holder is a Cataloguer by
+  // the federation's default and anyone else has none.
+  if (platformAdmin) {
+    effectiveUser = { ...effectiveUser, standing: "reviewer", standingSource: "platform_admin" };
+  } else {
+    const { standing, source } = await retryD1Read(
+      () => loadStanding(db, tenant.id, user.id, grant !== null),
+      undefined,
+      undefined,
+      { read: "standing", request, context },
+    );
+    effectiveUser = { ...effectiveUser, standing, standingSource: source };
+  }
+  context.set(userContext, effectiveUser);
+
   context.set(tenantContext, tenant);
   context.set(
     impersonationContext,
@@ -427,4 +450,4 @@ export const authMiddleware: MiddlewareFunction = async (
   }
 };
 
-// @version v0.9.0
+// @version v0.12.0

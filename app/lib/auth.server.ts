@@ -35,7 +35,9 @@
  * role-flag snapshot that `_auth.tsx` needs to populate
  * `userContext`, with the four area-admin flags and the platform-admin
  * flag (`isPlatformAdmin`, read fresh on every request so clearing it
- * takes effect on the next one). It mirrors the shape of the `User` type defined in
+ * takes effect on the next one), and the person's pronouns. The
+ * standing it returns is none: the auth middleware sets it once it knows
+ * the request workspace. It mirrors the shape of the `User` type defined in
  * `app/context.ts` so loaders further down the tree can rely on every
  * role flag being present. The returned shape includes `tenantId`:
  * the source of truth that `authMiddleware`
@@ -44,7 +46,7 @@
  * `userContext` to scope domain-table queries. Its read is retried
  * while D1 refuses it as overloaded, as the sign-in reads are.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
 import { eq, and, isNull } from "drizzle-orm";
@@ -57,6 +59,8 @@ import {
   workspaceDefaultLocale,
 } from "./email-locale.server";
 import { retryD1Read, runD1Write, type D1Site } from "./d1-overload";
+import type { Pronouns, StandingSource } from "./people";
+import type { Standing } from "./validation/enums";
 
 /**
  * Generates a magic link for the given email address.
@@ -206,12 +210,14 @@ export async function requireUser(
   isCollabAdmin: boolean;
   isArchiveUser: boolean;
   isUserManager: boolean;
-  isCataloguer: boolean;
   isRecordsAdmin: boolean;
   isAuthoritiesAdmin: boolean;
   isImportsAdmin: boolean;
   isDigitizationAdmin: boolean;
   isPlatformAdmin: boolean;
+  standing: Standing | null;
+  standingSource: StandingSource;
+  pronouns: Pronouns | null;
   lastActiveAt: number | null;
   githubId: string | null;
 } | null> {
@@ -227,10 +233,11 @@ export async function requireUser(
     { ...site, read: "user_by_session" }
   );
 
-  if (!user) {
-    return null;
-  }
+  return user ? userOfRow(user) : null;
+}
 
+/** The person of a `users` row as a request carries them, before their standing. */
+export function userOfRow(user: typeof users.$inferSelect): NonNullable<Awaited<ReturnType<typeof requireUser>>> {
   return {
     id: user.id,
     tenantId: user.tenantId,
@@ -241,7 +248,6 @@ export async function requireUser(
     isCollabAdmin: user.isCollabAdmin as unknown as boolean,
     isArchiveUser: user.isArchiveUser as unknown as boolean,
     isUserManager: user.isUserManager as unknown as boolean,
-    isCataloguer: user.isCataloguer as unknown as boolean,
     isRecordsAdmin: user.isRecordsAdmin as unknown as boolean,
     isAuthoritiesAdmin: user.isAuthoritiesAdmin as unknown as boolean,
     isImportsAdmin: user.isImportsAdmin as unknown as boolean,
@@ -249,9 +255,14 @@ export async function requireUser(
     // Read from the row on every request, never from the session; only
     // exactly `true` counts (app/lib/platform-admin.server.ts).
     isPlatformAdmin: user.isPlatformAdmin === true,
+    // The standing depends on the request workspace, which the auth
+    // middleware resolves after this read; it sets both fields there.
+    standing: null,
+    standingSource: "workspace",
+    pronouns: user.pronouns ?? null,
     lastActiveAt: user.lastActiveAt ?? null,
     githubId: user.githubId ?? null,
   };
 }
 
-// @version v0.9.0
+// @version v0.12.0

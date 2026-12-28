@@ -2,14 +2,13 @@
  * Project Card
  *
  * This card renders one project on the member dashboard — name, short
- * description, the caller's role in the project, and the headline counts
- * (volumes / entries / open items). Clicking the card deep-links into the
+ * description, and the headline counts (volumes / entries / open
+ * items). It shows no role pill: Home is not project context. Clicking the card deep-links into the
  * project overview.
  *
- * @version v0.3.0
+ * @version v0.12.0
  */
 import { Link } from "react-router";
-import { useTranslation } from "react-i18next";
 import { ArrowRight } from "lucide-react";
 
 type ProjectCardProps = {
@@ -18,20 +17,9 @@ type ProjectCardProps = {
     name: string;
     description?: string | null;
   };
-  role: string;
 };
 
-const ROLE_BADGE_COLORS: Record<string, string> = {
-  lead: "bg-verdigris-tint text-verdigris",
-  cataloguer: "bg-indigo-tint text-indigo",
-  reviewer: "bg-verdigris-tint text-verdigris",
-  admin: "bg-indigo-tint text-indigo",
-};
-
-export function ProjectCard({ project, role }: ProjectCardProps) {
-  const { t } = useTranslation(["workflow", "dashboard"]);
-
-  const badgeColor = ROLE_BADGE_COLORS[role] || "bg-stone-100 text-stone-600";
+export function ProjectCard({ project }: ProjectCardProps) {
 
   return (
     <div className="rounded-lg border border-stone-200 bg-white p-6 transition-shadow hover:shadow-sm">
@@ -45,11 +33,6 @@ export function ProjectCard({ project, role }: ProjectCardProps) {
               {project.description}
             </p>
           )}
-          <span
-            className={`mt-3 inline-flex items-center rounded-full px-2 py-0.5 text-xs font-semibold ${badgeColor}`}
-          >
-            {t(`workflow:role.${role}`)}
-          </span>
         </div>
         <Link
           to={`/projects/${project.id}`}
@@ -62,3 +45,5 @@ export function ProjectCard({ project, role }: ProjectCardProps) {
     </div>
   );
 }
+
+// @version v0.12.0

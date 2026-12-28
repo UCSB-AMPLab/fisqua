@@ -1,33 +1,42 @@
 /**
  * Cataloguing Admin — Team
  *
- * This page is the per-project membership administration surface: which users belong to which
- * project and in which role (lead, reviewer, cataloguer). Cataloguing
- * admins, tenant admins and superadmins (`requireCollabAdmin`) can add,
- * remove, and reassign members from here; the page pairs a project
- * selector with the member table. Membership is a project role, not a
- * user flag: nothing here changes a role flag on `users`.
+ * This page is where the workspace's Cataloguing admin sees who works
+ * in collaborative cataloguing and sets each person's standing:
+ * Volunteer, Cataloguer or Reviewer, or no standing. It lists the
+ * Cataloguing admins, super admins, everyone with a standing, everyone
+ * in a project, and the people of other workspaces who reach this one
+ * through a federation grant, each with their name and pronouns, their
+ * standing as a table pill, the projects they are in (plain names: this
+ * page is not project context, so no Lead pill), and their active
+ * volumes and entries. A legend above the table explains each standing
+ * and counts the people who hold it.
+ *
+ * Each row's Set standing popover posts the standing the page showed
+ * and the one chosen (`applySetStanding`): the write lands with its
+ * `set_standing` audit row only while the stored standing is still the
+ * one shown, Volunteer is offered disabled, and refused, while the
+ * workspace's volunteers switch is off, nobody sets their own, and
+ * nobody sets one during an operator session. A grant-holder with no
+ * row in this workspace shows Cataloguer marked "Default from the
+ * federation" until a standing is saved for them.
+ *
+ * Adding a person to a project, as a member or with "Add as lead", and
+ * removing them go through `setProjectMembership`, so each change
+ * reaches the person's access history. Cataloguing admins, workspace
+ * admins and super admins (`requireCollabAdmin`) reach the page.
  *
  * Tenant attribution comes from request context, populated by
- * `authMiddleware`. Reads of `users` are filtered by `tenant.id`.
- * `project_members` carries no tenant column, so the membership list
- * and the remove action both reach the tenant through the owning
- * `projects` row and ignore memberships in other tenants' projects.
- * The action checks the work-system capability itself: the layout's
- * check runs in its loader, which does not guard a POST to this route.
+ * `authMiddleware`. `project_members` carries no tenant column, so the
+ * membership list and the remove action reach the tenant through the
+ * owning `projects` row and ignore memberships in other tenants'
+ * projects. The action checks the work-system capability itself: the
+ * layout's check runs in its loader, which does not guard a POST.
  *
- * This page was fully silent on save: the action has always returned
- * `{ ok, message }` / `{ ok: false, error }`, but nothing rendered it,
- * so assigning or removing a member produced no acknowledgement at all.
- * The fix is the page-level `SaveFeedbackBanner`, which required
- * hoisting the fetcher out of `AssignForm` and `RemoveButton` into the
- * page: those components are per-row and `AssignForm` unmounts itself
- * on submit, so a result rendered inside either of them would vanish
- * before it could be read. One fetcher shared by every row also means
- * one result region and one announcement, which is what the user
- * wants — these are sequential, one-at-a-time actions.
+ * Every row form shares one page-level fetcher and one
+ * `SaveFeedbackBanner`, so a result outlives the form that posted it.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 
 import { useState } from "react";
@@ -35,7 +44,12 @@ import { useFetcher, type FetcherWithComponents } from "react-router";
 import { useTranslation } from "react-i18next";
 import { tenantContext, userContext } from "../context";
 import { requireWorkSystem } from "../lib/tenant";
-import { PROJECT_ROLES } from "../lib/validation/enums";
+import { STANDINGS, type Standing } from "../lib/validation/enums";
+import type { Pronouns, StandingSource } from "../lib/people";
+import type { StandingShown } from "../lib/standings";
+import { standingFormKey, useShownChoice } from "../lib/shown-value";
+import { PeoplePill } from "~/components/people/people-pill";
+import { PersonName } from "~/components/people/person-name";
 import {
   SaveButton,
   SaveFeedbackBanner,
@@ -48,6 +62,12 @@ interface TeamMember {
   id: string;
   name: string | null;
   email: string;
+  pronouns: Pronouns | null;
+  /** The standing in effect here; null for none. */
+  standing: Standing | null;
+  standingSource: StandingSource;
+  /** What the Set standing popover posts as the standing it showed. */
+  standingShown: StandingShown;
   projects: { membershipId: string; projectId: string; projectName: string; role: string }[];
   activeVolumes: number;
   activeEntries: number;
@@ -58,12 +78,6 @@ interface AvailableProject {
   id: string;
   name: string;
 }
-
-const ROLE_BADGE_COLORS: Record<string, string> = {
-  lead: "bg-saffron-tint text-saffron-deep",
-  cataloguer: "bg-indigo-tint text-indigo",
-  reviewer: "bg-verdigris-tint text-verdigris",
-};
 
 export function meta(args: Route.MetaArgs) {
   return pageMeta(
@@ -76,9 +90,9 @@ export async function loader({ context }: Route.LoaderArgs) {
   // Its own work-system gate: no gate rests on the layout above.
   requireWorkSystem(context.get(tenantContext));
   const { drizzle } = await import("drizzle-orm/d1");
-  const { eq, and, inArray, isNull, sql } = await import("drizzle-orm");
+  const { eq, and, inArray, isNull, ne, sql } = await import("drizzle-orm");
   const { requireCollabAdmin } = await import("../lib/permissions.server");
-  const { users, projectMembers, projects, volumes, entries } = await import(
+  const { users, projectMembers, projects, volumes, entries, federationMemberships } = await import(
     "../db/schema"
   );
 
@@ -89,26 +103,61 @@ export async function loader({ context }: Route.LoaderArgs) {
   const env = context.cloudflare.env;
   const db = drizzle(env.DB);
 
-  // 1. Get all users who are project members or collab admins
+  // 1. The people of this workspace who work in cataloguing: Cataloguing
+  // admins, super admins, anyone with a standing, anyone in a project.
   const allUsersRaw = await db
     .select()
     .from(users)
-    .where(eq(users.tenantId, tenant.id))
+    .where(and(eq(users.tenantId, tenant.id), eq(users.isPlatformAdmin, false)))
     .all();
 
   const memberUserIds = await db
     .selectDistinct({ userId: projectMembers.userId })
     .from(projectMembers)
+    .innerJoin(projects, eq(projectMembers.projectId, projects.id))
+    .where(eq(projects.tenantId, tenant.id))
     .all();
   const memberIdSet = new Set(memberUserIds.map((m) => m.userId));
 
-  const relevantUsers = allUsersRaw.filter(
-    (u) =>
-      u.isCollabAdmin ||
-      u.isSuperAdmin ||
-      u.isCataloguer ||
-      memberIdSet.has(u.id)
-  );
+  // People of other workspaces who reach this one through a federation
+  // grant. With no row here they are Cataloguers by the federation's
+  // default.
+  const grantRows = await db
+    .select({ id: users.id, name: users.name, email: users.email, pronouns: users.pronouns })
+    .from(federationMemberships)
+    .innerJoin(users, eq(users.id, federationMemberships.userId))
+    .where(
+      and(
+        eq(federationMemberships.federationId, tenant.federationId),
+        ne(users.tenantId, tenant.id),
+        eq(users.isPlatformAdmin, false),
+      ),
+    )
+    .all();
+
+  const { loadStandings, effectiveStanding } = await import("../lib/standings.server");
+  const { actorFromContext } = await import("../lib/access-changes.server");
+  const standings = await loadStandings(db, tenant.id, [
+    ...allUsersRaw.map((u) => u.id),
+    ...grantRows.map((u) => u.id),
+  ]);
+  const shownOf = (id: string, viaGrant: boolean): StandingShown => {
+    if (!standings.has(id)) return viaGrant ? "federation_default" : "unset";
+    return standings.get(id) ?? "none";
+  };
+
+  const people = [
+    ...allUsersRaw
+      .filter(
+        (u) =>
+          u.isCollabAdmin ||
+          u.isSuperAdmin ||
+          (standings.get(u.id) ?? null) !== null ||
+          memberIdSet.has(u.id),
+      )
+      .map((u) => ({ id: u.id, name: u.name, email: u.email, pronouns: u.pronouns ?? null, viaGrant: false })),
+    ...grantRows.map((u) => ({ ...u, pronouns: u.pronouns ?? null, viaGrant: true })),
+  ];
 
   // 2. Query the project memberships in the request tenant's projects.
   // A steward's row can carry memberships in their home tenant's
@@ -126,50 +175,26 @@ export async function loader({ context }: Route.LoaderArgs) {
     .where(eq(projects.tenantId, tenant.id))
     .all();
 
-  // 3. Query volume workload per user (tenant-scoped: workload counts
-  // must reflect only the request tenant's volumes).
-  const volumeWorkload = await db
-    .select({
-      assignedTo: volumes.assignedTo,
-      count: sql<number>`COUNT(*)`,
-    })
-    .from(volumes)
-    .where(
-      and(
-        eq(volumes.tenantId, tenant.id),
-        inArray(volumes.status, ["in_progress", "sent_back"]),
-      ),
-    )
-    .groupBy(volumes.assignedTo)
-    .all();
-
-  const volumeCountMap = new Map(
-    volumeWorkload
-      .filter((v) => v.assignedTo !== null)
-      .map((v) => [v.assignedTo!, v.count])
-  );
-
-  // 4. Query entry workload per user (tenant-scoped).
-  const entryWorkload = await db
-    .select({
-      assignedDescriber: entries.assignedDescriber,
-      count: sql<number>`COUNT(*)`,
-    })
-    .from(entries)
-    .where(
-      and(
-        eq(entries.tenantId, tenant.id),
-        inArray(entries.descriptionStatus, ["assigned", "in_progress", "sent_back"]),
-      ),
-    )
-    .groupBy(entries.assignedDescriber)
-    .all();
-
-  const entryCountMap = new Map(
-    entryWorkload
-      .filter((e) => e.assignedDescriber !== null)
-      .map((e) => [e.assignedDescriber!, e.count])
-  );
+  // 3–4. Workload per person (tenant-scoped): the segmentation tasks
+  // they have started or that were sent back to them, and the
+  // description tasks they hold.
+  const { tasks } = await import("../db/schema");
+  const { DESCRIPTION_KIND, SEGMENTATION_KIND, HELD_TASK_STATES } = await import("../lib/tasks/types");
+  const workload = async (kind: string, states: readonly string[]) =>
+    new Map(
+      (
+        await db
+          .select({ assigneeId: tasks.assigneeId, count: sql<number>`COUNT(*)` })
+          .from(tasks)
+          .where(and(eq(tasks.tenantId, tenant.id), eq(tasks.kind, kind), inArray(tasks.state, [...states] as any)))
+          .groupBy(tasks.assigneeId)
+          .all()
+      )
+        .filter((r) => r.assigneeId !== null)
+        .map((r) => [r.assigneeId!, r.count] as const),
+    );
+  const volumeCountMap = await workload(SEGMENTATION_KIND, ["in_progress", "sent_back"]);
+  const entryCountMap = await workload(DESCRIPTION_KIND, HELD_TASK_STATES);
 
   // 5. Get all non-archived projects for the assign dropdown (tenant-scoped)
   const availableProjects = await db
@@ -194,14 +219,21 @@ export async function loader({ context }: Route.LoaderArgs) {
     membershipsByUser.set(m.userId, list);
   }
 
-  const teamList: TeamMember[] = relevantUsers.map((u) => {
+  const teamList: TeamMember[] = people.map((u) => {
     const userProjects = membershipsByUser.get(u.id) || [];
     const activeVolumes = volumeCountMap.get(u.id) || 0;
     const activeEntries = entryCountMap.get(u.id) || 0;
+    const shown = shownOf(u.id, u.viaGrant);
     return {
       id: u.id,
       name: u.name,
       email: u.email,
+      pronouns: u.pronouns,
+      ...(() => {
+        const { standing, source } = effectiveStanding(standings.get(u.id), u.viaGrant);
+        return { standing, standingSource: source };
+      })(),
+      standingShown: shown,
       projects: userProjects,
       activeVolumes,
       activeEntries,
@@ -217,16 +249,23 @@ export async function loader({ context }: Route.LoaderArgs) {
     return nameA.localeCompare(nameB);
   });
 
-  return { team: teamList, availableProjects };
+  return {
+    team: teamList,
+    availableProjects,
+    volunteersOn: tenant.volunteersEnabled && tenant.workSystemEnabled,
+    currentUserId: user.id,
+    operatorSession: actorFromContext(context, user).impersonationSessionId !== null,
+  };
 }
 
 export async function action({ request, context }: Route.ActionArgs) {
   const { drizzle } = await import("drizzle-orm/d1");
   const { eq, and } = await import("drizzle-orm");
-  const { z } = await import("zod");
   const { requireCollabAdmin } = await import("../lib/permissions.server");
   const { getInstance } = await import("~/middleware/i18next");
-  const { users, projectMembers, projects } = await import("../db/schema");
+  const { users, projectMembers, projects, federationMemberships } = await import("../db/schema");
+  const { setProjectMembership } = await import("../lib/access-changes.server");
+  const { applySetStanding } = await import("../lib/standings.server");
 
   const user = context.get(userContext);
   requireCollabAdmin(user);
@@ -238,25 +277,64 @@ export async function action({ request, context }: Route.ActionArgs) {
   const env = context.cloudflare.env;
   const db = drizzle(env.DB);
   const i18n = getInstance(context);
+  const { actorFromContext } = await import("../lib/access-changes.server");
+  const actor = actorFromContext(context, user);
+  const impersonation = actor.impersonationSessionId;
+  const newId = () => crypto.randomUUID();
 
   const formData = await request.formData();
   const intent = formData.get("_action") as string;
 
+  if (intent === "setStanding") {
+    const userId = formData.get("userId") as string;
+    const standingRaw = formData.get("standing") as string;
+    const shownRaw = formData.get("standingShown") as string;
+    const to = standingRaw === "none" ? null : (STANDINGS as readonly string[]).includes(standingRaw) ? (standingRaw as Standing) : undefined;
+    const shownOk =
+      ["none", "unset", "federation_default"].includes(shownRaw) || (STANDINGS as readonly string[]).includes(shownRaw);
+    if (to === undefined || !shownOk || !userId) return { ok: false };
+    if (impersonation) return { ok: false, error: i18n.t("user_admin:error_operator_no_grants") };
+    if (userId === user.id) return { ok: false, error: i18n.t("user_admin:error_own_standing") };
+
+    // The person is of this workspace, or reaches it through a grant of
+    // its federation.
+    const [home] = await db
+      .select({ id: users.id })
+      .from(users)
+      .where(and(eq(users.id, userId), eq(users.tenantId, tenant.id)))
+      .limit(1)
+      .all();
+    const [viaGrant] = home
+      ? [undefined]
+      : await db
+          .select({ id: federationMemberships.userId })
+          .from(federationMemberships)
+          .where(and(eq(federationMemberships.userId, userId), eq(federationMemberships.federationId, tenant.federationId)))
+          .limit(1)
+          .all();
+    if (!home && !viaGrant) return { ok: false, error: i18n.t("team:error_user_not_found") };
+
+    const result = await applySetStanding({
+      d1: env.DB,
+      tenant,
+      targetUserId: userId,
+      shown: shownRaw as StandingShown,
+      to,
+      actor,
+      now: Date.now(),
+      newId,
+    });
+    if (!result.ok) {
+      if (result.error === "work_system_off") throw new Response("Not Found", { status: 404 });
+      return { ok: false, error: i18n.t(`user_admin:error_${result.error}`) };
+    }
+    return { ok: true, message: i18n.t("team:success_standing_saved") };
+  }
+
   if (intent === "assignToProject") {
-    const roleSchema = z.enum(PROJECT_ROLES);
     const userId = formData.get("userId") as string;
     const projectId = formData.get("projectId") as string;
-    const roleRaw = formData.get("role") as string;
-
-    const roleResult = roleSchema.safeParse(roleRaw);
-    if (!roleResult.success) {
-      // No `error` text: neither branch is reachable from the UI (the
-      // role select is constrained to PROJECT_ROLES), so there is
-      // nothing user-meaningful to say. The feedback banner falls back
-      // to the localised "not saved" line rather than surfacing an
-      // untranslated developer string.
-      return { ok: false };
-    }
+    const role = formData.get("asLead") === "1" ? "lead" : "member";
 
     // Verify userId exists in the calling tenant
     const [targetUser] = await db
@@ -280,29 +358,18 @@ export async function action({ request, context }: Route.ActionArgs) {
       return { ok: false, error: i18n.t("team:error_project_not_found") };
     }
 
-    // Check for duplicate membership
-    const existing = await db
-      .select({ id: projectMembers.id })
-      .from(projectMembers)
-      .where(
-        and(
-          eq(projectMembers.projectId, projectId),
-          eq(projectMembers.userId, userId)
-        )
-      )
-      .limit(1)
-      .all();
-    if (existing.length > 0) {
+    const added = await setProjectMembership({
+      d1: env.DB,
+      tenantId: tenant.id,
+      targetUserId: userId,
+      change: { step: "added", projectId, role },
+      actor,
+      now: Date.now(),
+      newId,
+    });
+    if (!added) {
       return { ok: false, error: i18n.t("team:error_already_member") };
     }
-
-    await db.insert(projectMembers).values({
-      id: crypto.randomUUID(),
-      projectId,
-      userId,
-      role: roleResult.data,
-      createdAt: (Date.now() / 1000) | 0,
-    });
 
     return { ok: true, message: i18n.t("team:success_assigned") };
   }
@@ -315,7 +382,7 @@ export async function action({ request, context }: Route.ActionArgs) {
     // comes through `projects`; an id from another tenant reads as
     // not found.
     const [membership] = await db
-      .select({ id: projectMembers.id })
+      .select({ id: projectMembers.id, projectId: projectMembers.projectId, userId: projectMembers.userId, role: projectMembers.role })
       .from(projectMembers)
       .innerJoin(projects, eq(projectMembers.projectId, projects.id))
       .where(
@@ -330,9 +397,18 @@ export async function action({ request, context }: Route.ActionArgs) {
       return { ok: false, error: i18n.t("team:error_membership_not_found") };
     }
 
-    await db
-      .delete(projectMembers)
-      .where(eq(projectMembers.id, membershipId));
+    const removed = await setProjectMembership({
+      d1: env.DB,
+      tenantId: tenant.id,
+      targetUserId: membership.userId,
+      change: { step: "removed", membershipId: membership.id, projectId: membership.projectId, role: membership.role },
+      actor,
+      now: Date.now(),
+      newId,
+    });
+    if (!removed) {
+      return { ok: false, error: i18n.t("team:error_membership_not_found") };
+    }
 
     return { ok: true, message: i18n.t("team:success_removed") };
   }
@@ -383,16 +459,10 @@ function AssignForm({
         ))}
       </select>
 
-      <select
-        name="role"
-        required
-        className="rounded-lg border border-stone-200 px-2 py-1.5 font-sans text-sm focus:border-indigo focus:ring-1 focus:ring-indigo focus:outline-none"
-      >
-        <option value="">{t("select_role")}</option>
-        <option value="lead">{t("role_lead")}</option>
-        <option value="cataloguer">{t("role_cataloguer")}</option>
-        <option value="reviewer">{t("role_reviewer")}</option>
-      </select>
+      <label className="flex items-center gap-1.5 font-sans text-sm text-stone-600">
+        <input type="checkbox" name="asLead" value="1" className="h-4 w-4 rounded border-stone-200 text-indigo" />
+        {t("project:members.add_as_lead")}
+      </label>
 
       <SaveButton
         pending={assigning}
@@ -449,11 +519,112 @@ function RemoveButton({
   );
 }
 
+/** The four choices of the Set standing popover, in the ruled order. */
+const STANDING_CHOICES = [...STANDINGS, "none"] as const;
+
+function StandingPopover({
+  member,
+  volunteersOn,
+  locked,
+  fetcher,
+}: {
+  member: TeamMember;
+  volunteersOn: boolean;
+  /** Why the person's standing cannot be set here, or null. */
+  locked: string | null;
+  fetcher: FetcherWithComponents<unknown>;
+}) {
+  const { t } = useTranslation(["team", "people"]);
+  // The choice and the baseline it posts come from the same loader value
+  // (`useShownChoice`), reconciled on the person and the baseline
+  // together: a new baseline, or another person, drops an unsaved choice.
+  const [choice, , setChoice] = useShownChoice<string, Standing | "none">(
+    standingFormKey(member.id, member.standingShown),
+    member.standing ?? "none",
+  );
+  if (locked) {
+    return (
+      <span className="font-sans text-xs text-stone-400" title={locked}>
+        {t("set_standing")}
+      </span>
+    );
+  }
+  return (
+    <details className="relative inline-block text-left">
+      <summary className="cursor-pointer list-none font-sans text-xs text-stone-500 hover:text-stone-700">
+        {t("set_standing")}
+      </summary>
+      <fetcher.Form
+        method="post"
+        className="absolute right-0 z-10 mt-1 w-72 space-y-2 rounded-lg border border-stone-200 bg-white p-3 text-left shadow-sm"
+      >
+        <input type="hidden" name="_action" value="setStanding" />
+        <input type="hidden" name="userId" value={member.id} />
+        <input type="hidden" name="standingShown" value={member.standingShown} />
+        <p className="font-sans text-sm font-semibold text-indigo">
+          {t("set_standing_title", { name: member.name || member.email })}
+        </p>
+        {STANDING_CHOICES.map((option) => {
+          const off = option === "volunteer" && !volunteersOn;
+          return (
+            <label key={option} className={`flex items-start gap-2 font-sans text-sm ${off ? "opacity-60" : ""}`}>
+              <input
+                type="radio"
+                name="standing"
+                value={option}
+                checked={choice === option}
+                onChange={() => setChoice(option)}
+                disabled={off}
+                className="mt-0.5 h-4 w-4 border-stone-200 text-indigo"
+              />
+              <span className="flex flex-col">
+                <span>{t(`people:standing.${option}`, { context: member.pronouns ?? undefined })}</span>
+                {off && <span className="text-xs text-stone-500">{t("people:volunteer_off")}</span>}
+              </span>
+            </label>
+          );
+        })}
+        <p className="font-sans text-xs text-stone-500">{t("standing_audited")}</p>
+        <SaveButton
+          pending={isPendingSubmission(fetcher.state, fetcher.formData ?? undefined, "setStanding")}
+          label={t("save_standing")}
+          pendingLabel={t("common:save.saving")}
+          className="px-3 py-1.5"
+        />
+      </fetcher.Form>
+    </details>
+  );
+}
+
+/** The standings legend: each standing, what it means, and how many hold it. */
+function StandingsLegend({ team }: { team: TeamMember[] }) {
+  const { t } = useTranslation(["team", "people"]);
+  return (
+    <section className="space-y-2 rounded-lg border border-stone-200 p-4">
+      <h2 className="font-sans text-xs font-semibold uppercase tracking-wider text-stone-500">{t("people:standings_legend")}</h2>
+      <ul className="space-y-1.5">
+        {STANDINGS.map((standing) => {
+          const count = team.filter((m) => m.standing === standing).length;
+          return (
+            <li key={standing} className="flex flex-wrap items-center gap-2 font-sans text-xs text-stone-600">
+              <PeoplePill kind={standing} pronouns={null} size="table" />
+              <span>{t(`people:standing.${standing}_description`)}</span>
+              <span className="text-stone-400">
+                {count === 0 && standing !== "cataloguer" ? t(`empty_${standing}`) : t("standing_count", { count })}
+              </span>
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
+}
+
 export default function AdminCataloguingTeam({
   loaderData,
 }: Route.ComponentProps) {
-  const { team, availableProjects } = loaderData;
-  const { t } = useTranslation("team");
+  const { team, availableProjects, volunteersOn, currentUserId, operatorSession } = loaderData;
+  const { t } = useTranslation(["team", "people", "user_admin"]);
   const [assigningUserId, setAssigningUserId] = useState<string | null>(null);
   // One fetcher for every row form on the page — see the module header.
   const fetcher = useFetcher();
@@ -474,26 +645,7 @@ export default function AdminCataloguingTeam({
         }}
       />
 
-      {/* Role legend */}
-      <div className="flex flex-wrap items-center gap-3 font-sans text-xs text-stone-500">
-        <span className="font-semibold uppercase tracking-wider">
-          {t("roles_legend")}
-        </span>
-        <span className={`inline-flex items-center rounded-full px-2 py-0.5 font-semibold ${ROLE_BADGE_COLORS.lead}`}>
-          {t("role_lead")}
-        </span>
-        <span className="text-stone-500">{t("role_lead_description")}</span>
-        <span className="text-stone-300">·</span>
-        <span className={`inline-flex items-center rounded-full px-2 py-0.5 font-semibold ${ROLE_BADGE_COLORS.cataloguer}`}>
-          {t("role_cataloguer")}
-        </span>
-        <span className="text-stone-500">{t("role_cataloguer_description")}</span>
-        <span className="text-stone-300">·</span>
-        <span className={`inline-flex items-center rounded-full px-2 py-0.5 font-semibold ${ROLE_BADGE_COLORS.reviewer}`}>
-          {t("role_reviewer")}
-        </span>
-        <span className="text-stone-500">{t("role_reviewer_description")}</span>
-      </div>
+      <StandingsLegend team={team} />
 
       {team.length === 0 ? (
         <p className="font-sans text-sm text-stone-400">
@@ -508,7 +660,7 @@ export default function AdminCataloguingTeam({
                   {t("name")}
                 </th>
                 <th className="px-4 py-2.5 text-left font-sans text-xs font-medium uppercase text-stone-500">
-                  {t("email")}
+                  {t("people:standing.label")}
                 </th>
                 <th className="px-4 py-2.5 text-left font-sans text-xs font-medium uppercase text-stone-500">
                   {t("projects")}
@@ -528,31 +680,26 @@ export default function AdminCataloguingTeam({
               {team.map((member) => (
                 <tr key={member.id}>
                   <td className="px-4 py-3 font-sans text-sm font-semibold text-stone-700">
-                    {member.name || "\u2014"}
-                  </td>
-                  <td className="px-4 py-3 font-sans text-sm text-stone-500">
-                    {member.email}
+                    <PersonName name={member.name} email={member.email} pronouns={member.pronouns} />
+                    {member.name && (
+                      <span className="block font-normal text-xs text-stone-500">{member.email}</span>
+                    )}
                   </td>
                   <td className="px-4 py-3">
-                    {member.isIdle ? (
-                      <span className="font-sans text-xs text-stone-400">
-                        {t("idle")}
-                      </span>
-                    ) : member.projects.length > 0 ? (
-                      <div className="flex flex-wrap gap-1">
+                    <PeoplePill kind={member.standing ?? "none"} pronouns={member.pronouns} size="table" />
+                    {member.standingSource === "federation_default" && (
+                      <span className="mt-0.5 block font-sans text-xs text-stone-500">{t("people:federation_default")}</span>
+                    )}
+                  </td>
+                  <td className="px-4 py-3">
+                    {member.projects.length > 0 ? (
+                      <div className="flex flex-wrap gap-x-2 gap-y-1">
                         {member.projects.map((p) => (
                           <span
                             key={p.membershipId}
-                            className="inline-flex items-center gap-1"
+                            className="inline-flex items-center gap-0.5 font-sans text-sm text-stone-700"
                           >
-                            <span
-                              className={`inline-flex items-center rounded-full px-2 py-0.5 font-sans text-xs font-semibold ${ROLE_BADGE_COLORS[p.role] || "bg-stone-100 text-stone-600"}`}
-                            >
-                              {p.projectName}
-                              <span className="ml-1 font-normal opacity-70">
-                                ({t(`role_${p.role}`)})
-                              </span>
-                            </span>
+                            {p.projectName}
                             <RemoveButton
                               membershipId={p.membershipId}
                               userName={member.name || member.email}
@@ -582,7 +729,20 @@ export default function AdminCataloguingTeam({
                   <td className="px-4 py-3 text-right font-sans text-sm text-stone-700">
                     {member.activeEntries}
                   </td>
-                  <td className="px-4 py-3 text-right">
+                  <td className="space-x-3 whitespace-nowrap px-4 py-3 text-right">
+                    <StandingPopover
+                      key={standingFormKey(member.id, member.standingShown)}
+                      member={member}
+                      volunteersOn={volunteersOn}
+                      locked={
+                        member.id === currentUserId
+                          ? t("user_admin:error_own_standing")
+                          : operatorSession
+                            ? t("user_admin:error_operator_no_grants")
+                            : null
+                      }
+                      fetcher={fetcher}
+                    />
                     {assigningUserId !== member.id && (
                       <button
                         type="button"
@@ -603,4 +763,4 @@ export default function AdminCataloguingTeam({
   );
 }
 
-// @version v0.10.0
+// @version v0.12.0

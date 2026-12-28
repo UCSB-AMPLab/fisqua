@@ -16,7 +16,7 @@
  * both the row-level state and the dashboard-visible counter at
  * each lifecycle stage.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -50,7 +50,9 @@ function buildUser(overrides: {
     isCollabAdmin: false,
     isArchiveUser: false,
     isUserManager: false,
-    isCataloguer: false,
+    standing: null,
+    standingSource: "workspace",
+    pronouns: null,
     isRecordsAdmin: false,
     isAuthoritiesAdmin: false,
     isImportsAdmin: false,
@@ -108,7 +110,7 @@ async function seedFixture(db: Db) {
       id: crypto.randomUUID(),
       projectId,
       userId: catRow.id,
-      role: "cataloguer",
+      role: "member",
       createdAt: now,
     },
   ]);
@@ -234,7 +236,7 @@ describe("QC flags lifecycle - raise, list, resolve, count, activity_log", () =>
     expect(row.problemType).toBe("damaged");
 
     // Step 3 — volume overview shows openQcFlagCount = 1
-    let volumes = await getProjectVolumes(db, fx.projectId);
+    let volumes = await getProjectVolumes(db, fx.projectId, DEFAULT_TEST_TENANT_ID);
     expect(volumes).toHaveLength(1);
     expect(volumes[0].id).toBe(fx.volumeId);
     expect(volumes[0].openQcFlagCount).toBe(1);
@@ -293,7 +295,7 @@ describe("QC flags lifecycle - raise, list, resolve, count, activity_log", () =>
     expect(typeof resolvedRow.resolvedAt).toBe("number");
 
     // Step 9 — openQcFlagCount drops back to 0
-    volumes = await getProjectVolumes(db, fx.projectId);
+    volumes = await getProjectVolumes(db, fx.projectId, DEFAULT_TEST_TENANT_ID);
     expect(volumes).toHaveLength(1);
     expect(volumes[0].openQcFlagCount).toBe(0);
 
@@ -382,4 +384,4 @@ describe("QC flags lifecycle - raise, list, resolve, count, activity_log", () =>
   });
 });
 
-// @version v0.10.0
+// @version v0.12.0

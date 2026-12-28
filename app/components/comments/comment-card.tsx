@@ -4,14 +4,19 @@
  * This card is the presentational surface for one comment thread post —
  * author, timestamp, body, and, when the current user owns the comment,
  * the kebab menu with edit and delete actions. Renders the resolved badge
- * when the thread has been closed.
+ * when the thread has been closed. The author shows by name with their
+ * pronouns, or by email when they have no name; the pill beside it is
+ * the role they held when posting, in the author's current form.
  *
- * @version v0.7.0
+ * @version v0.12.0
  */
 import { useTranslation } from "react-i18next";
 import type { CommentWithAuthor } from "../../lib/description-types";
 import { useFormatters } from "../../lib/use-formatters";
 import { RegionChip } from "./region-chip";
+import { PeoplePill } from "../people/people-pill";
+import { PersonName } from "../people/person-name";
+import { isPillKind } from "../../lib/people";
 
 type CommentCardProps = {
   comment: CommentWithAuthor;
@@ -29,17 +34,6 @@ type CommentCardProps = {
   pageNumber?: number;
 };
 
-const ROLE_BADGE_STYLES: Record<string, string> = {
-  cataloguer: "bg-indigo-tint text-indigo",
-  reviewer: "bg-verdigris-tint text-verdigris",
-  lead: "bg-indigo-tint text-indigo",
-};
-
-const ROLE_I18N_KEYS: Record<string, string> = {
-  cataloguer: "roles.catalogador",
-  reviewer: "roles.revisor",
-  lead: "roles.lead",
-};
 
 /**
  * Pure predicate: should the inline RegionChip render above this
@@ -82,17 +76,15 @@ export function CommentCard({
  className={`rounded-lg p-3 ${cardBg}`}
  style={depth > 0 ? { marginLeft: `${depth * 1.5}rem` } : undefined}
  >
- {/* Header: role badge, author, timestamp */}
+ {/* Header: author with pronouns, the role held when posting, timestamp */}
  <div className="mb-1.5 flex items-center justify-between">
  <div className="flex items-center gap-2">
- <span
- className={`rounded px-2 py-0.5 font-sans text-xs font-semibold ${ROLE_BADGE_STYLES[comment.authorRole ?? ""] || ROLE_BADGE_STYLES.cataloguer}`}
- >
- {t(ROLE_I18N_KEYS[comment.authorRole ?? ""] || "roles.catalogador")}
+ <span className="font-sans text-xs text-stone-700">
+ <PersonName name={comment.authorName ?? null} email={comment.authorEmail ?? ""} pronouns={comment.authorPronouns ?? null} />
  </span>
- <span className="font-sans text-xs text-stone-500">
- {comment.authorEmail}
- </span>
+ {isPillKind(comment.authorRole) && (
+ <PeoplePill kind={comment.authorRole} pronouns={comment.authorPronouns ?? null} size="house" title={t("posted_as")} />
+ )}
  </div>
  <span className="font-sans text-xs text-stone-400">
  {relativeTime(comment.createdAt)}
@@ -128,3 +120,4 @@ export function CommentCard({
   );
 }
 
+// @version v0.12.0

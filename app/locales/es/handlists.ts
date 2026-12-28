@@ -20,7 +20,7 @@
  * handlist's name, a record's title, a reference code — is never
  * translated; it appears exactly as its owner typed it.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 export default {
   // ── La superficie ────────────────────────────────────────────────
@@ -54,7 +54,7 @@ export default {
   // ── La fila que quedó bloqueada ──────────────────────────────────
   lockedLabel: "No puedes abrirla",
   reasonAuthoritiesAdminOnly:
-    "Las listas de registros de autoridad solo las pueden abrir los administradores del espacio de trabajo, los superadministradores y los administradores de autoridades.",
+    "Las listas de registros de autoridad solo se pueden abrir con el rol de Administrador/a del espacio de trabajo, de Superadministrador/a o de Administrador/a de autoridades.",
 
   // ── Estados vacíos ───────────────────────────────────────────────
   emptyMineHeading: "Todavía no tienes listas de trabajo",

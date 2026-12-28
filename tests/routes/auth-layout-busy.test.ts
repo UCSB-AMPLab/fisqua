@@ -5,8 +5,7 @@
  * refused. The `_auth` layout's loader reads the sidebar payload: whether
  * the person holds a project membership on this workspace, what kind of
  * member they are (`memberAccess`), who they are to capture work
- * (`captureAccess`), the pending-decision counts on the duplicates
- * worklist, and the workspaces the switcher offers. The suite pins that a
+ * (`captureAccess`), the count of possible duplicates on their page, and the workspaces the switcher offers. The suite pins that a
  * page under the layout answers 503 with `Retry-After`, and writes one
  * `gave_up` line naming the read and one `service_busy_503` line, when D1
  * refuses one of those reads as overloaded on every attempt; and that it
@@ -25,7 +24,7 @@
  * reading, except in the member-access case, where a cataloguer on one
  * of the workspace's projects is asked for.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach, vi } from "vitest";
 import { env } from "cloudflare:test";
@@ -58,13 +57,11 @@ const DUPLICATES = "/admin/decisions/duplicates";
 const CASES: Case[] = [
   { read: "layout_project_membership", sql: /from "project_members" inner join "projects"/, path: "/dashboard" },
   { read: "layout_platform_admin", sql: /select "is_platform_admin" from "users"/, path: "/dashboard" },
-  { read: "layout_federation_grants", sql: /select "federation_id" from "federation_memberships"/, path: "/dashboard" },
+  { read: "layout_federation_grants", sql: /select "federation_id", "role" from "federation_memberships"/, path: "/dashboard" },
   { read: "member_federation_membership", sql: /select "id" from "federation_memberships"/, path: "/dashboard", who: "member" },
-  { read: "capture_reviewer_assignment", sql: /from "capture_qc_reviewers"/, path: "/dashboard", digitization: true },
+  { read: "capture_reviewer_assignment", sql: /FROM tasks qk\s+JOIN capture_deliveries qd/, path: "/dashboard", digitization: true },
   { read: "duplicate_badge_stored", sql: /FROM duplicate_candidates/, path: DUPLICATES },
   { read: "duplicate_badge_place_groups", sql: /GROUP BY lower/, path: DUPLICATES },
-  { read: "pending_authority_proposals", sql: /from "pending_decisions"/, path: DUPLICATES },
-  { read: "pending_vocabulary_proposals", sql: /from "vocabulary_terms"/, path: DUPLICATES },
 ];
 
 /**
@@ -149,7 +146,7 @@ async function createProjectMember(): Promise<{ id: string }> {
     .bind(projectId, DEFAULT_TEST_TENANT_ID, "Test project", user.id, now, now)
     .run();
   await env.DB.prepare(
-    "INSERT INTO project_members (id, project_id, user_id, role, created_at) VALUES (?, ?, ?, 'cataloguer', ?)",
+    "INSERT INTO project_members (id, project_id, user_id, role, created_at) VALUES (?, ?, ?, 'member', ?)",
   )
     .bind(crypto.randomUUID(), projectId, user.id, now)
     .run();
@@ -249,4 +246,4 @@ describe("a page under the signed-in layout when the layout's reads are refused"
   });
 });
 
-// @version v0.9.0
+// @version v0.12.0

@@ -21,7 +21,7 @@
  *
  * Every value here is a test value.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { drizzle } from "drizzle-orm/d1";
@@ -80,7 +80,7 @@ describe("platformAdminEffectiveUser", () => {
     const flagKeys = Object.keys(makeUserContext()).filter(
       (k) => typeof (makeUserContext() as any)[k] === "boolean",
     );
-    expect(flagKeys.length).toBeGreaterThanOrEqual(10);
+    expect(flagKeys.length).toBeGreaterThanOrEqual(9);
     for (const k of flagKeys) expect((effective as any)[k]).toBe(true);
     expect(effective.worksInEveryArea).toBeUndefined();
     expect(effective).toMatchObject({ id: "pa-1", email: "pa@test.local", name: "PA", tenantId: DEFAULT_TEST_TENANT_ID });
@@ -137,4 +137,4 @@ describe("liveWorkspaces", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.12.0

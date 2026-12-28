@@ -28,7 +28,7 @@
  * workspace and the new person; a failed one leaves none. During an
  * operator session an invitation carries no role.
  *
- * @version v0.8.0
+ * @version v0.12.0
  */
 
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
@@ -80,7 +80,9 @@ function makeUser(overrides: Partial<User> = {}): User {
     isCollabAdmin: false,
     isArchiveUser: false,
     isUserManager: false,
-    isCataloguer: false,
+    standing: null,
+    standingSource: "workspace",
+    pronouns: null,
     isRecordsAdmin: false,
     isAuthoritiesAdmin: false,
     isImportsAdmin: false,
@@ -441,7 +443,6 @@ describe("user admin invite action", () => {
     "isSuperAdmin",
     "isUserManager",
     "isCollabAdmin",
-    "isCataloguer",
     "isArchiveUser",
     "isRecordsAdmin",
     "isAuthoritiesAdmin",
@@ -786,4 +787,4 @@ describe("user admin invite action", () => {
   });
 });
 
-// @version v0.8.0
+// @version v0.12.0

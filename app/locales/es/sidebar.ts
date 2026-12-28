@@ -7,7 +7,7 @@
  * Entidades, Lugares, Repositorios, Publicar, Promover,
  * Catalogación colaborativa).
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 export default {
   search: "Buscar",
@@ -15,12 +15,17 @@ export default {
   records: "Registros",
   handlists: "Listas de trabajo",
   my_projects: "Mis proyectos",
+  my_work: "Mi trabajo",
+  work_board: "Tablero de trabajo",
+  volume_board: "Tablero de volúmenes",
+  to_review: "Por revisar",
+  open_threads: "Hilos abiertos",
   descriptions: "Descripciones",
   entities: "Entidades",
   places: "Lugares",
   repositories: "Repositorios",
   publish: "Publicar",
-  promote: "Promover",
+  promote: "Crear descripciones",
   collaborative_cataloguing: "Catalogación colaborativa",
   manage_projects: "Administrar proyectos",
   all_projects: "Todos los proyectos",
@@ -31,11 +36,11 @@ export default {
   imports: "Importaciones",
   exports: "Exportaciones",
   import_and_export: "Importación y exportación",
-  possible_duplicates: "Posibles duplicados",
-  // ES value pending — drafted separately with the decisions namespace.
-  pending_decisions: "Decisiones pendientes",
+  duplicates: "Duplicados",
+  vocabulary: "Términos propuestos",
   digitization: "Digitalización",
   capture_volumes: "Volúmenes",
+  capture_collections: "Colecciones",
   capture_qc: "Revisión de capturas",
   retakes: "Capturas por repetir",
   capture_queue: "Cola de digitalización",
@@ -56,7 +61,6 @@ export default {
   never: "Nunca",
   invite_user: "Invitar usuario",
   invite_description: "Enviar un enlace de acceso a un nuevo usuario. Podrá iniciar sesión y acceder a la plataforma.",
-  grant_collab_admin: "Otorgar rol de administrador de catalogación colaborativa",
   send_invite: "Enviar invitación",
   vocabularies: "Vocabularios",
   collapse: "Contraer menú",
@@ -65,4 +69,4 @@ export default {
   section_hide: "Ocultar la sección “{{section}}”",
 } as const;
 
-// @version v0.11.0
+// @version v0.12.0

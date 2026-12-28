@@ -6,7 +6,7 @@
  * project sections, and the all/archived project pickers the admin
  * landing page uses.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 export default {
   heading: {
@@ -23,7 +23,7 @@ export default {
     users: "Users",
     projects: "Projects",
     publish: "Publish",
-    promote: "Promote",
+    promote: "Create descriptions",
   },
   table: {
     name: "Name",
@@ -34,7 +34,6 @@ export default {
     last_active: "Last active",
     projects: "Projects",
     archived: "Archived",
-    lead: "Lead(s)",
     members: "Members",
     project: "Project",
     actions: "Actions",
@@ -91,13 +90,6 @@ export default {
     previous: "Previous",
     next: "Next",
   },
-  filter: {
-    all: "All",
-    admin: "Administrator",
-    lead: "Lead",
-    reviewer: "Reviewer",
-    cataloguer: "Cataloguer",
-  },
   confirm: {
     delete_user: "Are you sure you want to delete {{name}}? This action cannot be undone.",
   },
@@ -108,4 +100,4 @@ export default {
   },
 } as const;
 
-// @version v0.9.0
+// @version v0.12.0

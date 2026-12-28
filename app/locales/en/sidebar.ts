@@ -7,7 +7,7 @@
  * Places, Repositories, Publish, Promote, Collaborative
  * cataloguing).
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 export default {
   search: "Search",
@@ -15,12 +15,17 @@ export default {
   records: "Records",
   handlists: "Handlists",
   my_projects: "My projects",
+  my_work: "My work",
+  work_board: "Work board",
+  volume_board: "Volume board",
+  to_review: "To review",
+  open_threads: "Open threads",
   descriptions: "Descriptions",
   entities: "Entities",
   places: "Places",
   repositories: "Repositories",
   publish: "Publish",
-  promote: "Promote",
+  promote: "Create descriptions",
   collaborative_cataloguing: "Collaborative cataloguing",
   manage_projects: "Manage projects",
   all_projects: "All projects",
@@ -31,10 +36,11 @@ export default {
   imports: "Imports",
   exports: "Exports",
   import_and_export: "Import and export",
-  possible_duplicates: "Possible duplicates",
-  pending_decisions: "Pending decisions",
+  duplicates: "Duplicates",
+  vocabulary: "Proposed terms",
   digitization: "Digitization",
   capture_volumes: "Volumes",
+  capture_collections: "Collections",
   capture_qc: "Capture QC",
   retakes: "Retakes",
   capture_queue: "Digitization queue",
@@ -55,7 +61,6 @@ export default {
   never: "Never",
   invite_user: "Invite user",
   invite_description: "Send a magic link invitation to a new user. They will be able to sign in and access the platform.",
-  grant_collab_admin: "Grant collaborative cataloguing admin role",
   send_invite: "Send invitation",
   vocabularies: "Vocabularies",
   collapse: "Collapse sidebar",
@@ -64,4 +69,4 @@ export default {
   section_hide: "Hide {{section}}",
 } as const;
 
-// @version v0.11.0
+// @version v0.12.0

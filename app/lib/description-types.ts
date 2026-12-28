@@ -6,11 +6,12 @@
  * kinds, and the denormalised data the loader hands the editor
  * component.
  *
- * @version v0.4.0
+ * @version v0.12.0
  */
 
 import type { DescriptionStatus } from "./description-workflow";
 import type { ResourceTypeEs, ProjectRole } from "./validation/enums";
+import type { Pronouns } from "./people";
 
 /**
  * Entry fields relevant to the description form context.
@@ -88,6 +89,8 @@ export type Comment = {
 export type CommentWithAuthor = Comment & {
   authorEmail: string | null;
   authorName?: string | null;
+  /** The author's pronouns, which choose the Spanish form of their pill. */
+  authorPronouns?: Pronouns | null;
 };
 
 /**
@@ -156,3 +159,5 @@ export function getSectionCompletion(fields: DescriptionFields): SectionCompleti
     notes: true,
   };
 }
+
+// @version v0.12.0

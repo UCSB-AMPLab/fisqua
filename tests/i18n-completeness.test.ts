@@ -12,12 +12,14 @@
  * The recursive `extractKeys` helper walks the nested locale
  * objects and emits dot-notation paths so the diff between the two
  * bundles surfaces as a small, readable list of missing keys
- * rather than a structural-mismatch error. This file lives at the
+ * rather than a structural-mismatch error. A Spanish key in a pronoun
+ * context (`_she`, `_he`, `_they`) is satisfied in English by its base
+ * key, since English nouns do not change with a person's pronouns. This file lives at the
  * top level (not under `tests/i18n/`) because it cuts across
  * every namespace — adding a `tests/i18n/` directory would imply a
  * narrower scope.
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 import { describe, it, expect } from "vitest";
 import es from "../app/locales/es";
@@ -75,9 +77,13 @@ const NAMESPACES = [
   "descriptions_admin",
   "publish",
   "promote",
+  "headings",
+  "proposals",
+  "history",
+  "volume_board",
+  "threads",
   "no_access",
   "cataloguing_admin",
-  "pipeline",
   "team",
   "vocabularies",
   "volume_admin",
@@ -93,7 +99,17 @@ const NAMESPACES = [
   "exports",
   "capture",
   "reader",
+  "people",
+  "work",
+  "queries",
 ] as const;
+
+/**
+ * A Spanish key in a pronoun context (`_she`, `_he`, `_they`) is one
+ * form of a person noun; English nouns do not change, so it is
+ * satisfied in EN by its base key.
+ */
+const PRONOUN_CONTEXT = /_(she|he|they)$/;
 
 describe("translation completeness", () => {
   it("every key in es namespace files has a corresponding en key", () => {
@@ -106,7 +122,8 @@ describe("translation completeness", () => {
         extractKeys(en[ns] as unknown as Record<string, unknown>),
       );
       for (const key of esKeys) {
-        if (!enKeys.has(key)) {
+        const satisfied = enKeys.has(key) || (PRONOUN_CONTEXT.test(key) && enKeys.has(key.replace(PRONOUN_CONTEXT, "")));
+        if (!satisfied) {
           missing.push(`${ns}:${key}`);
         }
       }
@@ -269,4 +286,4 @@ describe("qc_flags namespace structural shape (EN)", () => {
   });
 });
 
-// @version v0.11.0
+// @version v0.12.0

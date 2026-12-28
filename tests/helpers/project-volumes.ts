@@ -21,7 +21,7 @@
  * The users the rows name are made by the caller with `createTestUser`.
  * Every value written is a test value; nothing here is archival data.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { env } from "cloudflare:test";
 import { drizzle } from "drizzle-orm/d1";
@@ -100,11 +100,32 @@ export async function holdVolume(projectId: string, volumeId: string, addedAt: n
   );
 }
 
-export async function seedMember(projectId: string, userId: string, role: "lead" | "cataloguer" | "reviewer"): Promise<void> {
+/**
+ * Adds a membership. A project role is `lead` or `member`; `cataloguer`
+ * and `reviewer` write a member row and give the person that standing in
+ * the project's workspace, unless they already have one, so a fixture
+ * written in the old roles keeps its meaning. `standing`, when given,
+ * is written for any role, again unless one is set.
+ */
+export async function seedMember(
+  projectId: string,
+  userId: string,
+  role: "lead" | "cataloguer" | "reviewer" | "member",
+  standing?: "volunteer" | "cataloguer" | "reviewer",
+): Promise<void> {
   await run(
     "INSERT INTO project_members (id, project_id, user_id, role, created_at) VALUES (?, ?, ?, ?, 1)",
-    crypto.randomUUID(), projectId, userId, role,
+    crypto.randomUUID(), projectId, userId, role === "lead" ? "lead" : "member",
   );
+  const given = standing ?? (role === "cataloguer" || role === "reviewer" ? role : undefined);
+  if (given) {
+    await run(
+      "INSERT INTO workspace_standings (tenant_id, user_id, standing, set_by, set_at) " +
+        "SELECT tenant_id, ?, ?, NULL, 1 FROM projects WHERE id = ? " +
+        "AND NOT EXISTS (SELECT 1 FROM workspace_standings ws WHERE ws.tenant_id = projects.tenant_id AND ws.user_id = ?)",
+      userId, given, projectId, userId,
+    );
+  }
 }
 
 export async function seedPage(volumeId: string, position: number, tenantId: string = DEFAULT_TEST_TENANT_ID): Promise<string> {
@@ -160,4 +181,4 @@ export async function addTestVolume(projectId: string, manifest: ParsedManifest)
   return (await db.select().from(volumes).where(eq(volumes.id, out.volumeId)).get())!;
 }
 
-// @version v0.10.0
+// @version v0.12.0

@@ -2,7 +2,9 @@
  * Account Configuration Page
  *
  * This page is the personal account preferences surface for the
- * signed-in user: display name, locale, and notification toggles.
+ * signed-in user: display name, pronouns, locale, and notification
+ * toggles. Only the person sets their pronouns, here: she/her, he/him,
+ * they/them or not set; `updateProfile` refuses any other value with 400.
  * Scoped to the caller — no
  * administrative surfaces live here. Reachable from the sidebar
  * footer and the top-bar user menu.
@@ -43,7 +45,7 @@
  * `useActionData` so the feedback states can be rendered — and
  * asserted — without standing up a live submission.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
 import { useState } from "react";
@@ -75,6 +77,7 @@ import type { Route } from "./+types/_auth.configuracion";
 // makes the compiler reject any entry that drifts from the schema enum.
 import type { DIGEST_FREQUENCIES } from "~/db/schema";
 import { pageMeta, heading } from "../lib/page-title";
+import { PRONOUNS, isPronouns, type Pronouns } from "~/lib/people";
 
 type DigestFrequency = (typeof DIGEST_FREQUENCIES)[number];
 
@@ -152,11 +155,18 @@ export async function action({ request, context }: Route.ActionArgs) {
   switch (intent) {
     case "updateProfile": {
       const name = (formData.get("name") as string || "").trim();
+      // Pronouns: one of the three choices, or empty for not set.
+      // Anything else is refused and nothing changes.
+      const pronounsRaw = (formData.get("pronouns") as string | null) ?? "";
+      if (pronounsRaw !== "" && !isPronouns(pronounsRaw)) {
+        return Response.json({ ok: false, intent: "updateProfile" }, { status: 400 });
+      }
 
       await db
         .update(users)
         .set({
           name: name || null,
+          pronouns: pronounsRaw === "" ? null : pronounsRaw,
           updatedAt: Date.now(),
         })
         .where(eq(users.id, user.id));
@@ -222,6 +232,35 @@ export async function action({ request, context }: Route.ActionArgs) {
 // ---------------------------------------------------------------------------
 // Component
 // ---------------------------------------------------------------------------
+
+/**
+ * The pronouns choice of the Profile form: she/her, he/him, they/them or
+ * not set, the stored one checked, with the line that says what Fisqua
+ * does with them.
+ */
+export function PronounsField({ value }: { value: Pronouns | null }) {
+  const { t } = useTranslation(["settings", "people"]);
+  return (
+    <fieldset>
+      <legend className="block font-sans text-xs font-medium text-indigo">{t("pronouns")}</legend>
+      <div className="mt-1 flex flex-wrap gap-4">
+        {[...PRONOUNS, ""].map((choice) => (
+          <label key={choice || "not_set"} className="flex items-center gap-1.5 font-sans text-sm text-stone-700">
+            <input
+              type="radio"
+              name="pronouns"
+              value={choice}
+              defaultChecked={(value ?? "") === choice}
+              className="h-4 w-4 border-stone-200 text-indigo focus:ring-indigo"
+            />
+            {t(`people:pronouns.${choice || "not_set"}`)}
+          </label>
+        ))}
+      </div>
+      <p className="mt-1 max-w-xl font-sans text-xs text-stone-500">{t("pronouns_hint")}</p>
+    </fieldset>
+  );
+}
 
 export default function ConfiguracionPage({
   loaderData,
@@ -300,6 +339,7 @@ export default function ConfiguracionPage({
               className="mt-1 block w-full max-w-sm rounded-lg border border-stone-200 px-3 py-2 font-sans text-sm shadow-sm focus:border-indigo focus:ring-1 focus:ring-indigo focus:outline-none"
             />
           </div>
+          <PronounsField value={user.pronouns} />
           <div>
             <span className="block font-sans text-xs font-medium text-stone-500">
               {t("email")}
@@ -413,4 +453,4 @@ export default function ConfiguracionPage({
   );
 }
 
-// @version v0.9.0
+// @version v0.12.0

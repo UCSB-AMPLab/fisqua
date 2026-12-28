@@ -13,7 +13,7 @@
  * son `tú prefieres / quieres / sabes / eres / tienes`. NUNCA usar
  * `preferís / querés / sabés / sos / tenés`.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 export default {
   brand: "Fisqua Operador",
@@ -64,11 +64,11 @@ export default {
       capabilities_legend: "Capacidades",
       quota_storage_bytes: "Cuota de almacenamiento (bytes)",
       quota_storage_help: "Opcional. Déjalo en blanco para no limitarlo.",
-      bootstrap_email: "Correo del primer superadministrador",
+      bootstrap_email: "Correo de la primera persona con el rol de Superadministrador/a",
       bootstrap_email_help:
         "Le enviaremos a esta persona un enlace mágico para iniciar sesión.",
     },
-    submit: "Crear e invitar al superadministrador",
+    submit: "Crear e invitar con el rol de Superadministrador/a",
     errors: {
       slug_taken: "Este identificador ya está en uso.",
       slug_reserved: "Este identificador está reservado.",
@@ -163,4 +163,4 @@ export default {
   },
 } as const;
 
-// @version v0.10.0
+// @version v0.12.0

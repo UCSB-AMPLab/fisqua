@@ -11,7 +11,7 @@
  * over the real locale bundles, inside `createRoutesStub`, as
  * `tests/admin/users-reach.test.tsx` does.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { describe, it, expect } from "vitest";
 import React from "react";
@@ -39,7 +39,7 @@ const user: SidebarUser = {
   isCollabAdmin: false,
   isArchiveUser: false,
   isUserManager: false,
-  isCataloguer: false,
+  standing: null,
   isRecordsAdmin: false,
   isAuthoritiesAdmin: false,
   isImportsAdmin: false,
@@ -93,4 +93,4 @@ describe("the foot of the sidebar", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.12.0

@@ -43,7 +43,7 @@
  *
  * Every value here is a test value: no real tenant or person.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -76,7 +76,7 @@ import {
   type User,
 } from "../../app/context";
 import { applyGrantEffectiveRole } from "../../app/lib/federation.server";
-import { applyRoleChanges } from "../../app/lib/access-changes.server";
+import { applyRoleChanges, setProjectMembership } from "../../app/lib/access-changes.server";
 import UserDetailPage, { action, loader, reconcileShown } from "../../app/routes/_auth.admin.users.$id";
 import { action as listAction, loader as listLoader } from "../../app/routes/_auth.admin.users";
 
@@ -216,7 +216,6 @@ const WORKSPACE_FLAGS = [
   "isImportsAdmin",
   "isDigitizationAdmin",
   "isCollabAdmin",
-  "isCataloguer",
 ] as const;
 
 const OPERATOR_SESSION: ImpersonatingState = { role: "isAdmin", sessionId: "session-op-1", lastActivityAt: T0 };
@@ -388,10 +387,10 @@ describe("the write", () => {
   });
 
   it("an unchanged flag that changed underneath still stops the save", async () => {
-    await db.update(schema.users).set({ isCataloguer: true }).where(eq(schema.users.id, target.id));
+    await db.update(schema.users).set({ isCollabAdmin: true }).where(eq(schema.users.id, target.id));
     const res = await post(admin, target.id, {
       ...roles({
-        isCataloguer: { shown: false, on: false },
+        isCollabAdmin: { shown: false, on: false },
         isRecordsAdmin: { shown: false, on: true },
       }),
     });
@@ -560,7 +559,7 @@ describe("audit rows", () => {
     await expect(env.DB.prepare("DELETE FROM audit_log WHERE id = ?").bind(row.id).run()).rejects.toThrow(/immutable/);
   });
 
-  it("records project memberships added, re-roled and removed, with the operator session when there is one", async () => {
+  it("records project memberships added, made lead and removed, with the operator session when there is one", async () => {
     const projectId = crypto.randomUUID();
     await db.insert(schema.projects).values({
       id: projectId,
@@ -570,35 +569,26 @@ describe("audit rows", () => {
       createdAt: T0,
       updatedAt: T0,
     });
-    expect(await post(admin, target.id, { _action: "assignToProject", projectId, role: "cataloguer" })).toMatchObject({ ok: true });
+    // The Team page and a project's members page write memberships
+    // through `setProjectMembership`; the user page no longer does.
+    const actorOf = (sessionId: string | null) => ({ user: admin, homeTenantId: DEFAULT_TEST_TENANT_ID, impersonationSessionId: sessionId });
+    const write = (change: Parameters<typeof setProjectMembership>[0]["change"], sessionId: string | null = null) =>
+      setProjectMembership({ d1: env.DB, tenantId: DEFAULT_TEST_TENANT_ID, targetUserId: target.id, change, actor: actorOf(sessionId), now: T0, newId: () => crypto.randomUUID() });
+    expect(await write({ step: "added", projectId, role: "member" })).toBe(true);
     const [member] = await db.select().from(schema.projectMembers).all();
-    expect(
-      await post(
-        admin,
-        target.id,
-        { _action: "changeRole", membershipId: member.id, shown_role: "cataloguer", role: "lead" },
-        { impersonation: OPERATOR_SESSION },
-      ),
-    ).toMatchObject({ ok: true });
-    // A change from a page that still showed cataloguer lands nothing:
-    // it would overwrite the lead role set meanwhile.
-    expect(
-      await post(admin, target.id, { _action: "changeRole", membershipId: member.id, shown_role: "cataloguer", role: "reviewer" }),
-    ).toMatchObject({ ok: false, error: ERR.changed });
+    expect(await write({ step: "changed", membershipId: member.id, projectId, shown: "member", role: "lead" }, OPERATOR_SESSION.sessionId)).toBe(true);
+    // A change from a page that still showed member lands nothing.
+    expect(await write({ step: "changed", membershipId: member.id, projectId, shown: "member", role: "lead" })).toBe(false);
     expect((await db.select().from(schema.projectMembers).all())[0].role).toBe("lead");
-    // A removal on a page that still showed cataloguer lands nothing.
-    expect(
-      await post(admin, target.id, { _action: "removeFromProject", membershipId: member.id, shown_role: "cataloguer" }),
-    ).toMatchObject({ ok: false, error: ERR.changed });
+    // A removal on a page that still showed member lands nothing.
+    expect(await write({ step: "removed", membershipId: member.id, projectId, role: "member" })).toBe(false);
     expect(await db.select().from(schema.projectMembers).all()).toHaveLength(1);
-    expect(
-      await post(admin, target.id, { _action: "removeFromProject", membershipId: member.id, shown_role: "lead" }),
-    ).toMatchObject({ ok: true });
+    expect(await write({ step: "removed", membershipId: member.id, projectId, role: "lead" })).toBe(true);
     expect(await db.select().from(schema.projectMembers).all()).toEqual([]);
 
     const rows = await audits(db);
     expect(rows.map((r) => [r.action, JSON.parse(r.details!), r.impersonationSessionId])).toEqual([
-      ["set_project_membership", { project_id: projectId, step: "added", role: "cataloguer" }, null],
+      ["set_project_membership", { project_id: projectId, step: "added", role: "member" }, null],
       ["set_project_membership", { project_id: projectId, step: "changed", role: "lead" }, OPERATOR_SESSION.sessionId],
       ["set_project_membership", { project_id: projectId, step: "removed", role: "lead" }, null],
     ]);
@@ -696,10 +686,28 @@ describe("the loader and the page", () => {
     await post(admin, target.id, revokeFlag("isRecordsAdmin"));
     await post(sup, target.id, federationForm("none", "steward"));
     await post(sup, target.id, federationForm("steward", "none"));
-    await post(admin, target.id, { _action: "assignToProject", projectId, role: "reviewer" });
+    // Memberships, as the Team page and a project's members page write
+    // them, and one row written before standings replaced project roles.
+    const actor = { user: admin, homeTenantId: DEFAULT_TEST_TENANT_ID, impersonationSessionId: null };
+    const write = (change: Parameters<typeof setProjectMembership>[0]["change"]) =>
+      setProjectMembership({ d1: env.DB, tenantId: DEFAULT_TEST_TENANT_ID, targetUserId: target.id, change, actor, now: Date.now(), newId: () => crypto.randomUUID() });
+    await write({ step: "added", projectId, role: "member" });
     const [member] = await db.select().from(schema.projectMembers).all();
-    await post(admin, target.id, { _action: "changeRole", membershipId: member.id, shown_role: "reviewer", role: "lead" });
-    await post(admin, target.id, { _action: "removeFromProject", membershipId: member.id, shown_role: "lead" });
+    await write({ step: "changed", membershipId: member.id, projectId, shown: "member", role: "lead" });
+    await write({ step: "removed", membershipId: member.id, projectId, role: "lead" });
+    await db.insert(schema.auditLog).values({
+      id: crypto.randomUUID(),
+      createdAt: 2_000,
+      actorUserId: admin.id,
+      actorUserIdText: admin.email,
+      actorTenantId: DEFAULT_TEST_TENANT_ID,
+      action: "set_project_membership",
+      targetTenantId: DEFAULT_TEST_TENANT_ID,
+      targetObjectKind: "user",
+      targetObjectId: target.id,
+      impersonationSessionId: null,
+      details: JSON.stringify({ project_id: projectId, step: "added", role: "reviewer" }),
+    });
 
     const data = await load(sup, target.id);
     expect(data.history.map((e: { kind: string }) => e.kind).sort()).toEqual(
@@ -710,7 +718,8 @@ describe("the loader and the page", () => {
         "federation_granted",
         "federation_revoked",
         "project_added",
-        "project_changed",
+        "project_added_member",
+        "lead_given",
         "project_removed",
       ].sort(),
     );
@@ -724,7 +733,8 @@ describe("the loader and the page", () => {
       "Federation Steward granted by Sam Super",
       "Federation Steward revoked by Sam Super",
       "Added to Project Alpha as Reviewer by Ana Admin",
-      "Role in Project Alpha changed to Lead by Ana Admin",
+      "Added to Project Alpha by Ana Admin",
+      "Made lead of Project Alpha by Ana Admin",
       "Removed from Project Alpha by Ana Admin",
     ]) {
       expect(html).toContain(line);
@@ -855,7 +865,8 @@ describe("a federation steward with no workspace flag", () => {
     expect(data.sections).toEqual(["federation"]);
     expect(data.canManageUser).toBe(false);
     expect(data.federationEditable).toEqual({ steward: false, staff: true });
-    expect(data.memberships).toEqual([]);
+    expect(data.ledProjects).toEqual([]);
+    expect(data.standing).toBeNull();
     const html = await render(data, target.id);
     expect(html).not.toContain('id="section-profile"');
     expect(html).not.toContain('name="email"');
@@ -912,4 +923,4 @@ describe("a federation steward with no workspace flag", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.12.0

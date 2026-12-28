@@ -15,7 +15,7 @@
  * insertion runs in the same batch as the project insert. The
  * cases pin both halves of the batch landing or neither.
  *
- * @version v0.8.0
+ * @version v0.12.0
  */
 import {
   describe,
@@ -59,7 +59,9 @@ describe("project creation", () => {
         isCollabAdmin: false,
         isArchiveUser: false,
         isUserManager: false,
-        isCataloguer: false,
+        standing: null,
+        standingSource: "workspace" as const,
+        pronouns: null,
         isRecordsAdmin: false,
         isAuthoritiesAdmin: false,
         isImportsAdmin: false,
@@ -81,7 +83,9 @@ describe("project creation", () => {
         isCollabAdmin: false,
         isArchiveUser: false,
         isUserManager: false,
-        isCataloguer: false,
+        standing: null,
+        standingSource: "workspace" as const,
+        pronouns: null,
         isRecordsAdmin: false,
         isAuthoritiesAdmin: false,
         isImportsAdmin: false,
@@ -145,7 +149,7 @@ describe("project creation", () => {
         id: "pm-2",
         projectId: "proj-2",
         userId: user.id,
-        role: "cataloguer",
+        role: "member",
         createdAt: now,
       });
 
@@ -275,3 +279,5 @@ describe("project creation", () => {
     });
   });
 });
+
+// @version v0.12.0

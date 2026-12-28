@@ -1,21 +1,39 @@
 /**
  * Project Members Page
  *
- * This page is the lead-only project membership editor. It lists
- * every member with their role (lead, reviewer, cataloguer), exposes
- * the invite-by-email form
- * for adding new members, and lets leads change roles or remove a
- * member. Cross-references the cataloguing admin team page so the
- * project lead can work without an admin round-trip.
+ * This page is the lead-only project membership editor. A project gives
+ * one role, Lead; everyone else in it is a member, whose work comes from
+ * the standing the workspace's Cataloguing admin set for them. Each
+ * member shows with their name and pronouns, their standing as a
+ * read-only table pill, and the Lead pill when they lead (this page is
+ * project context). A lead makes a member lead, or removes them as
+ * lead (`setLead`), and removes a member from the project; a note under
+ * the table says where standings are set.
  *
- * @version v0.10.0
+ * The add form lists only people of this workspace who hold a standing
+ * and are not members yet, each as `Name (pronouns)`, with one line
+ * that explains why and links to the Team page, and an "Add as lead"
+ * checkbox. The action refuses a person without a standing, whatever
+ * the form says, with 400.
+ *
+ * Every membership change goes through `setProjectMembership`, so it
+ * lands with its `set_project_membership` audit row and reaches the
+ * person's access history; `setLead` posts the role the page showed
+ * (`shown_role`) and lands only while the membership still holds it.
+ * Leads (or admins) reach the page (`requireProjectRole`); the audit
+ * rows name the acting user (`actorFromContext`).
+ *
+ * @version v0.12.0
  */
 
-import { Form, useActionData, useFetcher } from "react-router";
+import { Link, useActionData, useFetcher } from "react-router";
+import { Trans, useTranslation } from "react-i18next";
 import { requireWorkSystem } from "../lib/tenant";
-import { useTranslation } from "react-i18next";
 import { userContext, tenantContext } from "../context";
-import { PROJECT_ROLES, type ProjectRole } from "../lib/validation/enums";
+import type { ProjectRole, Standing } from "../lib/validation/enums";
+import { pronounContext, type Pronouns } from "../lib/people";
+import { PeoplePill } from "~/components/people/people-pill";
+import { PersonName, personLabel } from "~/components/people/person-name";
 import type { Route } from "./+types/_auth.projects.$id.members";
 import { pageMeta, heading, projectName } from "../lib/page-title";
 
@@ -24,7 +42,9 @@ type MemberRow = {
   userId: string;
   email: string;
   name: string | null;
-  role: string;
+  pronouns: Pronouns | null;
+  role: ProjectRole;
+  standing: Standing | null;
 };
 
 export function meta(args: Route.MetaArgs) {
@@ -39,9 +59,10 @@ export async function loader({ params, context }: Route.LoaderArgs) {
   // Its own work-system gate: no gate rests on the layout above.
   requireWorkSystem(context.get(tenantContext));
   const { drizzle } = await import("drizzle-orm/d1");
-  const { eq, and } = await import("drizzle-orm");
+  const { eq } = await import("drizzle-orm");
   const { requireProjectRole } = await import("../lib/permissions.server");
   const { getProject } = await import("../lib/projects.server");
+  const { loadEffectiveStandings } = await import("../lib/standings.server");
   const { users, projectMembers } = await import("../db/schema");
 
   const user = context.get(userContext);
@@ -65,25 +86,39 @@ export async function loader({ params, context }: Route.LoaderArgs) {
       role: projectMembers.role,
       email: users.email,
       name: users.name,
+      pronouns: users.pronouns,
     })
     .from(projectMembers)
     .innerJoin(users, eq(projectMembers.userId, users.id))
     .where(eq(projectMembers.projectId, params.id))
     .all();
 
-  // Load this tenant's registered users (for the add-member picker).
-  // Unscoped, this select hands every project lead on the platform the
-  // name and email address of every account on it.
+  // This tenant's people, for the add-member picker. Unscoped, this
+  // select hands every project lead on the platform the name and email
+  // address of every account on it.
   const allUsers = await db
-    .select({ id: users.id, name: users.name, email: users.email })
+    .select({ id: users.id, name: users.name, email: users.email, pronouns: users.pronouns })
     .from(users)
     .where(eq(users.tenantId, tenant.id))
     .all();
 
+  const standings = await loadEffectiveStandings(db, tenant, [
+    ...memberRows.map((m) => m.userId),
+    ...allUsers.map((u) => u.id),
+  ]);
+  const memberIds = new Set(memberRows.map((m) => m.userId));
+
   return {
     project,
-    members: memberRows as MemberRow[],
-    allUsers,
+    members: memberRows.map((m) => ({
+      ...m,
+      pronouns: m.pronouns ?? null,
+      standing: standings.get(m.userId) ?? null,
+    })) as MemberRow[],
+    // Only people with a standing can be added.
+    availableUsers: allUsers
+      .filter((u) => !memberIds.has(u.id) && (standings.get(u.id) ?? null) !== null)
+      .map((u) => ({ id: u.id, name: u.name, email: u.email, pronouns: u.pronouns ?? null })),
     currentUserId: user.id,
   };
 }
@@ -93,6 +128,8 @@ export async function action({ request, params, context }: Route.ActionArgs) {
   const { eq, and } = await import("drizzle-orm");
   const { requireProjectRole } = await import("../lib/permissions.server");
   const { getInstance } = await import("~/middleware/i18next");
+  const { setProjectMembership } = await import("../lib/access-changes.server");
+  const { loadEffectiveStandings } = await import("../lib/standings.server");
   const { projectMembers, users } = await import("../db/schema");
 
   const user = context.get(userContext);
@@ -106,27 +143,36 @@ export async function action({ request, params, context }: Route.ActionArgs) {
 
   await requireProjectRole(db, tenant.id, user.id, params.id, ["lead"], user.isAdmin);
 
+  const { actorFromContext } = await import("../lib/access-changes.server");
+  const actor = actorFromContext(context, user);
+  const newId = () => crypto.randomUUID();
+
   const formData = await request.formData();
   const intent = formData.get("_action") as string;
 
+  /**
+   * Resolve a membership id from the form to a row of THIS project: a
+   * membership id alone is not scoped to anything.
+   */
+  async function membershipOfProject(membershipId: string) {
+    const [row] = await db
+      .select({ id: projectMembers.id, userId: projectMembers.userId, role: projectMembers.role })
+      .from(projectMembers)
+      .where(and(eq(projectMembers.id, membershipId), eq(projectMembers.projectId, params.id)))
+      .limit(1)
+      .all();
+    return row;
+  }
+
   if (intent === "addMember") {
     const userId = (formData.get("userId") as string)?.trim();
-    const role = formData.get("role") as string;
-
     if (!userId) {
       return { ok: false, error: i18n.t("admin:error.user_not_found") };
     }
 
-    const validRoles: readonly string[] = PROJECT_ROLES;
-    if (!validRoles.includes(role)) {
-      return { ok: false, error: i18n.t("project:error.role_required") };
-    }
-
     // Verify the user exists WITHIN this tenant. A bare PK read lets a
     // lead bind a foreign-tenant account to their project, and that
-    // membership then satisfies every project-role guard downstream —
-    // a durable cross-tenant grant made outside the federation
-    // mechanism, with no audit trail.
+    // membership then satisfies every project-role guard downstream.
     const [targetUser] = await db
       .select({ id: users.id, email: users.email })
       .from(users)
@@ -137,109 +183,96 @@ export async function action({ request, params, context }: Route.ActionArgs) {
       return { ok: false, error: i18n.t("admin:error.user_not_found") };
     }
 
-    // Check for duplicate membership
-    const existing = await db
-      .select({ id: projectMembers.id })
-      .from(projectMembers)
-      .where(
-        and(
-          eq(projectMembers.projectId, params.id),
-          eq(projectMembers.userId, targetUser.id)
-        )
-      )
-      .limit(1)
-      .all();
-    if (existing.length > 0) {
-      return { ok: false, error: i18n.t("admin:error.duplicate_email") };
+    // Only a person with a standing in this workspace is added.
+    const standing = (await loadEffectiveStandings(db, tenant, [targetUser.id])).get(targetUser.id) ?? null;
+    if (standing === null) {
+      throw new Response("Bad Request", { status: 400 });
     }
 
-    await db.insert(projectMembers).values({
-      id: crypto.randomUUID(),
-      projectId: params.id,
-      userId: targetUser.id,
-      role: role as ProjectRole,
-      createdAt: (Date.now() / 1000) | 0,
+    const added = await setProjectMembership({
+      d1: env.DB,
+      tenantId: tenant.id,
+      targetUserId: targetUser.id,
+      change: { step: "added", projectId: params.id, role: formData.get("asLead") === "1" ? "lead" : "member" },
+      actor,
+      now: Date.now(),
+      newId,
     });
+    if (!added) {
+      return { ok: false, error: i18n.t("admin:error.duplicate_email") };
+    }
 
     return { ok: true, message: i18n.t("project:error.member_added", { email: targetUser.email }) };
   }
 
-  if (intent === "changeMemberRole") {
+  if (intent === "setLead") {
     const membershipId = formData.get("membershipId") as string;
-    const role = formData.get("role") as string;
-
-    if (!membershipId) {
-      return { ok: false, error: "Missing membership ID" };
+    const shown = formData.get("shown_role") as string;
+    const to: ProjectRole = formData.get("lead") === "1" ? "lead" : "member";
+    if (!membershipId || (shown !== "lead" && shown !== "member")) {
+      return { ok: false, error: i18n.t("project:error.unknown_action") };
     }
-
-    const validRoles: readonly string[] = PROJECT_ROLES;
-    if (!validRoles.includes(role)) {
-      return { ok: false, error: i18n.t("project:error.role_required") };
+    const membership = await membershipOfProject(membershipId);
+    if (!membership) {
+      return { ok: false, error: i18n.t("team:error_membership_not_found") };
     }
-
-    // Compound predicate: a membership id alone is not scoped to
-    // anything. Keyed on the id only, a lead who learns a membership
-    // UUID from another project (or another tenant) can promote its
-    // holder. The projectId term ties the write to the project this
-    // request was authorised against.
-    await db
-      .update(projectMembers)
-      .set({ role: role as ProjectRole })
-      .where(
-        and(
-          eq(projectMembers.id, membershipId),
-          eq(projectMembers.projectId, params.id)
-        )
-      );
-
+    if (shown === to) return { ok: false, error: i18n.t("user_admin:error_roles_changed") };
+    const changed = await setProjectMembership({
+      d1: env.DB,
+      tenantId: tenant.id,
+      targetUserId: membership.userId,
+      change: { step: "changed", membershipId: membership.id, projectId: params.id, shown, role: to },
+      actor,
+      now: Date.now(),
+      newId,
+    });
+    if (!changed) {
+      return { ok: false, error: i18n.t("user_admin:error_roles_changed") };
+    }
     return { ok: true };
   }
 
   if (intent === "removeMember") {
     const membershipId = formData.get("membershipId") as string;
     if (!membershipId) {
-      return { ok: false, error: "Missing membership ID" };
+      return { ok: false, error: i18n.t("project:error.unknown_action") };
     }
-
-    // Same compound predicate as the role change, for the same reason.
-    await db
-      .delete(projectMembers)
-      .where(
-        and(
-          eq(projectMembers.id, membershipId),
-          eq(projectMembers.projectId, params.id)
-        )
-      );
-
+    const membership = await membershipOfProject(membershipId);
+    if (!membership) {
+      return { ok: false, error: i18n.t("team:error_membership_not_found") };
+    }
+    const removed = await setProjectMembership({
+      d1: env.DB,
+      tenantId: tenant.id,
+      targetUserId: membership.userId,
+      change: { step: "removed", membershipId: membership.id, projectId: params.id, role: membership.role },
+      actor,
+      now: Date.now(),
+      newId,
+    });
+    if (!removed) {
+      return { ok: false, error: i18n.t("user_admin:error_roles_changed") };
+    }
     return { ok: true };
   }
 
   return { ok: false, error: i18n.t("project:error.unknown_action") };
 }
 
-const ROLE_BADGE_COLORS: Record<string, string> = {
-  lead: "bg-verdigris-tint text-verdigris",
-  cataloguer: "bg-indigo-tint text-indigo",
-  reviewer: "bg-verdigris-tint text-verdigris",
-};
-
 export default function ProjectMembers({ loaderData }: Route.ComponentProps) {
-  const { members, allUsers, currentUserId } = loaderData;
+  const { members, availableUsers, currentUserId } = loaderData;
   const actionData = useActionData<typeof action>();
-  const { t } = useTranslation(["project", "workflow", "common", "admin", "team"]);
-
-  const existingMemberIds = members.map((m) => m.userId);
-  const availableUsers = allUsers.filter((u) => !existingMemberIds.includes(u.id));
+  const { t } = useTranslation(["project", "common", "admin", "team", "people"]);
 
   return (
     <div className="space-y-8">
       {/* Feedback messages */}
-      {actionData?.ok && actionData?.message && (
+      {actionData?.ok && "message" in actionData && actionData.message && (
         <div className="rounded-md border border-verdigris bg-verdigris-tint px-4 py-3 text-sm text-stone-700">
           {actionData.message}
         </div>
       )}
-      {actionData && !actionData.ok && actionData?.error && (
+      {actionData && !actionData.ok && "error" in actionData && actionData.error && (
         <div className="rounded-md border border-indigo bg-indigo-tint px-4 py-3 text-sm text-stone-700">
           {actionData.error}
         </div>
@@ -260,10 +293,10 @@ export default function ProjectMembers({ loaderData }: Route.ComponentProps) {
                     {t("admin:table.name")}
                   </th>
                   <th className="px-4 py-2.5 text-left font-sans text-xs font-medium uppercase text-stone-500">
-                    {t("admin:table.email")}
+                    {t("people:standing.label")}
                   </th>
                   <th className="px-4 py-2.5 text-left font-sans text-xs font-medium uppercase text-stone-500">
-                    {t("admin:table.role")}
+                    {t("project:members.lead_col")}
                   </th>
                   <th className="px-4 py-2.5 text-right font-sans text-xs font-medium uppercase text-stone-500">
                     {t("admin:table.actions")}
@@ -272,7 +305,7 @@ export default function ProjectMembers({ loaderData }: Route.ComponentProps) {
               </thead>
               <tbody className="divide-y divide-stone-100">
                 {members.map((member) => (
-                  <MemberRow
+                  <MemberRowView
                     key={member.membershipId}
                     member={member}
                     isSelf={member.userId === currentUserId}
@@ -282,6 +315,7 @@ export default function ProjectMembers({ loaderData }: Route.ComponentProps) {
             </table>
           </div>
         )}
+        <p className="mt-2 font-sans text-xs text-stone-500">{t("project:members.standing_note")}</p>
 
         {/* Add member form — always visible, disabled when no users available */}
         <AddMemberForm availableUsers={availableUsers} />
@@ -290,42 +324,40 @@ export default function ProjectMembers({ loaderData }: Route.ComponentProps) {
   );
 }
 
-function MemberRow({
+function MemberRowView({
   member,
   isSelf,
 }: {
   member: MemberRow;
   isSelf: boolean;
 }) {
-  const { t } = useTranslation(["workflow", "team"]);
+  const { t } = useTranslation(["project", "team", "people"]);
   const fetcher = useFetcher();
+  const context = pronounContext(member.pronouns);
+  const isLead = member.role === "lead";
 
   return (
     <tr>
       <td className="px-4 py-3 font-sans text-sm text-stone-700">
-        {member.name || "\u2014"}
-      </td>
-      <td className="px-4 py-3 font-sans text-sm text-stone-500">
-        {member.email}
+        <PersonName name={member.name} email={member.email} pronouns={member.pronouns} />
+        {member.name && <span className="block text-xs text-stone-500">{member.email}</span>}
       </td>
       <td className="px-4 py-3">
-        <fetcher.Form method="post" className="inline">
-          <input type="hidden" name="_action" value="changeMemberRole" />
-          <input type="hidden" name="membershipId" value={member.membershipId} />
-          <select
-            name="role"
-            defaultValue={member.role}
-            onChange={(e) => {
-              const form = e.target.closest("form");
-              if (form) fetcher.submit(form);
-            }}
-            className="rounded border border-stone-200 px-1.5 py-0.5 font-sans text-xs focus:border-indigo focus:ring-1 focus:ring-indigo focus:outline-none"
-          >
-            <option value="lead">{t("workflow:role.lead")}</option>
-            <option value="cataloguer">{t("workflow:role.cataloguer")}</option>
-            <option value="reviewer">{t("workflow:role.reviewer")}</option>
-          </select>
-        </fetcher.Form>
+        <PeoplePill kind={member.standing ?? "none"} pronouns={member.pronouns} size="table" />
+      </td>
+      <td className="px-4 py-3">
+        <div className="flex items-center gap-2">
+          {isLead && <PeoplePill kind="lead" pronouns={member.pronouns} size="table" />}
+          <fetcher.Form method="post" className="inline">
+            <input type="hidden" name="_action" value="setLead" />
+            <input type="hidden" name="membershipId" value={member.membershipId} />
+            <input type="hidden" name="shown_role" value={member.role} />
+            <input type="hidden" name="lead" value={isLead ? "0" : "1"} />
+            <button type="submit" className="font-sans text-xs font-medium text-indigo hover:underline">
+              {t(isLead ? "project:members.remove_lead" : "project:members.make_lead", { context })}
+            </button>
+          </fetcher.Form>
+        </div>
       </td>
       <td className="px-4 py-3 text-right">
         {!isSelf && (
@@ -359,61 +391,59 @@ function MemberRow({
 function AddMemberForm({
   availableUsers,
 }: {
-  availableUsers: Array<{ id: string; name: string | null; email: string }>;
+  availableUsers: Array<{ id: string; name: string | null; email: string; pronouns: Pronouns | null }>;
 }) {
-  const { t } = useTranslation(["admin", "common", "team", "workflow"]);
+  const { t } = useTranslation(["admin", "common", "project", "people"]);
   const fetcher = useFetcher();
   const noUsers = availableUsers.length === 0;
 
   return (
-    <fetcher.Form method="post" className="mt-4 flex items-end gap-3">
+    <fetcher.Form method="post" className="mt-4 space-y-2">
       <input type="hidden" name="_action" value="addMember" />
-      <div>
-        <label className="block font-sans text-xs font-medium text-indigo">
-          {t("admin:table.user")}
-        </label>
-        <select
-          name="userId"
-          required
-          disabled={noUsers}
-          className="mt-0.5 block w-56 rounded-lg border border-stone-200 px-2 py-1.5 font-sans text-sm focus:border-indigo focus:ring-1 focus:ring-indigo focus:outline-none disabled:bg-stone-50 disabled:text-stone-400"
-        >
-          <option value="">
-            {noUsers
-              ? t("admin:placeholder.no_users_available")
-              : t("admin:placeholder.select_user")}
-          </option>
-          {availableUsers.map((u) => (
-            <option key={u.id} value={u.id}>
-              {u.name ? `${u.name} (${u.email})` : u.email}
+      <div className="flex items-end gap-3">
+        <div>
+          <label className="block font-sans text-xs font-medium text-indigo">
+            {t("admin:table.user")}
+          </label>
+          <select
+            name="userId"
+            required
+            disabled={noUsers}
+            className="mt-0.5 block w-64 rounded-lg border border-stone-200 px-2 py-1.5 font-sans text-sm focus:border-indigo focus:ring-1 focus:ring-indigo focus:outline-none disabled:bg-stone-50 disabled:text-stone-400"
+          >
+            <option value="">
+              {noUsers
+                ? t("admin:placeholder.no_users_available")
+                : t("admin:placeholder.select_user")}
             </option>
-          ))}
-        </select>
-      </div>
-      <div>
-        <label className="block font-sans text-xs font-medium text-indigo">
-          {t("admin:table.role")}
+            {availableUsers.map((u) => (
+              <option key={u.id} value={u.id}>
+                {personLabel(t, u)}
+              </option>
+            ))}
+          </select>
+        </div>
+        <label className="flex items-center gap-1.5 pb-1.5 font-sans text-sm text-stone-600">
+          <input type="checkbox" name="asLead" value="1" disabled={noUsers} className="h-4 w-4 rounded border-stone-200 text-indigo" />
+          {t("project:members.add_as_lead")}
         </label>
-        <select
-          name="role"
-          required
+        <button
+          type="submit"
           disabled={noUsers}
-          className="mt-0.5 rounded-lg border border-stone-200 px-2 py-1.5 font-sans text-sm focus:border-indigo focus:ring-1 focus:ring-indigo focus:outline-none disabled:bg-stone-50 disabled:text-stone-400"
+          className="rounded-md bg-indigo px-3 py-1.5 font-sans text-sm font-semibold text-parchment hover:bg-indigo-deep disabled:cursor-not-allowed disabled:opacity-50"
         >
-          <option value="cataloguer">{t("workflow:role.cataloguer")}</option>
-          <option value="reviewer">{t("workflow:role.reviewer")}</option>
-          <option value="lead">{t("workflow:role.lead")}</option>
-        </select>
+          {t("admin:action.add_user")}
+        </button>
       </div>
-      <button
-        type="submit"
-        disabled={noUsers}
-        className="rounded-md bg-indigo px-3 py-1.5 font-sans text-sm font-semibold text-parchment hover:bg-indigo-deep disabled:cursor-not-allowed disabled:opacity-50"
-      >
-        {t("admin:action.add_user")}
-      </button>
+      <p className="font-sans text-xs text-stone-500">
+        <Trans
+          t={t}
+          i18nKey="project:members.picker_note"
+          components={{ 1: <Link to="/admin/cataloguing/team" className="text-indigo hover:underline" /> }}
+        />
+      </p>
     </fetcher.Form>
   );
 }
 
-// @version v0.10.0
+// @version v0.12.0

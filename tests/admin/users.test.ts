@@ -17,7 +17,7 @@
  * cases — the user-CRUD cases are pure D1 round-trips, not route
  * exercises, so they stay focused on the table contract.
  *
- * @version v0.8.0
+ * @version v0.12.0
  */
 import {
   describe,
@@ -55,7 +55,9 @@ describe("admin area", () => {
         isCollabAdmin: false,
         isArchiveUser: false,
         isUserManager: false,
-        isCataloguer: false,
+        standing: null,
+        standingSource: "workspace" as const,
+        pronouns: null,
         isRecordsAdmin: false,
         isAuthoritiesAdmin: false,
         isImportsAdmin: false,
@@ -77,7 +79,9 @@ describe("admin area", () => {
         isCollabAdmin: false,
         isArchiveUser: false,
         isUserManager: false,
-        isCataloguer: false,
+        standing: null,
+        standingSource: "workspace" as const,
+        pronouns: null,
         isRecordsAdmin: false,
         isAuthoritiesAdmin: false,
         isImportsAdmin: false,
@@ -198,3 +202,5 @@ describe("admin area", () => {
     });
   });
 });
+
+// @version v0.12.0

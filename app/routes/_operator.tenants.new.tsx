@@ -69,7 +69,7 @@
  * refused with a field error saying the storage destination is not set
  * up; the operator turns it on from the tenant's page once it is.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 
 import { Form, redirect } from "react-router";
@@ -240,7 +240,6 @@ export async function action({ request, context }: Route.ActionArgs) {
         isCollabAdmin: false,
         isArchiveUser: false,
         isUserManager: false,
-        isCataloguer: false,
         lastActiveAt: null,
         githubId: null,
         createdAt: now,
@@ -566,4 +565,4 @@ export default function CreateTenantPage({
   );
 }
 
-// @version v0.10.0
+// @version v0.12.0

@@ -4,7 +4,7 @@
  * This module aggregates every namespace under `locales/es/*` into
  * the single resource bundle i18next loads for Spanish users.
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 import type { ResourceLanguage } from "i18next";
 import common from "./es/common";
@@ -26,7 +26,6 @@ import publish from "./es/publish";
 import promote from "./es/promote";
 import no_access from "./es/no_access";
 import cataloguing_admin from "./es/cataloguing_admin";
-import pipeline from "./es/pipeline";
 import team from "./es/team";
 import vocabularies from "./es/vocabularies";
 import volume_admin from "./es/volume_admin";
@@ -44,6 +43,14 @@ import exports_ns from "./es/exports";
 import capture from "./es/capture";
 import reader from "./es/reader";
 import preservation from "./es/preservation";
+import people from "./es/people";
+import work from "./es/work";
+import queries from "./es/queries";
+import headings from "./es/headings";
+import proposals from "./es/proposals";
+import history from "./es/history";
+import volume_board from "./es/volume_board";
+import threads from "./es/threads";
 
 export default {
   common,
@@ -65,7 +72,6 @@ export default {
   promote,
   no_access,
   cataloguing_admin,
-  pipeline,
   team,
   vocabularies,
   volume_admin,
@@ -83,6 +89,14 @@ export default {
   capture,
   reader,
   preservation,
+  people,
+  work,
+  queries,
+  headings,
+  proposals,
+  history,
+  volume_board,
+  threads,
 } satisfies ResourceLanguage;
 
-// @version v0.11.0
+// @version v0.12.0

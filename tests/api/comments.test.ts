@@ -16,7 +16,7 @@
  * loader's filter (`unresolved=true`) hides resolved threads
  * without DELETEing them so the audit history stays intact.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -44,7 +44,9 @@ function buildUser(overrides: Partial<User> & { id: string; email: string }): Us
     isCollabAdmin: overrides.isCollabAdmin ?? false,
     isArchiveUser: overrides.isArchiveUser ?? false,
     isUserManager: overrides.isUserManager ?? false,
-    isCataloguer: overrides.isCataloguer ?? false,
+    standing: overrides.standing ?? null,
+    standingSource: "workspace",
+    pronouns: null,
     isRecordsAdmin: overrides.isRecordsAdmin ?? false,
     isAuthoritiesAdmin: overrides.isAuthoritiesAdmin ?? false,
     isImportsAdmin: overrides.isImportsAdmin ?? false,
@@ -86,7 +88,7 @@ async function seedFixture(
     id: crypto.randomUUID(),
     projectId,
     userId: owner.id,
-    role: memberRole,
+    role: memberRole === "lead" ? "lead" : "member",
     createdAt: now,
   });
 
@@ -371,4 +373,4 @@ describe("/api/comments GET ()", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.12.0

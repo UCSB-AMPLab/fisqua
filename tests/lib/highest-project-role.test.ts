@@ -2,15 +2,16 @@
  * Tests — workflow-role precedence helper
  *
  * This suite pins `highestProjectRole` (app/lib/workflow.ts), the
- * single source of role precedence (lead > reviewer > cataloguer)
- * that replaced per-file reimplementations, and documents the bug the
- * consolidation fixed: `api.workflow` previously read
- * `memberships[0].role`, so a user holding several roles on one
- * project got whichever row the DB returned first. The DB-backed case
- * below seeds a cataloguer row BEFORE a reviewer row and shows the
- * first-row read yields cataloguer while the helper yields reviewer.
+ * single source of role precedence (lead > reviewer > cataloguer),
+ * over the workflow roles a person holds (`heldWorkflowRoles`: a lead
+ * row, and the person's standing for any membership). A person holds
+ * one membership row per project (a unique index), so a Reviewer member
+ * holds `reviewer` and `cataloguer` from their standing. The status
+ * machine receives every held role: a Reviewer member has no direct
+ * move (the volume's task moves it), and a held lead row keeps the
+ * lead's override whatever else is held.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
@@ -21,43 +22,22 @@ import * as schema from "../../app/db/schema";
 import { DEFAULT_TEST_TENANT_ID, applyMigrations, cleanDatabase } from "../helpers/db";
 import { createTestUser } from "../helpers/auth";
 import { highestProjectRole } from "../../app/lib/workflow";
-import { requireProjectRole } from "../../app/lib/permissions.server";
-import { PROJECT_ROLES } from "../../app/lib/validation/enums";
+import { heldWorkflowRoles } from "../../app/lib/people";
 
 describe("highestProjectRole (pure)", () => {
   it("applies lead > reviewer > cataloguer regardless of input order", () => {
-    expect(
-      highestProjectRole([{ role: "cataloguer" }, { role: "lead" }]),
-    ).toBe("lead");
-    expect(
-      highestProjectRole([{ role: "cataloguer" }, { role: "reviewer" }]),
-    ).toBe("reviewer");
-    expect(
-      highestProjectRole([
-        { role: "reviewer" },
-        { role: "cataloguer" },
-        { role: "lead" },
-      ]),
-    ).toBe("lead");
+    expect(highestProjectRole(["cataloguer", "lead"])).toBe("lead");
+    expect(highestProjectRole(["cataloguer", "reviewer"])).toBe("reviewer");
+    expect(highestProjectRole(["reviewer", "cataloguer", "lead"])).toBe("lead");
   });
 
-  it("returns the sole role for a single membership", () => {
-    expect(highestProjectRole([{ role: "cataloguer" }])).toBe("cataloguer");
-  });
-
-  it("returns null with no memberships", () => {
+  it("returns the sole role, and null with none", () => {
+    expect(highestProjectRole(["cataloguer"])).toBe("cataloguer");
     expect(highestProjectRole([])).toBeNull();
-  });
-
-  it("ignores roles outside the workflow vocabulary", () => {
-    expect(
-      highestProjectRole([{ role: "stranger" }, { role: "reviewer" }]),
-    ).toBe("reviewer");
-    expect(highestProjectRole([{ role: "stranger" }])).toBeNull();
   });
 });
 
-describe("multi-role membership (DB-backed row-order regression)", () => {
+describe("one membership row per project, and the held roles", () => {
   beforeAll(async () => {
     await applyMigrations();
   });
@@ -66,57 +46,22 @@ describe("multi-role membership (DB-backed row-order regression)", () => {
     await cleanDatabase();
   });
 
-  it("derives reviewer for a cataloguer-first two-role member", async () => {
+  it("refuses a second row for the same person and project", async () => {
     const db = drizzle(env.DB, { schema });
     const user = await createTestUser();
     const now = Date.now();
-
     const projectId = crypto.randomUUID();
     await db.insert(schema.projects).values({
-      id: projectId,
-      tenantId: DEFAULT_TEST_TENANT_ID,
-      name: "Two-Role Project",
-      description: null,
-      conventions: null,
-      settings: null,
-      createdBy: user.id,
-      createdAt: now,
-      updatedAt: now,
-      archivedAt: null,
+      id: projectId, tenantId: DEFAULT_TEST_TENANT_ID, name: "One-Row Project", createdBy: user.id, createdAt: now, updatedAt: now,
     });
-
-    // Cataloguer row inserted FIRST so a first-row read surfaces it.
-    await db.insert(schema.projectMembers).values([
-      {
-        id: crypto.randomUUID(),
-        projectId,
-        userId: user.id,
-        role: "cataloguer",
-        createdAt: now,
-      },
-      {
-        id: crypto.randomUUID(),
-        projectId,
-        userId: user.id,
-        role: "reviewer",
-        createdAt: now,
-      },
-    ]);
-
-    const memberships = await requireProjectRole(
-      db,
-      DEFAULT_TEST_TENANT_ID,
-      user.id,
-      projectId,
-      [...PROJECT_ROLES],
-      false,
-    );
-
-    expect(memberships).toHaveLength(2);
-    expect(highestProjectRole(memberships)).toBe("reviewer");
+    await db.insert(schema.projectMembers).values({ id: crypto.randomUUID(), projectId, userId: user.id, role: "member", createdAt: now });
+    await expect(
+      db.insert(schema.projectMembers).values({ id: crypto.randomUUID(), projectId, userId: user.id, role: "lead", createdAt: now }),
+    ).rejects.toThrow();
+    expect(highestProjectRole(heldWorkflowRoles([{ role: "member" }], "reviewer"))).toBe("reviewer");
   });
 
-  it("union semantics: a dual-role member keeps cataloguer-stage transitions", async () => {
+  it("union semantics: a lead who also holds the Reviewer standing keeps the lead's override", async () => {
     const { transitionVolumeStatus } = await import(
       "../../app/lib/workflow.server"
     );
@@ -148,26 +93,18 @@ describe("multi-role membership (DB-backed row-order regression)", () => {
       manifestUrl: "https://example.test/manifest.json",
       pageCount: 10,
       status: "in_progress",
-      assignedTo: user.id,
-      assignedReviewer: null,
-      reviewComment: null,
       createdAt: now,
       updatedAt: now,
     });
 
-    // in_progress -> segmented is a cataloguer-map move; the reviewer
-    // map does not contain it. The highest role alone would be denied;
-    // the full held set must pass.
+    // A Reviewer member has no direct move: the volume's task moves it.
+    // A lead row among the held roles keeps the lead's override, whatever
+    // other roles come first.
     await expect(
-      transitionVolumeStatus(db, volumeId, "segmented", user.id, [
-        "reviewer",
-      ], projectId),
+      transitionVolumeStatus(db, volumeId, "segmented", user.id, heldWorkflowRoles([{ role: "member" }], "reviewer"), projectId),
     ).rejects.toThrow();
 
-    await transitionVolumeStatus(db, volumeId, "segmented", user.id, [
-      "reviewer",
-      "cataloguer",
-    ], projectId);
+    await transitionVolumeStatus(db, volumeId, "segmented", user.id, ["reviewer", "cataloguer", "lead"], projectId);
 
     const [vol] = await db
       .select({ status: schema.volumes.status })
@@ -178,4 +115,4 @@ describe("multi-role membership (DB-backed row-order regression)", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.12.0

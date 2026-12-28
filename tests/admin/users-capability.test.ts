@@ -3,26 +3,26 @@
  *
  * This suite pins the capability-aware shape of the user-edit form:
  * when the request tenant has `workSystemEnabled === false`, the
- * form omits the `isCollabAdmin` and `isCataloguer`
- * checkboxes from the role-flag fieldset, and the matching action
+ * form omits the `isCollabAdmin` checkbox from the role-flag fieldset, and the matching action
  * handler skips writing those fields on update so dormant DB values
  * stay intact.
  *
  * The four cases here cover:
  *
  *   (a) Loader on a crowdsourcing-off tenant leaves out the
- *       Cataloguing section, which holds the two checkboxes, and so
- *       sends neither flag to the page.
+ *       Cataloguing section, which holds the checkbox, and so sends
+ *       no flag of it to the page.
  *   (b) Loader on a crowdsourcing-on tenant (Neogranadina) includes
- *       the section with both checkboxes and the person's state.
+ *       the section with the Cataloguing admin checkbox and the
+ *       person's state.
  *   (c) Dormant flag preserved across a no-op cycle: a user with
- *       `isCataloguer = true` on a crowdsourcing-off tenant still has
+ *       `isCollabAdmin = true` on a crowdsourcing-off tenant still has
  *       the flag set after a roundtrip — confirms the seed schema
  *       does not auto-clear capability-dependent flags and gives a baseline for case (d).
- *   (d) Action helper does NOT auto-clear `isCollabAdmin` /
- *       `isCataloguer` when the form post omits them and the tenant
- *       has crowdsourcing off. Without the route patch, today's
- *       action would read `formData.get("isCataloguer") === "on"` as
+ *   (d) Action helper does NOT auto-clear `isCollabAdmin` when the
+ *       form post omits it and the tenant has crowdsourcing off.
+ *       Without the capability filter, the action would read
+ *       `formData.get("isCollabAdmin") === "on"` as
  *       `false` and auto-clear the dormant flag — silently
  *       destroying state. The patch skips writing those fields when
  *       the tenant capability is off, so the dormant flag survives.
@@ -49,7 +49,7 @@
  * runs (the middleware is bypassed and we set `tenantContext` on the
  * context directly).
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -168,7 +168,7 @@ async function seedUser(
     isCollabAdmin: false,
     isArchiveUser: false,
     isUserManager: false,
-    isCataloguer: false,
+    pronouns: null,
     createdAt: now,
     updatedAt: now,
     ...args.flags,
@@ -189,7 +189,7 @@ describe("admin user-edit capability filter", () => {
     const db = drizzle(env.DB);
     const targetId = await seedUser(db, {
       tenantId: SECOND_TEST_TENANT_ID,
-      flags: { isCataloguer: true },
+      flags: { isCollabAdmin: true },
     });
 
     const superAdmin = makeUserContext({
@@ -218,7 +218,7 @@ describe("admin user-edit capability filter", () => {
     const db = drizzle(env.DB);
     const targetId = await seedUser(db, {
       tenantId: DEFAULT_TEST_TENANT_ID,
-      flags: { isCataloguer: true },
+      flags: { isCollabAdmin: true },
     });
 
     const superAdmin = makeUserContext({
@@ -238,48 +238,45 @@ describe("admin user-edit capability filter", () => {
     } as any)) as any;
 
     expect(res.sections).toContain("cataloguing");
-    const cataloguer = res.roles.cataloguing.find((r: { key: string }) => r.key === "cataloguer");
-    expect(cataloguer).toEqual({ key: "cataloguer", field: "isCataloguer", checked: true });
+    expect(res.roles.cataloguing).toEqual([{ key: "cataloguing_admin", field: "isCollabAdmin", checked: true }]);
   });
 
-  it("dormant flag survives roundtrip: isCataloguer=true on crowdsourcing-off tenant stays set in DB", async () => {
+  it("dormant flag survives roundtrip: isCollabAdmin=true on crowdsourcing-off tenant stays set in DB", async () => {
     const db = drizzle(env.DB);
     const targetId = await seedUser(db, {
       tenantId: SECOND_TEST_TENANT_ID,
-      flags: { isCataloguer: true, isCollabAdmin: true },
+      flags: { isCollabAdmin: true },
     });
 
     // Read the row back directly. The seed used the second tenant,
     // whose `crowdsourcing_enabled` is 0 in the seed (per
-    // `seedTenants()`); the user row's `isCataloguer` and
-    // `isCollabAdmin` are still 1 because nothing auto-clears them.
+    // `seedTenants()`); the user row's `isCollabAdmin` is still 1
+    // because nothing auto-clears it.
     const row = await db
       .select()
       .from(schema.users)
       .where(eq(schema.users.id, targetId))
       .get();
     expect(row).toBeTruthy();
-    expect(row!.isCataloguer).toBeTruthy();
     expect(row!.isCollabAdmin).toBeTruthy();
   });
 
-  it("applyUpdateRoles helper does NOT auto-clear isCataloguer/isCollabAdmin when posted from a crowdsourcing-off tenant", async () => {
+  it("applyUpdateRoles helper does NOT auto-clear isCollabAdmin when posted from a crowdsourcing-off tenant", async () => {
     const db = drizzle(env.DB);
     const targetId = await seedUser(db, {
       tenantId: SECOND_TEST_TENANT_ID,
-      flags: { isCataloguer: true, isCollabAdmin: true },
+      flags: { isCollabAdmin: true },
     });
 
     // A tampered body for a crowdsourcing-off workspace: it names the
-    // pair with their shown values and unchecks them, beside two flags
-    // the page does render.
+    // Cataloguing admin flag with its shown value and unchecks it,
+    // beside flags the page does render.
     const formData = rolesForm({
       isAdmin: { shown: false, on: true },
       isUserManager: { shown: false, on: true },
       isSuperAdmin: { shown: false, on: false },
       isArchiveUser: { shown: false, on: false },
       isCollabAdmin: { shown: true, on: false },
-      isCataloguer: { shown: true, on: false },
     });
 
     const result = await applyAsSuperAdmin(db, {
@@ -298,7 +295,6 @@ describe("admin user-edit capability filter", () => {
       .where(eq(schema.users.id, targetId))
       .get();
     expect(after).toBeTruthy();
-    expect(after!.isCataloguer).toBeTruthy();
     expect(after!.isCollabAdmin).toBeTruthy();
     // The flags the page renders reflect the post body.
     expect(after!.isAdmin).toBeTruthy();
@@ -307,20 +303,19 @@ describe("admin user-edit capability filter", () => {
     expect(after!.isArchiveUser).toBeFalsy();
   });
 
-  it("applyUpdateRoles helper writes the cataloguing pair when crowdsourcing is on (Neogranadina shape)", async () => {
+  it("applyUpdateRoles helper writes the Cataloguing admin flag when crowdsourcing is on (Neogranadina shape)", async () => {
     const db = drizzle(env.DB);
     const targetId = await seedUser(db, {
       tenantId: DEFAULT_TEST_TENANT_ID,
-      flags: { isCataloguer: true, isCollabAdmin: true },
+      flags: { isCollabAdmin: true },
     });
 
-    // Crowdsourcing on: the pair is on the page; here both are
-    // unchecked to confirm the helper writes them.
+    // Crowdsourcing on: the flag is on the page; here it is unchecked
+    // to confirm the helper writes it.
     const formData = rolesForm({
       isAdmin: { shown: false, on: true },
       isUserManager: { shown: false, on: true },
       isCollabAdmin: { shown: true, on: false },
-      isCataloguer: { shown: true, on: false },
     });
 
     const result = await applyAsSuperAdmin(db, {
@@ -337,7 +332,6 @@ describe("admin user-edit capability filter", () => {
       .where(eq(schema.users.id, targetId))
       .get();
     expect(after).toBeTruthy();
-    expect(after!.isCataloguer).toBeFalsy();
     expect(after!.isCollabAdmin).toBeFalsy();
     expect(after!.isAdmin).toBeTruthy();
     expect(after!.isUserManager).toBeTruthy();
@@ -382,4 +376,4 @@ describe("admin user-edit capability filter", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.12.0

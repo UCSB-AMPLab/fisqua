@@ -1,7 +1,7 @@
 /**
- * DecisionThread — renders a pending-decision conversation.
+ * DecisionThread — renders a conversation
  *
- * This component renders the conversation on a pending decision. A
+ * This component renders the comments on a task or on a record. A
  * comment is the producer's whole message to the reviewer: prose first
  * (reasoning, caveats, and the source sentence at its end), and
  * optionally one passage lifted off the catalogue. Attribution is
@@ -21,30 +21,34 @@
  * this component's.
  *
  * Attribution is one system, not two: Fisqua carries the System pill,
- * humans carry their role pill, and both share the same pill geometry.
- * The role colour pairs (admin/cataloguer/lead/reviewer) come from the
- * duplicates design round's unified attribution table.
+ * humans carry the shared people pill (`PeoplePill`) of the standing
+ * they held when posting, in their current form, beside their name and
+ * pronouns. A comment written before standings that snapshotted the
+ * `admin` role shows no pill: decision threads have no Admin pill.
  *
  * The thread is read-only by default and becomes writable only where a
- * `viewer` is handed in — the queue cards and the duplicates list pass
- * nothing and render exactly as they always have. Where a viewer is
+ * `viewer` is handed in. Where a viewer is
  * present, each comment carries the two acts its author (or, for
  * delete, an admin of the decision's area) is entitled to, at the quietest tier the
  * card has: a text Edit that swaps the prose for a textarea in place,
  * and a Delete that arms on first click and commits on the second.
  * Deleting one comment is not a ruling, so it gets no dialog — the
  * armed label IS the confirmation, and it disarms on blur or after
- * four seconds so a stray click never lands on a live trigger. The
+ * four seconds so a stray click never lands on a live trigger. Where
+ * deleting the first comment deletes the replies too, the surface gives
+ * the armed label that says so (`deleteFirstLabel`). The
  * "Edited" chip is not viewer-gated: that a comment was rewritten is
  * part of the record, so every surface shows it.
  *
- * @version v0.8.0
+ * @version v0.12.0
  */
 
 import { useEffect, useRef, useState } from "react";
 import { Link, useFetcher } from "react-router";
 import { useTranslation } from "react-i18next";
 import { useFormatters } from "~/lib/use-formatters";
+import { PeoplePill } from "~/components/people/people-pill";
+import { isPillKind, type Pronouns } from "~/lib/people";
 
 export interface ThreadComment {
   id: string;
@@ -52,6 +56,8 @@ export interface ThreadComment {
   /** NULL for label-authored (pipeline) comments — never editable. */
   authorId: string | null;
   role: string | null;
+  /** The author's pronouns; null for label authors or none chosen. */
+  pronouns: Pronouns | null;
   isSystem: boolean;
   body: string;
   quote: string | null;
@@ -71,14 +77,6 @@ export interface ThreadViewer {
    */
   isAdmin: boolean;
 }
-
-/** Role pills use the system's status pairs, keyed by role. */
-const ROLE_PILL_CLASSES: Record<string, string> = {
-  admin: "bg-madder-tint text-madder-deep",
-  cataloguer: "bg-indigo-tint text-indigo",
-  lead: "bg-verdigris-tint text-verdigris-deep",
-  reviewer: "border border-sage-soft bg-white text-sage-deep",
-};
 
 function Pill({ label, className }: { label: string; className: string }) {
   return (
@@ -173,10 +171,12 @@ function EditableComment({
   comment,
   viewer,
   quoteRefHref,
+  deleteLabel,
 }: {
   comment: ThreadComment;
   viewer: ThreadViewer;
   quoteRefHref?: string;
+  deleteLabel?: string | null;
 }) {
   const { t } = useTranslation("decisions");
   const fetcher = useFetcher<{ ok: boolean }>();
@@ -194,7 +194,7 @@ function EditableComment({
   const isAuthor =
     comment.authorId !== null && comment.authorId === viewer.userId;
   const canEdit = isAuthor;
-  const canDelete = isAuthor || viewer.isAdmin;
+  const canDelete = deleteLabel !== null && (isAuthor || viewer.isAdmin);
 
   function clearDisarmTimer() {
     if (disarmTimer.current !== null) {
@@ -319,7 +319,7 @@ function EditableComment({
                   : `${QUIET_ACTION_CLASS} hover:text-madder-deep`
               }
             >
-              {armed ? t("commentDeleteArmed") : t("commentDelete")}
+              {armed ? (deleteLabel ?? t("commentDeleteArmed")) : t("commentDelete")}
             </button>
           )}
         </div>
@@ -338,11 +338,14 @@ export function DecisionComment({
   comment,
   viewer,
   quoteRefIds,
+  deleteLabel,
 }: {
   comment: ThreadComment;
   viewer?: ThreadViewer;
   /** Reference code → description id, as the route resolved them. */
   quoteRefIds?: Record<string, string>;
+  /** What the armed Delete says; "Delete?" when absent. Null offers no Delete. */
+  deleteLabel?: string | null;
 }) {
   const { t } = useTranslation("decisions");
   const { formatIsoDateTime } = useFormatters();
@@ -357,17 +360,15 @@ export function DecisionComment({
       <p className="flex items-baseline gap-2">
         <span className="text-13 font-semibold text-indigo">
           {comment.author}
+          {comment.pronouns && (
+            <span className="ml-1 font-normal text-stone-500">{t(`people:pronouns.${comment.pronouns}`)}</span>
+          )}
         </span>
         {comment.isSystem ? (
           <Pill label={t("pillSystem")} className="bg-indigo-tint text-indigo" />
         ) : (
-          comment.role && (
-            <Pill
-              label={t(`pill_${comment.role}`, { defaultValue: comment.role })}
-              className={
-                ROLE_PILL_CLASSES[comment.role] ?? "bg-stone-100 text-stone-600"
-              }
-            />
+          isPillKind(comment.role) && (
+            <PeoplePill kind={comment.role} pronouns={comment.pronouns} size="house" />
           )
         )}
         <span className="font-mono text-11 text-stone-400 nums">
@@ -383,6 +384,7 @@ export function DecisionComment({
           comment={comment}
           viewer={viewer}
           quoteRefHref={quoteRefHref}
+          deleteLabel={deleteLabel}
         />
       ) : (
         <>
@@ -399,11 +401,14 @@ export function DecisionThread({
   comments,
   viewer,
   quoteRefIds,
+  deleteFirstLabel,
 }: {
   comments: ThreadComment[];
   viewer?: ThreadViewer;
   /** Reference code → description id, as the route resolved them. */
   quoteRefIds?: Record<string, string>;
+  /** What the first comment's armed Delete says, when it deletes more than itself; null offers no deletion of it. */
+  deleteFirstLabel?: string | null;
 }) {
   return (
     <div>
@@ -412,11 +417,11 @@ export function DecisionThread({
           key={c.id}
           className={i > 0 ? "mt-2.5 border-t border-stone-100 pt-2.5" : ""}
         >
-          <DecisionComment comment={c} viewer={viewer} quoteRefIds={quoteRefIds} />
+          <DecisionComment comment={c} viewer={viewer} quoteRefIds={quoteRefIds} deleteLabel={i === 0 ? deleteFirstLabel : undefined} />
         </div>
       ))}
     </div>
   );
 }
 
-/* @version v0.8.0 */
+/* @version v0.12.0 */

@@ -16,7 +16,7 @@
  * The route exercises its real middleware-attachment surface through
  * a `RouterContextProvider` carrying user + tenant + env contexts.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -46,7 +46,9 @@ function buildUser(
     isCollabAdmin: overrides.isCollabAdmin ?? false,
     isArchiveUser: overrides.isArchiveUser ?? false,
     isUserManager: overrides.isUserManager ?? false,
-    isCataloguer: overrides.isCataloguer ?? false,
+    standing: overrides.standing ?? null,
+    standingSource: "workspace",
+    pronouns: null,
     isRecordsAdmin: overrides.isRecordsAdmin ?? false,
     isAuthoritiesAdmin: overrides.isAuthoritiesAdmin ?? false,
     isImportsAdmin: overrides.isImportsAdmin ?? false,
@@ -301,4 +303,4 @@ describe("/api/comments region coords ()", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.12.0

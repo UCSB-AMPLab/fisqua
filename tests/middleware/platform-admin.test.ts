@@ -22,7 +22,7 @@
  *
  * Every value here is a test value.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -57,7 +57,6 @@ const ROLE_FLAGS = [
   "isCollabAdmin",
   "isArchiveUser",
   "isUserManager",
-  "isCataloguer",
   "isRecordsAdmin",
   "isAuthoritiesAdmin",
   "isImportsAdmin",
@@ -248,4 +247,4 @@ describe("authMiddleware: platform admin", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.12.0

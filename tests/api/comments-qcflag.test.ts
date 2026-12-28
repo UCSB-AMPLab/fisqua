@@ -17,7 +17,7 @@
  * `getCommentsForQcFlag` to keep this file scoped to the QC-flag
  * thread rather than the global comments fetch path.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -48,7 +48,9 @@ function buildUser(
     isCollabAdmin: overrides.isCollabAdmin ?? false,
     isArchiveUser: overrides.isArchiveUser ?? false,
     isUserManager: overrides.isUserManager ?? false,
-    isCataloguer: overrides.isCataloguer ?? false,
+    standing: overrides.standing ?? null,
+    standingSource: "workspace",
+    pronouns: null,
     isRecordsAdmin: overrides.isRecordsAdmin ?? false,
     isAuthoritiesAdmin: overrides.isAuthoritiesAdmin ?? false,
     isImportsAdmin: overrides.isImportsAdmin ?? false,
@@ -330,4 +332,4 @@ describe("/api/comments qcFlag target ()", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.12.0

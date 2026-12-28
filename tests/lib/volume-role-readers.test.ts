@@ -12,8 +12,9 @@
  *
  * Every value here is a test value.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
+import { giveTask } from "../helpers/task-envelope";
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
 import { drizzle } from "drizzle-orm/d1";
@@ -78,7 +79,6 @@ describe("volume role readers", () => {
     pA = await seedProject(owner);
     pB = await seedProject(owner);
     v = await seedVolume({ projectId: pA, status: "in_progress" });
-    await env.DB.prepare("UPDATE volumes SET assigned_to = ? WHERE id = ?").bind(u, v).run();
     await holdVolume(pA, v, 10);
     await holdVolume(pB, v, 20);
     page = await seedPage(v, 1);
@@ -86,6 +86,7 @@ describe("volume role readers", () => {
     await seedMember(pA, owner, "lead");
     await seedMember(pB, u, "cataloguer");
     await seedMember(pB, lead, "lead");
+    await giveTask("cataloguing.segmentation", pB, { type: "volume", id: v }, { userId: u });
   });
 
   it("requirePageAccess lets a member of the second project open a page of the shared volume", async () => {
@@ -95,11 +96,11 @@ describe("volume role readers", () => {
   it("requireEntryAccess lets a member of the second project reach an entry of the shared volume", async () => {
     const { volume, memberships } = await requireEntryAccess(db, { id: T, workSystemEnabled: true }, entry, u);
     expect(volume.projectId).toBe(pB);
-    expect(memberships.map((m) => m.role)).toEqual(["cataloguer"]);
+    expect(memberships.map((m) => m.role)).toEqual(["member"]);
   });
 
   it("a comment, a QC flag, a resegmentation flag and an entry save by u on the shared volume are accepted", async () => {
-    const ctx = await buildContext(makeUserContext({ id: u }));
+    const ctx = await buildContext(makeUserContext({ id: u, standing: "cataloguer" }));
     const comments = await import("../../app/routes/api.comments");
     const qc = await import("../../app/routes/api.qc-flags");
     const reseg = await import("../../app/routes/api.resegmentation");
@@ -152,4 +153,4 @@ describe("volume role readers", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.12.0

@@ -12,7 +12,7 @@
  *
  * Every value here is a test value.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -40,11 +40,11 @@ describe("project memberships and the work system", () => {
     memberId = (await createTestUser({ email: "member-memberships@example.test" })).id;
     const projectId = crypto.randomUUID();
     await run("INSERT INTO projects (id, tenant_id, name, created_by, created_at, updated_at) VALUES (?, ?, 'Proyecto', ?, 1, 1)", projectId, DEFAULT_TEST_TENANT_ID, lead.id);
-    await run("INSERT INTO project_members (id, project_id, user_id, role, created_at) VALUES (?, ?, ?, 'cataloguer', 1)", crypto.randomUUID(), projectId, memberId);
+    await run("INSERT INTO project_members (id, project_id, user_id, role, created_at) VALUES (?, ?, ?, 'member', 1)", crypto.randomUUID(), projectId, memberId);
   });
 
   const tenant = (workSystem: boolean) => makeTenantContext({ id: DEFAULT_TEST_TENANT_ID, workSystemEnabled: workSystem, digitizationEnabled: false });
-  const member = () => makeUserContext({ id: memberId, tenantId: DEFAULT_TEST_TENANT_ID, isAdmin: false, isSuperAdmin: false, isCollabAdmin: false, isUserManager: false, isCataloguer: false, isArchiveUser: false });
+  const member = () => makeUserContext({ id: memberId, tenantId: DEFAULT_TEST_TENANT_ID, isAdmin: false, isSuperAdmin: false, isCollabAdmin: false, isUserManager: false, isArchiveUser: false });
 
   it("activeProjectMemberships reads none with the work system off", async () => {
     const db = drizzle(env.DB);
@@ -76,4 +76,4 @@ describe("project memberships and the work system", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.12.0

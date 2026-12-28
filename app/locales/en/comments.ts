@@ -8,7 +8,7 @@
  * the comment feature was first built in Spanish and the EN values
  * map onto the same keys.
  *
- * @version v0.4.0
+ * @version v0.12.0
  */
 export default {
   comentarios: "Comments",
@@ -17,11 +17,7 @@ export default {
   cancelar: "Cancel",
   comentar: "Comment",
   nuevo_comentario: "New comment",
-  roles: {
-    catalogador: "Cataloguer",
-    revisor: "Reviewer",
-    lead: "Lead",
-  },
+  posted_as: "Role when posting",
   timestamps: {
     hace_un_momento: "Just now",
     hace_minutos: "{{count}} min ago",
@@ -79,3 +75,5 @@ export default {
 } as const;
 
 // Version: v0.3.1 (2026-04-18) — comment kebab / confirm / status / edit copy
+
+// @version v0.12.0

@@ -10,7 +10,8 @@
  * `authMiddleware` or hitting D1 -- these factories produce that
  * value with safe defaults that callers override field-by-field.
  *
- * `makeUserContext` defaults every role flag to `false`, defaults
+ * `makeUserContext` defaults every role flag to `false`, the standing
+ * to none from the workspace and the pronouns to not set, defaults
  * `tenantId` to `DEFAULT_TEST_TENANT_ID` (the seeded Neogranadina
  * row), and accepts a `Partial<User>` to override any field.
  *
@@ -28,7 +29,7 @@
  * round-trip should use the integration scaffolding in
  * `tests/middleware/auth.test.ts` instead.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import type { User, Tenant } from "../../app/context";
 import { DEFAULT_TEST_TENANT_ID } from "./db";
@@ -51,11 +52,13 @@ export function makeUserContext(overrides: Partial<User> = {}): User {
     isCollabAdmin: overrides.isCollabAdmin ?? false,
     isArchiveUser: overrides.isArchiveUser ?? false,
     isUserManager: overrides.isUserManager ?? false,
-    isCataloguer: overrides.isCataloguer ?? false,
     isRecordsAdmin: overrides.isRecordsAdmin ?? false,
     isAuthoritiesAdmin: overrides.isAuthoritiesAdmin ?? false,
     isImportsAdmin: overrides.isImportsAdmin ?? false,
     isDigitizationAdmin: overrides.isDigitizationAdmin ?? false,
+    standing: overrides.standing ?? null,
+    standingSource: overrides.standingSource ?? "workspace",
+    pronouns: overrides.pronouns ?? null,
     lastActiveAt: overrides.lastActiveAt ?? null,
     githubId: overrides.githubId ?? null,
   };
@@ -116,4 +119,4 @@ export function makeTenantContext(overrides: Partial<Tenant> = {}): Tenant {
   };
 }
 
-// @version v0.10.0
+// @version v0.12.0

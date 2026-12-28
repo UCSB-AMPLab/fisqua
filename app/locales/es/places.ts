@@ -6,7 +6,7 @@
  * primary call-to-action. Places follow the Linked Places conventions
  * the rest of the entities surface uses.
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 export default {
   // Page
@@ -25,8 +25,11 @@ export default {
   deleteButton: "Eliminar lugar",
   deleteTitle: "Eliminar lugar",
   deleteBody:
-    "¿Estás seguro de que deseas eliminar {{name}}? Esta acción no se puede deshacer.",
+    "¿Eliminar {{name}}? Esta acción no se puede deshacer.",
   deleteBlocked: "No se puede eliminar — {{count}} descripciones vinculadas",
+  deleteBlockedEntries_one: "No se puede eliminar — 1 entrada vinculada",
+  deleteBlockedEntries_other: "No se puede eliminar — {{count}} entradas vinculadas",
+  deleteBlockedOpenThread: "Este lugar tiene un hilo de comentarios abierto. Podrás eliminarlo cuando el hilo esté resuelto.",
   cascadeWarning: "Este lugar tiene {{count}} descripciones vinculadas.",
   cascadeExamples: "Ejemplos:",
 
@@ -218,6 +221,8 @@ export default {
   // Coordinate editor (design surface 10)
   coordClickPrompt: "Haz clic en el mapa para definir la ubicación",
   coordDragHint: "Arrastra el pin para ajustar",
+  // Una latitud o longitud escrita que no es un número decimal.
+  coordinateInvalid: "Escribe un número decimal, por ejemplo 4,6097 o -74,0817.",
   coordPrecisionLabel: "Precisión",
   // Opción vacía (sin definir) del selector de precisión.
   coordPrecisionUnset: "Sin registrar",
@@ -263,4 +268,4 @@ export default {
     "La búsqueda de lugares no está disponible en este momento: marca la ubicación en el mapa o escribe las coordenadas.",
 } as const;
 
-// @version v0.11.0
+// @version v0.12.0

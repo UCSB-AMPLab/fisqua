@@ -38,8 +38,9 @@
  *
  * Every value here is a test value: no real tenant, volume or person.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
+import { giveQcReview } from "../helpers/qc-review";
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
 import { drizzle } from "drizzle-orm/d1";
@@ -173,13 +174,7 @@ async function membership(userId: string, federationId: string, role: "steward" 
 }
 
 async function review(tenantId: string, volumeId: string, reviewerId: string, by: string) {
-  await insertRow("capture_qc_reviewers", {
-    tenant_id: tenantId,
-    pipeline_volume_id: volumeId,
-    reviewer_id: reviewerId,
-    assigned_by: by,
-    assigned_at: T0,
-  });
+  await giveQcReview({ tenantId, volumeId, userId: reviewerId, assignedBy: by });
 }
 
 let seq = 0;
@@ -254,7 +249,7 @@ const noFacts: BadgeFacts = {
   isSuperAdmin: false,
   isUserManager: false,
   isCollabAdmin: false,
-  isCataloguer: false,
+  standing: null,
   isArchiveUser: false,
   isRecordsAdmin: false,
   isAuthoritiesAdmin: false,
@@ -291,7 +286,8 @@ describe("badge mapping", () => {
     ["Reader", { isArchiveUser: true }, [["records", "works"]]],
     ["authorities admin", { isAuthoritiesAdmin: true }, [["authorities", "administers"]]],
     ["cataloguing admin", { isCollabAdmin: true }, [["cataloguing", "administers"]]],
-    ["cataloguer", { isCataloguer: true }, [["cataloguing", "works"]]],
+    ["a person with a standing", { standing: "cataloguer" }, [["cataloguing", "works"]]],
+    ["a Volunteer", { standing: "volunteer" }, [["cataloguing", "works"]]],
     ["project member", { projectCount: 2 }, [["cataloguing", "works"]]],
     ["digitization admin", { isDigitizationAdmin: true }, [["digitization", "administers"]]],
     ["capture reviewer", { reviewedVolumeCount: 1 }, [["digitization", "works"]]],
@@ -306,7 +302,7 @@ describe("badge mapping", () => {
   }
 
   it("shows administers when a person qualifies both ways", () => {
-    const badges = accessBadges({ ...noFacts, isCollabAdmin: true, isCataloguer: true, projectCount: 1 }, areas);
+    const badges = accessBadges({ ...noFacts, isCollabAdmin: true, standing: "reviewer", projectCount: 1 }, areas);
     expect(badges).toEqual([{ area: "cataloguing", kind: "administers" }]);
   });
 
@@ -316,7 +312,7 @@ describe("badge mapping", () => {
     );
     expect(off).toEqual(["platform", "federation", "records"]);
     const badges = accessBadges(
-      { ...noFacts, isCataloguer: true, isDigitizationAdmin: true, isImportsAdmin: true, isAuthoritiesAdmin: true },
+      { ...noFacts, standing: "cataloguer", isDigitizationAdmin: true, isImportsAdmin: true, isAuthoritiesAdmin: true },
       off,
     );
     expect(badges).toEqual([]);
@@ -362,7 +358,7 @@ describe("users list", () => {
       id: crypto.randomUUID(),
       projectId: project,
       userId: ids.member,
-      role: "cataloguer",
+      role: "member",
       createdAt: Math.floor(T0 / 1000),
     });
     // A membership in another tenant's project ties no one to this one.
@@ -445,8 +441,10 @@ describe("users list", () => {
         homeWorkspace: "Second Test Tenant",
         federationRole: "staff",
         reviewedVolumeCount: 1,
+        // Cataloguing: a Cataloguer by the federation's default.
         badges: [
           { area: "federation", kind: "works" },
+          { area: "cataloguing", kind: "works" },
           { area: "digitization", kind: "works" },
         ],
       },
@@ -467,13 +465,21 @@ describe("users list", () => {
         homeWorkspace: "Second Test Tenant",
         federationRole: "staff",
         reviewedVolumeCount: 0,
-        badges: [{ area: "federation", kind: "works" }],
+        badges: [
+          { area: "federation", kind: "works" },
+          { area: "cataloguing", kind: "works" },
+        ],
       },
     ]);
   });
 
-  it("keeps a federation member's profile read-only here: the detail page 404s", async () => {
-    expect(await status(detail(viewer, allOn(), ids.fedStaff))).toBe(404);
+  it("keeps a federation member's profile read-only here: a narrow page with their standing and history only", async () => {
+    const data = await detail(viewer, allOn(), ids.fedStaff);
+    expect(data.grantHolder).toBe(true);
+    expect(data.canManageUser).toBe(false);
+    expect(data.sections).toEqual(["cataloguing"]);
+    expect(data.roles).toEqual({});
+    expect(data.standing).toMatchObject({ value: "cataloguer", source: "federation_default" });
   });
 
   it("serves the second tenant's own people on its host, and none of the first's", async () => {
@@ -528,8 +534,8 @@ describe("user detail sections", () => {
 
     const seeded = await seedReceivedVolumes({ tenantId: DEFAULT_TEST_TENANT_ID, count: 1, userId: adminId });
     volumeRef = seeded.volumes[0].referenceCode;
-    await review(DEFAULT_TEST_TENANT_ID, seeded.volumes[0].id, targetId, adminId);
     await inCaptureQc(DEFAULT_TEST_TENANT_ID, seeded.volumes[0].id, volumeRef);
+    await review(DEFAULT_TEST_TENANT_ID, seeded.volumes[0].id, targetId, adminId);
     // A volume of another tenant the same person reviews stays there.
     const foreign = await seedReceivedVolumes({ tenantId: SECOND_TEST_TENANT_ID, count: 1 });
     await review(SECOND_TEST_TENANT_ID, foreign.volumes[0].id, targetId, foreign.userId);
@@ -573,7 +579,7 @@ describe("user detail sections", () => {
     expect(checked("platform")).toEqual([]);
     expect(checked("federation")).toEqual(["staff"]);
     expect(checked("records")).toEqual(["records_admin"]);
-    expect(checked("cataloguing")).toEqual(["cataloguer"]);
+    expect(checked("cataloguing")).toEqual([]);
     expect(checked("digitization")).toEqual(["digitization_admin"]);
     // Every role flag carries its field; the federation pair posts one
     // value of its own.
@@ -624,7 +630,8 @@ describe("user detail sections", () => {
     );
     expect(data.sections).not.toContain("cataloguing");
     expect(data.sections).not.toContain("digitization");
-    expect(data.memberships).toEqual([]);
+    expect(data.standing).toBeNull();
+    expect(data.ledProjects).toEqual([]);
     expect(data.reviewedVolumes).toBeNull();
   });
 
@@ -662,7 +669,7 @@ describe("user detail sections", () => {
     expect(many.length).toBe(few.length);
     // No problem details and no reviewer names are read.
     for (const q of many) {
-      expect(q).not.toMatch(/"problems"|"answer_body"|from "capture_qc_reviewers" inner join "users"/);
+      expect(q).not.toMatch(/"problems"|"answer_body"|FROM tasks qk\s+JOIN capture_deliveries qd[\s\S]*JOIN users/);
     }
   });
 
@@ -729,7 +736,6 @@ describe("users area gate", () => {
   const refused: Array<[string, Partial<User>]> = [
     ["a plain member", {}],
     ["a Reader", { isArchiveUser: true }],
-    ["a cataloguing admin", { isCollabAdmin: true }],
     ["a records admin", { isRecordsAdmin: true }],
     ["an authorities admin", { isAuthoritiesAdmin: true }],
     ["an imports admin", { isImportsAdmin: true }],
@@ -745,6 +751,16 @@ describe("users area gate", () => {
       expect(await status(detail(viewer, allOn(), target))).toBe(403);
     });
   }
+
+  it("refuses a cataloguing admin the list, and gives them the detail page's Cataloguing section alone", async () => {
+    const db = drizzle(env.DB);
+    const target = await seedUser(db, "Tomas Target");
+    const viewer = makeUserContext({ isCollabAdmin: true });
+    expect(await status(list(viewer, allOn()))).toBe(403);
+    const data = await detail(viewer, allOn(), target);
+    expect(data.sections).toEqual(["cataloguing"]);
+    expect(data.canManageUser).toBe(false);
+  });
 
   it("refuses a federation staff grant", async () => {
     const db = drizzle(env.DB);
@@ -843,10 +859,10 @@ describe("users area pages as rendered", () => {
     expect(html).toContain("Reviewers are assigned on the Capture QC screen.");
     expect(html).toContain('id="user-roles"');
     const inputs = html.match(/<input type="checkbox"[^>]*>/g) ?? [];
-    // The ten role flags: named, in the roles form, live for a super
+    // The nine role flags: named, in the roles form, live for a super
     // admin, each with the value the page showed beside it.
     const named = inputs.filter((i) => i.includes("name="));
-    expect(named).toHaveLength(10);
+    expect(named).toHaveLength(9);
     for (const i of named) {
       expect(i).toContain('form="user-roles"');
       expect(i).not.toContain("disabled");
@@ -868,4 +884,4 @@ describe("users area pages as rendered", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.12.0
