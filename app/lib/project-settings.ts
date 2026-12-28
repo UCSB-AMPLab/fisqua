@@ -7,7 +7,7 @@
  * the structured settings that live alongside the free-form JSON
  * textarea on the project settings page.
  *
- * @version v0.3.0
+ * @version v0.12.0
  */
 import { DEFAULT_DOCUMENT_SUBTYPES } from "../_data/document-subtypes";
 
@@ -19,6 +19,8 @@ export type ProjectSettings = {
    * back to the seed.
    */
   documentSubtypes?: string[];
+  /** Any other key (the standing project's mark, `standing`), kept as written. */
+  [key: string]: unknown;
 };
 
 const EMPTY_SETTINGS: ProjectSettings = Object.freeze({});
@@ -44,17 +46,21 @@ export function readProjectSettings(raw: string | null | undefined): ProjectSett
 }
 
 /**
- * Serialise a settings object for DB storage. Returns `null` when the
+ * Serialise a settings object for DB storage, keeping every key it
+ * holds. Returns `null` when the
  * object is empty so the DB column stays NULL rather than `{}` -- this
  * matches the existing project-creation flow that uses plain NULL
  * defaults.
  */
 export function writeProjectSettings(settings: ProjectSettings): string | null {
-  // Drop keys that resolve to the seed-equivalent shape so round-trips
-  // through the editor do not add spurious "customised" state.
-  const payload: ProjectSettings = {};
+  // Every other key is kept as it is (the standing project's mark among
+  // them); an empty subtype list is dropped so round-trips through the
+  // editor do not add spurious "customised" state.
+  const payload: ProjectSettings = { ...settings };
   if (settings.documentSubtypes && settings.documentSubtypes.length > 0) {
     payload.documentSubtypes = [...settings.documentSubtypes];
+  } else {
+    delete payload.documentSubtypes;
   }
   const keys = Object.keys(payload);
   if (keys.length === 0) return null;
@@ -110,3 +116,4 @@ export function setDocumentSubtypes(
   return writeProjectSettings(settings);
 }
 
+// @version v0.12.0

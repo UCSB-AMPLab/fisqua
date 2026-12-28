@@ -44,10 +44,21 @@
  * sibling's `create` row, the original's `update` row of the fields the
  * split changes, under the original's own condition, and an `unlink`
  * and a `link` row for each link moved to the sibling
- * (`composeLinkRepoint`), read from the stored link and written only
+ * (`composeLinksMove`, one set), read from the stored link and written only
  * while the link still points at the original.
  *
- * @version v0.10.0
+ * The action reads the form and sends the batch; the split itself is
+ * composed by `composeSplit` (`app/lib/authority-split.server.ts`),
+ * which the split task applies through the same code.
+ *
+ * With `?task=` the page is a split task's: open to the task's holder and
+ * reviewer (`loadSplitTask`), a volunteer included, with the task bar at
+ * the top. The holder submits the split for review in place of splitting
+ * it, and the reviewer sees the doer's choices read-only and approves
+ * them, which applies the split; the moves are posted as `task_*`
+ * intents to this action (`splitTaskAction`).
+ *
+ * @version v0.12.0
  */
 
 import { useTranslation } from "react-i18next";
@@ -55,15 +66,14 @@ import { entityRoleLabel, placeRoleLabel } from "~/lib/role-options";
 import { redirect, useActionData } from "react-router";
 import { tenantContext, userContext } from "../context";
 import { requireCapability } from "../lib/tenant";
-import { formatIsoDateTime, requestTimeZone } from "~/lib/format";
+import { requestTimeZone } from "~/lib/format";
 import {
   SplitWorkbench,
   type SplitFieldRow,
 } from "~/components/admin/split-workbench";
 import type { Route } from "./+types/_auth.admin.entities.$id.split";
 import { pageMeta, heading } from "../lib/page-title";
-
-type Choice = "original" | "both" | "new";
+import { splitTaskMode } from "~/components/work/split-task-bar";
 
 export function meta(args: Route.MetaArgs) {
   const data = args.data;
@@ -75,7 +85,7 @@ export function meta(args: Route.MetaArgs) {
   );
 }
 
-export async function loader({ params, context }: Route.LoaderArgs) {
+export async function loader({ params, request, context }: Route.LoaderArgs) {
   const { authorityScope } = await import("~/lib/authority-ownership.server");
   const { requireAreaWork } = await import("~/lib/user-access.server");
   const { drizzle } = await import("drizzle-orm/d1");
@@ -86,7 +96,12 @@ export async function loader({ params, context }: Route.LoaderArgs) {
   );
 
   const user = context.get(userContext);
-  requireAreaWork(user, "authorities");
+  // A split task's page (`?task=`) is open to the task's holder and
+  // reviewer, a volunteer included; without one, to the authorities area.
+  const taskId = new URL(request.url).searchParams.get("task");
+  const { loadSplitTask } = await import("~/lib/tasks/authority-task-page.server");
+  const task = taskId ? await loadSplitTask(context as any, "entity", params.id, taskId) : null;
+  if (!task) requireAreaWork(user, "authorities");
   const tenant = context.get(tenantContext);
   requireCapability(tenant, "authorities");
 
@@ -111,314 +126,58 @@ export async function loader({ params, context }: Route.LoaderArgs) {
   const { readRolePickers } = await import("~/lib/vocabulary.server");
   const roles = await readRolePickers(db, tenant.federationId, context);
 
-  return { entity, cards, roles };
+  // The workspace's links to the record from entries, which the split can send to the new record.
+  const { readRecordEntryLinks } = await import("~/lib/entry-links.server");
+  // A page at a time; the page asks for the next ones (`entryLinksOffset`) and keeps what was checked.
+  const entryLinks = await readRecordEntryLinks(db, { tenant, user, confined: await (await import("~/lib/volunteer.server")).isConfinedVolunteer(db, context) }, "entity", id, Number(new URL(request.url).searchParams.get("entryLinksOffset") ?? 0));
+
+  // The page shows no sources, and they can name a record the reader cannot open.
+  return { entity: { ...entity, sources: null }, cards, roles, task, entryLinks };
 }
 
 export async function action({ params, request, context }: Route.ActionArgs) {
-  const { authorityScope, requireAuthorityMutation } = await import(
-    "~/lib/authority-ownership.server"
-  );
   const { requireAreaWork } = await import("~/lib/user-access.server");
   const { drizzle } = await import("drizzle-orm/d1");
-  const { and, eq } = await import("drizzle-orm");
-  const { entities, descriptionEntities, descriptions } = await import("~/db/schema");
-  const { generateUniqueCode } = await import("~/lib/codes.server");
-  const { logAuthorityOperation } = await import(
-    "~/lib/authority-operations.server"
-  );
+  const { composeSplit, splitInputFromForm } = await import("~/lib/authority-split.server");
+  const { userGate } = await import("~/lib/pair-merge.server");
 
   const user = context.get(userContext);
+  const form = await request.formData();
+  // A split task's moves go through the envelope, for the task's holder or reviewer.
+  const intent = form.get("_action");
+  if (typeof intent === "string" && intent.startsWith("task_")) {
+    requireCapability(context.get(tenantContext), "authorities");
+    const { splitTaskAction } = await import("~/lib/tasks/authority-task-page.server");
+    return splitTaskAction(context as any, "entity", params.id, form);
+  }
   requireAreaWork(user, "authorities");
   const tenant = context.get(tenantContext);
   requireCapability(tenant, "authorities");
   const db = drizzle(context.cloudflare.env.DB);
 
   const id = params.id;
-  // A split rewrites the source and mints a sibling from it, so the
-  // source's ownership governs the whole operation: this tenant's own
-  // record splits without a steward, a shared one does not, another
-  // tenant's 404s.
-  await requireAuthorityMutation(db, user, tenant, "entity", [id]);
-  const formData = await request.formData();
-
-  const reason = (formData.get("reason") as string)?.trim() || "";
-  if (!reason) return { ok: false as const, error: "reason" as const };
-
-  const nameA = (formData.get("nameA") as string)?.trim() || "";
-  const nameB = (formData.get("nameB") as string)?.trim() || "";
-  if (!nameA || !nameB || nameA === nameB) {
-    return { ok: false as const, error: "names" as const };
-  }
-
-  let choices: Record<string, Choice> = {};
-  try {
-    choices = JSON.parse((formData.get("choices") as string) || "{}");
-  } catch {
-    choices = {};
-  }
-
-  let linkIds: string[] = [];
-  try {
-    linkIds = JSON.parse((formData.get("linkIds") as string) || "[]");
-  } catch {
-    linkIds = [];
-  }
-  // Each link once: a posted list that names one twice moves it once and
-  // counts it once in the ledger.
-  linkIds = Array.isArray(linkIds) ? [...new Set(linkIds.filter((l): l is string => typeof l === "string"))] : [];
-
-  const source = await db
-    .select()
-    .from(entities)
-    .where(and(authorityScope(entities, tenant.federationId, tenant.id), eq(entities.id, id)))
-    .get();
-  if (!source) return { ok: false as const, error: "generic" as const };
-
-  const formUpdatedAt = formData.get("_updatedAt") as string;
-  const forceOverwrite = formData.get("_force") === "true";
-  if (!forceOverwrite && formUpdatedAt && String(source.updatedAt) !== formUpdatedAt) {
-    return { ok: false as const, error: "conflict" as const, modifiedAt: source.updatedAt };
-  }
-  // A record merged away is not split: its functions and links live on
-  // its survivor.
-  if (source.mergedInto !== null) {
-    return { ok: false as const, error: "conflict" as const, modifiedAt: source.updatedAt };
-  }
-
-  let sourceVariants: string[] = [];
-  try {
-    sourceVariants = JSON.parse(source.nameVariants || "[]");
-  } catch {
-    sourceVariants = [];
-  }
-
-  // Full-assignment enforcement: rebuild the expected field-key set
-  // server-side (the same enumerated assignable rows the loader
-  // renders) and require every key to carry a valid choice. A missing
-  // key rejects — an empty `choices` object must not silently null out
-  // the surviving original's fields. External-ID rows are exactly-one-
-  // side (spec §4): "both" is rejected for them.
-  const threeStateKeys = [
-    "datesOfExistence",
-    "history",
-    ...sourceVariants.map((_, i) => `variant:${i}`),
-  ];
-  const twoSidedKeys = ["wikidataId", "viafId", "dbeId"];
-  for (const key of threeStateKeys) {
-    const c = choices[key];
-    if (c !== "original" && c !== "both" && c !== "new") {
-      return { ok: false as const, error: "unassigned" as const };
-    }
-  }
-  for (const key of twoSidedKeys) {
-    const c = choices[key];
-    if (c === "both") {
-      return { ok: false as const, error: "invalid_choice" as const };
-    }
-    if (c !== "original" && c !== "new") {
-      return { ok: false as const, error: "unassigned" as const };
-    }
-  }
-
-  const toNew = (key: string) => choices[key] === "new" || choices[key] === "both";
-  const toOrig = (key: string) => choices[key] === "original" || choices[key] === "both";
-  const origVariants: string[] = [];
-  const newVariants: string[] = [];
-  sourceVariants.forEach((v, i) => {
-    const key = `variant:${i}`;
-    if (toOrig(key)) origVariants.push(v);
-    if (toNew(key)) newVariants.push(v);
+  // The split is composed in `authority-split.server.ts`, which the
+  // split task shares; the source's ownership governs it (the gate).
+  const input = splitInputFromForm(form);
+  const split = await composeSplit(db, {
+    tenant,
+    gate: userGate(user),
+    recordType: "entity",
+    sourceId: id,
+    input,
+    now: Date.now(),
+    timeZone: requestTimeZone(request),
   });
-
-  // Each link must belong to the record BEING SPLIT — a crafted linkId
-  // pointing at another record's junction row is skipped, never
-  // repointed (the same ownership discipline as the merge action).
-  // An empty selection reads nothing, so it is not read. The ledger's
-  // movedLinks counts only verified rows.
-  let verifiedLinkIds: string[] = [];
-  if (linkIds.length > 0) {
-    const { inArray, sql } = await import("drizzle-orm");
-    const owned = await db
-      .select({ id: descriptionEntities.id })
-      .from(descriptionEntities)
-      .where(
-        and(
-          // One JSON parameter, however many links are selected.
-          sql`${descriptionEntities.id} IN (SELECT value FROM json_each(${JSON.stringify(linkIds)}))`,
-          eq(descriptionEntities.entityId, id),
-          // Only links whose description is the request tenant's move.
-          inArray(
-            descriptionEntities.descriptionId,
-            db
-              .select({ id: descriptions.id })
-              .from(descriptions)
-              .where(eq(descriptions.tenantId, tenant.id)),
-          ),
-        ),
-      )
-      .all();
-    verifiedLinkIds = owned.map((r) => r.id);
+  if (!split.ok) {
+    const { ok: _ok, ...refusal } = split;
+    return { ok: false as const, ...refusal };
   }
-
-  // The sibling inherits the source's ownership (see the insert below),
-  // so it also inherits the agency whose mark goes on its code: a shared
-  // record splits into two shared records under the federation's prefix,
-  // an owned one into two of that tenant's.
-  const { resolveAuthorityCodePrefix } = await import("~/lib/codes.server");
-  const newCode = await generateUniqueCode(
-    db,
-    await resolveAuthorityCodePrefix(
-      db,
-      "entity",
-      tenant.federationId,
-      source.tenantId,
-    ),
-    entities,
-    entities.entityCode,
-  );
-  const newId = crypto.randomUUID();
-  const timestamp = Date.now();
-  // The new record gets a copy of the source's function rows, in order;
-  // the source keeps its own.
-  const {
-    readEntityFunctionRows,
-    copiedEntityFunctions,
-    nextVersion,
-    entitiesAsReadGuard,
-    entitiesStillAsRead,
-  } = await import("~/lib/entity-functions.server");
-  const sourceFunctions = await readEntityFunctionRows(db, id);
-  const { composeEntityCreate } = await import("~/lib/authority-create.server");
-  // The batch runs only while the original is unmerged and holds the
-  // version and the function rows read: a merge or a save that lands
-  // between these reads and the batch fails it whole, and the split
-  // returns the conflict.
-  const asRead = [
-    {
-      id,
-      version: source.updatedAt,
-      unmerged: true,
-      functionIds: sourceFunctions.map((r) => r.id),
-    },
-  ];
-  // The provenance line's date is the acting member's calendar day.
-  const now = formatIsoDateTime(timestamp, requestTimeZone(request)).slice(0, 10);
-  const splitFromNote = `Split from ${source.displayName} (${source.entityCode}) on ${now}`;
-  const splitIntoNote = `Split into ${nameB} (${newCode}) on ${now}`;
-
-  // The original's fields after the split, without the stamp and the
-  // version, which the journal leaves out.
-  const originalFields = {
-    displayName: nameA,
-    nameVariants: JSON.stringify(origVariants),
-    datesOfExistence: toOrig("datesOfExistence") ? source.datesOfExistence : null,
-    dateStart: toOrig("datesOfExistence") ? source.dateStart : null,
-    dateEnd: toOrig("datesOfExistence") ? source.dateEnd : null,
-    history: toOrig("history") ? source.history : null,
-    wikidataId: choices.wikidataId === "original" ? source.wikidataId : null,
-    viafId: choices.viafId === "original" ? source.viafId : null,
-    dbeId: choices.dbeId === "original" ? source.dbeId : null,
-    sources: source.sources ? `${source.sources}\n${splitIntoNote}` : splitIntoNote,
-  };
-  const originalWhere = and(
-    authorityScope(entities, tenant.federationId, tenant.id),
-    eq(entities.id, id),
-    eq(entities.updatedAt, source.updatedAt),
-  )!;
-  const { computeDiff, composeGuardedJournalEntry } = await import("~/lib/stewardship.server");
-  const { composeLinkRepoint } = await import("~/lib/link-writes.server");
-  const originalDiff = computeDiff(source as unknown as Record<string, unknown>, originalFields);
-  const { sql } = await import("drizzle-orm");
-
-  const batch = [
-    entitiesAsReadGuard(db, asRead),
-    // New record: identity fields clone; assignable fields follow choices.
-    // It is stamped with the person splitting and gets its create row.
-    ...composeEntityCreate(db, {
-      federationId: tenant.federationId,
-      // The sibling INHERITS the source's ownership rather than taking
-      // the federation's minting default: a split preserves what the
-      // record already was, so a shared record splits into shared
-      // records and an owned one into owned records. Anything else would
-      // leave the two halves of one split under different mutation
-      // rules the moment they were created.
-      tenantId: source.tenantId,
-      id: newId,
-      entityCode: newCode,
-      displayName: nameB,
-      sortName: source.sortName,
-      surname: source.surname,
-      givenName: source.givenName,
-      entityType: source.entityType,
-      honorific: source.honorific,
-      primaryFunction: source.primaryFunction,
-      primaryFunctionId: source.primaryFunctionId,
-      nameVariants: JSON.stringify(newVariants),
-      datesOfExistence: toNew("datesOfExistence") ? source.datesOfExistence : null,
-      dateStart: toNew("datesOfExistence") ? source.dateStart : null,
-      dateEnd: toNew("datesOfExistence") ? source.dateEnd : null,
-      history: toNew("history") ? source.history : null,
-      sources: splitFromNote,
-      mergedInto: null,
-      wikidataId: choices.wikidataId === "new" ? source.wikidataId : null,
-      viafId: choices.viafId === "new" ? source.viafId : null,
-      dbeId: choices.dbeId === "new" ? source.dbeId : null,
-      createdAt: timestamp,
-      updatedAt: timestamp,
-    }, { userId: user.id, now: timestamp }),
-    ...copiedEntityFunctions(db, newId, sourceFunctions, timestamp),
-    // Original record: rename; keep only fields whose choice assigns
-    // them to the original (or both). Its journal row goes just before
-    // it, under its own condition.
-    ...(originalDiff
-      ? [
-          composeGuardedJournalEntry(
-            db,
-            { recordId: id, recordType: "entity", userId: user.id, kind: "update", diff: originalDiff, note: reason, now: timestamp },
-            sql`EXISTS (SELECT 1 FROM ${entities} WHERE ${originalWhere})`,
-          ),
-        ]
-      : []),
-    db
-      .update(entities)
-      .set({
-        ...originalFields,
-        updatedBy: user.id,
-        // Past the version read, whatever the clock, so a save that read
-        // the original before the split fails after it.
-        updatedAt: nextVersion(source.updatedAt, timestamp),
-      })
-      .where(originalWhere),
-    // Each link moves to the sibling only while it still points at the
-    // original, journalled as `unlink` + `link`.
-    ...verifiedLinkIds.flatMap((linkId) =>
-      composeLinkRepoint(db, { junction: "entity", linkId, fromId: id, toId: newId }, { userId: user.id, now: timestamp }),
-    ),
-    logAuthorityOperation(db, {
-      federationId: tenant.federationId,
-      recordType: "entity",
-      operation: "split",
-      sourceId: id,
-      targetId: newId,
-      userId: user.id,
-      detail: { reason, choices, movedLinks: verifiedLinkIds.length, nameA, nameB },
-    }),
-  ];
-
   try {
-    await db.batch(batch as any);
+    await db.batch(split.items as any);
   } catch (err) {
-    if (await entitiesStillAsRead(db, asRead)) throw err;
-    const current = await db
-      .select({ updatedAt: entities.updatedAt })
-      .from(entities)
-      .where(eq(entities.id, id))
-      .get();
-    return {
-      ok: false as const,
-      error: "conflict" as const,
-      modifiedAt: current?.updatedAt ?? source.updatedAt,
-    };
+    const conflict = await split.diagnose(err);
+    if (!conflict) throw err;
+    return { ok: false as const, ...conflict };
   }
 
   return redirect(`/admin/entities/${id}`);
@@ -428,7 +187,8 @@ export default function EntitySplitWorkbench({ loaderData }: Route.ComponentProp
   const { t } = useTranslation("authorities");
   const { t: te } = useTranslation("entities");
   const actionData = useActionData<typeof action>();
-  const { entity, cards, roles } = loaderData;
+  const { entity, cards, roles, task, entryLinks } = loaderData;
+  const { t: tq } = useTranslation("queries");
 
   const fieldRows: SplitFieldRow[] = [
     { key: "datesOfExistence", label: te("field.datesOfExistence"), value: entity.datesOfExistence, mode: "three" },
@@ -462,6 +222,9 @@ export default function EntitySplitWorkbench({ loaderData }: Route.ComponentProp
       record={entity.displayName}
       recordCode={entity.entityCode ?? ""}
       cards={cards}
+      entryLinks={entryLinks.links}
+      entryLinksTotal={entryLinks.total}
+      entryLinksPageSize={entryLinks.pageSize}
       showAsRecorded
       roleLabel={(role, relationSide) => entityRoleLabel(roles.labels, role, relationSide)}
       placeRoleLabel={(role) => placeRoleLabel(roles.labels, role)}
@@ -471,9 +234,11 @@ export default function EntitySplitWorkbench({ loaderData }: Route.ComponentProp
       nameLabel={te("field.displayName")}
       recordUpdatedAt={entity.updatedAt}
       conflictModifiedAt={conflictModifiedAt}
+      noCodePrefix={!!actionData && "error" in actionData && actionData.error === "no_code_prefix"}
       t={t}
+      task={task ? splitTaskMode(task, tq("submitForReview")) : undefined}
     />
   );
 }
 
-/* @version v0.10.0 */
+/* @version v0.12.0 */

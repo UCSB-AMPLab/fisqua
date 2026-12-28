@@ -29,15 +29,17 @@
  *     the workspace may not see. The stored text is never shown.
  *
  * Ids travel as one JSON parameter per statement (`json_each`), which
- * keeps every statement under D1's bound-parameter limit.
+ * keeps every statement under D1's bound-parameter limit. The scope
+ * columns of those reads carry a unary `+` (`scopeById`), so SQLite looks
+ * each id up by key instead of reading every record of the federation or
+ * every description of the workspace and testing it against the list.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
 import { and, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import { descriptions, duplicateCandidates, entities, places } from "~/db/schema";
-import { authorityScope } from "./authority-ownership.server";
 import type { PairFacts } from "./duplicate-facts";
 import { retryD1Read, type D1Site } from "./d1-overload";
 
@@ -52,6 +54,8 @@ export interface StoredEntityRecord {
   name: string;
   code: string | null;
   entityType: "person" | "family" | "corporate";
+  /** The owning workspace; null when the federation shares the record. */
+  tenantId: string | null;
   sources: string | null;
   dateStart: string | null;
   dateEnd: string | null;
@@ -80,6 +84,16 @@ function jsonList(values: readonly string[]): SQL {
   return sql`(SELECT value FROM json_each(${JSON.stringify(values)}))`;
 }
 
+/**
+ * `authorityScope` with its columns kept out of index choice (the unary
+ * `+`), for reads by a list of ids: without it SQLite drives the read
+ * from the federation's index and tests every record of the federation
+ * against the list, where with it the read looks the ids up by key.
+ */
+function scopeById(table: typeof entities | typeof places, tenant: Scope): SQL {
+  return sql`(+${table.federationId} = ${tenant.federationId} AND (+${table.tenantId} IS NULL OR +${table.tenantId} = ${tenant.id}))`;
+}
+
 /** The entity records of `ids` that are live and visible to the workspace. */
 async function readRecords(
   db: DrizzleD1Database<any>,
@@ -94,6 +108,7 @@ async function readRecords(
         name: entities.displayName,
         code: entities.entityCode,
         entityType: entities.entityType,
+        tenantId: entities.tenantId,
         sources: entities.sources,
         dateStart: entities.dateStart,
         dateEnd: entities.dateEnd,
@@ -102,7 +117,7 @@ async function readRecords(
       .from(entities)
       .where(
         and(
-          authorityScope(entities, tenant.federationId, tenant.id),
+          scopeById(entities, tenant),
           isNull(entities.mergedInto),
           inArray(entities.id, jsonList(part)),
         ),
@@ -221,7 +236,7 @@ export async function resolveFacts(
       .from(entities)
       .where(
         and(
-          authorityScope(entities, tenant.federationId, tenant.id),
+          scopeById(entities, tenant),
           isNull(entities.mergedInto),
           inArray(entities.id, jsonList(part)),
         ),
@@ -235,7 +250,7 @@ export async function resolveFacts(
     const rows = await db
       .select({ id: descriptions.id, title: descriptions.title })
       .from(descriptions)
-      .where(and(eq(descriptions.tenantId, tenant.id), inArray(descriptions.id, jsonList(part))))
+      .where(and(sql`+${descriptions.tenantId} = ${tenant.id}`, inArray(descriptions.id, jsonList(part))))
       .all();
     for (const r of rows) documents.set(r.id, r.title);
   }
@@ -247,7 +262,7 @@ export async function resolveFacts(
       .from(places)
       .where(
         and(
-          authorityScope(places, tenant.federationId, tenant.id),
+          scopeById(places, tenant),
           isNull(places.mergedInto),
           inArray(places.id, jsonList(part)),
         ),
@@ -273,4 +288,4 @@ export async function resolveFacts(
   }));
 }
 
-// @version v0.9.0
+// @version v0.12.0

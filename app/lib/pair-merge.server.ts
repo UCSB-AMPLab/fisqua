@@ -1,27 +1,27 @@
 /**
- * Pair merge — the decisions surface's "same record" ruling.
+ * Pair merge — the merge a possible duplicate's task applies
  *
- * This module deals with the merge the duplicates worklist performs when
- * a pair is ruled the same record. The duplicates worklist puts one
- * question to a flagged pair: are these two records the same record?
- * `rulePairMerge` is the answer "yes", and it is deliberately NOT the
- * merge workbench. The workbench is a curation surface — the cataloguer
+ * This module deals with the merge of a pair of records answered the
+ * same. A possible-duplicate task puts one question: are these two
+ * records the same record? `composePairMerge` composes what the answer
+ * "yes" writes, and it is deliberately NOT the merge workbench. The
+ * workbench is a curation surface — the cataloguer
  * picks which description links travel, decides whether to fold the
  * loser's names in, and carries an optimistic lock because the
- * comparison it renders may be minutes old. A decision is a judgement
+ * comparison it renders may be minutes old. This answer is a judgement
  * about identity: once the pair is one record, every link belongs to the
  * survivor and every name the loser answered to is a variant of the
  * survivor's. So this path is unselective by construction — all links,
  * names always folded — and the batch it writes is the workbench's batch
  * with the choices removed.
  *
- * What it owns, in order: the pair mutation gate, the two 409s that are
- * this surface's whole concurrency story (a record already merged away,
- * a pair already ruled), the repointing of the ruling tenant's links
- * with the workbench's per-link collision handling, the name fold, the
- * loser's mergedInto pointer and provenance line, the ledger row, and
- * the decision ruling itself — the last five in ONE `db.batch`, so a
- * merge and the trail recording it land together or not at all.
+ * What it composes, in order: the pair mutation gate, the refusal of a
+ * record already merged away (409), the repointing of the ruling
+ * tenant's links with the workbench's per-link collision handling, the
+ * name fold, the loser's mergedInto pointer and provenance line, and the
+ * ledger row. The caller sends the statements in ONE `db.batch`, with
+ * the task's own move, so a merge and the trail recording it land
+ * together or not at all.
  *
  * ## Shared records: only the ruling tenant's links move
  *
@@ -32,6 +32,23 @@
  * `mergedInto` names the survivor; the merge is not refused while they
  * exist. "Every link belongs to the survivor" above means every one of
  * the ruling tenant's links.
+ *
+ * ## Entry links move whole
+ *
+ * The loser's links from entries in the project description editor
+ * (`entry_entities`, `entry_places`) move to the survivor in the same
+ * batch, whatever workspace the entry belongs to. `composePairMerge`
+ * reads them first (`planEntryLinkMerge`, `./entry-link-merge.server.ts`),
+ * and the merge is refused when a workspace whose entries link the loser
+ * has no access to the survivor, or when a link the survivor already has on
+ * the same entry in the same role records different details. Otherwise
+ * a collision's empty fields are carried onto the kept link before the
+ * link merged away is deleted, the rest are repointed, and the ledger
+ * row records each collision. An entry is work in progress, and its
+ * description, once created, copies them. The merge workbenches use the
+ * same planner; a command line merge, which reads no entry links, gets
+ * a guard that refuses the batch in either case instead
+ * (`composeEntryLinkMergeUnplanned`).
  *
  * ## Two trails, not one — the ledger and the journal
  *
@@ -67,11 +84,11 @@
  * rows already read: `composeLinkMoves` (the per-link collision rule
  * and its journal rows) and `composeMergeStatements` (the loser's
  * pointer, the name fold, their journal rows and the ledger row).
- * `rulePairMerge` reads through the Worker's D1 binding and hands them
+ * `composePairMerge` reads through the Worker's D1 binding and hands them
  * the rows. A bulk merge run from the command line, which cannot use
  * the binding, reads through wrangler, calls the same two functions and
  * renders their statements to SQL text, so a merge applied that way
- * writes what a merge ruled here writes. Such a caller may name entity
+ * writes what a merge composed here writes. Such a caller may name entity
  * variants to leave out of the fold (`excludeVariants`).
  *
  * ## Functions travel with the merge
@@ -93,12 +110,12 @@
  * it folded into and the fields it filled, in `detail.foldedFunctions`:
  * what a reversal gives back. The
  * caller reads the loser's rows and passes them (`loserFunctions`);
- * places have none. `rulePairMerge` opens its batch with a guard that
+ * places have none. `composePairMerge` opens its batch with a guard that
  * both entities are still unmerged and hold the version read, and each
  * the number of rows read (`entitiesAsReadGuard`), and follows the merge's statements
  * with a guard that the loser holds no rows
  * (`entityLeftWithoutFunctionsGuard`); an edit that lands in between
- * fails the whole batch, which the ruling reports as a 409.
+ * fails the whole batch, and `diagnose` answers `changed`.
  *
  * ## Repoints that would collide
  *
@@ -110,13 +127,8 @@
  * rows read and what the batch does to them; `planLinkMoves` checks
  * before composing the batch and throws `LinkCollisionError`, which
  * names the description's reference code, the entity's code and the
- * role. `rulePairMerge` plans the links before anything is written, and
- * a pair seen for the first time has its decision row filed by an INSERT
- * in the merge's own batch (`preparePairDecision`), so a merge refused
- * before the batch or by one of its guards leaves no row behind. The
- * batch opens with a guard that the pair's row is as read (none, or the
- * open row read), so a ruling another request files in between fails the
- * merge whole, which answers it as a 409, and is never overwritten. The merge
+ * role. `composePairMerge` plans the links before anything is written,
+ * so a merge refused for a collision writes nothing. The merge
  * workbench and the command line's merges make the same check.
  *
  * A link counts as naming another only when both are on the same
@@ -129,7 +141,7 @@
  * ## Evidence for an entity merge
  *
  * A shared name is never evidence that two records are one. An entity
- * merge ruled here carries the facts and the cited descriptions the
+ * merge composed here carries the facts and the cited descriptions the
  * steward gave, checked by `./merge-evidence.server.ts` before the link
  * plan and written into the ledger row's `detail.evidence`; a place
  * merge carries none.
@@ -144,7 +156,17 @@
  * actor (migration 0137); neither diff carries it, as neither carries
  * `updatedAt`.
  *
- * @version v0.11.0
+ * ## Composed for a task
+ *
+ * `composePairMerge` composes the whole merge (gate, reads, evidence,
+ * link plan, guards, statements) and returns the batch's items with a
+ * `diagnose` that says, after a failed batch, which guard stopped it. A
+ * duplicate-pair task's `onApply` returns the items for the envelope's
+ * own batch, with the task's journal tags (`JournalTags`) on every row:
+ * the task is the record of the ruling. The gate is an `AuthorityGate`:
+ * a person on a page, or a task's actor.
+ *
+ * @version v0.12.0
  */
 
 import { and, eq, inArray, sql } from "drizzle-orm";
@@ -157,11 +179,19 @@ import {
   descriptionPlaces,
   descriptions,
   entities,
-  pendingDecisions,
   places,
   type ChangelogActedAs,
 } from "../db/schema";
 import type { AuthorityRecordType } from "./authority-ownership.server";
+import { isBatchGuardError } from "./batch-guard.server";
+import {
+  composeEntryLinkMergePlan,
+  composeEntryLinkMergeUnplanned,
+  ENTRY_LINKS_CHANGED,
+  entryLinkMergeLedger,
+  planEntryLinkMerge,
+  type EntryLinkMergePlan,
+} from "./entry-link-merge.server";
 import { logAuthorityOperation } from "./authority-operations.server";
 import { isAttributionCertainty, lessCertainAttribution, type AttributionCertainty } from "./validation/enums";
 import {
@@ -184,18 +214,12 @@ import {
   type MergeEvidenceInput,
 } from "./merge-evidence.server";
 import { composeJournalEntry, composeStoredLinkJournal, linkDiff, unlinkDiff } from "./stewardship.server";
-import { composeCycleDrops, deferForeignKeys, composeKeptGuard, composeLinkDrop, composeLinkRepoint, dependencyOrder, isGuardRefusal, keptLinksHold, namingFirst, type KeptLink } from "./link-writes.server";
+import { composeCycleDrops, deferForeignKeys, composeKeptGuard, composeLinkDrop, composeLinkRepoint, composeLinksStillOn, dependencyOrder, isGuardRefusal, keptLinksHold, namingFirst, type KeptLink } from "./link-writes.server";
 import { formatIsoDateTime } from "./format";
+import { composeWithdrawForEntityLinks, composeWithdrawForRecords } from "./tasks/program-withdraw";
 import type { Tenant, User } from "../context";
-
-export interface PairMergeResult {
-  /** The pair's decision row — filed on first contact, now ruled. */
-  decisionId: string;
-  /** Loser links repointed at the survivor. */
-  movedLinks: number;
-  /** Loser links deleted because the survivor already held them. */
-  droppedLinks: number;
-}
+import type { TaskActor } from "./tasks/contract";
+import { provenanceLine } from "./provenance-line";
 
 /**
  * The columns the merge reads from whichever authority table applies.
@@ -331,6 +355,23 @@ export interface IncomingReferences {
   keptIds: string[];
 }
 
+/**
+ * What every journal row of a merge carries besides its author: how a
+ * command line actor acted, and the task whose work the merge applies
+ * with its approver (NULL when review was waived).
+ */
+export interface JournalTags {
+  actedAs?: ChangelogActedAs | null;
+  taskId?: string | null;
+  reviewedBy?: string | null;
+}
+
+/** The tags from the composers' last argument: an `acted_as` value alone, as the command line passes it, or the tags. */
+function journalTags(tagged: ChangelogActedAs | null | JournalTags | undefined): Required<JournalTags> {
+  if (tagged === null || tagged === undefined || typeof tagged === "string") return { actedAs: tagged ?? null, taskId: null, reviewedBy: null };
+  return { actedAs: tagged.actedAs ?? null, taskId: tagged.taskId ?? null, reviewedBy: tagged.reviewedBy ?? null };
+}
+
 /** json() of text that is not JSON raises the error that fails the batch. */
 const failUnless = (condition: SQL, message: string) =>
   sql<number>`CASE WHEN ${condition} THEN 1 ELSE json(${sql.raw(`'${message}'`)}) END`;
@@ -464,10 +505,11 @@ export function composeLinkMoves(
   userId: string,
   now: number,
   current: ReadonlyMap<string, JunctionRow> = new Map(),
-  actedAs: ChangelogActedAs | null = null,
+  tagged: ChangelogActedAs | null | JournalTags = null,
   guarded: { loserId: string } | null = null,
   keptLinks: ReadonlyMap<string, JunctionRow> = new Map(),
 ): LinkPlan {
+  const { actedAs, taskId, reviewedBy } = journalTags(tagged);
   const statements: any[] = [];
   const droppedLinks: unknown[] = [];
   const repointed: LinkPlan["repointed"] = [];
@@ -498,7 +540,7 @@ export function composeLinkMoves(
         kept.push(k);
         guards.push(composeKeptGuard(db, recordType, k));
         if (cyclic.has(link.id)) cycleDrops.push(k);
-        else statements.push(...composeLinkDrop(db, { junction: recordType, kept: k, withGuard: false }, { userId, now, actedAs }));
+        else statements.push(...composeLinkDrop(db, { junction: recordType, kept: k, withGuard: false }, { userId, now, actedAs, taskId, reviewedBy }));
         if (recordType === "entity") repointed.push({ droppedId: link.id, keptId: keptId! });
         continue;
       }
@@ -518,6 +560,8 @@ export function composeLinkMoves(
               recordType: "description",
               userId,
               actedAs,
+              taskId,
+              reviewedBy,
               kind: "unlink",
               diff: unlinkDiff(keptRow),
               now,
@@ -527,6 +571,8 @@ export function composeLinkMoves(
               recordType: "description",
               userId,
               actedAs,
+              taskId,
+              reviewedBy,
               kind: "link",
               diff: linkDiff(after),
               now,
@@ -541,6 +587,8 @@ export function composeLinkMoves(
           recordType: "description",
           userId,
           actedAs,
+          taskId,
+          reviewedBy,
           kind: "unlink",
           diff: unlinkDiff(snapshot),
           now,
@@ -551,7 +599,7 @@ export function composeLinkMoves(
       movedLinks += 1;
       if (guarded) {
         statements.push(
-          ...composeLinkRepoint(db, { junction: recordType, linkId: link.id, fromId: guarded.loserId, toId: survivorId }, { userId, now, actedAs }),
+          ...composeLinkRepoint(db, { junction: recordType, linkId: link.id, fromId: guarded.loserId, toId: survivorId }, { userId, now, actedAs, taskId, reviewedBy }),
         );
         continue;
       }
@@ -565,6 +613,8 @@ export function composeLinkMoves(
           recordType: "description",
           userId,
           actedAs,
+          taskId,
+          reviewedBy,
           kind: "unlink",
           diff: unlinkDiff(snapshot),
           now,
@@ -574,6 +624,8 @@ export function composeLinkMoves(
           recordType: "description",
           userId,
           actedAs,
+          taskId,
+          reviewedBy,
           kind: "link",
           diff: linkDiff({ ...snapshot, [pointer]: survivorId }),
           now,
@@ -581,7 +633,10 @@ export function composeLinkMoves(
       );
     }
   }
-  if (cycleDrops.length > 0) statements.push(...composeCycleDrops(db, cycleDrops, { userId, now, actedAs }));
+  if (cycleDrops.length > 0) statements.push(...composeCycleDrops(db, cycleDrops, { userId, now, actedAs, taskId, reviewedBy }));
+  // Every link the merge moves is still the loser's as the batch runs: none moves short.
+  const moved = guarded ? links.filter((l) => !survivorHolds.has(heldKey(l))).map((l) => l.id) : [];
+  if (guarded && moved.length > 0) guards.unshift(composeLinksStillOn(db, recordType, moved, guarded.loserId));
   return {
     statements: [...guards, ...statements],
     droppedLinks,
@@ -653,8 +708,9 @@ export function composeRepoints(
   dropped: ReadonlySet<string>,
   userId: string,
   now: number,
-  actedAs: ChangelogActedAs | null = null,
+  tagged: ChangelogActedAs | null | JournalTags = null,
 ): { statements: any[]; rows: Array<{ id: string; relatedTo: string }>; after: Map<string, JunctionRow> } {
+  const { actedAs, taskId, reviewedBy } = journalTags(tagged);
   const statements: any[] = [];
   const rows: Array<{ id: string; relatedTo: string }> = [];
   const after = new Map<string, JunctionRow>();
@@ -665,7 +721,7 @@ export function composeRepoints(
       rows.push({ id: p.id, relatedTo: keptId });
       const names = and(eq(descriptionEntities.id, p.id), eq(descriptionEntities.relatedTo, droppedId))!;
       const before = crypto.randomUUID();
-      const journal = { userId, now, actedAs, junction: "entity" as const };
+      const journal = { userId, now, actedAs, taskId, reviewedBy, junction: "entity" as const };
       statements.push(
         composeStoredLinkJournal(db, { ...journal, where: names, kind: "unlink", id: before }),
         db.update(descriptionEntities).set({ relatedTo: keptId }).where(names),
@@ -859,6 +915,7 @@ async function planLinkMoves(
   userId: string,
   now: number,
   tenantId: string,
+  tags: JournalTags = {},
 ): Promise<LinkPlan> {
   const held = (rows: Array<{ id: string; descriptionId: string; role: string | null; relatedTo?: string | null }>) =>
     heldLinks(rows);
@@ -891,7 +948,7 @@ async function planLinkMoves(
         .all(),
     ]);
     return composeLinkMoves(
-      db, recordType, survivorId, links, held(survivorLinks), userId, now, new Map(), null, { loserId },
+      db, recordType, survivorId, links, held(survivorLinks), userId, now, new Map(), tags, { loserId },
     );
   }
 
@@ -924,7 +981,7 @@ async function planLinkMoves(
   // those are repointed ahead of everything else and the moves are then
   // composed from the repointed content, so each link journals one chain.
   const decided = composeLinkMoves(
-    db, recordType, survivorId, links, held(survivorLinks), userId, now, new Map(), null, { loserId },
+    db, recordType, survivorId, links, held(survivorLinks), userId, now, new Map(), tags, { loserId },
   );
   if (decided.repointed.length === 0) return decided;
   // The links naming the loser's links: the other sides of its relations,
@@ -959,7 +1016,7 @@ async function planLinkMoves(
   // The repoints go first: the foreign key on `related_to` refuses the
   // delete of a link that is still named, so each link naming a dropped
   // one must name the kept one before the drop.
-  const repoints = composeRepoints(db, decided.repointed, pointing, droppedIds, userId, now);
+  const repoints = composeRepoints(db, decided.repointed, pointing, droppedIds, userId, now, tags);
   // A repoint must not leave two links under one key of the unique index:
   // the links that could share a key with a moved or repointed link are
   // the loser's, the survivor's, and those naming a link the repoints name.
@@ -979,7 +1036,7 @@ async function planLinkMoves(
   );
   if (collisions.length > 0) throw await linkCollisionError(db, collisions[0], tenantId);
   const plan = composeLinkMoves(
-    db, recordType, survivorId, links, held(survivorLinks), userId, now, repoints.after, null, { loserId },
+    db, recordType, survivorId, links, held(survivorLinks), userId, now, repoints.after, tags, { loserId },
   );
   // After the drop guards, which read the links as planned, and before
   // the moves and drops.
@@ -1014,11 +1071,20 @@ export interface MergeComposition {
   timeZone?: string;
   /** Further keys for the ledger row's detail, after the standard ones. */
   detailExtra?: Record<string, unknown>;
+  /**
+   * The entry links' plan (`planEntryLinkMerge`). Omitted by the command
+   * line merges, whose batch then carries the unplanned guard and move.
+   */
+  entryLinks?: EntryLinkMergePlan;
   /** How a command line actor acted (`changelog.acted_as`); omitted for the app. */
   actedAs?: ChangelogActedAs | null;
+  /** The task whose work the merge applies, for every journal row; omitted outside a task. */
+  taskId?: string | null;
+  /** The task's approver, NULL when its review was waived. */
+  reviewedBy?: string | null;
   /**
    * Names left out of the survivor's variants after the fold: a reviewed
-   * bulk merge drops transcription slips this way. The decisions surface
+   * bulk merge drops transcription slips this way. A task's merge
    * passes none, and every name folds.
    */
   excludeVariants?: ReadonlySet<string>;
@@ -1036,7 +1102,7 @@ export interface MergeComposition {
  * The merge itself, from rows already read: the planned link moves,
  * the loser's function rows (entities), the loser's `mergedInto` pointer (and, for an entity, its provenance
  * line), the name fold onto the survivor, a journal row for each, and
- * the ledger row — in that order. Returns the statements, the
+ * the ledger row, and the withdrawal of the loser's open tasks (`composeWithdrawForRecords`) — in that order. Returns the statements, the
  * survivor's `name_variants` after the fold and what became of the
  * loser's function rows (`functions`, with the survivor's rows after),
  * which a caller merging several losers into one survivor carries into
@@ -1048,6 +1114,8 @@ export function composeMergeStatements(
 ): { statements: any[]; survivorVariants: string; functions: FunctionArrivals } {
   const { recordType, scope, survivor, loser, linkPlan, userId, reason, now } = c;
   const actedAs = c.actedAs ?? null;
+  const taskId = c.taskId ?? null;
+  const reviewedBy = c.reviewedBy ?? null;
   // Each record's new version is past the one read, whatever the clock.
   const versionOf = (r: AuthorityRecordSnapshot) =>
     r.updatedAt === undefined ? now : nextVersion(r.updatedAt, now);
@@ -1067,7 +1135,7 @@ export function composeMergeStatements(
   );
 
   const day = formatIsoDateTime(now, c.timeZone).slice(0, 10);
-  const sourceNote = `Merged into ${survivor.displayName} (${survivor.code}) on ${day}`;
+  const sourceNote = provenanceLine("Merged into", survivor.displayName, survivor.code, day);
 
   const table = recordType === "place" ? places : entities;
   // Places have no `sources` column, so the provenance line is written
@@ -1111,7 +1179,10 @@ export function composeMergeStatements(
   const movedFunctions = functions.moved;
 
   const statements: any[] = [
+    // The open queries on the loser's description links go first, while the links still name it.
+    ...(recordType === "entity" ? composeWithdrawForEntityLinks(db, { entityId: loser.id, now }) : []),
     ...linkPlan.statements,
+    ...(c.entryLinks ? composeEntryLinkMergePlan(db, c.entryLinks) : composeEntryLinkMergeUnplanned(db, recordType, loser.id, survivor.id)),
     ...arrivingEntityFunctions(db, loser.id, survivor.id, functions, scope, now),
     loserUpdate,
     composeJournalEntry(db, {
@@ -1119,6 +1190,8 @@ export function composeMergeStatements(
       recordType,
       userId,
       actedAs,
+      taskId,
+      reviewedBy,
       kind: "update",
       diff: loserDiff,
       note: reason,
@@ -1133,6 +1206,8 @@ export function composeMergeStatements(
       recordType,
       userId,
       actedAs,
+      taskId,
+      reviewedBy,
       kind: "update",
       diff: {
         nameVariants: { old: survivor.nameVariants, new: survivorVariants },
@@ -1161,55 +1236,122 @@ export function composeMergeStatements(
         addVariants: true,
         leftBehind: 0,
         ...(recordType === "entity" ? { movedFunctions, foldedFunctions: functions.folded } : {}),
+        ...(c.entryLinks ? entryLinkMergeLedger(c.entryLinks) : {}),
         ...(c.detailExtra ?? {}),
       },
       now,
     }),
+    // The loser's open possible-duplicate, split and query tasks go with it.
+    ...composeWithdrawForRecords(db, { recordType, ids: [loser.id], gone: "merged", now }),
   ];
   return { statements, survivorVariants, functions };
 }
 
 /**
- * Rule a duplicate pair "merged": the loser keeps its page with
- * `mergedInto` set (the soft merge the workbench performs), every link
- * it held now belongs to the survivor, and the pair's decision row
- * records who ruled it and which record survived.
- *
- * Concurrency is 409s and nothing else. A record already merged away is
- * not a record this ruling may touch, a pair already ruled is settled,
- * and an entity edited between the ruling's reads and its batch fails
- * the batch — none is a conflict a "force" flag should be able to talk
- * its way past, which is why this surface, unlike the workbench,
- * carries no form-level optimistic lock.
- *
- * `timeZone` is the ruling member's zone, for the day written into the
- * loser's provenance line.
- *
- * An entity merge needs `evidenceInput`: the facts and the cited
- * descriptions the steward gave (`checkMergeEvidence`). Without them, or
- * with a citation not linked to its side, the merge is refused with a
- * 400 whose body is the `EvidenceError`, before anything is written. The
- * evidence goes into the ledger row's `detail.evidence`, and the batch
- * opens with a guard that every cited link is still there; a citation
- * removed in between fails the batch, answered as a 409 whose body is
- * `evidence_stale`. A place merge ignores `evidenceInput`.
+ * Who changes the records a composer writes, as the composer checks it
+ * before reading anything else. A person acting on a page (`user`) passes
+ * the authority mutation gate as every authority write does
+ * (`requireAuthorityMutation`): their own workspace's records need the
+ * authorities area, shared ones a steward. A task's move (`task`) has
+ * already been through the envelope, whose review rules decide who may
+ * apply the work; the composer still refuses another workspace's record,
+ * and a shared record to anyone but a steward.
  */
-export async function rulePairMerge(
+export type AuthorityGate = { kind: "user"; user: User } | { kind: "task"; actor: TaskActor };
+
+export const userGate = (user: User): AuthorityGate => ({ kind: "user", user });
+export const taskGate = (actor: TaskActor): AuthorityGate => ({ kind: "task", actor });
+
+const gateUserId = (gate: AuthorityGate) => (gate.kind === "user" ? gate.user.id : gate.actor.userId);
+
+/**
+ * Checks `gate` against the records a write touches. A refusal is thrown
+ * as the gate throws it for a person (a 404 for another workspace's
+ * record, a 403 otherwise), and as a 404 or 403 `Response` for a task, so
+ * every caller reads one shape.
+ */
+export async function requireGate(
   db: DrizzleD1Database<any>,
-  user: User,
+  gate: AuthorityGate,
   tenant: Tenant,
   recordType: AuthorityRecordType,
-  survivorId: string,
-  loserId: string,
-  reason: string | null,
-  now: number = Date.now(),
-  timeZone?: string,
-  evidenceInput?: MergeEvidenceInput,
-): Promise<PairMergeResult> {
-  const { authorityScope, requireAuthorityMutation } = await import(
-    "./authority-ownership.server"
-  );
-  const { preparePairDecision } = await import("./pending-decisions.server");
+  ids: readonly string[],
+): Promise<void> {
+  const { requireAuthorityMutation } = await import("./authority-ownership.server");
+  if (gate.kind === "user") {
+    await requireAuthorityMutation(db, gate.user, tenant, recordType, ids);
+    return;
+  }
+  const table = recordType === "place" ? places : entities;
+  const rows = await db
+    .select({ id: table.id, tenantId: table.tenantId })
+    .from(table)
+    .where(and(eq(table.federationId, tenant.federationId), inArray(table.id, [...ids])))
+    .all();
+  if (rows.length !== new Set(ids).size || rows.some((r) => r.tenantId !== null && r.tenantId !== tenant.id)) {
+    throw new Response("Not found", { status: 404 });
+  }
+  if (rows.some((r) => r.tenantId === null) && !gate.actor.isSteward) throw new Response("Forbidden", { status: 403 });
+}
+
+/** The task a merge or split applies, for its journal rows: the doer as their author, the task and its approver. */
+export interface TaskJournalTags {
+  taskId: string;
+  userId: string;
+  reviewedBy: string | null;
+}
+
+/** Why a composed merge's batch failed, as `diagnose` reads it after the failure. */
+export type MergeConflict = "evidence_stale" | "changed" | "ruled";
+
+export interface PairMergeComposition {
+  /** The statements, guards first, for one `db.batch`. */
+  items: BatchItem<"sqlite">[];
+  /** After a failed batch: which guard stopped it, or null when none did and the error stands. */
+  diagnose(err: unknown): Promise<MergeConflict | null>;
+  movedLinks: number;
+  droppedLinks: number;
+}
+
+/**
+ * Composes the merge of a duplicate pair, for a batch the caller sends:
+ * a task's `onApply` returns its items for the envelope's batch. It runs
+ * the gate, reads the records (a record already merged is a 409), checks
+ * an entity merge's evidence (a refusal is a 400 whose body is the
+ * `EvidenceError`), plans the links (a collision throws
+ * `LinkCollisionError`), and opens the batch with its guards (evidence
+ * still linked, entities as read, incoming references as read, the loser
+ * left without function rows).
+ *
+ * `journal` names the task: every journal row carries its id and
+ * approver, and the doer is their author. With `filedAt` (when the task
+ * was filed), the batch also refuses a pair ruled "keep both" since
+ * then, by another task in any workspace of the federation, and
+ * `diagnose` says `ruled`.
+ */
+export async function composePairMerge(
+  db: DrizzleD1Database<any>,
+  input: {
+    tenant: Tenant;
+    gate: AuthorityGate;
+    recordType: AuthorityRecordType;
+    survivorId: string;
+    loserId: string;
+    reason: string | null;
+    evidence?: MergeEvidenceInput;
+    now: number;
+    timeZone?: string;
+    journal?: TaskJournalTags;
+    /**
+     * When the task applying the merge was filed: a "keep both" of the
+     * pair recorded since (by another task, in this workspace or another
+     * of the federation) refuses the merge (`ruled`).
+     */
+    filedAt?: number;
+  },
+): Promise<PairMergeComposition> {
+  const { authorityScope } = await import("./authority-ownership.server");
+  const { tenant, gate, recordType, survivorId, loserId, reason, now } = input;
 
   // A record cannot be its own duplicate, and letting the ids coincide
   // would classify every link as a self-collision and delete the lot.
@@ -1220,10 +1362,7 @@ export async function rulePairMerge(
   // A merge rewrites BOTH sides, so the pair rule applies exactly as it
   // does on the workbench: free-and-clear only when this tenant owns
   // the survivor and the loser alike.
-  await requireAuthorityMutation(db, user, tenant, recordType, [
-    survivorId,
-    loserId,
-  ]);
+  await requireGate(db, gate, tenant, recordType, [survivorId, loserId]);
 
   const survivor = await loadRecord(db, tenant, recordType, survivorId);
   const loser = await loadRecord(db, tenant, recordType, loserId);
@@ -1238,38 +1377,34 @@ export async function rulePairMerge(
   // on each side, linked as read. A place merge takes none.
   let evidence: MergeEvidence | null = null;
   if (recordType === "entity") {
-    const checked = await checkMergeEvidence(db, tenant.id, loserId, survivorId, evidenceInput ?? { facts: [], cited: [] });
+    const checked = await checkMergeEvidence(db, tenant.id, loserId, survivorId, input.evidence ?? { facts: [], cited: [] });
     if (!checked.ok) throw new Response(checked.error, { status: 400 });
     evidence = checked.evidence;
   }
 
-  // The link plan reads only, and refuses a collision before anything is
-  // written: a refused merge files no decision row either.
-  const linkPlan = await planLinkMoves(
-    db,
-    recordType,
-    survivorId,
-    loserId,
-    user.id,
-    now,
-    tenant.id,
-  );
+  const userId = input.journal?.userId ?? gateUserId(gate);
+  const tags: JournalTags = input.journal ? { taskId: input.journal.taskId, reviewedBy: input.journal.reviewedBy } : {};
 
-  // The pair's decision row. On first contact its INSERT goes in the
-  // merge's batch, so a merge refused there files no row either. The call
-  // re-runs the mutation gate; that is a cheap read.
-  const decision = await preparePairDecision(
-    db,
-    user,
+  // The link plan reads only, and refuses a collision before anything is
+  // written.
+  const linkPlan = await planLinkMoves(db, recordType, survivorId, loserId, userId, now, tenant.id, tags);
+  // The entry links read too; a refusal (`EntryLinkMergeRefusal`) also comes before anything is written.
+  const entryLinks = await planEntryLinkMerge(db, recordType, loserId, survivorId, {
     tenant,
-    recordType,
-    survivorId,
-    loserId,
-    now,
-  );
-  if (decision.existing?.status === "ruled") {
-    throw new Response("Already ruled", { status: 409 });
-  }
+    user: gate.kind === "user" ? gate.user : { id: gate.actor.userId, isAdmin: gate.actor.isWorkspaceAdmin },
+    // A page's person is never a confined volunteer, who reaches no
+    // page that merges (`confineVolunteer`); a task's actor with a
+    // volunteer's standing reads as one.
+    confined: gate.kind === "user" ? false : gate.actor.standing === "volunteer" && !gate.actor.isWorkspaceAdmin,
+  });
+
+  // A task's merge: no "keep both" of the pair recorded since the task was filed.
+  const notKeptApart =
+    input.filedAt === undefined
+      ? null
+      : sql`NOT EXISTS (SELECT 1 FROM authority_operations o WHERE o.federation_id = ${tenant.federationId} AND o.record_type = ${recordType}
+          AND o.operation = 'separate' AND ((o.source_id = ${survivorId} AND o.target_id = ${loserId}) OR (o.source_id = ${loserId} AND o.target_id = ${survivorId}))
+          AND o.created_at >= ${input.filedAt})`;
 
   const loserFunctions =
     recordType === "entity" ? await readEntityFunctionRows(db, loserId) : [];
@@ -1284,13 +1419,18 @@ export async function rulePairMerge(
     survivor,
     loser,
     linkPlan,
-    userId: user.id,
+    userId,
     reason,
     now,
-    timeZone,
+    timeZone: input.timeZone,
     loserFunctions,
     survivorFunctions,
-    ...(evidence ? { detailExtra: { evidence } } : {}),
+    entryLinks,
+    taskId: tags.taskId,
+    reviewedBy: tags.reviewedBy,
+    ...(evidence || input.journal
+      ? { detailExtra: { ...(evidence ? { evidence } : {}), ...(input.journal ? { taskId: input.journal.taskId } : {}) } }
+      : {}),
   });
 
   // An entity merge runs only while both records are as read: the
@@ -1302,74 +1442,49 @@ export async function rulePairMerge(
           { id: survivorId, version: survivor.updatedAt!, unmerged: true, functionIds: survivorFunctions.map((r) => r.id) },
         ]
       : [];
+  // A place has no version guard of its own: it is merged only while both places are unmerged.
+  const placesUnmerged = sql`(SELECT count(*) FROM ${places} WHERE ${places.id} IN (${survivorId}, ${loserId}) AND ${places.mergedInto} IS NULL) = 2`;
 
   const incoming = linkPlan.incoming;
-  const batch: any[] = [
+  const items: any[] = [
     // A cycle of dropped links is deleted whole, its foreign keys checked at the commit.
     ...(linkPlan.deferForeignKeys ? [deferForeignKeys(db)] : []),
     // The cited links are as read: one removed since fails the merge whole.
     ...(evidence ? [evidenceStillLinkedGuard(db, tenant.id, evidence)] : []),
-    // The pair's decision row is as read: none, or the open row read. A
-    // ruling filed in between fails the whole batch, merge included.
-    db
-      .select({ decision: failUnless(decision.asRead, "the pair was ruled since it was read") })
-      .from(sql`(SELECT 1)`),
+    ...(notKeptApart ? [db.select({ keptApart: failUnless(notKeptApart, "the pair was ruled keep both since the task was filed") }).from(sql`(SELECT 1)`)] : []),
     ...(asRead.length > 0 ? [entitiesAsReadGuard(db, asRead)] : []),
+    ...(recordType === "place"
+      ? [db.select({ unmerged: failUnless(placesUnmerged, "a place of the pair was merged since it was read") }).from(sql`(SELECT 1)`)]
+      : []),
     ...(incoming ? [incomingReferencesAsReadGuard(db, incoming)] : []),
     ...statements,
     ...(asRead.length > 0 ? [entityLeftWithoutFunctionsGuard(db, loserId)] : []),
-    ...(decision.insert ? [decision.insert] : []),
-    db
-      .update(pendingDecisions)
-      .set({
-        status: "ruled",
-        ruling: "merged",
-        resultId: survivorId,
-        rulingNote: reason,
-        ruledBy: user.id,
-        ruledAt: now,
-      })
-      .where(decision.key),
   ];
 
-  try {
-    await db.batch(batch as any);
-  } catch (err) {
-    if (evidence && !(await evidenceStillLinked(db, tenant.id, evidence))) {
-      throw new Response("evidence_stale", { status: 409 });
-    }
-    if (
-      !(await decision.stillAsRead()) ||
-      (asRead.length > 0 && !(await entitiesStillAsRead(db, asRead))) ||
-      (incoming && !(await incomingReferencesStillAsRead(db, incoming))) ||
-      (linkPlan.kept && !(await keptLinksHold(db, recordType, linkPlan.kept)))
-    ) {
-      throw new Response("Changed since read", { status: 409 });
-    }
-    // A guard refused the batch: whatever the re-reads find now, it is
-    // answered as changed since read, never with the raw error.
-    if (isGuardRefusal(err)) throw new Response("Changed since read", { status: 409 });
-    throw err;
-  }
-
-  // The merge and its ruling have landed together; whoever filed the
-  // pair can now be told how it was answered.
-  const ruled = decision.existing ?? (await db.select().from(pendingDecisions).where(decision.key).get())!;
-  const { enqueueDecisionNotifications } = await import(
-    "./notifications.server"
-  );
-  await enqueueDecisionNotifications(db, {
-    kind: "decision_ruled",
-    decisionId: ruled.id,
-    actorUserId: user.id,
-    now,
-  });
+  const placesStillUnmerged = async () =>
+    (await db.select({ ok: sql<number>`CASE WHEN ${placesUnmerged} THEN 1 ELSE 0 END` }).from(sql`(SELECT 1)`).get())?.ok === 1;
 
   return {
-    decisionId: ruled.id,
+    items,
     movedLinks: linkPlan.movedLinks,
     droppedLinks: linkPlan.droppedLinks.length,
+    async diagnose(err) {
+      if (notKeptApart && (await db.select({ ok: sql<number>`CASE WHEN ${notKeptApart} THEN 1 ELSE 0 END` }).from(sql`(SELECT 1)`).get())?.ok !== 1) return "ruled";
+      if (evidence && !(await evidenceStillLinked(db, tenant.id, evidence))) return "evidence_stale";
+      if (
+        (asRead.length > 0 && !(await entitiesStillAsRead(db, asRead))) ||
+        (recordType === "place" && !(await placesStillUnmerged())) ||
+        (incoming && !(await incomingReferencesStillAsRead(db, incoming))) ||
+        (linkPlan.kept && !(await keptLinksHold(db, recordType, linkPlan.kept)))
+      ) {
+        return "changed";
+      }
+      // A guard refused the batch: whatever the re-reads find now, it is
+      // answered as changed since read, never with the raw error.
+      if (isGuardRefusal(err) || isBatchGuardError(err, ENTRY_LINKS_CHANGED)) return "changed";
+      return null;
+    },
   };
 }
 
-// @version v0.11.0
+// @version v0.12.0

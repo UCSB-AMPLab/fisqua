@@ -44,7 +44,7 @@
  *   - a file of 60,000 update-entity rows, planned, applied and read back,
  *     with no call spreading a list of rows or statements.
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 import { describe, it, expect } from "vitest";
 import { DatabaseSync } from "node:sqlite";
@@ -57,6 +57,7 @@ import {
 } from "../../scripts/lib/authorities-cli/run";
 import { newRecordId } from "../../scripts/lib/authority-links";
 import { d1Read } from "./d1-limits";
+import { TASK_TABLES_DDL } from "./task-tables";
 
 /** D1 caps expression depth at 100 (SQLite defaults to 1000); the Node typings in use do not list `limits`. */
 const D1_LIMITS = { limits: { exprDepth: 100 } } as unknown as ConstructorParameters<typeof DatabaseSync>[1];
@@ -66,7 +67,8 @@ const TENANT = "t-1";
 const FILE = "authority-functions-test.csv";
 const NOW = 1_763_100_000_000;
 
-const DDL = `
+const DDL = `${TASK_TABLES_DDL}
+
 PRAGMA foreign_keys = ON;
 CREATE TABLE federations (id TEXT PRIMARY KEY, slug TEXT, status TEXT, lead_tenant_id TEXT, shared_authorities_enabled INTEGER,
   entity_code_prefix TEXT, place_code_prefix TEXT);
@@ -94,7 +96,7 @@ CREATE TABLE entity_functions (id TEXT PRIMARY KEY, entity_id TEXT NOT NULL, hon
   date_end TEXT, date_note TEXT, certainty TEXT DEFAULT 'probable', source TEXT, notes TEXT, created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL);
 CREATE TABLE changelog (id TEXT PRIMARY KEY, record_id TEXT NOT NULL, record_type TEXT NOT NULL, user_id TEXT NOT NULL, note TEXT,
-  diff TEXT NOT NULL, run_id TEXT, kind TEXT NOT NULL DEFAULT 'update', created_at INTEGER NOT NULL, acted_as TEXT, decision_id TEXT, task_id TEXT, reviewed_by TEXT);
+  diff TEXT NOT NULL, run_id TEXT, kind TEXT NOT NULL DEFAULT 'update', created_at INTEGER NOT NULL, acted_as TEXT, decision_id TEXT, task_id TEXT, reviewed_by TEXT, cited_task_id TEXT);
 CREATE TABLE authority_operations (id TEXT PRIMARY KEY, federation_id TEXT NOT NULL, record_type TEXT NOT NULL, operation TEXT NOT NULL,
   source_id TEXT NOT NULL, target_id TEXT, user_id TEXT NOT NULL, detail TEXT, created_at INTEGER NOT NULL);
 `;
@@ -1516,4 +1518,4 @@ describe("a file of 60,000 rows", () => {
   }, 600_000); // CI runners run this up to ten times slower than a workstation.
 });
 
-// @version v0.11.0
+// @version v0.12.0
