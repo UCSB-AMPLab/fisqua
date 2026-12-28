@@ -27,7 +27,7 @@
  * verbatim so cataloguers see the same dialog in both editors. The
  * legacy `unsaved_confirm_leave` key stays in place.
  *
- * @version v0.7.0
+ * @version v0.12.0
  */
 export default {
   toolbar: {
@@ -62,6 +62,11 @@ export default {
       "You have unsaved changes. If you leave this page now, any work that has not been saved will be lost.",
     unsaved_dialog_stay: "Stay on page",
     unsaved_dialog_leave: "Leave anyway",
+    pages_changed:
+      "The pages of this volume were updated after you opened it, so your latest changes were not saved. Reload the volume and make them again.",
+    pages_changed_reload: "Reload",
+    entry_cited:
+      "A boundary change would delete an entry that a record proposal cites ({{names}}), so nothing was saved. Undo the change, or wait until a steward rules on the proposal.",
   },
   move_tool: {
     not_author: "You can only move your own annotations.",
@@ -106,7 +111,6 @@ export default {
     comments_label: "Comments",
     has_comments: "Has comments",
     reviewer_comment_label: "Reviewer comment:",
-    accepting: "Accepting...",
     // Outline comment-card labels and the
     // entry-delete warning copy.
     comment_kind_annotation: "Annotation",
@@ -152,4 +156,4 @@ export default {
   },
 } as const;
 
-/* @version v0.7.0 */
+/* @version v0.12.0 */

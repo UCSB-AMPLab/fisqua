@@ -13,7 +13,7 @@
  * deployment's allowlist of manifest hosts and from the manifest host of
  * any federation's storage destination.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 
 import { useState } from "react";
@@ -47,7 +47,7 @@ export async function loader({ params, context }: Route.LoaderArgs) {
   // Its own work-system gate: no gate rests on the layout above.
   requireWorkSystem(context.get(tenantContext));
   const { drizzle } = await import("drizzle-orm/d1");
-  const { requireProjectRole } = await import("../lib/permissions.server");
+  const { requireProjectRole, PROJECT_VOLUMES_ROLES } = await import("../lib/permissions.server");
   const { getProjectVolumes } = await import("../lib/volumes.server");
 
   const user = context.get(userContext);
@@ -56,15 +56,15 @@ export async function loader({ params, context }: Route.LoaderArgs) {
   const db = drizzle(env.DB);
 
   // Only leads (and admins) can access volume management
-  await requireProjectRole(db, tenant.id, user.id, params.id, ["lead"], user.isAdmin);
+  await requireProjectRole(db, tenant.id, user.id, params.id, PROJECT_VOLUMES_ROLES, user.isAdmin);
 
-  const volumes = await getProjectVolumes(db, params.id);
+  const volumes = await getProjectVolumes(db, params.id, tenant.id);
   return { volumes, projectId: params.id };
 }
 
 export async function action({ request, params, context }: Route.ActionArgs) {
   const { drizzle } = await import("drizzle-orm/d1");
-  const { requireProjectRole } = await import("../lib/permissions.server");
+  const { requireProjectRole, PROJECT_VOLUMES_ROLES } = await import("../lib/permissions.server");
   const { getProjectVolumes, addVolumeToProject, removeVolumeFromProject } = await import("../lib/volumes.server");
   const { validateManifestUrl, parseManifest, ManifestError } = await import("../lib/iiif.server");
   const { tenantManifestHosts } = await import("../lib/pipeline/tenant-destination.server");
@@ -80,7 +80,7 @@ export async function action({ request, params, context }: Route.ActionArgs) {
   const i18n = getInstance(context);
 
   // Only leads (and admins) can mutate volumes
-  await requireProjectRole(db, tenant.id, user.id, params.id, ["lead"], user.isAdmin);
+  await requireProjectRole(db, tenant.id, user.id, params.id, PROJECT_VOLUMES_ROLES, user.isAdmin);
 
   const formData = await request.formData();
   const intent = formData.get("_action") as string;
@@ -198,10 +198,18 @@ export async function action({ request, params, context }: Route.ActionArgs) {
       if (!removed.ok && removed.reason === "not_in_project") {
         throw new Response("Volume not found", { status: 404 });
       }
+      if (!removed.ok && removed.reason === "entry_cited") {
+        return { _action: "delete-volume" as const, error: i18n.t("project:error.entry_cited", { names: removed.names.filter(Boolean).join(", ") || "—" }) };
+      }
       if (!removed.ok) {
         // `changed`: another project took or let go of the volume since it
         // was read; nothing was written.
-        const key = removed.reason === "not_unstarted" ? "project:error.delete_requires_unstarted" : "project:error.delete_failed";
+        const key =
+          removed.reason === "not_unstarted"
+            ? "project:error.delete_requires_unstarted"
+            : removed.reason === "volume_has_open_tasks"
+              ? "project:error.volume_has_open_tasks"
+              : "project:error.delete_failed";
         return { _action: "delete-volume" as const, error: i18n.t(key) };
       }
       return { _action: "delete-volume" as const, deleted: true };
@@ -338,4 +346,4 @@ export default function ProjectVolumes({ loaderData }: Route.ComponentProps) {
   );
 }
 
-// @version v0.10.0
+// @version v0.12.0

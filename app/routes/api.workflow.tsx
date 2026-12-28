@@ -1,29 +1,62 @@
 /**
  * Volume Workflow API
  *
- * This API endpoint is the volume-level status-transition spine.
- * Action-only — no loader, no component. POST accepts a form body
- * carrying `volumeId`, `projectId`, `targetStatus`, and an optional
- * `comment`, then delegates to `transitionVolumeStatus` which runs
- * the workflow state-machine check (only certain transitions are
- * allowed, only from certain roles), writes the new status to the
- * `volumes` row, and records an audit-log entry so the lead can see
- * who moved the volume and when.
+ * This API endpoint moves a volume's segmentation task. Action-only —
+ * no loader, no component. POST accepts a form body carrying
+ * `volumeId`, `projectId`, `intent` and, for a send-back, `note`:
  *
- * Submit-for-review dialogs, the lead's overview kanban, and the
- * reviewer footer actions all post here rather than mutating
- * `volumes` directly — keeping every status change behind one
- * guarded handler is what lets the state machine stay enforceable.
+ *   - `start`: the doer starts work on an assigned or sent-back task;
+ *   - `submit`: the doer submits the segmentation; it goes to review,
+ *     or is approved at once when the doer is a Reviewer;
+ *   - `approve`: a reviewer approves the volume;
+ *   - `send_back`: a reviewer returns the same task to its doer, with
+ *     a note (required).
  *
- * @version v0.10.0
+ * Each intent is a move of the volume's open segmentation task through
+ * the task envelope (`app/lib/tasks/envelope.server.ts`), whose rules
+ * decide who may make it: only the task's doer starts and submits, and
+ * only someone who may review it approves or sends it back. The
+ * segmentation kind's hooks move the volume's status and write the
+ * activity rows in the same batch. A refusal comes back as
+ * `{ ok: false, error, reason }`, with the envelope's reason.
+ *
+ * A lead's direct status override lives on the volume's manage page,
+ * not here.
+ *
+ * @version v0.12.0
  */
 
 import { userContext, tenantContext } from "../context";
 import { requireCapability } from "../lib/tenant";
 import { apiErrorToken } from "../lib/api-error.server";
-import type { VolumeStatus, WorkflowRole } from "../lib/workflow";
 import { PROJECT_ROLES } from "../lib/validation/enums";
+import type { TaskRefusal } from "../lib/tasks/envelope.server";
 import type { Route } from "./+types/api.workflow";
+
+const INTENTS = ["start", "submit", "approve", "send_back"] as const;
+type Intent = (typeof INTENTS)[number];
+
+/** The HTTP status a refusal of the envelope answers with. */
+function refusalStatus(reason: TaskRefusal): number {
+  switch (reason) {
+    case "access_changed":
+    case "not_allowed":
+    case "self_review":
+    case "steward_required":
+    case "volunteers_off":
+    case "not_for_volunteers":
+      return 403;
+    case "changed":
+    case "person_access_changed":
+    case "subject_has_task":
+      return 409;
+    case "subject_not_found":
+    case "project_not_found":
+      return 404;
+    default:
+      return 400;
+  }
+}
 
 export async function action({ request, context }: Route.ActionArgs) {
   if (request.method !== "POST") {
@@ -33,10 +66,12 @@ export async function action({ request, context }: Route.ActionArgs) {
   const { drizzle } = await import("drizzle-orm/d1");
   const { eq, and } = await import("drizzle-orm");
   const { requireProjectRole } = await import("../lib/permissions.server");
-  const { WORKFLOW_ROLE_PRECEDENCE } = await import("../lib/workflow");
-  const { transitionVolumeStatus } = await import("../lib/workflow.server");
   const { volumes } = await import("../db/schema");
-  const { volumeInProjectSql, requireVolumeRole } = await import("../lib/project-volumes.server");
+  const { volumeInProjectSql } = await import("../lib/project-volumes.server");
+  const { loadTaskActor } = await import("../lib/tasks/actor.server");
+  const { openTaskFor } = await import("../lib/tasks/subject-task.server");
+  const { SEGMENTATION_KIND } = await import("../lib/tasks/kinds/segmentation.server");
+  const { approveTask, sendBackTask, startTask, submitTask } = await import("../lib/tasks/envelope.server");
 
   const user = context.get(userContext);
   const tenant = context.get(tenantContext);
@@ -49,32 +84,22 @@ export async function action({ request, context }: Route.ActionArgs) {
   const formData = await request.formData();
   const volumeId = formData.get("volumeId") as string;
   const projectId = formData.get("projectId") as string;
-  const targetStatus = formData.get("targetStatus") as string;
-  const comment = (formData.get("comment") as string) || undefined;
+  const intent = formData.get("intent") as Intent | null;
+  const note = ((formData.get("note") as string | null) ?? "").trim();
 
-  if (!volumeId || !projectId || !targetStatus) {
+  if (!volumeId || !projectId || !intent || !(INTENTS as readonly string[]).includes(intent)) {
     return Response.json(
-      { ok: false, error: "volumeId, projectId, and targetStatus are required" },
+      { ok: false, error: "volumeId, projectId, and intent are required" },
       { status: 400 }
     );
   }
 
-  // Get user's role on this project
-  const memberships = await requireProjectRole(
-    db,
-    tenant.id,
-    user.id,
-    projectId,
-    [...PROJECT_ROLES],
-    user.isAdmin
-  );
+  // The person must belong to the project named (or be an admin).
+  await requireProjectRole(db, tenant.id, user.id, projectId, [...PROJECT_ROLES], user.isAdmin);
 
   // Both identifiers arrive in the request body, so nothing so far
-  // ties them together: without this check a member of any project can
-  // send their own projectId plus a foreign volumeId and drive that
-  // volume through the state machine. The resulting activity_log row
-  // is stamped with the VOLUME's tenant_id, so the forged transition
-  // reads as native activity in the victim tenant.
+  // ties them together: without this check a member of any project could
+  // send their own projectId plus a foreign volumeId.
   const [linkedVolume] = await db
     .select({ id: volumes.id })
     .from(volumes)
@@ -83,56 +108,33 @@ export async function action({ request, context }: Route.ActionArgs) {
     .all();
 
   if (!linkedVolume) {
-    return Response.json(
-      { ok: false, error: "Volume not found" },
-      { status: 404 }
-    );
+    return Response.json({ ok: false, error: "Volume not found" }, { status: 404 });
+  }
+  // A volunteer moves only the task of a volume their task covers.
+  const { requireVolunteerTaskAccess } = await import("../lib/volunteer.server");
+  await requireVolunteerTaskAccess(db, context, [{ type: "volume", id: volumeId, needed: "work" }]);
+
+  const task = await openTaskFor(db, tenant.id, SEGMENTATION_KIND, { type: "volume", id: volumeId });
+  if (!task) {
+    return Response.json({ ok: false, error: apiErrorToken(404), reason: "no_task" }, { status: 404 });
   }
 
-  // The roles that count are the user's in every project that holds the
-  // volume, not only in the project the request names.
-  const { memberships: volumeMemberships } = await requireVolumeRole(
-    db,
-    tenant,
-    user.id,
-    volumeId,
-    [...PROJECT_ROLES],
-    user.isAdmin
-  );
+  const c = { db, tenant, actor: await loadTaskActor(db, tenant, user), now: Date.now() };
+  const ref = { taskId: task.id, expectedWriteId: task.writeId };
+  const out =
+    intent === "start"
+      ? await startTask(c, ref)
+      : intent === "submit"
+        ? await submitTask(c, ref)
+        : intent === "approve"
+          ? await approveTask(c, ref)
+          : await sendBackTask(c, { ...ref, note });
 
-  // All held roles, not the first row: previously a user holding both
-  // reviewer and cataloguer memberships got whichever role the DB
-  // returned first, making transition permissions row-order-dependent.
-  // The transition machine is role-partitioned, so every held role is
-  // passed and a move is allowed if any of them permits it.
-  const heldRoles: WorkflowRole[] = WORKFLOW_ROLE_PRECEDENCE.filter((r) =>
-    volumeMemberships.some((m) => m.role === r)
-  );
-  const userRoles: WorkflowRole[] =
-    heldRoles.length > 0 ? heldRoles : ["cataloguer"];
-
-  try {
-    await transitionVolumeStatus(
-      db,
-      volumeId,
-      targetStatus as VolumeStatus,
-      user.id,
-      userRoles,
-      projectId,
-      comment
-    );
-    return Response.json({ ok: true });
-  } catch (err) {
-    if (err instanceof Response) {
-      return Response.json(
-        { ok: false, error: apiErrorToken(err.status) },
-        { status: err.status }
-      );
-    }
-    // Server internals never reach the client: the 500 carries the
-    // same stable token the catch helper uses for unknown statuses.
-    return Response.json({ ok: false, error: "generic" }, { status: 500 });
+  if (!out.ok) {
+    const status = refusalStatus(out.reason);
+    return Response.json({ ok: false, error: apiErrorToken(status), reason: out.reason }, { status });
   }
+  return Response.json({ ok: true });
 }
 
-// @version v0.10.0
+// @version v0.12.0

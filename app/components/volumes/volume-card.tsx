@@ -6,7 +6,7 @@
  * cataloguer and reviewer, entry counts by status, and any open QC flag
  * count. Clicking the card opens the viewer at the first unresolved page.
  *
- * @version v0.3.0
+ * @version v0.12.0
  */
 import { Form, Link } from "react-router";
 import { useTranslation } from "react-i18next";
@@ -20,6 +20,7 @@ type VolumeCardProps = {
     pageCount: number;
     status: string;
     assignedTo: string | null;
+    hasOpenTasks?: boolean;
     firstPageImageUrl: string | null;
     openQcFlagCount?: number;
   };
@@ -30,9 +31,7 @@ const statusBadgeColors: Record<string, string> = {
   unstarted: "bg-stone-200 text-stone-500",
   in_progress: "bg-saffron-tint text-saffron-deep",
   segmented: "bg-sage-tint text-sage-deep",
-  reviewed: "bg-verdigris-tint text-verdigris",
   approved: "bg-verdigris-tint text-verdigris",
-  sent_back: "bg-indigo-tint text-indigo",
 };
 
 export function VolumeCard({ volume, projectId }: VolumeCardProps) {
@@ -41,7 +40,9 @@ export function VolumeCard({ volume, projectId }: VolumeCardProps) {
     ? `${volume.firstPageImageUrl}/full/200,/0/default.jpg`
     : null;
 
-  const canDelete = !volume.assignedTo && volume.status === "unstarted";
+  // Deletable only when unstarted with no open task on it or its entries,
+  // as the delete path checks.
+  const canDelete = !volume.hasOpenTasks && volume.status === "unstarted";
   const openFlagCount = volume.openQcFlagCount ?? 0;
 
   return (
@@ -137,3 +138,4 @@ export function VolumeCard({ volume, projectId }: VolumeCardProps) {
   );
 }
 
+// @version v0.12.0

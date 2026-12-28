@@ -4,8 +4,9 @@
  * This suite pins `cataloguingStageOf`, the mapping from a volume's
  * status and its item entries to the cataloguing stage, and
  * `readCataloguingStages`, the batch read keyed by description id. Once
- * the segmentation is approved, an item assigned or in progress, though
- * none is described yet, puts the volume at `describing`. The read: the
+ * the segmentation is approved, an item given to someone (a description
+ * task on it) or in progress, though none is described yet, puts the
+ * volume at `describing`. The read: the
  * anchored volume, its holding projects in the order they took it, and
  * its item entry counts; `none` for a description with no volume; an id
  * of another workspace left out; 200 ids read in chunks of at most 90,
@@ -14,8 +15,9 @@
  *
  * Every value here is a test value.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
+import { giveTask } from "../helpers/task-envelope";
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
 import { drizzle } from "drizzle-orm/d1";
@@ -39,9 +41,7 @@ describe("cataloguingStageOf", () => {
   it.each([
     ["unstarted", none, "unstarted"],
     ["in_progress", none, "segmenting"],
-    ["sent_back", none, "segmenting"],
     ["segmented", none, "segmented"],
-    ["reviewed", none, "segmented"],
     ["approved", none, "segmentation_approved"],
     ["approved", unassigned, "segmentation_approved"],
     ["approved", startedOnly, "describing"],
@@ -91,6 +91,14 @@ describe("readCataloguingStages", () => {
     });
   });
 
+  it("counts an item not started but given to someone as started, and a withdrawn task as nothing", async () => {
+    const given = (await env.DB.prepare("SELECT id FROM entries WHERE volume_id = ? AND position = 2").bind(v).first<{ id: string }>())!.id;
+    const taskId = await giveTask("cataloguing.description", pA, { type: "entry", id: given }, { userId: u });
+    expect((await readCataloguingStages(drizzle(env.DB), T, [desc], 0)).get(desc)!.entries.started).toBe(3);
+    await env.DB.prepare("UPDATE tasks SET state = 'withdrawn', closed_at = 1 WHERE id = ?").bind(taskId).run();
+    expect((await readCataloguingStages(drizzle(env.DB), T, [desc], 0)).get(desc)!.entries.started).toBe(2);
+  });
+
   it("a description with no volume is none; an id of another workspace is left out", async () => {
     const m = await readCataloguingStages(drizzle(env.DB), T, [bare, otherWorkspaceDesc], 0);
     expect(m.get(bare)).toMatchObject({ stage: "none", volumeId: null, projectIds: [] });
@@ -108,4 +116,4 @@ describe("readCataloguingStages", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.12.0

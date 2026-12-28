@@ -16,7 +16,7 @@
  * `[]` rather than throwing, so the editor renders a clean empty
  * state).
  *
- * @version v0.3.0
+ * @version v0.12.0
  */
 import {
   describe,
@@ -102,7 +102,7 @@ describe("Entry navigation (DESC-05)", () => {
   });
 
   test("loader provides ordered entry list for volume", async () => {
-    const result = await loadVolumeEntriesForDescription(db, volumeId);
+    const result = await loadVolumeEntriesForDescription(db, volumeId, DEFAULT_TEST_TENANT_ID);
 
     expect(result).toHaveLength(5);
     expect(result[0].position).toBe(0);
@@ -113,7 +113,7 @@ describe("Entry navigation (DESC-05)", () => {
   });
 
   test("prev/next navigation updates URL to adjacent entry", async () => {
-    const result = await loadVolumeEntriesForDescription(db, volumeId);
+    const result = await loadVolumeEntriesForDescription(db, volumeId, DEFAULT_TEST_TENANT_ID);
 
     // For the middle entry (index 2), the prev is index 1 and next is index 3
     const middleEntry = result[2];
@@ -127,7 +127,7 @@ describe("Entry navigation (DESC-05)", () => {
   });
 
   test("navigation wraps or disables at boundaries", async () => {
-    const result = await loadVolumeEntriesForDescription(db, volumeId);
+    const result = await loadVolumeEntriesForDescription(db, volumeId, DEFAULT_TEST_TENANT_ID);
 
     // First entry has no prev (index -1 is undefined)
     expect(result[-1]).toBeUndefined();
@@ -136,7 +136,7 @@ describe("Entry navigation (DESC-05)", () => {
   });
 
   test("navigation shows current position (e.g. 3 de 24)", async () => {
-    const result = await loadVolumeEntriesForDescription(db, volumeId);
+    const result = await loadVolumeEntriesForDescription(db, volumeId, DEFAULT_TEST_TENANT_ID);
 
     // For entry at index 2, position display would be "3 de 5"
     const targetEntryId = entryIds[2];
@@ -147,3 +147,5 @@ describe("Entry navigation (DESC-05)", () => {
     expect(result.length).toBe(5); // Total entries
   });
 });
+
+// @version v0.12.0

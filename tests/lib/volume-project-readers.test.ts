@@ -23,7 +23,7 @@
  * The release that drops `volumes.project_id` needs this allowlist to
  * hold only the first two entries, which it removes with the column.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { describe, it, expect } from "vitest";
 
@@ -37,13 +37,12 @@ const ALLOWLIST: ReadonlyArray<AllowlistEntry> = [
   { key: "app/lib/volumes.server.ts", count: 1, reason: "the insert writes the volume's first holding project" },
   { key: "app/lib/project-volumes.server.ts", count: 4, reason: "composeRepointHome and composeRepointHomes move the first holding project when it lets the volume go" },
   ...[
-    ["app/routes/_auth.dashboard.tsx", 7],
-    ["app/routes/_auth.proyectos.tsx", 3],
     ["app/routes/_auth.users.$userId.activity.tsx", 2],
+    ["app/lib/tasks/board.server.ts", 1],
   ].map(([key, count]) => ({
     key: key as string,
     count: count as number,
-    reason: "links an assigned volume to its first project; it stays until volume assignment moves onto tasks",
+    reason: "falls back to the volume's first holding project when a card has no project the viewer belongs to",
   })),
 ];
 
@@ -134,4 +133,4 @@ describe("readers of volumes.project_id", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.12.0

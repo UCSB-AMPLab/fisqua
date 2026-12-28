@@ -1,219 +1,153 @@
 /**
- * Tests — reviewer approve / send-back (DESC-07)
+ * Tests — describing an entry through its description task
  *
- * This suite pins the two reviewer-side transitions that close out
- * a description's review cycle: `approveDescription` (flips
- * description_status from `under_review` to `approved` and records
- * the reviewer + timestamp) and `sendBackDescription` (flips to
- * `sent_back` and attaches a reviewer comment via the entry-level
- * comments thread).
+ * This suite drives `/api/description/save` against workerd's D1 with
+ * an entry whose description task has been given to a cataloguer. It
+ * pins that:
  *
- * The send-back path is tested through both the status update AND
- * the comment thread — `getCommentsForEntry` is exercised so the
- * test confirms the reviewer's note actually reaches the cataloguer
- * via the normal comment loader, not a side channel. Cases also pin
- * the role gate (only `reviewer` or `lead` can drive these
- * transitions; cataloguers calling the helper directly throw), and
- * the audit-log row each transition emits.
+ *   - only the doer autosaves; a cataloguer who is not the doer is
+ *     refused, and the doer's first save starts the task and moves the
+ *     entry to `in_progress`;
+ *   - an admin's save on an entry someone holds and has not started
+ *     moves the entry on, so its holder can submit it, and leaves the
+ *     task as it was; with no holder the entry stays not started;
+ *   - a submission with a required field empty comes back as 422 with
+ *     the fields missing, and moves nothing;
+ *   - a submission waits for review; the reviewer approves it, or sends
+ *     it back with a note that also reaches the entry's comment thread,
+ *     and the same task returns to its doer;
+ *   - the doer cannot approve their own work;
+ *   - a Reviewer who submits their own work approves the entry at once.
  *
- * @version v0.10.0
+ * Every value here is a test value.
+ *
+ * @version v0.12.0
  */
-import {
-  describe,
-  test,
-  expect,
-  beforeAll,
-  beforeEach,
-} from "vitest";
-import { eq } from "drizzle-orm";
+import { describe, test, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
-import { drizzle } from "drizzle-orm/d1";
-import * as schema from "../../app/db/schema";
-import { DEFAULT_TEST_TENANT_ID, applyMigrations, cleanDatabase } from "../helpers/db";
+import { RouterContextProvider } from "react-router";
+import { applyMigrations, cleanDatabase, DEFAULT_TEST_TENANT_ID } from "../helpers/db";
 import { createTestUser } from "../helpers/auth";
-import {
-  approveDescription,
-  sendBackDescription,
-  saveDescription,
-} from "../../app/lib/description.server";
+import { makeTenantContext, makeUserContext } from "../helpers/context";
+import { seedEntry, seedMember, seedProject, seedVolume } from "../helpers/project-volumes";
+import { db, giveTask } from "../helpers/task-envelope";
+import { tenantContext, userContext, type User } from "../../app/context";
+import { action } from "../../app/routes/api.description.save";
 import { getCommentsForEntry } from "../../app/lib/comments.server";
+import { openTaskFor } from "../../app/lib/tasks/subject-task.server";
 
-describe("Reviewer approve/send-back (DESC-07)", () => {
-  let db: ReturnType<typeof drizzle>;
-  let entryId: string;
-  let reviewerUserId: string;
-  let projectId: string;
-  let cataloguerUserId: string;
+function context(user: User): any {
+  const ctx = new RouterContextProvider();
+  ctx.set(userContext, user);
+  ctx.set(tenantContext, makeTenantContext({ id: DEFAULT_TEST_TENANT_ID, workSystemEnabled: true }));
+  (ctx as any).cloudflare = { env };
+  return ctx;
+}
 
-  beforeAll(async () => {
-    await applyMigrations();
-  });
+const FULL = { title: "Venta de tierras", resourceType: "texto", dateExpression: "1712", scopeContent: "Venta", language: "spa", extent: "2 folios" };
 
+describe("describing an entry through its task", () => {
+  let lead: User, cat: User, other: User, rev: User;
+  let projectId: string, entryId: string;
+
+  beforeAll(applyMigrations);
   beforeEach(async () => {
     await cleanDatabase();
-    db = drizzle(env.DB, { schema });
-
-    const reviewer = await createTestUser({
-      email: "reviewer@example.com",
-      name: "Reviewer",
-    });
-    reviewerUserId = reviewer.id;
-
-    const cataloguer = await createTestUser({
-      email: "cataloguer@example.com",
-      name: "Cataloguer",
-    });
-    cataloguerUserId = cataloguer.id;
-
-    const now = Date.now();
-    projectId = crypto.randomUUID();
-    const volumeId = crypto.randomUUID();
-    entryId = crypto.randomUUID();
-
-    await db.insert(schema.projects).values({
-      id: projectId,
-      tenantId: DEFAULT_TEST_TENANT_ID,
-      name: "Test Project",
-      createdBy: reviewerUserId,
-      createdAt: now,
-      updatedAt: now,
-    });
-
-    await db.insert(schema.projectMembers).values({
-      id: crypto.randomUUID(),
-      projectId,
-      userId: reviewerUserId,
-      role: "reviewer",
-      createdAt: now,
-    });
-
-    await db.insert(schema.projectMembers).values({
-      id: crypto.randomUUID(),
-      projectId,
-      userId: cataloguerUserId,
-      role: "cataloguer",
-      createdAt: now,
-    });
-
-    await db.insert(schema.volumes).values({
-      id: volumeId,
-      tenantId: DEFAULT_TEST_TENANT_ID,
-      projectId,
-      name: "Test Volume",
-      referenceCode: "co-test-vol001",
-      manifestUrl: "https://example.com/manifest.json",
-      pageCount: 10,
-      status: "approved",
-      createdAt: now,
-      updatedAt: now,
-    });
-
-    await db.insert(schema.entries).values({
-      id: entryId,
-      tenantId: DEFAULT_TEST_TENANT_ID,
-      volumeId,
-      position: 0,
-      startPage: 1,
-      startY: 0,
-      type: "item",
-      title: "Test Entry",
-      descriptionStatus: "described",
-      assignedDescriber: cataloguerUserId,
-      assignedDescriptionReviewer: reviewerUserId,
-      resourceType: "texto",
-      dateExpression: "1920",
-      scopeContent: "Test scope content",
-      language: "es",
-      extent: "3 folios",
-      createdAt: now,
-      updatedAt: now,
-    });
+    const u = async (standing: User["standing"]) => {
+      const row = await createTestUser();
+      return makeUserContext({ id: row.id, email: row.email, standing });
+    };
+    lead = await u(null);
+    cat = await u("cataloguer");
+    other = await u("cataloguer");
+    rev = await u("reviewer");
+    projectId = await seedProject(lead.id);
+    await seedMember(projectId, lead.id, "lead");
+    await seedMember(projectId, cat.id, "cataloguer");
+    await seedMember(projectId, other.id, "cataloguer");
+    await seedMember(projectId, rev.id, "reviewer");
+    const volumeId = await seedVolume({ projectId, status: "approved" });
+    entryId = await seedEntry(volumeId, 0, "unassigned");
   });
 
-  test("reviewer can approve a described entry", async () => {
-    await approveDescription(db, entryId, reviewerUserId, "reviewer", projectId);
+  const post = async (as: User, body: Record<string, unknown>) => {
+    const request = new Request("https://fisqua.test/api/description/save", {
+      method: "POST",
+      body: JSON.stringify({ entryId, ...body }),
+      headers: { "Content-Type": "application/json" },
+    });
+    return (await action({ request, context: context(as), params: {} } as any)) as Response;
+  };
+  const statusOf = async () =>
+    (await env.DB.prepare("SELECT description_status AS s FROM entries WHERE id = ?").bind(entryId).first<{ s: string }>())!.s;
+  const task = () => openTaskFor(db(), DEFAULT_TEST_TENANT_ID, "cataloguing.description", { type: "entry", id: entryId });
 
-    const [entry] = await db
-      .select()
-      .from(schema.entries)
-      .where(eq(schema.entries.id, entryId))
-      .all();
-
-    expect(entry.descriptionStatus).toBe("reviewed");
+  test("only the doer autosaves; their first save starts the task and the entry", async () => {
+    await giveTask("cataloguing.description", projectId, { type: "entry", id: entryId }, { userId: cat.id });
+    expect((await post(other, { fields: { title: "Otro" } })).status).toBe(403);
+    expect((await post(cat, { fields: { title: "Venta" } })).status).toBe(200);
+    expect(await statusOf()).toBe("in_progress");
+    expect((await task())!.state).toBe("in_progress");
   });
 
-  test("reviewer can send back an entry with comment", async () => {
-    await sendBackDescription(
-      db,
-      entryId,
-      reviewerUserId,
-      "reviewer",
-      "Please fix the dates",
-      projectId
-    );
-
-    const [entry] = await db
-      .select()
-      .from(schema.entries)
-      .where(eq(schema.entries.id, entryId))
-      .all();
-
-    expect(entry.descriptionStatus).toBe("sent_back");
+  test("an admin's save on an entry not started leaves its holder able to submit it as it is", async () => {
+    await giveTask("cataloguing.description", projectId, { type: "entry", id: entryId }, { userId: cat.id });
+    const admin = makeUserContext({ id: (await createTestUser({ isAdmin: true })).id, isAdmin: true });
+    expect((await post(admin, { fields: FULL })).status).toBe(200);
+    expect(await statusOf()).toBe("in_progress");
+    expect(await task()).toMatchObject({ state: "assigned", assigneeId: cat.id });
+    expect((await post(cat, { action: "submit" })).status).toBe(200);
+    expect(await statusOf()).toBe("described");
   });
 
-  test("sent-back entry returns to in-progress status", async () => {
-    await sendBackDescription(
-      db,
-      entryId,
-      reviewerUserId,
-      "reviewer",
-      "Please fix the dates",
-      projectId
-    );
-
-    // Simulate cataloguer resuming work via direct DB update
-    const now = Date.now();
-    await db
-      .update(schema.entries)
-      .set({ descriptionStatus: "in_progress", updatedAt: now })
-      .where(eq(schema.entries.id, entryId));
-
-    const [entry] = await db
-      .select()
-      .from(schema.entries)
-      .where(eq(schema.entries.id, entryId))
-      .all();
-
-    expect(entry.descriptionStatus).toBe("in_progress");
+  test("an admin's save on an entry nobody holds leaves it not started", async () => {
+    const admin = makeUserContext({ id: (await createTestUser({ isAdmin: true })).id, isAdmin: true });
+    expect((await post(admin, { fields: { title: "Venta" } })).status).toBe(200);
+    expect(await statusOf()).toBe("unassigned");
   });
 
-  test("cataloguer sees reviewer feedback on sent-back entry", async () => {
-    await sendBackDescription(
-      db,
-      entryId,
-      reviewerUserId,
-      "reviewer",
-      "Dates are incorrect",
-      projectId
-    );
-
-    const comments = await getCommentsForEntry(db, entryId);
-    expect(comments.length).toBeGreaterThanOrEqual(1);
-    expect(comments[0].text).toBe("Dates are incorrect");
-    expect(comments[0].authorRole).toBe("reviewer");
+  test("a submission with a required field empty is refused with the fields missing", async () => {
+    await giveTask("cataloguing.description", projectId, { type: "entry", id: entryId }, { userId: cat.id });
+    await post(cat, { fields: { title: "Venta" } });
+    const res = await post(cat, { action: "submit" });
+    expect(res.status).toBe(422);
+    const body = (await res.json()) as { validationErrors: { field: string }[] };
+    expect(body.validationErrors.map((e) => e.field)).toContain("scopeContent");
+    expect(await statusOf()).toBe("in_progress");
   });
 
-  test("reviewer can edit description fields directly", async () => {
-    await saveDescription(db, entryId, { scopeContent: "Updated by reviewer" });
+  test("a submission waits for review and the reviewer approves it", async () => {
+    await giveTask("cataloguing.description", projectId, { type: "entry", id: entryId }, { userId: cat.id });
+    await post(cat, { fields: FULL });
+    expect((await post(cat, { action: "submit" })).status).toBe(200);
+    expect(await statusOf()).toBe("described");
+    expect((await post(cat, { action: "approve" })).status).toBe(403);
+    expect((await post(rev, { action: "approve" })).status).toBe(200);
+    expect(await statusOf()).toBe("approved");
+    expect(await task()).toBeNull();
+  });
 
-    const [entry] = await db
-      .select()
-      .from(schema.entries)
-      .where(eq(schema.entries.id, entryId))
-      .all();
+  test("a send-back returns the task with a note that reaches the comment thread", async () => {
+    await giveTask("cataloguing.description", projectId, { type: "entry", id: entryId }, { userId: cat.id });
+    await post(cat, { fields: FULL });
+    await post(cat, { action: "submit" });
+    expect((await post(rev, { action: "send_back" })).status).toBe(400);
+    expect((await post(rev, { action: "send_back", comment: "Revisa la fecha" })).status).toBe(200);
+    expect(await statusOf()).toBe("in_progress");
+    expect((await task())!.state).toBe("sent_back");
+    const comments = await getCommentsForEntry(db(), entryId);
+    expect(comments.map((c) => [c.text, c.authorRole])).toEqual([["Revisa la fecha", "reviewer"]]);
+    // The doer's next save takes the task back.
+    await post(cat, { fields: { extent: "3 folios" } });
+    expect((await task())!.state).toBe("in_progress");
+  });
 
-    expect(entry.scopeContent).toBe("Updated by reviewer");
+  test("a Reviewer's own submission approves the entry at once", async () => {
+    await giveTask("cataloguing.description", projectId, { type: "entry", id: entryId }, { userId: rev.id, standing: "reviewer" });
+    await post(rev, { fields: FULL });
+    expect((await post(rev, { action: "submit" })).status).toBe(200);
+    expect(await statusOf()).toBe("approved");
   });
 });
 
-// @version v0.10.0
+// @version v0.12.0

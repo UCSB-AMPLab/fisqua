@@ -23,7 +23,7 @@
  * shift from "expect rejects" to "expect status unchanged" — the
  * `expectRollback` helper documents both branches.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
@@ -62,8 +62,6 @@ async function seedVolume(
     | "unstarted"
     | "in_progress"
     | "segmented"
-    | "sent_back"
-    | "reviewed"
     | "approved" = "unstarted",
 ): Promise<string> {
   const volumeId = crypto.randomUUID();
@@ -77,9 +75,6 @@ async function seedVolume(
     manifestUrl: "https://example.test/manifest.json",
     pageCount: 10,
     status,
-    assignedTo: null,
-    assignedReviewer: null,
-    reviewComment: null,
     createdAt: now,
     updatedAt: now,
   });
@@ -110,7 +105,7 @@ describe("transitionVolumeStatus atomicity", () => {
       volumeId,
       "in_progress",
       user.id,
-      "cataloguer",
+      "lead",
       projectId,
     );
 
@@ -165,7 +160,7 @@ describe("transitionVolumeStatus atomicity", () => {
         volumeId,
         "in_progress",
         badUserId,
-        "cataloguer",
+        "lead",
         projectId,
       ),
     ).rejects.toThrow();
@@ -196,7 +191,7 @@ describe("transitionVolumeStatus atomicity", () => {
     const projectId = await seedProject(db, user.id);
     const volumeId = await seedVolume(db, projectId, "unstarted");
 
-    // Cataloguer can't go straight unstarted -> segmented.
+    // A cataloguer makes no direct move: the volume's task moves it.
     await expect(
       transitionVolumeStatus(
         db,
@@ -252,7 +247,7 @@ describe("transitionVolumeStatus atomicity", () => {
         volumeId,
         "in_progress",
         user.id,
-        "cataloguer",
+        "lead",
         projectId,
       );
     } finally {
@@ -264,4 +259,4 @@ describe("transitionVolumeStatus atomicity", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.12.0

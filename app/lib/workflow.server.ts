@@ -52,10 +52,12 @@
  * that case is a separate operator-gated step outside this code
  * path.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
+import { composeBatchGuard, isBatchGuardError } from "./batch-guard.server";
+import { openTasksOnVolumeSql } from "./tasks/subject-guard.server";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import { volumes, activityLog, projects } from "../db/schema";
 import {
@@ -96,6 +98,8 @@ export type ActivityEvent =
  *
  * @throws Response(400) if the transition is not valid for any given role
  * @throws Response(404) if the volume does not exist
+ * @throws Response(409) `volume_has_open_tasks` while the volume or one
+ *   of its entries has an open task (checked in the batch)
  * @throws on D1 batch failure (caller emits 5xx); either both writes
  *   committed or neither did
  */
@@ -138,42 +142,77 @@ export async function transitionVolumeStatus(
 
   const now = Date.now();
 
-  // Update volume status and optionally set reviewComment (for sent_back)
-  const updateData: Record<string, unknown> = {
-    status: targetStatus,
-    updatedAt: now,
-  };
-
-  if (targetStatus === "sent_back" && comment) {
-    updateData.reviewComment = comment;
-  } else if (targetStatus !== "sent_back") {
-    // Clear reviewComment when moving away from sent_back
-    updateData.reviewComment = null;
-  }
+  const updateData = { status: targetStatus, updatedAt: now };
+  const OPEN_TASKS = "volume_has_open_tasks";
 
   // Atomic with activity_log insert; see audit.server.ts for
   // the full atomicity contract. Drizzle accepts un-awaited query
   // builders as batch items; D1 serialises the two statements into
   // one all-or-nothing transaction.
-  await db.batch([
-    db.update(volumes).set(updateData).where(eq(volumes.id, volumeId)),
-    db.insert(activityLog).values({
-      id: crypto.randomUUID(),
-      tenantId: volume.tenantId,
-      userId,
-      event: "status_changed",
-      // The project the transition was made through; a volume can be
-      // held by several.
-      projectId,
-      volumeId,
-      detail: JSON.stringify({
-        from: currentStatus,
-        to: targetStatus,
-        comment: comment ?? null,
+  // A direct move is an override for a volume no task is moving: it is
+  // refused, in its own batch, while the volume or one of its entries
+  // has an open task.
+  try {
+    await db.batch([
+      composeBatchGuard(db, sql`NOT ${openTasksOnVolumeSql(volume.tenantId, volumeId)}`, OPEN_TASKS),
+      db.update(volumes).set(updateData).where(eq(volumes.id, volumeId)),
+      db.insert(activityLog).values({
+        id: crypto.randomUUID(),
+        tenantId: volume.tenantId,
+        userId,
+        event: "status_changed",
+        // The project the transition was made through; a volume can be
+        // held by several.
+        projectId,
+        volumeId,
+        detail: JSON.stringify({
+          from: currentStatus,
+          to: targetStatus,
+          comment: comment ?? null,
+        }),
+        createdAt: now,
       }),
-      createdAt: now,
-    }),
-  ]);
+    ]);
+  } catch (err) {
+    if (isBatchGuardError(err, OPEN_TASKS)) throw new Response(OPEN_TASKS, { status: 409 });
+    throw err;
+  }
+}
+
+/**
+ * The `activity_log` insert for one event, as a statement for a caller's
+ * batch, so the row lands with the write it records. The caller supplies
+ * the tenant (the row has no default).
+ */
+export function composeActivity(
+  db: DrizzleD1Database<any>,
+  row: {
+    tenantId: string;
+    userId: string;
+    event: ActivityEvent;
+    projectId?: string | null;
+    volumeId?: string | null;
+    detail?: Record<string, unknown> | null;
+    now: number;
+  },
+) {
+  return db.insert(activityLog).values({
+    id: crypto.randomUUID(),
+    tenantId: row.tenantId,
+    userId: row.userId,
+    event: row.event,
+    projectId: row.projectId ?? null,
+    volumeId: row.volumeId ?? null,
+    detail: row.detail ? JSON.stringify(row.detail) : null,
+    createdAt: row.now,
+  });
+}
+
+/** The same row, written only when the statement just before it in the batch changed a row. */
+export function composeActivityIfMoved(db: DrizzleD1Database<any>, row: Parameters<typeof composeActivity>[1]) {
+  return db.insert(activityLog).select(
+    sql`SELECT ${crypto.randomUUID()}, ${row.tenantId}, ${row.userId}, ${row.projectId ?? null}, ${row.volumeId ?? null}, ${row.event}, ${row.detail ? JSON.stringify(row.detail) : null}, ${row.now} WHERE changes() > 0`,
+  );
 }
 
 /**
@@ -234,4 +273,4 @@ export async function logActivity(
   });
 }
 
-// @version v0.10.0
+// @version v0.12.0

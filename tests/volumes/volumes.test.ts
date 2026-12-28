@@ -19,7 +19,7 @@
  * be removed; once cataloguing has begun, deletion requires a
  * separate workflow path.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import {
   describe,
@@ -214,7 +214,7 @@ describe("volume CRUD operations", () => {
       await createVolume(projectId, manifest1);
       await createVolume(projectId, manifest2);
 
-      const volumes = await getProjectVolumes(db, projectId);
+      const volumes = await getProjectVolumes(db, projectId, DEFAULT_TEST_TENANT_ID);
 
       expect(volumes).toHaveLength(2);
       const names = volumes.map((v) => v.name).sort();
@@ -229,7 +229,7 @@ describe("volume CRUD operations", () => {
 
     it("returns empty array for project with no volumes", async () => {
       const db = drizzle(env.DB, { schema });
-      const volumes = await getProjectVolumes(db, projectId);
+      const volumes = await getProjectVolumes(db, projectId, DEFAULT_TEST_TENANT_ID);
       expect(volumes).toHaveLength(0);
     });
   });
@@ -240,7 +240,7 @@ describe("volume CRUD operations", () => {
       const manifest = buildParsedManifest();
 
       const volume = await createVolume(projectId, manifest);
-      await deleteVolume(db, volume.id);
+      await deleteVolume(db, volume.id, DEFAULT_TEST_TENANT_ID);
 
       // Volume should be gone
       const volumeRow = await db
@@ -271,9 +271,9 @@ describe("volume CRUD operations", () => {
         .set({ status: "in_progress" })
         .where(eq(schema.volumes.id, volume.id));
 
-      await expect(deleteVolume(db, volume.id)).rejects.toThrow();
+      await expect(deleteVolume(db, volume.id, DEFAULT_TEST_TENANT_ID)).rejects.toThrow();
     });
   });
 });
 
-// @version v0.10.0
+// @version v0.12.0

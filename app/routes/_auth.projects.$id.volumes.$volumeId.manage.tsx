@@ -2,8 +2,9 @@
  * Volume Management Page
  *
  * This page is the lead-only surface for project leads to operate on
- * one volume in depth: change its status, reassign the cataloguer and
- * reviewer, edit its
+ * one volume in depth: override its status (only while it has no open
+ * segmentation task; with one, the task moves it), give its segmentation task
+ * to a cataloguer and name its reviewer, edit its
  * metadata, review open QC flags reported against its pages, and — when
  * the volume is still empty and unstarted — delete it altogether.
  *
@@ -14,7 +15,7 @@
  * rejected by the project-role guard before the UI renders, so the page
  * can assume it is always running as a lead.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 
 import { useState } from "react";
@@ -66,16 +67,32 @@ export async function loader({ params, context }: Route.LoaderArgs) {
 
   await requireProjectRole(db, tenant.id, user.id, params.id, ["lead"], user.isAdmin);
 
-  const [volume] = await db
+  const [volumeRow] = await db
     .select()
     .from(volumes)
     .where(and(eq(volumes.id, params.volumeId), eq(volumes.tenantId, tenant.id), volumeInProjectSql(params.id)))
     .limit(1)
     .all();
 
-  if (!volume) {
+  if (!volumeRow) {
     throw new Response("Volume not found", { status: 404 });
   }
+
+  // The people of the volume's segmentation task (open, else latest
+  // done), and the reviewer's note while it is sent back. The volume's
+  // own assignment columns are no longer read.
+  const { currentTasksFor, lastSendBackNote } = await import("../lib/tasks/subject-task.server");
+  const { SEGMENTATION_KIND } = await import("../lib/tasks/types");
+  const segTask = (await currentTasksFor(db, tenant.id, SEGMENTATION_KIND, "volume", [volumeRow.id])).get(volumeRow.id) ?? null;
+  const { assignedTo: _a, assignedReviewer: _r, reviewComment: _c, ...volumeFields } = volumeRow;
+  const volume = {
+    ...volumeFields,
+    assignedTo: segTask?.assigneeId ?? null,
+    assignedReviewer: segTask?.reviewerId ?? null,
+    reviewComment: segTask?.state === "sent_back" ? await lastSendBackNote(db, segTask.id) : null,
+  };
+  const { volumeHasOpenTasks } = await import("../lib/volumes.server");
+  const hasOpenTask = await volumeHasOpenTasks(db, tenant.id, volumeRow.id);
 
   // Entry status counts for progress summary
   const entryCounts = await db
@@ -89,17 +106,36 @@ export async function loader({ params, context }: Route.LoaderArgs) {
     .all();
 
   // Project members for assignment dropdowns
-  const members = await db
+  const memberRows = await db
     .select({
       userId: projectMembers.userId,
       role: projectMembers.role,
       name: users.name,
       email: users.email,
+      pronouns: users.pronouns,
     })
     .from(projectMembers)
     .innerJoin(users, eq(projectMembers.userId, users.id))
     .where(eq(projectMembers.projectId, params.id))
     .all();
+  // Each member with the workflow roles they hold: a lead row, and their
+  // standing in the workspace.
+  const { loadEffectiveStandings } = await import("../lib/standings.server");
+  const { heldWorkflowRoles } = await import("../lib/people");
+  const memberStandings = await loadEffectiveStandings(db, tenant, memberRows.map((m) => m.userId));
+  const members = memberRows.map((m) => ({
+    ...m,
+    roles: heldWorkflowRoles([m], memberStandings.get(m.userId) ?? null),
+  }));
+
+  // The reviewers offered are those the assignment would accept, and the
+  // one named already, so the list shows who it is.
+  const { ableToReview } = await import("../lib/tasks/reviewers.server");
+  const { segmentationKind } = await import("../lib/tasks/kinds/segmentation.server");
+  const able = await ableToReview(db, tenant, segmentationKind, members.map((m) => m.userId));
+  const reviewers = members.filter(
+    (m) => m.userId === volume.assignedReviewer || (able.has(m.userId) && (m.roles.includes("reviewer") || m.roles.includes("lead")))
+  );
 
   // Resolve assigned user names
   const userIds = [volume.assignedTo, volume.assignedReviewer].filter(
@@ -153,6 +189,7 @@ export async function loader({ params, context }: Route.LoaderArgs) {
       id: f.id,
       pageId: f.pageId,
       problemType: f.problemType,
+      problem: f.problem,
       description: f.description,
       status: f.status,
       resolutionAction: f.resolutionAction,
@@ -176,9 +213,10 @@ export async function loader({ params, context }: Route.LoaderArgs) {
     projectId: params.id,
     entryCounts,
     members,
+    reviewers,
     userMap: Object.fromEntries(userMap),
     validTransitions,
-    canDelete: !volume.assignedTo && volume.status === "unstarted",
+    canDelete: !hasOpenTask && volume.status === "unstarted",
     canForceDelete: !!user.isSuperAdmin,
     qcFlags,
     userRole,
@@ -243,56 +281,50 @@ export async function action({ request, params, context }: Route.ActionArgs) {
     return { ok: true, message: i18n.t("volume_admin:metadata_updated") };
   }
 
-  if (intent === "assignCataloguer") {
-    const userId = formData.get("userId") as string;
-    await db
-      .update(volumes)
-      .set({
-        assignedTo: userId || null,
-        updatedAt: Date.now(),
-      })
-      .where(eq(volumes.id, params.volumeId));
-
-    return {
-      ok: true,
-      message: i18n.t(
-        userId
+  if (intent === "assignCataloguer" || intent === "assignReviewer") {
+    // Assigning files the volume's segmentation task and gives it to the
+    // person, or gives the open task to them; the reviewer is named on
+    // the task.
+    const { loadTaskActor } = await import("../lib/tasks/actor.server");
+    const { assignSubject, setSubjectReviewer } = await import("../lib/tasks/assign.server");
+    const { SEGMENTATION_KIND } = await import("../lib/tasks/types");
+    const userId = (formData.get("userId") as string) || null;
+    const c = { db, tenant, actor: await loadTaskActor(db, tenant, user), now: Date.now() };
+    const target = { kind: SEGMENTATION_KIND, projectId: params.id, subjectId: params.volumeId } as const;
+    const out =
+      intent === "assignCataloguer"
+        ? await assignSubject(c, { ...target, assigneeId: userId })
+        : await setSubjectReviewer(c, { ...target, reviewerId: userId });
+    if (!out.ok) {
+      return { ok: false, error: i18n.t(`volume_admin:error_assign.${out.reason === "no_task" || out.reason === "not_member" ? out.reason : "refused"}`) };
+    }
+    const done =
+      intent === "assignCataloguer"
+        ? userId
           ? "volume_admin:cataloguer_assigned"
           : "volume_admin:cataloguer_unassigned"
-      ),
-    };
-  }
-
-  if (intent === "assignReviewer") {
-    const userId = formData.get("userId") as string;
-    await db
-      .update(volumes)
-      .set({
-        assignedReviewer: userId || null,
-        updatedAt: Date.now(),
-      })
-      .where(eq(volumes.id, params.volumeId));
-
-    return {
-      ok: true,
-      message: i18n.t(
-        userId
+        : userId
           ? "volume_admin:reviewer_assigned"
-          : "volume_admin:reviewer_unassigned"
-      ),
-    };
+          : "volume_admin:reviewer_unassigned";
+    return { ok: true, message: i18n.t(done) };
   }
 
   if (intent === "transitionStatus") {
     const targetStatus = formData.get("targetStatus") as VolumeStatus;
-    const comment = formData.get("comment") as string | null;
 
-    // Determine workflow roles. ALL membership rows count — a user can
-    // hold several roles on one project and the transition machine is
-    // role-partitioned, so reading a single row made permissions
-    // row-order-dependent. Admins and non-members act as lead (this
-    // page is already lead/admin-gated upstream).
-    const { WORKFLOW_ROLE_PRECEDENCE } = await import("../lib/workflow");
+    // While the volume or one of its entries has an open task, its
+    // status moves with the task, never by a direct override. The
+    // transition repeats the check in its batch.
+    const { volumeHasOpenTasks } = await import("../lib/volumes.server");
+    if (await volumeHasOpenTasks(db, tenant.id, params.volumeId)) {
+      return { ok: false, error: i18n.t("volume_admin:error_volume_has_open_task") };
+    }
+
+    // Determine workflow roles from the membership row and the user's
+    // standing; the transition machine is role-partitioned. Admins and
+    // non-members act as lead (this page is already lead/admin-gated
+    // upstream).
+    const { heldWorkflowRoles } = await import("../lib/people");
     const membershipRows = await db
       .select({ role: projectMembers.role })
       .from(projectMembers)
@@ -303,9 +335,7 @@ export async function action({ request, params, context }: Route.ActionArgs) {
         )
       )
       .all();
-    const heldRoles: WorkflowRole[] = WORKFLOW_ROLE_PRECEDENCE.filter((r) =>
-      membershipRows.some((m) => m.role === r)
-    );
+    const heldRoles = heldWorkflowRoles(membershipRows, user.standing);
     // Lead fallback only for admins and true non-members; a member whose
     // rows carry no workflow role keeps an empty set (transition denied).
     const workflowRoles: WorkflowRole[] =
@@ -318,8 +348,7 @@ export async function action({ request, params, context }: Route.ActionArgs) {
         targetStatus,
         user.id,
         workflowRoles,
-        params.id,
-        comment || undefined
+        params.id
       );
       return {
         ok: true,
@@ -328,6 +357,9 @@ export async function action({ request, params, context }: Route.ActionArgs) {
         }),
       };
     } catch (err) {
+      if (err instanceof Response && err.status === 409) {
+        return { ok: false, error: i18n.t("volume_admin:error_volume_has_open_task") };
+      }
       const msg =
         err instanceof Response
           ? await err.text()
@@ -343,15 +375,16 @@ export async function action({ request, params, context }: Route.ActionArgs) {
     }
     try {
       if (intent === "forceDelete") {
-        await forceDeleteVolume(db, params.volumeId);
+        await forceDeleteVolume(db, params.volumeId, tenant.id);
       } else {
         // Removes the volume from this project; deletes it only when no
         // other project holds it.
         const removed = await removeVolumeFromProject(db, { tenantId: tenant.id, projectId: params.id, volumeId: params.volumeId });
         if (!removed.ok) {
+          if (removed.reason === "entry_cited") return { ok: false, error: i18n.t("project:error.entry_cited", { names: removed.names.filter(Boolean).join(", ") || "—" }) };
           return {
             ok: false,
-            error: i18n.t(removed.reason === "not_unstarted" ? "project:error.delete_requires_unstarted" : "project:error.delete_failed"),
+            error: i18n.t(removed.reason === "not_unstarted" ? "project:error.delete_requires_unstarted" : removed.reason === "volume_has_open_tasks" ? "project:error.volume_has_open_tasks" : "project:error.delete_failed"),
           };
         }
       }
@@ -363,6 +396,13 @@ export async function action({ request, params, context }: Route.ActionArgs) {
         err.status < 400
       ) {
         throw err;
+      }
+      // An entry an open record proposal cites keeps the volume.
+      const { EntryCitedError, ENTRY_CITED } = await import("../lib/entry-citations.server");
+      const { isBatchGuardError } = await import("../lib/batch-guard.server");
+      if (err instanceof EntryCitedError || isBatchGuardError(err, ENTRY_CITED)) {
+        const names = err instanceof EntryCitedError ? err.names.filter(Boolean).join(", ") : "";
+        return { ok: false, error: i18n.t("project:error.entry_cited", { names: names || "—" }) };
       }
       const msg =
         err instanceof Response
@@ -383,7 +423,6 @@ function StatusTransitionForm({
   const { t } = useTranslation(["volume_admin", "workflow"]);
   const fetcher = useFetcher();
   const [selected, setSelected] = useState<VolumeStatus | "">("");
-  const [comment, setComment] = useState("");
   const isApplying = fetcher.state !== "idle";
 
   if (validTransitions.length === 0) {
@@ -426,20 +465,6 @@ function StatusTransitionForm({
           {t("volume_admin:apply")}
         </button>
       </div>
-      {selected === "sent_back" && (
-        <div>
-          <label className="mb-1 block font-sans text-xs font-medium text-indigo">
-            {t("volume_admin:sent_back_reason")}
-          </label>
-          <textarea
-            name="comment"
-            value={comment}
-            onChange={(e) => setComment(e.target.value)}
-            rows={2}
-            className="w-full rounded-lg border border-stone-200 px-3 py-2 font-sans text-sm focus:border-indigo focus:ring-1 focus:ring-indigo focus:outline-none"
-          />
-        </div>
-      )}
     </fetcher.Form>
   );
 }
@@ -572,6 +597,7 @@ export default function VolumeManagePage({
     projectId,
     entryCounts,
     members,
+    reviewers,
     userMap,
     validTransitions,
     canDelete,
@@ -601,10 +627,7 @@ export default function VolumeManagePage({
     | undefined;
 
   const cataloguers = members.filter(
-    (m) => m.role === "cataloguer" || m.role === "lead"
-  );
-  const reviewers = members.filter(
-    (m) => m.role === "reviewer" || m.role === "lead"
+    (m) => m.roles.includes("cataloguer") || m.roles.includes("lead")
   );
 
   const totalEntries = entryCounts.reduce((sum, c) => sum + c.count, 0);
@@ -878,4 +901,4 @@ export default function VolumeManagePage({
   );
 }
 
-// @version v0.10.0
+// @version v0.12.0
