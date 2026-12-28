@@ -191,7 +191,7 @@
  * workspace-wide LIKE scan over every indexed column is a table scan
  * wearing a search's clothes.
  *
- * @version v0.8.0
+ * @version v0.12.0
  */
 
 import { sql } from "drizzle-orm";
@@ -2137,8 +2137,8 @@ export async function countMatching(
 // --- heading mentions ----------------------------------------------
 //
 // A different question from the search box, answered by the same index:
-// "which records mention THIS heading?" The decisions surface asks it
-// of an authority proposal, where the heading is a fixed string the
+// "which records mention THIS heading?" The page of a heading's task
+// asks it, where the heading is a fixed string the
 // producer read off a source rather than something a person typed, and
 // the answer is evidence for a ruling rather than a result page.
 //

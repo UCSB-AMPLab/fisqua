@@ -1,12 +1,12 @@
 /**
- * Tests — the duplicate pair page's context for each record
+ * Tests — the context of each record of a possible duplicate
  *
- * This suite pins the context that the pair page at /admin/decisions/pair
- * shows for each of the two records: the descriptions that name it, the
+ * This suite pins the context that `loadPairContext` reads for the page
+ * of a possible duplicate's task, for each of the two records: the descriptions that name it, the
  * entities and places those descriptions also name, and where the record
  * came from. It pins:
  *
- *   - the loader returns that context for both sides: a record with
+ *   - the read returns that context for both sides: a record with
  *     linked descriptions (title, code, dates, roles, the name as
  *     recorded, the total beyond the listed ten) beside one with none;
  *   - the origin: a record created by an import run (run message, date,
@@ -27,13 +27,12 @@
  *
  * Every value here is a test value.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
 import { drizzle } from "drizzle-orm/d1";
 import { eq } from "drizzle-orm";
-import { RouterContextProvider } from "react-router";
 import * as schema from "../../app/db/schema";
 import {
   applyMigrations,
@@ -49,11 +48,11 @@ import { createTestRepository } from "../helpers/repositories";
 import { createTestDescription } from "../helpers/descriptions";
 import { createTestEntity } from "../helpers/entities";
 import { createTestPlace } from "../helpers/places";
-import { tenantContext, userContext, type User } from "../../app/context";
-import { makeTenantContext, makeUserContext } from "../helpers/context";
-import { loader } from "../../app/routes/_auth.admin.decisions.pair";
+import type { User } from "../../app/context";
+import { makeUserContext } from "../helpers/context";
 import { SQLiteAsyncDialect } from "drizzle-orm/sqlite-core";
 import {
+  loadPairContext,
   pairContextStatements,
   SPLIT_LIMIT,
 } from "../../app/lib/pair-context.server";
@@ -70,41 +69,31 @@ let adminName: string;
 let repoA: string;
 let repoB: string;
 
-/** The D1 binding with a count of the statements prepared on it. */
-function countingDb() {
-  const counter = { statements: 0 };
-  const d1 = env.DB;
-  const wrapped = {
-    prepare: (query: string) => {
-      counter.statements++;
-      return d1.prepare(query);
-    },
-    batch: (stmts: D1PreparedStatement[]) => d1.batch(stmts),
-    exec: (query: string) => d1.exec(query),
-    dump: () => d1.dump(),
-    withSession: (c?: string) => d1.withSession(c),
-  };
-  return { wrapped, counter };
-}
-
+/** The two records' context, read as the task's page reads it, with the number of statements prepared. */
 async function load(
   kind: "entities" | "places",
   a: string,
   b: string,
 ): Promise<{ data: any; statements: number }> {
-  const { wrapped, counter } = countingDb();
-  const ctx = new RouterContextProvider();
-  ctx.set(userContext, admin);
-  ctx.set(tenantContext, makeTenantContext({ id: A }));
-  (ctx as any).cloudflare = { env: { ...env, DB: wrapped } };
-  const data = await loader({
-    request: new Request(
-      `http://neogranadina.fisqua.test/admin/decisions/pair?type=${kind}&a=${a}&b=${b}`,
-    ),
-    context: ctx,
-    params: {},
-  } as any);
-  return { data, statements: counter.statements };
+  let statements = 0;
+  const d1 = env.DB;
+  const wrapped = {
+    prepare: (query: string) => {
+      statements++;
+      return d1.prepare(query);
+    },
+    batch: (stmts: D1PreparedStatement[]) => d1.batch(stmts),
+  } as unknown as D1Database;
+  const table = kind === "places" ? schema.places : schema.entities;
+  const seed = async (id: string) =>
+    (await db().select({ id: table.id, createdAt: table.createdAt, legacyIds: table.legacyIds }).from(table).where(eq(table.id, id)).get())!;
+  const context = await loadPairContext(drizzle(wrapped, { schema }), {
+    kind,
+    tenantId: A,
+    federationId: DEFAULT_TEST_FEDERATION_ID,
+    seeds: [await seed(a), await seed(b)],
+  });
+  return { data: { left: { context: context[a] }, right: { context: context[b] } }, statements };
 }
 
 let linkSeq = 0;
@@ -155,7 +144,7 @@ async function description(
   return d.id;
 }
 
-describe("duplicate pair page: record context", () => {
+describe("a possible duplicate: the context of each record", () => {
   beforeAll(async () => {
     await applyMigrations();
   });
@@ -410,9 +399,7 @@ describe("duplicate pair page: record context", () => {
 
     expect(full.data.left.context.descriptionTotal).toBe(15);
     expect(full.statements).toBe(empty.statements);
-    // The pair read, the decision row, the link counts, the six context
-    // statements and the federation's role lists: nothing else.
-    expect(full.statements).toBe(10);
+    expect(full.statements).toBe(6);
   });
 
   it("keeps another tenant's descriptions and owned records out", async () => {
@@ -595,4 +582,4 @@ describe("duplicate pair page: record context", () => {
   });
 });
 
-/* @version v0.9.0 */
+/* @version v0.12.0 */

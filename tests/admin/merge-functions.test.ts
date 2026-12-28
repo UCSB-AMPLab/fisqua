@@ -15,7 +15,7 @@
  *
  * Pinned here, against the test D1:
  *
- *   - the decisions surface's merge (`rulePairMerge`) and the merge
+ *   - a possible duplicate's merge (`mergePair`) and the merge
  *     workbench's action move the rows of new functions, fold the rows
  *     of held ones, filling only empty fields, bump the survivor's
  *     version and record both in the ledger;
@@ -43,7 +43,7 @@
  *     and a save that read a record before a merge or split in the same
  *     millisecond is refused after it.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach, vi } from "vitest";
 import { env } from "cloudflare:test";
@@ -61,7 +61,7 @@ import { createTestUser } from "../helpers/auth";
 import { createTestEntity } from "../helpers/entities";
 import { tenantContext, userContext, type User } from "../../app/context";
 import { makeTenantContext, makeUserContext } from "../helpers/context";
-import { rulePairMerge } from "../../app/lib/pair-merge.server";
+import { mergePair } from "../helpers/pair-merge";
 import { mergeWithEvidence, withEvidence } from "../helpers/merge-evidence";
 import {
   composeMergedFunctionsReturn,
@@ -509,7 +509,7 @@ describe("a merge is refused when a side changes between its reads and its batch
     expect(loser!.mergedInto).toBeNull();
   }
 
-  it("the decisions surface's merge: an editor replacement on the loser rejects it with a 409 and nothing moves", async () => {
+  it("a possible duplicate's merge: an editor replacement on the loser rejects it with a 409 and nothing moves", async () => {
     await pair();
     const racing = drizzle(d1Interleaving(editLoser), { schema });
     const err = await mergeWithEvidence(racing, admin, makeTenantContext(), "entity", S, L, null, 9_000).then(
@@ -519,11 +519,9 @@ describe("a merge is refused when a side changes between its reads and its batch
     expect(err).toBeInstanceOf(Response);
     expect((err as Response).status).toBe(409);
     await expectNothingMerged(["Maestre de Campo", "Alcalde mayor"]);
-    const decisions = await db().select().from(schema.pendingDecisions).all();
-    expect(decisions.every((d) => d.status === "open")).toBe(true);
   });
 
-  it("the decisions surface's merge: an edit of the survivor rejects it with a 409 and nothing moves", async () => {
+  it("a possible duplicate's merge: an edit of the survivor rejects it with a 409 and nothing moves", async () => {
     await pair();
     const racing = drizzle(
       d1Interleaving(() => editorSave(admin, S, "Survivor", "Maestre de Campo\nRegidor", "5")),
@@ -572,7 +570,7 @@ describe("a merge is refused when a side changes between its reads and its batch
     ]);
   };
 
-  it("the decisions surface's merge: a same-millisecond swap of a loser row rejects it with a 409 and nothing moves", async () => {
+  it("a possible duplicate's merge: a same-millisecond swap of a loser row rejects it with a 409 and nothing moves", async () => {
     await pair();
     const racing = drizzle(d1Interleaving(swapLoserRow), { schema });
     const err = await mergeWithEvidence(racing, admin, makeTenantContext(), "entity", S, L, null, 9_000).then(
@@ -811,7 +809,7 @@ describe("a merge is refused when a side changes between its reads and its batch
     }
   });
 
-  it("the decisions surface's merge: a function row added to the loser between the reads and the batch, version unchanged, rejects it", async () => {
+  it("a possible duplicate's merge: a function row added to the loser between the reads and the batch, version unchanged, rejects it", async () => {
     await pair();
     const addRaw = () =>
       env.DB.prepare(
@@ -896,21 +894,18 @@ describe("function-carry ledger rows are not merges", () => {
   }
 
   const history = (recordId: string) =>
-    getOperationHistory(db(), { federationId: DEFAULT_TEST_FEDERATION_ID, recordType: "entity", recordId });
+    getOperationHistory(db(), { federationId: DEFAULT_TEST_FEDERATION_ID, recordType: "entity", recordId, limit: 50 });
 
   it("the history of each record in a chain shows its real merges only", async () => {
     await chain();
     const a = await history("ent-a");
-    expect(a.total).toBe(1);
-    expect(a.rows.map((r) => [r.operation, r.direction, r.counterpartId, r.createdAt])).toEqual([
+    expect(a.map((r) => [r.operation, r.direction, r.counterpartId, r.createdAt])).toEqual([
       ["merge", "source", "ent-b", 2_000],
     ]);
     const c = await history("ent-c");
-    expect(c.total).toBe(1);
-    expect(c.rows.map((r) => [r.direction, r.counterpartId, r.createdAt])).toEqual([["target", "ent-b", 3_000]]);
+    expect(c.map((r) => [r.direction, r.counterpartId, r.createdAt])).toEqual([["target", "ent-b", 3_000]]);
     const b = await history("ent-b");
-    expect(b.total).toBe(2);
-    expect(b.rows.map((r) => r.counterpartId)).toEqual(["ent-c", "ent-a"]);
+    expect(b.map((r) => r.counterpartId)).toEqual(["ent-c", "ent-a"]);
   });
 
   it("the pair view counts the records a survivor absorbed without the carry rows", async () => {
@@ -929,4 +924,4 @@ describe("function-carry ledger rows are not merges", () => {
   });
 });
 
-/* @version v0.9.0 */
+/* @version v0.12.0 */

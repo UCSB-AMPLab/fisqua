@@ -1,9 +1,9 @@
 /**
- * Tests — evidence for merges on the decisions surface
+ * Tests — evidence for a possible duplicate's merge
  *
- * This suite pins the evidence required for merges on the decisions
- * surface. The duplicates card and the pair page merge two entity records
- * through `rulePairMerge`. The server refuses an entity merge that carries
+ * This suite pins the evidence required to merge two entity records as a
+ * possible duplicate's task does, sent here without the task
+ * (`mergePair`). The server refuses an entity merge that carries
  * no fact or no description on one side, writing nothing, and records the
  * evidence of a merge it makes in the `merge` ledger row's
  * `detail.evidence`, as description ids, beside the steward's note in
@@ -14,7 +14,7 @@
  *
  * Every value here is a test value.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -36,9 +36,7 @@ import { createTestPlace } from "../helpers/places";
 import { makeTenantContext, makeUserContext } from "../helpers/context";
 import { RouterContextProvider } from "react-router";
 import { tenantContext, userContext, type User } from "../../app/context";
-import { action as duplicatesAction } from "../../app/routes/_auth.admin.decisions.duplicates";
-import { action as pairAction } from "../../app/routes/_auth.admin.decisions.pair";
-import { rulePairMerge } from "../../app/lib/pair-merge.server";
+import { mergePair } from "../helpers/pair-merge";
 
 const A = DEFAULT_TEST_TENANT_ID;
 const S = "ent-survivor";
@@ -100,19 +98,13 @@ function context(): any {
   return ctx;
 }
 
-async function post(action: (args: any) => Promise<unknown>, url: string, fields: Array<[string, string]>) {
-  const form = new FormData();
-  for (const [k, v] of fields) form.append(k, v);
-  return action({ request: new Request(url, { method: "POST", body: form }), context: context(), params: {} });
-}
-
 async function refusal(promise: Promise<unknown>) {
   const err = await promise.then(() => null, (e) => e);
   expect(err).toBeInstanceOf(Response);
   return { status: (err as Response).status, body: await (err as Response).text() };
 }
 
-describe("rulePairMerge and the evidence for an entity merge", () => {
+describe("a pair merge and the evidence for an entity merge", () => {
   beforeAll(async () => {
     await applyMigrations();
   });
@@ -137,22 +129,21 @@ describe("rulePairMerge and the evidence for an entity merge", () => {
   it("entity merge without evidence is refused and writes nothing", async () => {
     await pair();
     const tenant = makeTenantContext();
-    expect(await refusal(rulePairMerge(db(), admin, tenant, "entity", S, L, "same name"))).toEqual({ status: 400, body: "evidence_facts" });
-    expect(await refusal(rulePairMerge(db(), admin, tenant, "entity", S, L, null, Date.now(), undefined, evidence([], [[L, dL], [S, dS]]))))
+    expect(await refusal(mergePair(db(), admin, tenant, "entity", S, L, "same name"))).toEqual({ status: 400, body: "evidence_facts" });
+    expect(await refusal(mergePair(db(), admin, tenant, "entity", S, L, null, Date.now(), undefined, evidence([], [[L, dL], [S, dS]]))))
       .toEqual({ status: 400, body: "evidence_facts" });
-    expect(await refusal(rulePairMerge(db(), admin, tenant, "entity", S, L, null, Date.now(), undefined, evidence(["dates"], [[S, dS]]))))
+    expect(await refusal(mergePair(db(), admin, tenant, "entity", S, L, null, Date.now(), undefined, evidence(["dates"], [[S, dS]]))))
       .toEqual({ status: 400, body: "evidence_loser" });
-    expect(await refusal(rulePairMerge(db(), admin, tenant, "entity", S, L, null, Date.now(), undefined, evidence(["dates"], [[L, dL], [S, dL]]))))
+    expect(await refusal(mergePair(db(), admin, tenant, "entity", S, L, null, Date.now(), undefined, evidence(["dates"], [[L, dL], [S, dL]]))))
       .toEqual({ status: 400, body: "evidence_unlinked" });
     expect(await mergeRows()).toEqual([]);
     expect((await loserRow())!.mergedInto).toBeNull();
-    expect(await db().select().from(schema.pendingDecisions).all()).toEqual([]);
     expect((await db().select().from(schema.descriptionEntities).where(eq(schema.descriptionEntities.id, "lk-l")).get())!.entityId).toBe(L);
   });
 
   it("entity merge with evidence writes detail.evidence with description ids and keeps detail.reason", async () => {
     await pair();
-    const result = await rulePairMerge(
+    const result = await mergePair(
       db(), admin, makeTenantContext(), "entity", S, L, "same case of 1835", 9_000, undefined,
       evidence(["matter", "dates"], [[L, dL], [S, dS]]),
     );
@@ -170,48 +161,24 @@ describe("rulePairMerge and the evidence for an entity merge", () => {
       { schema },
     );
     expect(
-      await refusal(rulePairMerge(racing, admin, makeTenantContext(), "entity", S, L, null, 9_000, undefined, evidence(["dates"], [[L, dL], [S, dS]]))),
+      await refusal(mergePair(racing, admin, makeTenantContext(), "entity", S, L, null, 9_000, undefined, evidence(["dates"], [[L, dL], [S, dS]]))),
     ).toEqual({ status: 409, body: "evidence_stale" });
     expect(await mergeRows()).toEqual([]);
     expect((await loserRow())!.mergedInto).toBeNull();
     expect((await db().select().from(schema.descriptionEntities).where(eq(schema.descriptionEntities.id, "lk-l")).get())!.entityId).toBe(L);
-    expect(await db().select().from(schema.pendingDecisions).all()).toEqual([]);
-  });
-
-  it("the two routes answer a refusal with its evidence code and merge with the panel's fields", async () => {
-    await pair();
-    const card = "http://neogranadina.fisqua.test/admin/decisions/duplicates";
-    const base: Array<[string, string]> = [["_action", "merge"], ["recordKind", "entities"], ["survivorId", S], ["loserId", L]];
-    // The card's refusal names what the submitted records are, which words it.
-    expect(await post(duplicatesAction, card, base)).toEqual({ ok: false, code: "evidence_facts", shape: "person" });
-    expect(await post(duplicatesAction, card, [...base, ["evidence_fact", "dates"], ["evidence_description", `${S}:${dS}`]]))
-      .toEqual({ ok: false, code: "evidence_loser", shape: "person" });
-    const page = `http://neogranadina.fisqua.test/admin/decisions/pair?type=entities&a=${S}&b=${L}`;
-    expect(await post(pairAction, page, [["_action", "merge"], ["survivorCode", "ne-s1"], ["evidence_fact", "dates"], ["evidence_description", `${L}:${dL}`]]))
-      .toEqual({ ok: false, code: "evidence_survivor" });
-    expect(await mergeRows()).toEqual([]);
-    const merged = await post(pairAction, page, [
-      ["_action", "merge"], ["survivorCode", "ne-s1"], ["reason", "same case"],
-      ["evidence_fact", "kin"], ["evidence_description", `${L}:${dL}`], ["evidence_description", `${S}:${dS}`],
-    ]);
-    // The ruling redirects back to the queue.
-    expect(merged).toBeInstanceOf(Response);
-    expect((merged as Response).status).toBe(302);
-    const [row] = await mergeRows();
-    expect(row.detail).toMatchObject({ reason: "same case", evidence: { facts: ["kin"], descriptions: { [L]: [dL], [S]: [dS] } } });
   });
 
   it("place merges are unchanged", async () => {
     const survivor = await createTestPlace({ placeCode: "nl-s1" });
     const loser = await createTestPlace({ placeCode: "nl-l1" });
-    const result = await rulePairMerge(db(), admin, makeTenantContext(), "place", survivor.id, loser.id, null, 9_000);
+    const result = await mergePair(db(), admin, makeTenantContext(), "place", survivor.id, loser.id, null, 9_000);
     expect(result.movedLinks).toBe(0);
     const [row] = await mergeRows();
     expect(row.recordType).toBe("place");
     expect(row.detail.evidence).toBeUndefined();
     // Evidence given for a place is ignored.
     const other = await createTestPlace({ placeCode: "nl-o1" });
-    await rulePairMerge(db(), admin, makeTenantContext(), "place", survivor.id, other.id, null, 9_500, undefined, evidence([], []));
+    await mergePair(db(), admin, makeTenantContext(), "place", survivor.id, other.id, null, 9_500, undefined, evidence([], []));
     expect((await mergeRows()).every((r) => r.detail.evidence === undefined)).toBe(true);
   });
 
@@ -226,18 +193,11 @@ describe("rulePairMerge and the evidence for an entity merge", () => {
       dL = (await createTestDescription({ tenantId: A, repositoryId: repo.id })).id;
       dS = (await createTestDescription({ tenantId: A, repositoryId: repo.id })).id;
       await pair(entityType);
-      expect(await refusal(rulePairMerge(db(), admin, makeTenantContext(), "entity", S, L, null))).toEqual({ status: 400, body: "evidence_facts" });
-      // The card words the refusal by the submitted pair's type, a mixed pair generically.
-      const card = "http://neogranadina.fisqua.test/admin/decisions/duplicates";
-      const fields: Array<[string, string]> = [["_action", "merge"], ["recordKind", "entities"], ["survivorId", S], ["loserId", L]];
-      expect(await post(duplicatesAction, card, fields)).toEqual({ ok: false, code: "evidence_facts", shape: entityType });
-      await env.DB.prepare("UPDATE entities SET entity_type = 'person' WHERE id = ?").bind(L).run();
-      expect(await post(duplicatesAction, card, fields)).toEqual({ ok: false, code: "evidence_facts", shape: "generic" });
-      await env.DB.prepare("UPDATE entities SET entity_type = ? WHERE id = ?").bind(entityType, L).run();
-      await rulePairMerge(db(), admin, makeTenantContext(), "entity", S, L, null, 9_000, undefined, evidence(["office"], [[L, dL], [S, dS]]));
+      expect(await refusal(mergePair(db(), admin, makeTenantContext(), "entity", S, L, null))).toEqual({ status: 400, body: "evidence_facts" });
+      await mergePair(db(), admin, makeTenantContext(), "entity", S, L, null, 9_000, undefined, evidence(["office"], [[L, dL], [S, dS]]));
       expect((await mergeRows())[0].detail.evidence.facts).toEqual(["office"]);
     }
   });
 });
 
-// @version v0.9.0
+// @version v0.12.0

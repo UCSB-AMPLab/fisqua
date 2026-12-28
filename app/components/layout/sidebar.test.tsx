@@ -49,7 +49,7 @@
  * The cases near the end pin the gate, the roles, the order, the
  * icons and the five sidebar keys in both locales.
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 
 import { describe, it, expect } from "vitest";
@@ -58,7 +58,7 @@ import type { ReactElement } from "react";
 import { MemoryRouter } from "react-router";
 import { I18nextProvider } from "react-i18next";
 import { createInstance } from "i18next";
-import { Archive, BookOpen, Camera, ClipboardCheck, Repeat, ScanLine } from "lucide-react";
+import { Archive, BookOpen, Camera, ClipboardCheck, Repeat, ScanLine, SlidersHorizontal } from "lucide-react";
 import en from "../../locales/en/sidebar";
 import es from "../../locales/es/sidebar";
 import {
@@ -99,7 +99,7 @@ function makeUser(overrides: Partial<SidebarUser> = {}): SidebarUser {
     isCollabAdmin: false,
     isArchiveUser: false,
     isUserManager: false,
-    isCataloguer: false,
+    standing: null,
     isRecordsAdmin: false,
     isAuthoritiesAdmin: false,
     isImportsAdmin: false,
@@ -156,6 +156,10 @@ describe("getSidebarSections", () => {
       "sidebar:import_and_export",
     ]);
     expect(paths(sections, "sidebar:collaborative_cataloguing")).toEqual([
+      "/tablero",
+      "/volumenes",
+      "/por-revisar",
+      "/comentarios",
       "/proyectos",
       "/admin/cataloguing/projects",
       "/admin/cataloguing/team",
@@ -169,11 +173,12 @@ describe("getSidebarSections", () => {
     expect(paths(sections, "sidebar:authorities")).toEqual([
       "/admin/entities",
       "/admin/places",
-      "/admin/decisions",
+      "/admin/decisions/duplicates",
+      "/admin/decisions/vocabulary",
     ]);
   });
 
-  it("tenant admin only (isAdmin) sees Home + Collab Cat with manage items + Records Management + Authorities (no Publish, no Promote)", () => {
+  it("tenant admin only (isAdmin) sees Home + Collab Cat with manage items and Create descriptions + Records Management + Authorities (no Publish)", () => {
     const sections = getSidebarSections(
       makeUser({ isAdmin: true }),
       makeTenant(),
@@ -186,9 +191,14 @@ describe("getSidebarSections", () => {
       "sidebar:import_and_export",
     ]);
     expect(paths(sections, "sidebar:collaborative_cataloguing")).toEqual([
+      "/tablero",
+      "/volumenes",
+      "/por-revisar",
+      "/comentarios",
       "/proyectos",
       "/admin/cataloguing/projects",
       "/admin/cataloguing/team",
+      "/admin/cataloguing/promote",
     ]);
     expect(paths(sections, "sidebar:records_management")).toEqual([
       "/admin/descriptions",
@@ -198,11 +208,17 @@ describe("getSidebarSections", () => {
     expect(paths(sections, "sidebar:authorities")).toEqual([
       "/admin/entities",
       "/admin/places",
-      "/admin/decisions",
+      "/admin/decisions/duplicates",
+      "/admin/decisions/vocabulary",
     ]);
   });
 
-  it("collab admin only sees Home + Collab Cat (with manage items, no Promote)", () => {
+  it("a records admin sees Create descriptions in the cataloguing section", () => {
+    const sections = getSidebarSections(makeUser({ isRecordsAdmin: true, standing: "cataloguer" }), makeTenant());
+    expect(paths(sections, "sidebar:collaborative_cataloguing")).toContain("/admin/cataloguing/promote");
+  });
+
+  it("collab admin only sees Home + Collab Cat (with manage items, no Create descriptions)", () => {
     const sections = getSidebarSections(
       makeUser({ isCollabAdmin: true }),
       makeTenant(),
@@ -213,6 +229,9 @@ describe("getSidebarSections", () => {
       "sidebar:import_and_export",
     ]);
     expect(paths(sections, "sidebar:collaborative_cataloguing")).toEqual([
+      "/tablero",
+      "/volumenes",
+      "/por-revisar",
       "/proyectos",
       "/admin/cataloguing/projects",
       "/admin/cataloguing/team",
@@ -232,6 +251,9 @@ describe("getSidebarSections", () => {
       "sidebar:import_and_export",
     ]);
     expect(paths(sections, "sidebar:collaborative_cataloguing")).toEqual([
+      "/tablero",
+      "/volumenes",
+      "/por-revisar",
       "/proyectos",
     ]);
   });
@@ -261,9 +283,14 @@ describe("getSidebarSections", () => {
       "sidebar:import_and_export",
     ]);
     expect(paths(sections, "sidebar:collaborative_cataloguing")).toEqual([
+      "/tablero",
+      "/volumenes",
+      "/por-revisar",
+      "/comentarios",
       "/proyectos",
       "/admin/cataloguing/projects",
       "/admin/cataloguing/team",
+      "/admin/cataloguing/promote",
     ]);
     expect(paths(sections, "sidebar:records_management")).toEqual([
       "/admin/descriptions",
@@ -273,7 +300,8 @@ describe("getSidebarSections", () => {
     expect(paths(sections, "sidebar:authorities")).toEqual([
       "/admin/entities",
       "/admin/places",
-      "/admin/decisions",
+      "/admin/decisions/duplicates",
+      "/admin/decisions/vocabulary",
     ]);
   });
 
@@ -290,7 +318,7 @@ describe("getSidebarSections", () => {
 
   it("hides Collaborative Cataloguing section when the work system is off", () => {
     const sections = getSidebarSections(
-      makeUser({ isSuperAdmin: true, isCataloguer: true }),
+      makeUser({ isSuperAdmin: true, standing: "cataloguer" }),
       makeTenant({ workSystemEnabled: false }),
     );
     // The whole cataloguing branch is hidden. Records management still
@@ -320,11 +348,11 @@ describe("getSidebarSections", () => {
       "/admin/descriptions",
       "/admin/repositories",
     ]);
-    // Authorities is unaffected.
+    // Authorities loses Vocabulary with it.
     expect(paths(sections, "sidebar:authorities")).toEqual([
       "/admin/entities",
       "/admin/places",
-      "/admin/decisions",
+      "/admin/decisions/duplicates",
     ]);
   });
 
@@ -346,6 +374,10 @@ describe("getSidebarSections", () => {
     // Promote is a cataloguing feature: the publish pipeline does not
     // gate it, so the cataloguing section keeps it.
     expect(paths(sections, "sidebar:collaborative_cataloguing")).toEqual([
+      "/tablero",
+      "/volumenes",
+      "/por-revisar",
+      "/comentarios",
       "/proyectos",
       "/admin/cataloguing/projects",
       "/admin/cataloguing/team",
@@ -379,7 +411,7 @@ describe("getSidebarSections", () => {
     ]);
   });
 
-  it("attaches the duplicates badge to the Possible duplicates item", () => {
+  it("attaches the duplicates badge to the Duplicates item", () => {
     const sections = getSidebarSections(
       makeUser({ isAdmin: true }),
       makeTenant(),
@@ -389,10 +421,10 @@ describe("getSidebarSections", () => {
       (sec) => sec.labelKey === "sidebar:authorities",
     );
     const dup = authorities?.items.find(
-      (i) => i.path === "/admin/decisions",
+      (i) => i.path === "/admin/decisions/duplicates",
     );
     expect(dup?.badge).toBe(4);
-    expect(dup?.labelKey).toBe("sidebar:pending_decisions");
+    expect(dup?.labelKey).toBe("sidebar:duplicates");
   });
 
   it("shows the Imports entry only when imports is on", () => {
@@ -503,7 +535,8 @@ describe("getSidebarSections", () => {
     expect(paths(sections, "sidebar:authorities")).toEqual([
       "/admin/entities",
       "/admin/places",
-      "/admin/decisions",
+      "/admin/decisions/duplicates",
+      "/admin/decisions/vocabulary",
     ]);
   });
 
@@ -515,8 +548,7 @@ describe("getSidebarSections", () => {
     expect(labels(sections)).not.toContain("sidebar:authorities");
     expect(allPaths(sections)).not.toContain("/admin/entities");
     expect(allPaths(sections)).not.toContain("/admin/places");
-    // Records management keeps its items and gains Pending decisions,
-    // whose vocabulary tab is the only one left to open.
+    // Records management keeps its items and gains Vocabulary.
     expect(paths(sections, "sidebar:records_management")).toEqual([
       "/admin/descriptions",
       "/admin/repositories",
@@ -542,10 +574,17 @@ describe("getSidebarSections", () => {
     expect(sections[0].labelKey).toBeUndefined();
     expect(sections[0].items.map((i) => i.path)).toEqual([
       "/",
+      "/mi-trabajo",
       "/handlists",
       "/search",
     ]);
-    expect(sections[0].items[2].labelKey).toBe("sidebar:search");
+    expect(sections[0].items[3].labelKey).toBe("sidebar:search");
+  });
+
+  it("lists Open threads for whoever works in records or authorities, whose pages the threads are on, and for no one else", () => {
+    const has = (user: Partial<SidebarUser>, tenant = makeTenant()) => paths(getSidebarSections(makeUser({ standing: "cataloguer", ...user }), tenant), "sidebar:collaborative_cataloguing").includes("/comentarios");
+    expect([has({ isRecordsAdmin: true }), has({ isAuthoritiesAdmin: true }), has({ worksInEveryArea: true })]).toEqual([true, true, true]);
+    expect([has({}), has({ isImportsAdmin: true }), has({ isAuthoritiesAdmin: true }, makeTenant({ authoritiesEnabled: false }))]).toEqual([false, false, false]);
   });
 
   it("puts Search directly after Home for a superadmin", () => {
@@ -555,9 +594,33 @@ describe("getSidebarSections", () => {
     );
     expect(sections[0].items.map((i) => i.path)).toEqual([
       "/",
+      "/mi-trabajo",
       "/handlists",
       "/search",
     ]);
+  });
+
+  it("puts My work beside Home for everyone in the work system, and opens the section with the Work board and To review", () => {
+    const sections = getSidebarSections(makeUser({ standing: "cataloguer", hasAnyProjectMembership: true }), makeTenant());
+    expect(sections[0].items.map((i) => i.path)).toEqual(["/", "/mi-trabajo", "/handlists", "/search"]);
+    expect(paths(sections, "sidebar:collaborative_cataloguing")).toEqual(["/tablero", "/volumenes", "/por-revisar", "/proyectos"]);
+    // Not on a workspace without the work system, nor for someone outside it.
+    expect(allPaths(getSidebarSections(makeUser({ standing: "cataloguer" }), makeTenant({ workSystemEnabled: false })))).not.toContain("/mi-trabajo");
+    expect(allPaths(getSidebarSections(makeUser(), makeTenant()))).not.toContain("/mi-trabajo");
+  });
+
+  it("shows Collaborative cataloguing for a Cataloguer or Reviewer with no membership; a volunteer gets My work alone", () => {
+    expect(getSidebarSections(makeUser({ standing: "volunteer" }), makeTenant()).flatMap((s) => s.items.map((i) => i.path))).toEqual(["/mi-trabajo"]);
+    for (const standing of ["cataloguer", "reviewer"] as const) {
+      const sections = getSidebarSections(makeUser({ standing }), makeTenant());
+      expect(labels(sections)).toContain("sidebar:collaborative_cataloguing");
+    }
+  });
+
+  it("hides Collaborative cataloguing for a person with neither a standing nor a membership, as for a reader", () => {
+    for (const user of [makeUser(), makeUser({ isArchiveUser: true })]) {
+      expect(labels(getSidebarSections(user, makeTenant()))).not.toContain("sidebar:collaborative_cataloguing");
+    }
   });
 
   it("shows Search to every non-admin role", () => {
@@ -565,11 +628,11 @@ describe("getSidebarSections", () => {
       makeUser(),
       makeUser({ hasAnyProjectMembership: true }),
       makeUser({ isCollabAdmin: true }),
-      makeUser({ isCataloguer: true }),
+      makeUser({ standing: "cataloguer" }),
       makeUser({ isUserManager: true }),
     ]) {
       const sections = getSidebarSections(user, makeTenant());
-      expect(sections[0].items.map((i) => i.path)).toEqual([
+      expect(sections[0].items.map((i) => i.path).filter((p) => p !== "/mi-trabajo")).toEqual([
         "/",
         "/handlists",
         "/search",
@@ -582,12 +645,13 @@ describe("getSidebarSections", () => {
       makeUser(),
       makeUser({ isAdmin: true }),
       makeUser({ isSuperAdmin: true }),
-      makeUser({ isCataloguer: true }),
+      makeUser({ standing: "cataloguer" }),
       makeUser({ isCollabAdmin: true }),
     ]) {
       const sections = getSidebarSections(user, makeTenant());
-      expect(sections[0].items[1].path).toBe("/handlists");
-      expect(sections[0].items[1].labelKey).toBe("sidebar:handlists");
+      const top = sections[0].items.filter((i) => i.path !== "/mi-trabajo");
+      expect(top[1].path).toBe("/handlists");
+      expect(top[1].labelKey).toBe("sidebar:handlists");
     }
   });
 
@@ -632,6 +696,10 @@ describe("getSidebarSections", () => {
       "sidebar:import_and_export",
     ]);
     expect(paths(sections, "sidebar:collaborative_cataloguing")).toEqual([
+      "/tablero",
+      "/volumenes",
+      "/por-revisar",
+      "/comentarios",
       "/proyectos",
       "/admin/cataloguing/projects",
       "/admin/cataloguing/team",
@@ -645,7 +713,8 @@ describe("getSidebarSections", () => {
     expect(paths(sections, "sidebar:authorities")).toEqual([
       "/admin/entities",
       "/admin/places",
-      "/admin/decisions",
+      "/admin/decisions/duplicates",
+      "/admin/decisions/vocabulary",
     ]);
   });
 });
@@ -653,7 +722,7 @@ describe("getSidebarSections", () => {
 describe("getSidebarSections: area admins", () => {
   const tenant = makeTenant({ importsEnabled: true, digitizationEnabled: true });
 
-  it("a records admin sees Records management, with Pending decisions leading to the vocabulary tab, and not Authorities or Imports", () => {
+  it("a records admin sees Records management, with Vocabulary, and not Authorities or Imports", () => {
     const sections = getSidebarSections(makeUser({ isRecordsAdmin: true }), tenant);
     expect(paths(sections, "sidebar:records_management")).toEqual([
       "/admin/descriptions",
@@ -670,7 +739,7 @@ describe("getSidebarSections: area admins", () => {
     expect(paths(sections, "sidebar:authorities")).toEqual([
       "/admin/entities",
       "/admin/places",
-      "/admin/decisions",
+      "/admin/decisions/duplicates",
     ]);
     expect(labels(sections)).not.toContain("sidebar:records_management");
     expect(allPaths(sections)).not.toContain("/admin/imports");
@@ -686,7 +755,7 @@ describe("getSidebarSections: area admins", () => {
     expect(labels(sections)).not.toContain("sidebar:authorities");
   });
 
-  it("a records admin without the vocabulary hub gets no Pending decisions entry", () => {
+  it("a records admin without the vocabulary hub gets no Vocabulary entry", () => {
     const sections = getSidebarSections(
       makeUser({ isRecordsAdmin: true }),
       makeTenant({ vocabularyHubEnabled: false }),
@@ -694,18 +763,24 @@ describe("getSidebarSections: area admins", () => {
     expect(allPaths(sections).filter((p) => p.startsWith("/admin/decisions"))).toEqual([]);
   });
 
-  it("an admin of both areas keeps Pending decisions in Authorities, at /admin/decisions", () => {
+  it("an admin of both areas finds Duplicates and Vocabulary in Authorities, once each", () => {
     const sections = getSidebarSections(
       makeUser({ isRecordsAdmin: true, isAuthoritiesAdmin: true }),
       tenant,
     );
     expect(allPaths(sections).filter((p) => p.startsWith("/admin/decisions"))).toEqual([
-      "/admin/decisions",
+      "/admin/decisions/duplicates",
+      "/admin/decisions/vocabulary",
     ]);
-    expect(paths(sections, "sidebar:authorities")).toContain("/admin/decisions");
+    expect(paths(sections, "sidebar:authorities")).toEqual([
+      "/admin/entities",
+      "/admin/places",
+      "/admin/decisions/duplicates",
+      "/admin/decisions/vocabulary",
+    ]);
   });
 
-  it("a workspace admin on a tenant without authorities finds Pending decisions in Records management", () => {
+  it("a workspace admin on a tenant without authorities finds Vocabulary in Records management", () => {
     const sections = getSidebarSections(
       makeUser({ isAdmin: true }),
       makeTenant({ authoritiesEnabled: false }),
@@ -723,7 +798,7 @@ describe("getSidebarSections: area admins", () => {
 
   it("a federation staff grant sees every working area's section, and no administration item", () => {
     const sections = getSidebarSections(
-      makeUser({ isCataloguer: true, worksInEveryArea: true, isCaptureWorker: true }),
+      makeUser({ standing: "cataloguer", worksInEveryArea: true, isCaptureWorker: true }),
       tenant,
     );
     expect(paths(sections, "sidebar:records_management")).toEqual([
@@ -734,10 +809,12 @@ describe("getSidebarSections: area admins", () => {
     expect(paths(sections, "sidebar:authorities")).toEqual([
       "/admin/entities",
       "/admin/places",
-      "/admin/decisions",
+      "/admin/decisions/duplicates",
+      "/admin/decisions/vocabulary",
     ]);
     expect(paths(sections, "sidebar:digitization")).toEqual([
       "/admin/capture/volumes",
+      "/admin/capture/collections",
       "/admin/capture/qc",
       "/admin/capture/retakes",
       "/admin/capture/queue",
@@ -750,7 +827,7 @@ describe("getSidebarSections: area admins", () => {
   });
 
   it("no area flag leaves both module sections and Imports hidden", () => {
-    const sections = getSidebarSections(makeUser({ isCataloguer: true }), tenant);
+    const sections = getSidebarSections(makeUser({ standing: "cataloguer" }), tenant);
     expect(labels(sections)).not.toContain("sidebar:records_management");
     expect(labels(sections)).not.toContain("sidebar:authorities");
     expect(allPaths(sections)).not.toContain("/admin/imports");
@@ -768,11 +845,12 @@ describe("getSidebarSections: Digitization", () => {
     }
   });
 
-  it("gives a capture manager Volumes, Capture QC, Retakes, Digitization queue and Scanner, in that order, with their icons and keys", () => {
+  it("gives a capture manager Volumes, Collections, Capture QC, Retakes, Digitization queue and Scanner, in that order, with their icons and keys", () => {
     const sections = getSidebarSections(manager, makeTenant({ digitizationEnabled: true }));
     const section = sections.find((s) => s.labelKey === "sidebar:digitization");
     expect(section?.items.map((i) => [i.path, i.labelKey, i.icon])).toEqual([
       ["/admin/capture/volumes", "sidebar:capture_volumes", BookOpen],
+      ["/admin/capture/collections", "sidebar:capture_collections", SlidersHorizontal],
       ["/admin/capture/qc", "sidebar:capture_qc", ClipboardCheck],
       ["/admin/capture/retakes", "sidebar:retakes", Repeat],
       ["/admin/capture/queue", "sidebar:capture_queue", ScanLine],
@@ -814,7 +892,7 @@ describe("getSidebarSections: Digitization", () => {
   });
 
   it("omits the section for someone who neither manages capture work nor reviews a volume", () => {
-    for (const user of [makeUser(), makeUser({ isCataloguer: true, hasAnyProjectMembership: true })]) {
+    for (const user of [makeUser(), makeUser({ standing: "cataloguer", hasAnyProjectMembership: true })]) {
       const sections = getSidebarSections(user, makeTenant({ digitizationEnabled: true }));
       expect(labels(sections)).not.toContain("sidebar:digitization");
     }
@@ -995,7 +1073,11 @@ describe("Sidebar: folding sections", () => {
   it("keeps a section open on pages in its route families", () => {
     const cases: Array<[string, string]> = [
       ["sidebar:collaborative_cataloguing", "/projects/abc/overview"],
-      ["sidebar:collaborative_cataloguing", "/projects/abc/assignments"],
+      ["sidebar:collaborative_cataloguing", "/projects/abc/pendientes"],
+      ["sidebar:collaborative_cataloguing", "/tablero"],
+      ["sidebar:collaborative_cataloguing", "/volumenes"],
+      ["sidebar:collaborative_cataloguing", "/por-revisar"],
+      ["sidebar:collaborative_cataloguing", "/comentarios"],
       ["sidebar:collaborative_cataloguing", "/admin/cataloguing/users"],
       ["sidebar:digitization", "/admin/capture/volumes/v1/decisions"],
       ["sidebar:digitization", "/admin/media/volumes/v1/publish"],
@@ -1063,4 +1145,4 @@ describe("Sidebar: folding sections", () => {
   });
 });
 
-// @version v0.11.0
+// @version v0.12.0

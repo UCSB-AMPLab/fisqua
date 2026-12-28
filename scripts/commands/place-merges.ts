@@ -6,8 +6,8 @@
  * Fisqua D1. The Neogranadina places hold many records that are one place
  * under two spellings (Guachipa and Huachipa, Cuchilla and Cuchillas). The
  * list `place-merges-final.csv` pairs them, and was reviewed and ruled on
- * 2026-10-24. Each loser merges into its final survivor as the decisions
- * surface merges a pair, survivors take the labels and the ids or
+ * 2026-10-24. Each loser merges into its final survivor as a
+ * possible duplicate's task merges a pair, survivors take the labels and the ids or
  * coordinates the ruling allows, and every effect is journaled and every
  * pair has its ledger row. Which rows merge, the label and carry rules,
  * the refusals and the SQL are in `scripts/lib/place-merges.ts`; the merge
@@ -31,9 +31,9 @@
  * merge names a shared record. Each journal row records in `acted_as`
  * how they acted (NULL for a user of the tenant); the SQL file opens
  * with the guards that this still holds, and anything else refuses the
- * run. Open
- * duplicate-pair decisions that name a record in the list are reported
- * and left open.
+ * run. The report names the open tasks the merges withdraw, which are
+ * those that cover a loser, and the open possible-duplicate tasks on
+ * survivors alone, which stay open.
  *
  * `--tenant <slug>` is required. A shared record can be linked from
  * several tenants' descriptions; only the named tenant's links are read,
@@ -47,13 +47,14 @@
  *   ... --target staging --apply
  *   ... --target production --apply --confirm-production
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { JunctionRow } from "../../app/lib/pair-merge.server";
+import { openTaskLines, openTaskSummary, readOpenTasks, type MergeTask } from "../lib/merge-tasks";
 import { escapeSql } from "../lib/sql";
 import { AuthorityLinksStop, resolveCommandActor } from "../lib/authority-links";
 import {
@@ -182,7 +183,7 @@ interface Report {
   labelChanges: BuildResult["labelChanges"];
   carried: Array<{ survivorCode: string } & Plan["groups"][number]["carried"][number]>;
   notCarried: Plan["notCarried"];
-  openDecisions: Array<{ id: string; sourceRef: string | null }>;
+  openTasks: MergeTask[];
   merges: Array<{ ref: string; loser: string; loserLabel: string; survivor: string; survivorLabel: string }>;
 }
 
@@ -217,9 +218,7 @@ function formatMarkdown(r: Report): string {
   lines.push("", "## Listed or held, and not carried", "");
   if (r.notCarried.length === 0) lines.push("None.");
   for (const x of r.notCarried) lines.push(`- ${x.ref} (${x.loserCode}): ${x.what} — ${x.why}`);
-  lines.push("", "## Open duplicate-pair decisions naming a record in the list", "");
-  if (r.openDecisions.length === 0) lines.push("None.");
-  for (const d of r.openDecisions) lines.push(`- ${d.id} (${d.sourceRef ?? "no source_ref"}) — left open`);
+  lines.push(...openTaskLines(r.openTasks));
   lines.push("", "## Merges", "", "| Row | Loser | Survivor |", "|---|---|---|");
   for (const m of r.merges) lines.push(`| ${m.ref} | ${m.loserLabel} (${m.loser}) | ${m.survivorLabel} (${m.survivor}) |`);
   return lines.join("\n") + "\n";
@@ -274,13 +273,8 @@ async function main(): Promise<void> {
     }
   }
 
-  const involved = new Set(placeIds);
-  const openDecisions = query<{ id: string; source_ref: string | null; payload: string }>(
-    target,
-    `SELECT id, source_ref, payload FROM pending_decisions WHERE status = 'open' AND kind = 'duplicate-pair'`,
-  )
-    .filter((d) => [...involved].some((id) => (d.source_ref ?? "").includes(id) || (d.payload ?? "").includes(id)))
-    .map((d) => ({ id: d.id, sourceRef: d.source_ref }));
+  const loserIds = plan.groups.flatMap((g) => g.pairs.map((p) => p.loser.id));
+  const openTasks = readOpenTasks((q) => query(target, q), "place", loserIds, placeIds);
 
   const now = Date.now();
   const built = buildStatements(plan, links, { userId: USER, actedAs: acting?.actedAs ?? null, now, tenantId: tenant.id });
@@ -318,7 +312,7 @@ async function main(): Promise<void> {
     labelChanges: built.labelChanges,
     carried,
     notCarried: plan.notCarried,
-    openDecisions,
+    openTasks,
     merges: plan.groups.flatMap((g) =>
       g.pairs.map((p) => ({
         ref: p.row.ref, loser: p.loser.code, loserLabel: p.loser.label, survivor: g.survivor.code, survivorLabel: g.labelNew,
@@ -341,7 +335,7 @@ async function main(): Promise<void> {
     console.log(`  label ${d.kept} [${d.ref}]: TGN "${d.tgnSpelling}", article test "${d.ruleGives}", ruling ${d.named ? `"${d.named}"` : "—"} → ${d.applied}${d.note ? ` (${d.note})` : ""}`);
   }
   for (const l of built.labelChanges) console.log(`  relabel ${l.survivorCode}: ${l.old} → ${l.new}`);
-  if (openDecisions.length > 0) console.log(`  ${openDecisions.length} open duplicate-pair decision(s) name a record in the list (left open)`);
+  if (openTasks.length > 0) console.log(`  ${openTaskSummary(openTasks)}`);
   console.log(`  ${c.statements} statement(s), ${(c.sqlBytes / 1_048_576).toFixed(2)} MiB`);
   console.log(`Report: ${base}.md`);
 
@@ -358,7 +352,6 @@ async function main(): Promise<void> {
   writeFileSync(sqlPath, sql);
   applyFile(target, sqlPath);
   console.log("\nRead back:");
-  const loserIds = plan.groups.flatMap((g) => g.pairs.map((p) => p.loser.id));
   let merged = 0;
   let stillLinked = 0;
   for (let i = 0; i < loserIds.length; i += 200) {
@@ -385,4 +378,4 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   });
 }
 
-// @version v0.11.0
+// @version v0.12.0

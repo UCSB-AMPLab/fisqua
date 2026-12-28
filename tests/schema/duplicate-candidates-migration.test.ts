@@ -13,7 +13,7 @@
  *
  * Every value here is a test value.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -195,17 +195,6 @@ describe("duplicate candidates migration", () => {
       DEFAULT_TEST_FEDERATION_ID, userId,
     );
     expect(await marks()).toEqual([]);
-  });
-
-  it("marks both records of a duplicate-pair ruling", async () => {
-    const insert = "INSERT INTO pending_decisions (id, federation_id, kind, source_module, source_ref, status, created_at) VALUES (?, ?, ?, 'test', ?, 'open', 1)";
-    await run(insert, "pd-0", DEFAULT_TEST_FEDERATION_ID, "authority-proposal", "e-pd-a|e-pd-b");
-    expect(await marks()).toEqual([]);
-    await run(insert, "pd-1", DEFAULT_TEST_FEDERATION_ID, "duplicate-pair", "e-pd-a|e-pd-b");
-    expect(await pairs()).toEqual([["e-pd-a", ""], ["e-pd-b", ""]]);
-    await clear();
-    await run("UPDATE pending_decisions SET status = 'ruled' WHERE id = 'pd-1'");
-    expect(await pairs()).toEqual([["e-pd-a", ""], ["e-pd-b", ""]]);
   });
 
   it("a second mark of the same record replaces the first", async () => {

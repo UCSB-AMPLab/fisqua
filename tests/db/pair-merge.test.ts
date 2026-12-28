@@ -1,24 +1,23 @@
 /**
- * Tests — pair merge (the decisions surface's "same record" ruling)
+ * Tests — pair merge (a possible duplicate's "same record" answer)
  *
  * This suite covers `app/lib/pair-merge.server.ts`: the unselective
- * merge the duplicates worklist performs when a pair is judged one
- * record. What is pinned here is everything the workbench leaves to the
- * cataloguer and this surface decides on its own — every link travels,
- * names always fold — plus the two 409s that are this surface's whole
- * concurrency story (a record already merged away, a pair already
- * ruled), the ledger row's detail shape, and the decision row the
- * ruling lands on, whether it was filed by this call or already open.
+ * merge a possible duplicate's task applies when a pair is judged one
+ * record, sent here without a task (`tests/helpers/pair-merge.ts`). It
+ * pins everything the workbench leaves to the cataloguer and this merge
+ * decides on its own: every link travels and names always fold. It also
+ * pins the 409 for a record already merged away, and the shape of the
+ * ledger row's detail.
  *
- * FIXTURES mirror `tests/db/pending-decisions.test.ts`: a lead tenant
- * (Neogranadina, federation steward via the lead-tenant-admin rule) and
- * two sibling member tenants (Alpha, Beta) inside one federation, with
- * sharing (`shared_authorities_enabled`) OFF so a plain tenant admin
- * may act on its own records without every test standing up a steward.
- * Alpha is the request tenant throughout; Beta owns the records Alpha
- * must never touch.
+ * The fixtures are a lead tenant (Neogranadina, federation steward via
+ * the lead-tenant-admin rule) and two sibling member tenants (Alpha,
+ * Beta) inside one federation, with sharing
+ * (`shared_authorities_enabled`) off, so a plain tenant admin may act on
+ * its own records without every test needing a steward. Alpha is the
+ * request tenant throughout; Beta owns the records Alpha must never
+ * touch.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -32,13 +31,8 @@ import {
   NEOGRANADINA_TENANT_ID,
   NEOGRANADINA_FEDERATION_ID,
 } from "../../app/lib/tenant";
-import { rulePairMerge } from "../../app/lib/pair-merge.server";
+import { mergePair } from "../helpers/pair-merge";
 import { mergeWithEvidence } from "../helpers/merge-evidence";
-import {
-  getOrCreatePairDecision,
-  rulePairKeepBoth,
-  pairKey,
-} from "../../app/lib/pending-decisions.server";
 import type { Tenant, User } from "../../app/context";
 
 const ALPHA_TENANT_ID = "2a2a0000-0000-4000-8000-00000000000a";
@@ -59,7 +53,9 @@ function makeUser(
     isCollabAdmin: false,
     isArchiveUser: false,
     isUserManager: false,
-    isCataloguer: false,
+    standing: null,
+    standingSource: "workspace",
+    pronouns: null,
     isRecordsAdmin: false,
     isAuthoritiesAdmin: false,
     isImportsAdmin: false,
@@ -218,14 +214,6 @@ function db() {
   return drizzle(env.DB, { schema });
 }
 
-async function pairRows() {
-  return db()
-    .select()
-    .from(schema.pendingDecisions)
-    .where(eq(schema.pendingDecisions.kind, "duplicate-pair"))
-    .all();
-}
-
 async function mergeLedgerRows() {
   return db()
     .select()
@@ -252,7 +240,7 @@ function alphaAdmin(): User {
   });
 }
 
-describe("pair merge — the decisions surface's merge ruling", () => {
+describe("pair merge — a possible duplicate's merge", () => {
   beforeAll(async () => {
     await applyMigrations();
   });
@@ -262,7 +250,7 @@ describe("pair merge — the decisions surface's merge ruling", () => {
     await seedFixtures();
   });
 
-  it("merges an even pair: every link repointed, names folded, loser pointed at the survivor, ledger and decision written", async () => {
+  it("merges an even pair: every link repointed, names folded, loser pointed at the survivor, ledger written", async () => {
     const alpha = await loadTenant(ALPHA_TENANT_ID);
     const admin = alphaAdmin();
     const survivorId = crypto.randomUUID();
@@ -365,17 +353,6 @@ describe("pair merge — the decisions surface's merge ruling", () => {
       leftBehind: 0,
       evidence: { facts: ["matter"], descriptions: { [loserId]: [expect.any(String)], [survivorId]: [descOwn] } },
     });
-
-    const rows = await pairRows();
-    expect(rows).toHaveLength(1);
-    expect(rows[0].id).toBe(result.decisionId);
-    expect(rows[0].status).toBe("ruled");
-    expect(rows[0].ruling).toBe("merged");
-    expect(rows[0].resultId).toBe(survivorId);
-    expect(rows[0].rulingNote).toBe("One hand, two spellings");
-    expect(rows[0].ruledBy).toBe(ALPHA_ADMIN_ID);
-    expect(rows[0].ruledAt).toBe(now);
-    expect(rows[0].sourceRef).toBe(pairKey(survivorId, loserId));
   });
 
   it("a link colliding with the survivor's own (description, role) is dropped and captured; the same description under another role moves", async () => {
@@ -472,7 +449,7 @@ describe("pair merge — the decisions surface's merge ruling", () => {
     const journal = await journalRows();
     // 2 record updates + 1 dropped link + 1 repointed link (2 rows).
     expect(journal).toHaveLength(5);
-    // Every row is the hand-edit kind: a decision ruling is not a run.
+    // Every row is the hand-edit kind: a merge is not a run.
     expect(journal.every((r) => r.runId === null)).toBe(true);
     expect(journal.every((r) => r.userId === ALPHA_ADMIN_ID)).toBe(true);
     expect(journal.every((r) => r.createdAt === now)).toBe(true);
@@ -541,7 +518,7 @@ describe("pair merge — the decisions surface's merge ruling", () => {
     });
   });
 
-  it("re-merging a ruled pair rejects with 409 and changes nothing", async () => {
+  it("re-merging a merged pair rejects with 409 and changes nothing", async () => {
     const alpha = await loadTenant(ALPHA_TENANT_ID);
     const admin = alphaAdmin();
     const survivorId = crypto.randomUUID();
@@ -552,11 +529,8 @@ describe("pair merge — the decisions surface's merge ruling", () => {
     await linkEntity(descId, loserId, "scribe");
 
     await mergeWithEvidence(db(), admin, alpha, "entity", survivorId, loserId, "First");
-    const decisionBefore = (await pairRows())[0];
     const ledgerBefore = await mergeLedgerRows();
 
-    // This path 409s at the merged-record guard, before the ruled-row
-    // guard — assert the body so the two guards stay distinguishable.
     const error = await mergeWithEvidence(
       db(),
       admin,
@@ -570,7 +544,6 @@ describe("pair merge — the decisions surface's merge ruling", () => {
     expect(error.status).toBe(409);
     expect(await error.text()).toBe("Already merged");
 
-    expect(await pairRows()).toEqual([decisionBefore]);
     expect(await mergeLedgerRows()).toEqual(ledgerBefore);
   });
 
@@ -594,48 +567,10 @@ describe("pair merge — the decisions surface's merge ruling", () => {
       .where(eq(schema.descriptionEntities.entityId, recordId))
       .all();
     expect(links).toHaveLength(1);
-    expect(await pairRows()).toHaveLength(0);
     expect(await mergeLedgerRows()).toHaveLength(0);
   });
 
-  it("a pair already ruled kept_both cannot then be merged", async () => {
-    const alpha = await loadTenant(ALPHA_TENANT_ID);
-    const admin = alphaAdmin();
-    const survivorId = crypto.randomUUID();
-    const loserId = crypto.randomUUID();
-    await seedEntity(survivorId, ALPHA_TENANT_ID);
-    await seedEntity(loserId, ALPHA_TENANT_ID);
-
-    await rulePairKeepBoth(
-      db(),
-      admin,
-      alpha,
-      "entity",
-      survivorId,
-      loserId,
-      "Two different scribes",
-    );
-
-    const error = await mergeWithEvidence(
-      db(),
-      admin,
-      alpha,
-      "entity",
-      survivorId,
-      loserId,
-      "On reflection",
-    ).catch((e) => e);
-    expect(error).toBeInstanceOf(Response);
-    expect(error.status).toBe(409);
-    expect(await error.text()).toBe("Already ruled");
-
-    const rows = await pairRows();
-    expect(rows).toHaveLength(1);
-    expect(rows[0].ruling).toBe("kept_both");
-    expect(await mergeLedgerRows()).toHaveLength(0);
-  });
-
-  it("a loser already merged away by the workbench rejects with 409 before any decision row is filed", async () => {
+  it("a loser already merged away by the workbench rejects with 409 and writes nothing", async () => {
     const alpha = await loadTenant(ALPHA_TENANT_ID);
     const admin = alphaAdmin();
     const survivorId = crypto.randomUUID();
@@ -662,7 +597,6 @@ describe("pair merge — the decisions surface's merge ruling", () => {
     expect(error.status).toBe(409);
     expect(await error.text()).toBe("Already merged");
 
-    expect(await pairRows()).toHaveLength(0);
     expect(await mergeLedgerRows()).toHaveLength(0);
     const loser = await db()
       .select()
@@ -670,46 +604,6 @@ describe("pair merge — the decisions surface's merge ruling", () => {
       .where(eq(schema.entities.id, loserId))
       .get();
     expect(loser!.mergedInto).toBe(earlierSurvivorId);
-  });
-
-  it("an open pair decision row is ruled in place — no second row", async () => {
-    const alpha = await loadTenant(ALPHA_TENANT_ID);
-    const admin = alphaAdmin();
-    const survivorId = crypto.randomUUID();
-    const loserId = crypto.randomUUID();
-    await seedEntity(survivorId, ALPHA_TENANT_ID);
-    await seedEntity(loserId, ALPHA_TENANT_ID);
-
-    // The pair was made durable earlier — a comment, say — so its row
-    // already exists, open, keyed on the sorted pairKey.
-    const opened = await getOrCreatePairDecision(
-      db(),
-      admin,
-      alpha,
-      "entity",
-      loserId,
-      survivorId,
-    );
-    expect(opened.status).toBe("open");
-
-    const result = await mergeWithEvidence(
-      db(),
-      admin,
-      alpha,
-      "entity",
-      survivorId,
-      loserId,
-      null,
-    );
-    expect(result.decisionId).toBe(opened.id);
-
-    const rows = await pairRows();
-    expect(rows).toHaveLength(1);
-    expect(rows[0].id).toBe(opened.id);
-    expect(rows[0].status).toBe("ruled");
-    expect(rows[0].ruling).toBe("merged");
-    expect(rows[0].resultId).toBe(survivorId);
-    expect(rows[0].rulingNote).toBeNull();
   });
 
   it("a pair spanning two tenants 404s and writes nothing", async () => {
@@ -726,7 +620,6 @@ describe("pair merge — the decisions surface's merge ruling", () => {
       mergeWithEvidence(db(), admin, alpha, "entity", ownId, foreignId, "Same person"),
     ).rejects.toMatchObject({ status: 404 });
 
-    expect(await pairRows()).toHaveLength(0);
     expect(await mergeLedgerRows()).toHaveLength(0);
     const link = await db()
       .select()
@@ -761,7 +654,7 @@ describe("pair merge — the decisions surface's merge ruling", () => {
     await linkPlace(descOne, loserId, "mentioned");
     await linkPlace(descTwo, loserId, "created");
 
-    const result = await rulePairMerge(
+    const result = await mergePair(
       db(),
       admin,
       alpha,
@@ -803,13 +696,7 @@ describe("pair merge — the decisions surface's merge ruling", () => {
     expect(ledger[0].recordType).toBe("place");
     expect(ledger[0].sourceId).toBe(loserId);
     expect(ledger[0].targetId).toBe(survivorId);
-
-    const rows = await pairRows();
-    expect(rows).toHaveLength(1);
-    expect(rows[0].ruling).toBe("merged");
-    expect(rows[0].resultId).toBe(survivorId);
-    expect(JSON.parse(rows[0].payload).recordType).toBe("place");
   });
 });
 
-/* @version v0.9.0 */
+/* @version v0.12.0 */

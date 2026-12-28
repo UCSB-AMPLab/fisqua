@@ -7,7 +7,7 @@
  * `related_to` (migration 0125). The paths it covers:
  *
  *   - the pair merge (the duplicates worklist and the pair page both
- *     rule through `rulePairMerge`) and the merge workbench: a loser's
+ *     rule through `mergePair`) and the merge workbench: a loser's
  *     relation side that only shares a role with a survivor's
  *     document-role link moves, it is not dropped; a loser's side that
  *     duplicates a survivor's side is dropped, and the link that pointed
@@ -39,7 +39,7 @@
  *
  * Every value here is a test value.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -63,9 +63,9 @@ import { action as entityAction } from "../../app/routes/_auth.admin.entities.$i
 import { action as duplicatesAction } from "../../app/routes/_auth.admin.decisions.duplicates";
 import { loader as descriptionLoader } from "../../app/routes/_auth.admin.descriptions.$id";
 import { loader as entityLoader } from "../../app/routes/_auth.admin.entities.$id";
-import { LinkCollisionError, rulePairMerge } from "../../app/lib/pair-merge.server";
+import { LinkCollisionError } from "../../app/lib/pair-merge.server";
+import { mergePair } from "../helpers/pair-merge";
 import { evidenceFields, evidenceFor, mergeWithEvidence } from "../helpers/merge-evidence";
-import { rulePairKeepBoth } from "../../app/lib/pending-decisions.server";
 import { migrationStatements } from "../helpers/migration-file";
 import { deleteLinkOutsideRelations } from "../../app/lib/relation-sides.server";
 
@@ -281,37 +281,6 @@ describe("relation sides through merges and link removal", () => {
     expect(status).toBe(409);
     expect(await row(LK)).toMatchObject({ entityId: loser });
     expect((await row("sc"))?.relatedTo).toBe(LK);
-    expect(await db().select().from(schema.entities).where(eq(schema.entities.id, loser)).get()).toMatchObject({ mergedInto: null });
-    // The pair had no decision row, and the refused merge files none.
-    expect(await db().select().from(schema.pendingDecisions).all()).toEqual([]);
-  });
-
-  it("the pair merge aborts when another request rules the pair between its read and its batch, leaving that ruling as it was", async () => {
-    // Another member rules the pair "keep both" after the merge read no decision row.
-    const keepBoth = () => rulePairKeepBoth(db(), admin, makeTenantContext({ id: A }), "entity", survivor, loser, "two people");
-    const status = await mergeWithEvidence(drizzle(interleaved(keepBoth), { schema }), admin, makeTenantContext({ id: A }), "entity", survivor, loser, "same person").then(
-      () => 200,
-      (e) => (e instanceof Response ? e.status : Promise.reject(e)),
-    );
-    expect(status).toBe(409);
-    const decisions = await db().select().from(schema.pendingDecisions).all();
-    expect(decisions).toHaveLength(1);
-    expect(decisions[0]).toMatchObject({ status: "ruled", ruling: "kept_both", rulingNote: "two people" });
-    const operations = await db().select().from(schema.authorityOperations).all();
-    expect(operations.map((o) => o.operation)).toEqual(["separate"]);
-    expect(await db().select().from(schema.entities).where(eq(schema.entities.id, loser)).get()).toMatchObject({ mergedInto: null });
-    expect(await row(LK)).toMatchObject({ entityId: loser, relatedTo: "ok" });
-    expect(await row("ok")).toMatchObject({ relatedTo: LK });
-    expect(await row("lr")).toMatchObject({ entityId: loser });
-  });
-
-  it("the duplicates worklist answers the same race as a conflict", async () => {
-    const keepBoth = () => rulePairKeepBoth(db(), admin, makeTenantContext({ id: A }), "entity", survivor, loser, "two people");
-    const result = await post(duplicatesAction, "", {
-      _action: "merge", recordKind: "entities", survivorId: survivor, loserId: loser, reason: "same person",
-    }, interleaved(keepBoth));
-    expect(result).toEqual({ ok: false, code: "conflict" });
-    expect(await db().select().from(schema.pendingDecisions).all()).toMatchObject([{ status: "ruled", ruling: "kept_both" }]);
     expect(await db().select().from(schema.entities).where(eq(schema.entities.id, loser)).get()).toMatchObject({ mergedInto: null });
   });
 
@@ -675,8 +644,6 @@ describe("relation sides: a repoint that would collide under the unique index", 
     expect(await row("dl")).toMatchObject({ entityId: loser, relatedTo: "x1" });
     expect(await row("x2")).toMatchObject({ relatedTo: "dl" });
     expect(await db().select().from(schema.entities).where(eq(schema.entities.id, loser)).get()).toMatchObject({ mergedInto: null });
-    // The refusal comes before any write: not even the pair's decision row is filed.
-    expect(await db().select().from(schema.pendingDecisions).all()).toEqual([]);
   }
 
   it("the pair merge refuses before its batch, naming the description, the entity and the role", async () => {
@@ -684,14 +651,6 @@ describe("relation sides: a repoint that would collide under the unique index", 
     expect(err).toBeInstanceOf(LinkCollisionError);
     expect(err.collision).toEqual(collision);
     expect(err.message).toBe("the merge would leave ne-ro-5 with two links to co-rel5-001 as child that name the same link");
-    await expectNothingWritten();
-  });
-
-  it("the duplicates worklist answers with the collision", async () => {
-    const result = await post(duplicatesAction, "", {
-      _action: "merge", recordKind: "entities", survivorId: survivor, loserId: loser, reason: "same person",
-    });
-    expect(result).toEqual({ ok: false, code: "relation_collision", collision });
     await expectNothingWritten();
   });
 
@@ -747,15 +706,6 @@ describe("relation sides: a link on another tenant's description naming a local 
     expect(String(err?.message ?? "")).not.toMatch(/co-far-secret|ne-far-6/);
     expect(await row("dl")).toMatchObject({ entityId: loser });
     expect(await row("f2")).toMatchObject({ relatedTo: "dl" });
-    expect(await db().select().from(schema.pendingDecisions).all()).toEqual([]);
-  });
-
-  it("the duplicates worklist answers the guard's refusal as a conflict and files no decision row", async () => {
-    const result = await post(duplicatesAction, "", {
-      _action: "merge", recordKind: "entities", survivorId: survivor, loserId: loser, reason: "same person",
-    });
-    expect(result).toEqual({ ok: false, code: "conflict" });
-    expect(await db().select().from(schema.pendingDecisions).all()).toEqual([]);
   });
 
   it("the merge workbench does not name the other tenant's codes", async () => {
@@ -888,4 +838,4 @@ describe("relation sides: the database refuses a related_to across descriptions"
   });
 });
 
-// @version v0.10.0
+// @version v0.12.0

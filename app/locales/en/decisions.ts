@@ -1,150 +1,56 @@
 /**
  * English translations — decisions namespace
  *
- * This module deals with the English strings for the Pending decisions
- * surface: the surface chrome and tab bar, the authority-proposal queue
- * with its accept / amend / reject rulings, the entities-and-places
- * duplicates toggle, and the feedback lines the rulings return. They are
- * kept in their own namespace rather than folded into `authorities`
- * because the surface spans three modules — authority proposals, the
- * duplicates scan, and the vocabulary review queue — and none of them owns
- * the others' copy.
+ * This module deals with the English strings for the Duplicates and
+ * Proposed terms pages of the Authorities section, for the page of a possible
+ * duplicate's task (`pairTask` and the comparison's rows), for the merge
+ * and confirmation windows they share, and for the comments on tasks and
+ * records.
  *
- * The duplicates tab reuses the `authorities` namespace for the
- * worklist body itself (`dup*` keys); only the surface-level toggle
- * and the dismissal wording live here.
+ * Duplicates takes the chips, the count line and the empty state of its
+ * list from the `authorities` namespace.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 export default {
-  // Surface chrome
-  surfaceName: "Pending decisions",
-  surfaceIntro:
-    "Questions this workspace has not answered yet: authority records an import proposed, records that may be the same thing, and vocabulary terms awaiting review.",
+  // The two pages of the Authorities section
+  duplicatesIntro: "Pairs of records that may be of the same person, family, corporate body, or place. Each pair is answered in a task.",
+  duplicatesTasksOff: "Tasks are turned off in this workspace, so nobody can answer these pairs for now.",
+  vocabularyIntro: "These terms were proposed for the vocabulary and await review. You can approve each one, reject it, or merge it into a term that is already approved.",
 
-  // Tabs
-  tabProposals: "Proposals",
-  tabDuplicates: "Possible duplicates",
-  tabVocabulary: "Vocabulary",
+  // Duplicates: the filter, and the pairs answered in a closed task
+  filterOpen: "Unanswered",
+  filterRuled: "Answered",
+  countAnswered_one: "{{count}} answered pair on this page",
+  countAnswered_other: "{{count}} answered pairs on this page",
+  emptyRuledHeading: "No answered pairs yet",
+  ruledOn: "Answered on {{date}}",
 
-  // Proposals — status filter
-  filterOpen: "Open",
-  filterRuled: "Ruled",
-  countOpen_one: "{{count}} open proposal",
-  countOpen_other: "{{count}} open proposals",
-  // Ruled proposals are paged without a total, so the line is
-  // explicitly page-scoped rather than pretending to be a census.
-  countRuled_one: "{{count}} ruled proposal on this page",
-  countRuled_other: "{{count}} ruled proposals on this page",
-
-  // Proposals — empty states
-  emptyOpenHeading: "Nothing waiting",
-  emptyOpenBody:
-    "No proposals are open. Imports and bulk loads file them here when they meet a name they cannot resolve on their own.",
-  emptyRuledHeading: "No rulings yet",
-  emptyRuledBody: "Proposals you accept, amend, or reject appear here.",
-
-  // Proposals — card body
-  sortNameLabel: "Sort name",
-
-  // Proposal types
+  // Record types
   typePerson: "Person",
   typeFamily: "Family",
   typeCorporate: "Corporate body",
   typePlace: "Place",
-  typeTopic: "Topic",
 
-  // Proposals — card anatomy: object, then the ask panel ("Suggested
-  // action" eyebrow over the recommendation), the comment thread, and
-  // the options row
-  inTheIndexAs: "In the index as",
+  // The ask panel and the comment thread of a card
   suggestedActionEyebrow: "Suggested action",
-  recommendCreate: "Create a {{type}} record",
-  recommendLink: "Link to an existing record",
-  recommendTopic: "None — this is a subject, not a name; nothing to create",
-  recommendUndetermined: "None — this one needs your judgement",
   commentsHeading: "Comments",
-  optCreate: "Create record",
-  optConfirmTopic: "Confirm as subject",
-  optNoCreate: "Don't create",
-  reviewAndDecide: "Review and decide",
-  optNoRecord: "Dismiss",
 
-  // Evidence and links. A proposal that was read off a record names
-  // that record, so the card can say what accepting would link and the
-  // detail page can list every description the heading turns up in; a
-  // proposal read off the heading alone says so instead of going
-  // quiet. The external block is display until the reviewer confirms
-  // one match — the pipeline's candidates are never recorded on their
-  // own.
-  mentionCount_one: "Mentioned in {{count}} record",
-  mentionCount_other: "Mentioned in {{count}} records",
-  classifiedFromHeading:
-    "Classified from the heading alone — no record link proposed.",
-  wouldLinkAs: "Would link as {{role}} to {{ref}}",
-  evidenceHeading: "Records that mention this heading",
-  evidenceRelatedHeading: "Records mentioning related terms",
+  // The page of a heading's task
   evidenceSeeAll: "See all in search",
-  linkRoleLabel: "Link as",
-  skipLinkLabel: "Don't create this link",
   externalHeading: "External matches",
-  externalNone: "Don't record a match",
-  externalConfirmHint: "The selected match is recorded when you accept.",
-  linkCreated: "Linked to {{ref}} as {{role}}.",
 
   // Comment attribution pills: the System pill marks the platform's
   // own comments; humans get their snapshotted role.
   pillSystem: "System",
-  pill_admin: "Admin",
-  pill_lead: "Lead",
-  pill_reviewer: "Reviewer",
-  pill_cataloguer: "Cataloguer",
   quoteSource: "Quoted from this workspace's own catalog",
 
-  // Proposals — ruling controls
+  // Windows
   cancel: "Cancel",
-  amendTypeLabel: "Record type",
-  amendNameLabel: "Name",
-  amendSortNameLabel: "Sort name",
-  amendSortNamePlaceholder: "Sort form (falls back to the name)",
-  rejectReasonPlaceholder: "Why this should not be created",
 
-  // Proposals — ruled rows
-  ruledAccepted: "Accepted",
-  ruledAmended: "Amended",
-  ruledRejected: "Rejected",
-  ruledOn: "Ruled {{date}}",
-  ruledResult: "Created record",
-
-  // Proposals — feedback
-  feedbackAccepted: "Proposal accepted.",
-  feedbackAmended: "Proposal amended and accepted.",
-  feedbackRejected: "Proposal rejected.",
-  errorConflict: "This proposal has already been ruled.",
-  errorInvalid: "That ruling could not be saved. Check the name and try again.",
   errorGeneric: "The ruling did not save.",
 
-  // Detail page — the considered lane
-  backToQueue: "Back to pending decisions",
-  recordToCreate: "Record to create",
-
-  detailPlaceType: "Place type",
-  detailPlaceTypeNone: "Not specified",
-  detailVariants: "Name variants",
-  detailVariantsPlaceholder: "One spelling per line",
-  detailInternalNote: "Internal note",
-  detailInternalNotePlaceholder: "Kept on the record, after its provenance line",
-  detailEditorHint:
-    "Coordinates, external identifiers, dates, and everything else can be added in the record editor once the record exists.",
-  detailCreatedHeading: "Record created",
-  detailTopicHeading: "Recorded as a topic",
-  detailRejectedHeading: "Proposal rejected",
-  detailAlreadyRuled: "This question has already been ruled.",
-  viewRecord: "View record",
-
   addComment: "Add a comment",
-  addCommentPlaceholder: "For whoever reads this ruling later",
-  postComment: "Post comment",
 
   // Comment affordances: edit is author-only, delete is author-or-admin,
   // and the delete button arms into a second-click confirm instead of
@@ -157,26 +63,13 @@ export default {
   commentError: "The comment could not be saved.",
   commentDeleteError: "The comment could not be deleted.",
 
-  optAcceptRecommendation: "Accept recommendation",
-  optDismiss: "Dismiss",
-  dismissModalTitle: "Dismiss the proposal for {{name}}?",
-  // States the consequence plainly and does not soften it: the ruling
-  // is retrievable, not reversible.
-  dismissModalBody:
-    "Nothing will be created. The question is closed and kept in the ruled list, with your name and today's date against it.",
-  dismissConfirm: "Dismiss proposal",
   rejectReasonLabel: "Reason (optional)",
 
-  // Pagination
-  previous: "Previous",
-  next: "Next",
-  pageOf: "Page {{page}}",
-
-  // Duplicates tab
+  // Duplicates
   dupTypeEntities: "Entities",
   dupTypePlaces: "Places",
   dupDismissedNote:
-    "Pairs you have marked as separate records stay out of this list.",
+    "Pairs answered as separate records do not return to this list.",
 
   // Duplicate pair card. The scan asks — it never recommends on
   // identity — so the ask slot uses the judgement eyebrow, not
@@ -186,9 +79,6 @@ export default {
   pairLoad_one: "{{formattedCount}} description names this form",
   pairLoad_other: "{{formattedCount}} descriptions name this form",
   pairLoadNone: "No descriptions attached yet",
-  lookCloser: "Look closer",
-  keepBoth: "Keep both",
-  mergeIntoOne: "Merge into one record",
 
   // Vocabulary term card: two panes so the two forms can be read side
   // by side; the load slot carries entity usage, the consequence of a
@@ -234,24 +124,8 @@ export default {
   dirUneven_other:
     "Merging would keep <0>{{code}}</0>: {{formattedCount}} descriptions point at it.",
 
-  // Keep both — the neutral-tone ruling confirm. Final, not
-  // destructive: nothing is merged, the question closes.
-  keepBothModalTitle: "Keep both records for {{name}}?",
-  keepBothModalBody:
-    "Both records stay as they are, and nothing is merged. The question is closed and kept in the ruled list — retrievable, not reversible.",
-  whyDifferent_person: "Why these are different people",
-  whyDifferent_family: "Why these are different families",
-  whyDifferent_corporate: "Why these are different bodies",
-  whyDifferent_place: "Why these are different places",
-  whyDifferent_generic: "Why these are separate records",
-
   // Merge — dialog title and reason placeholders per record type.
   mergeModalTitle: "Merge the two records for {{name}}?",
-  whySame_person: "Why these are the same person",
-  whySame_family: "Why these are the same family",
-  whySame_corporate: "Why these are the same body",
-  whySame_place: "Why these are the same place",
-  whySame_generic: "Why these are the same record",
 
   // Ruled pair rows
   ruledPairMerged: "Merged — {{code}} survived",
@@ -259,13 +133,8 @@ export default {
 
   // Pane provenance fallback and pair feedback
   pairProvNone: "No provenance recorded.",
-  pairErrorConflict: "This pair has already been ruled.",
-  pairErrorRelationCollision:
-    "Nothing was merged. After the merge, {{entity}} would hold two links to {{description}} as {{role}} that point to the same side of a relation.",
-  feedbackPairMerged: "Records merged.",
-  feedbackPairKeptBoth: "Both records kept.",
 
-  // Pair page context rows: the descriptions naming each record, who
+  // The pair task's context rows: the descriptions naming each record, who
   // and what else they name, and where the record came from. Dates
   // arrive formatted; the origin lines state only what is recorded.
   pairRowNamedIn: "Named in",
@@ -305,6 +174,53 @@ export default {
   vocabMergeModalBody:
     "One form survives as the subject term. The other is retired — every entity classified with it is reclassified under the survivor. This cannot be undone.",
   whySameSubject: "Why these are the same subject",
+
+  // Possible duplicates as tasks: the list's selection and task line,
+  // and the pair task's page (`pairTask`).
+  selectedPairs_one: "{{count}} pair selected",
+  selectedPairs_other: "{{count}} pairs selected",
+  clearSelection: "Clear selection",
+  makeTasks_one: "Make {{count}} task",
+  makeTasks_other: "Make {{count}} tasks",
+  makeATask: "Make a task",
+  openTask: "Open the task",
+  pairTask: {
+    goneMergedInto: "{{code}} was merged into {{survivor}}.",
+    goneMerged: "{{code}} was merged into another record.",
+    goneDeleted: "{{code}} was deleted.",
+    sourcesWithheld: "The sources are not shown because they may name a record you can't open.",
+    madeBy: "Made a task by",
+    sectFacts: "Facts that support this pair",
+    sectRecords: "The two records",
+    sectAnswer: "Your answer",
+    outMerge_person: "The same person: merge",
+    outMerge_place: "The same place: merge",
+    outMerge_generic: "The same record: merge",
+    outMergeHelp: "Fisqua keeps one record and moves the other's descriptions to it. For each side, you give a fact and cite a description.",
+    outMergeHelpPlace: "Fisqua keeps one record and moves the other's descriptions to it.",
+    outApart_person: "Different people: keep both",
+    outApart_place: "Different places: keep both",
+    outApart_generic: "Different records: keep both",
+    outApartHelp: "Fisqua leaves both records as they are and takes the pair off the list.",
+    outUnsure: "Can't tell yet",
+    outUnsureHelp: "Fisqua keeps the pair on the list. In your note, say what would settle it.",
+    survivor: "The record that survives",
+    evidence: "Evidence",
+    noteLabel: "Note for the reviewer",
+    reviewFirst: "Fisqua changes the records only when a steward approves your answer.",
+    reviewFirstWorkspace: "Fisqua changes the records only when your answer is approved.",
+    proposed: "Proposed answer",
+    submittedBy: "Submitted by",
+    approveLine: "When you approve, Fisqua merges the two records. You confirm in the merge dialog first.",
+    makeSplitTask: "Make a task: split",
+    refused_already_merged: "One of the records has been merged since. Send the task back or withdraw it.",
+    refused_already_ruled: "Since this task was made, someone answered keep both for this pair in another task. Send the task back or withdraw it.",
+    notFound: "pair not found",
+    refused_evidence_refused: "The evidence no longer holds: a cited description is no longer linked to its record.",
+    refused_link_collision: "The merge would give one description two links to the same person in one role.",
+    refused_record_changed: "The records have changed since the answer was given. Send the task back so it can be answered again.",
+    refused_not_allowed: "Only an authorities admin, a workspace admin or, for shared records, a steward can approve a merge or a split.",
+  },
 } as const;
 
-/* @version v0.9.0 */
+/* @version v0.12.0 */

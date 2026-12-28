@@ -17,7 +17,7 @@
  * list does not already hold it, and both Django ids are checked
  * against the records' `legacy_ids` either way.
  *
- * A merge is the decisions surface's merge (`rulePairMerge`): every
+ * A merge is a possible duplicate's merge (`composePairMerge`): every
  * link moves, a link the survivor already holds with the same role is
  * dropped, the loser's display name and variants fold into the
  * survivor's `name_variants`, the loser gets `merged_into`, and each
@@ -76,7 +76,7 @@
  *
  * Survivor and loser take the actor as `updated_by` (migration 0137).
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 
 import { and, eq } from "drizzle-orm";
@@ -802,4 +802,4 @@ export function buildStatements(
   };
 }
 
-// @version v0.11.0
+// @version v0.12.0
