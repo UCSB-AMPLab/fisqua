@@ -4,14 +4,17 @@
  * This suite delivers capture manifests over the link exactly as a
  * Captua unit does (`handleManifestDelivery`, with an in-memory S3
  * server standing in for the masters bucket), then records capture QC
- * decisions through `recordDecisionsAction`, assigns reviewers through
- * `assignReviewerAction`, and reads what the unit reads: the status call
- * and `GET /api/capture/v1/volumes/<ref>/decisions`. It pins:
+ * decisions through `recordDecisionsAction`, gives volumes' reviews
+ * through `assignQcReviewAction`, and reads what the unit reads: the
+ * status call and `GET /api/capture/v1/volumes/<ref>/decisions`. It pins:
  *
- *   - who decides: the assigned reviewer, the tenant's admins, the
- *     federation's stewards and its staff grants, and no one else; only
- *     admins, stewards and staff grants assign, and only a user of the
- *     tenant or of its federation can be assigned;
+ *   - who decides: while no review holds the volume, the tenant's admins,
+ *     the federation's stewards and its staff grants, and no one else;
+ *     while a review given to someone holds it, the route refuses
+ *     everyone 409 `review_in_progress` (the doer writes drafts) and a
+ *     person outside it 403; only admins and stewards give (a staff grant does not)
+ *     a review, only to a user of the tenant or of its federation, and
+ *     null releases it to the backlog;
  *   - the body's rules: a reason exactly for a rejection, a side exactly
  *     for a rejection of an opening with two images, a note for
  *     `other`, notes of 1 to 2,000 characters, quarter-turns 1 to 3, a
@@ -69,8 +72,9 @@
  *
  * Every value here is a test value: no real tenant, bucket, key or person.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
+import { assignQcReviewAction } from "../../app/lib/capture/qc-tasks.server";
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
 import { drizzle } from "drizzle-orm/d1";
@@ -99,7 +103,6 @@ import {
 } from "../helpers/media-pipeline";
 import { handleManifestDelivery, handleVolumeStatus, type CaptureLinkDeps } from "../../app/lib/capture/link.server";
 import {
-  assignReviewerAction,
   buildDecisionStatements,
   handleVolumeDecisions,
   PAYLOAD_CHUNK_BYTES,
@@ -261,7 +264,9 @@ async function tenantRow(id: string): Promise<Tenant> {
 
 async function person(opts: { tenantId?: string; isAdmin?: boolean; name?: string } = {}): Promise<User> {
   const row = await createTestUser({ tenantId: opts.tenantId, isAdmin: opts.isAdmin, name: opts.name });
-  return makeUserContext({ id: row.id, tenantId: row.tenantId, email: row.email, name: row.name, isAdmin: row.isAdmin });
+  // A standing in their workspace, which a review given to them needs.
+  await env.DB.prepare("INSERT INTO workspace_standings (tenant_id, user_id, standing, set_at) VALUES (?, ?, 'cataloguer', ?)").bind(row.tenantId, row.id, T0).run();
+  return makeUserContext({ id: row.id, tenantId: row.tenantId, email: row.email, name: row.name, isAdmin: row.isAdmin, standing: "cataloguer" });
 }
 
 const qcDeps = () => ({ db: drizzle(env.DB), now: () => world.clock.now, newId: () => crypto.randomUUID() });
@@ -322,7 +327,7 @@ function assign(volumeId: string, reviewerId: string | null, user: User = world.
     method: "POST",
     body: JSON.stringify({ reviewerId }),
   });
-  return settle(assignReviewerAction(qcDeps(), request, volumeId, tenant, user));
+  return settle(assignQcReviewAction(drizzle(env.DB), request, volumeId, tenant, user, world.clock.now));
 }
 
 async function status(ref: string) {
@@ -422,6 +427,8 @@ beforeEach(async () => {
   const s3 = fakeS3([TEST_MASTERS_BUCKET]);
   const clock = { now: T0 };
   const token = await seedScanner(DEFAULT_TEST_TENANT_ID);
+  // The work system and digitization, which a capture QC review (a task) needs.
+  await env.DB.prepare("UPDATE tenants SET crowdsourcing_enabled = 1, digitization_enabled = 1 WHERE id = ?").bind(DEFAULT_TEST_TENANT_ID).run();
   // A steward of the default tenant's federation whose home is another tenant.
   const steward = await person({ tenantId: SECOND_TEST_TENANT_ID, name: "Test Steward" });
   await insertRow("federation_memberships", {
@@ -465,23 +472,35 @@ beforeEach(async () => {
 // ---------------------------------------------------------------------------
 
 describe("who decides", () => {
-  it("lets the assigned reviewer, an admin and a steward decide, and no one else", async () => {
+  it("lets an admin and a steward decide, and no one else, while no review holds the volume", async () => {
     const { volumeId } = await deliver(manifest([volume(CODE)]));
     const one = { records: [{ captuaRecordId: 11, decision: "approved" }] };
     expect((await decide(volumeId, one, world.outsider)).status).toBe(403);
     expect((await decide(volumeId, one, world.reviewer)).status).toBe(403);
-    expect((await assign(volumeId, world.reviewer.id)).status).toBe(200);
-    expect((await decide(volumeId, one, world.reviewer)).status).toBe(200);
     expect((await decide(volumeId, one, world.admin)).status).toBe(200);
     expect((await decide(volumeId, one, world.steward)).status).toBe(200);
-    expect((await decide(volumeId, one, world.outsider)).status).toBe(403);
-    // Reassigned: only the new reviewer decides.
-    expect((await assign(volumeId, world.outsider.id, world.steward)).status).toBe(200);
-    expect((await decide(volumeId, one, world.reviewer)).status).toBe(403);
-    expect((await decide(volumeId, one, world.outsider)).status).toBe(200);
   });
 
-  it("lets a staff grant approve, reject, exclude, rotate and assign on a volume not assigned to them", async () => {
+  it("refuses everyone's decisions while a review given to someone holds the volume, the doer included", async () => {
+    const { volumeId } = await deliver(manifest([volume(CODE)]));
+    const one = { records: [{ captuaRecordId: 11, decision: "approved" }] };
+    expect((await assign(volumeId, world.reviewer.id)).status).toBe(200);
+    for (const who of [world.reviewer, world.admin, world.steward]) {
+      const refused = await decide(volumeId, one, who);
+      expect(refused.status).toBe(409);
+      expect(refused.json).toMatchObject({ error: "review_in_progress" });
+    }
+    expect((await decide(volumeId, one, world.outsider)).status).toBe(403);
+    // Reassigned: the new doer is a person of the review, the old one is not.
+    expect((await assign(volumeId, world.outsider.id, world.steward)).status).toBe(200);
+    expect((await decide(volumeId, one, world.reviewer)).status).toBe(403);
+    expect((await decide(volumeId, one, world.outsider)).status).toBe(409);
+    // Released to the backlog: nothing holds the volume, and workers decide again.
+    expect((await assign(volumeId, null)).json).toEqual({ reviewerId: null });
+    expect((await decide(volumeId, one, world.admin)).status).toBe(200);
+  });
+
+  it("lets a staff grant approve, reject, exclude and rotate on a volume not assigned to them", async () => {
     const staff = await createGrantUser("staff", { name: "Test Staff" });
     const { volumeId } = await deliver(manifest([volume(CODE)]));
     const turned = image(CODE, 1, 0, "single").captureId;
@@ -501,10 +520,11 @@ describe("who decides", () => {
     expect(await sqlRows("SELECT capture_id, quarter_turns FROM capture_qc_rotations")).toEqual([
       { capture_id: turned, quarter_turns: 1 },
     ]);
-    expect((await assign(volumeId, world.reviewer.id, staff)).json).toEqual({ reviewerId: world.reviewer.id });
+    // A staff grant works in capture but does not assign its reviews (the screens suite has who does).
+    expect((await assign(volumeId, world.reviewer.id, staff)).status).toBe(403);
   });
 
-  it("lets only admins, stewards and staff grants assign, and only someone of the tenant or its federation", async () => {
+  it("lets only admins and stewards assign, and only someone of the tenant or its federation", async () => {
     const { volumeId } = await deliver(manifest([volume(CODE)]));
     expect((await assign(volumeId, world.reviewer.id, world.reviewer)).status).toBe(403);
     expect((await assign(volumeId, world.reviewer.id, world.outsider)).status).toBe(403);
@@ -512,11 +532,11 @@ describe("who decides", () => {
     const refused = await assign(volumeId, stranger.id);
     expect(refused).toEqual({ status: 422, json: { error: "reviewer_not_eligible", reviewer_id: stranger.id } });
     expect((await assign(volumeId, world.steward.id)).json).toEqual({ reviewerId: world.steward.id });
-    expect(await sqlRows("SELECT reviewer_id, assigned_by FROM capture_qc_reviewers")).toEqual([
-      { reviewer_id: world.steward.id, assigned_by: world.admin.id },
+    expect(await sqlRows("SELECT assignee_id, assigned_by, state, origin_kind FROM tasks WHERE kind = 'capture.qc'")).toEqual([
+      { assignee_id: world.steward.id, assigned_by: world.admin.id, state: "assigned", origin_kind: "person" },
     ]);
     expect((await assign(volumeId, null, world.steward)).json).toEqual({ reviewerId: null });
-    expect(await sqlRows("SELECT * FROM capture_qc_reviewers")).toEqual([]);
+    expect(await sqlRows("SELECT assignee_id, state FROM tasks WHERE kind = 'capture.qc'")).toEqual([{ assignee_id: null, state: "backlog" }]);
   });
 
   it("refuses another tenant's admin, who cannot see the volume", async () => {
@@ -1640,7 +1660,7 @@ describe("an assigned reviewer with no role flag", () => {
   /**
    * A server build with a bare root, a layout carrying the member
    * confinement the authenticated layout runs, and the real capture QC
-   * queue, viewer and decisions route modules, driven by React Router's
+   * queue, viewer, decisions and drafts route modules, driven by React Router's
    * request handler as the user would be.
    */
   async function handle(user: User, path: string, init: { method?: string; body?: string } = {}) {
@@ -1648,6 +1668,7 @@ describe("an assigned reviewer with no role flag", () => {
     const queue = await import("../../app/routes/_auth.admin.capture.qc");
     const viewer = await import("../../app/routes/_auth.admin.capture.qc.$volumeId");
     const decisionsRoute = await import("../../app/routes/_auth.admin.capture.volumes.$volumeId.decisions");
+    const draftsRoute = await import("../../app/routes/_auth.admin.capture.volumes.$volumeId.drafts");
     const build: any = {
       entry: {
         module: {
@@ -1669,6 +1690,12 @@ describe("an assigned reviewer with no role flag", () => {
           parentId: "layout",
           path: "admin/capture/volumes/:volumeId/decisions",
           module: decisionsRoute,
+        },
+        drafts: {
+          id: "drafts",
+          parentId: "layout",
+          path: "admin/capture/volumes/:volumeId/drafts",
+          module: draftsRoute,
         },
       },
       assets: { entry: { module: "/entry.js", imports: [] }, routes: {}, url: "/manifest.js", version: "test" },
@@ -1698,7 +1725,7 @@ describe("an assigned reviewer with no role flag", () => {
   it("is sent to /no-access before assignment, and opens the queue and viewer once assigned", async () => {
     const { volumeId } = await deliver(manifest([volume(CODE)]));
 
-    const before = await handle(world.reviewer, "/admin/capture/qc");
+    const before = await handle({ ...world.reviewer, standing: null }, "/admin/capture/qc");
     expect(before.status).toBe(302);
     expect(before.headers.get("Location")).toBe("/no-access");
 
@@ -1709,7 +1736,7 @@ describe("an assigned reviewer with no role flag", () => {
     expect(viewer.status).toBe(200);
   });
 
-  it("saves a decision once assigned, and is refused 403 before", async () => {
+  it("saves a draft once assigned, and is refused 403 on decisions before", async () => {
     const { volumeId } = await deliver(manifest([volume(CODE)]));
     const body = async () =>
       JSON.stringify({
@@ -1724,14 +1751,12 @@ describe("an assigned reviewer with no role flag", () => {
     expect(before.status).toBe(403);
 
     expect((await assign(volumeId, world.reviewer.id)).status).toBe(200);
-    const saved = await handle(world.reviewer, `/admin/capture/volumes/${volumeId}/decisions`, {
+    const saved = await handle(world.reviewer, `/admin/capture/volumes/${volumeId}/drafts`, {
       method: "POST",
       body: await body(),
     });
     expect(saved.status).toBe(200);
-    expect(
-      (await sqlRows("SELECT COUNT(*) AS n FROM capture_qc_decisions WHERE decided_by = ?", world.reviewer.id))[0].n,
-    ).toBe(1);
+    expect((await sqlRows("SELECT COUNT(*) AS n FROM capture_qc_drafts WHERE decided_by = ?", world.reviewer.id))[0].n).toBe(1);
   });
 });
 
@@ -2009,4 +2034,4 @@ describe("the audit row", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.12.0

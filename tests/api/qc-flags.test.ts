@@ -16,7 +16,7 @@
  * 404 shape an unknown description would produce, so probe traffic
  * cannot enumerate cross-tenant ids.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -44,7 +44,9 @@ function buildUser(overrides: { id: string; email: string; isAdmin?: boolean; te
     isCollabAdmin: false,
     isArchiveUser: false,
     isUserManager: false,
-    isCataloguer: false,
+    standing: null,
+    standingSource: "workspace",
+    pronouns: null,
     isRecordsAdmin: false,
     isAuthoritiesAdmin: false,
     isImportsAdmin: false,
@@ -117,7 +119,7 @@ async function seedFixture(db: Db) {
       id: crypto.randomUUID(),
       projectId,
       userId: catRow.id,
-      role: "cataloguer",
+      role: "member",
       createdAt: now,
     },
     {
@@ -306,16 +308,12 @@ describe("/api/qc-flags POST ()", () => {
     expect(json.error).toContain("invalid problemType");
   });
 
-  it("returns 400 when description is missing", async () => {
+  it("requires a description for other only, as capture QC requires a note", async () => {
     const { cat, volumeId, pageId } = await seedFixture(db);
-    const res = await postFlag(cat, {
-      volumeId,
-      pageId,
-      problemType: "damaged",
-    });
-    expect(res.status).toBe(400);
-    const json = await readJson(res);
-    expect(json.error).toContain("required");
+    const refused = await postFlag(cat, { volumeId, pageId, problemType: "other" });
+    expect(refused.status).toBe(400);
+    const taken = await postFlag(cat, { volumeId, pageId, problemType: "damaged" });
+    expect(taken.status).toBeLessThan(300);
   });
 
   it("returns 400 when volumeId does not match the page's volume", async () => {
@@ -572,4 +570,4 @@ describe("/api/qc-flags GET ()", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.12.0

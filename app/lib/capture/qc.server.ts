@@ -36,9 +36,22 @@
  * is refused.
  *
  * `recordDecisionsAction` is the body of the signed-in route
- * `POST /admin/capture/volumes/:volumeId/decisions`. It reads the
+ * `POST /admin/capture/volumes/:volumeId/decisions`. While a capture QC
+ * review (`capture.qc`) holds the volume's current delivery (assigned,
+ * in progress, sent back or in review), it refuses with 409
+ * `review_in_progress`, naming the task: decisions are then the doer's
+ * drafts (`qc-drafts.server.ts`), and reach the set when the review is
+ * sent to the scanner. Its write carries both conditions again
+ * (`extraGuard`): no review holds the delivery, and the writer is still
+ * the review's person or, where an admin flag on their own workspace
+ * admitted them, their user row still holds it, or their steward's
+ * place or grant still stands (`decisionsAuthority`,
+ * which reads the stored rows, not the session); a review that took the delivery after the check
+ * answers `review_in_progress`, lost access 403 `access_changed`. The command
+ * line's writes carry neither. The checks a body passes against the delivery are
+ * `checkDecisionBody`, which the drafts route shares. It reads the
  * volume in the request's tenant (404 `volume_not_found`), then lets
- * through the volume's assigned reviewer, whoever works in the
+ * through the people of the volume's review (`qc-people.server.ts`), whoever works in the
  * digitization area (`canWorkInArea`: a workspace admin, which a
  * federation steward's grant makes them, a super admin, the
  * digitization admin, or a federation staff grant) and the federation's
@@ -74,8 +87,18 @@
  * by record, capture id and role); and a side given exactly for each
  * rejection of an opening with two images in the delivery (400
  * `invalid_request`, naming each `records.<i>.side` that is missing or
- * given on an opening with one image); and no decision being cleared
- * already fetched by the unit (409 `decision_sent`).
+ * given on an opening with one image); no exclusion of an opening the
+ * volume was published with, nor a missing page on a side published
+ * (422 `published_opening`, listing the records), since a reopened
+ * volume keeps its published pages; no approval of an opening whose
+ * retake was sent to the unit from a page flag and not withdrawn before
+ * the unit read it, nor a clearing of its decision, by which the unit
+ * would no longer be asked for it (409 `awaiting_retake`): it is decided
+ * on the handover that brings the retake. The answer lists those
+ * openings in `captua_record_ids`, in the volume's order, gives the
+ * first one's sequence as `opening`, and says in `clearing` whether that
+ * one was being cleared. Last, no decision being cleared already fetched
+ * by the unit (409 `decision_sent`).
  *
  * The write (`buildDecisionStatements`) is one D1 batch, and every
  * statement in it carries the same guard: the delivery is still the
@@ -108,10 +131,14 @@
  * no rotation. Details are held to `QC_AUDIT_DETAILS_BYTES`: cleared
  * ids are dropped from the end first, then rejections, and the row then
  * says `truncated: true`; the counts are always exact.
+ * A save that leaves every opening of a volume reopened after publication
+ * approved or excluded, and nothing asked of the unit, gives the volume
+ * back its published state in the same batch (`undoReopenStatements`).
  * The answer is 200 `{decisionsId, revision}` when that read finds the
  * set; otherwise the guard failed and the answer says why (`run_started`,
- * then `decision_sent` when the unit fetched a cleared decision after the
- * check, then `delivery_changed` or `revision_changed`). A batch that
+ * then `awaiting_retake` when a retake of an approved or cleared opening
+ * was sent after the check, `decision_sent` when the unit fetched a
+ * cleared decision after it, then `delivery_changed` or `revision_changed`). A batch that
  * clears openings carries their record ids in its guard, which checks
  * each one's decision as it stands when the batch runs against the
  * unit's fetches. A decision written by another request after the
@@ -136,16 +163,10 @@
  * text, where a value counts towards the statement's size and each
  * apostrophe is doubled, passes its own `payload` budget.
  *
- * `assignReviewerAction` is the body of
- * `POST /admin/capture/volumes/:volumeId/reviewer`, `{reviewerId}`, or
- * null to clear it. Only those who work in capture (`isQcWorker`: the
- * tenant's admins, its digitization admin, the federation's stewards
- * and its staff grants) may assign. The reviewer must be a user of the tenant or hold
- * a membership in its federation (422 `reviewer_not_eligible`), and the
- * volume must have come from a capture delivery. One reviewer per
- * volume; the assignment holds across retakes. `readReviewerId` (the
- * volume's assigned reviewer) and `isQcWorker` (who may decide on and
- * assign any volume) are exported so that the review tiles'
+ * Assigning a volume's review is a move of its task
+ * (`assignQcReviewAction` in `qc-tasks.server.ts`). `isQcWorker` (who
+ * may decide on and assign any volume) is exported, and the people of a
+ * volume's review come from `qc-people.server.ts`, so the review tiles'
  * download authorisation (`review-access.server.ts`) lets through
  * exactly the people these actions do.
  *
@@ -185,10 +206,10 @@
  * ids and names of at most 256 characters, and notes of at most
  * 1,000,000 bytes together.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
-import { and, asc, eq, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, eq, isNotNull, or, sql, type SQL } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import { z } from "zod";
@@ -197,7 +218,7 @@ import {
   captureImages,
   captureQcDecisions,
   captureQcFetches,
-  captureQcReviewers,
+  captureQcRequests,
   captureQcRotations,
   captureQcSets,
   pipelineVolumes,
@@ -205,12 +226,21 @@ import {
 } from "../../db/schema";
 import type { Tenant, User } from "../../context";
 import { isFederationSteward } from "../federation.server";
-import { canWorkInArea } from "../user-access.server";
+import { canAdministerArea, canWorkInArea } from "../user-access.server";
+import { readIsPlatformAdmin } from "../platform-admin.server";
+import { ACCESS_CHANGED } from "../access-refusal";
+import { composeBatchGuard, isBatchGuardError } from "../batch-guard.server";
+import { accessHeldSql, platformAdminSql, type HeldAccess } from "../privilege-guards.server";
+import { readPublishedPages } from "../pages/published-pages.server";
 import { rawBatchItem, readCappedBody } from "../pipeline/callback.server";
-import { CAPTURE_IMAGE_ROLES, CAPTURE_QC_DECISIONS, CAPTURE_QC_REASONS, CAPTURE_QC_SIDES } from "../validation/enums";
+import { CAPTURE_QC_KIND } from "../tasks/types";
+import { isQcPersonOf, qcPersonHeldSql } from "./qc-people.server";
+import { CAPTURE_IMAGE_ROLES, CAPTURE_QC_DECISIONS, CAPTURE_QC_REASONS, CAPTURE_QC_SIDES, QC_PROBLEMS } from "../validation/enums";
 import { SET_STATE_SQL } from "./hold.server";
 import { authenticate, MAX_NOTE_CHARS, unpackJson, volumeStillOpen, type CaptureLinkDeps } from "./link.server";
 import { isOpeningRecord, MAX_FIELD_CHARS, type CaptureProblem, type RecordStatusFields } from "./manifest";
+import { publishedSides } from "./published-openings";
+import { newCaptureDueSql, undoReopenStatements } from "./reopen.server";
 
 /** The largest decisions request accepted, in bytes. */
 export const MAX_DECISIONS_BODY_BYTES = 4 * 1024 * 1024;
@@ -220,8 +250,25 @@ export const MAX_DECISIONS_PER_REQUEST = 10_000;
 export const PAYLOAD_CHUNK_BYTES = 60_000;
 /** The bytes every note of a set may take together (a CHECK in 0094). */
 export const MAX_SET_NOTES_BYTES = 1_000_000;
+/**
+ * The bytes of every note a delivery's set sends the unit: those of its
+ * decisions and those of its missing-opening requests. A request still a
+ * draft is counted too, since the one write that counts while it is one
+ * sends it.
+ */
+export const notesBytesSql = (tenantId: string, deliveryId: string): SQL => sql`(
+  (SELECT COALESCE(SUM(length(CAST(x4.note AS BLOB))), 0) FROM capture_qc_decisions x4 WHERE x4.tenant_id = ${tenantId} AND x4.delivery_id = ${deliveryId})
+  + (SELECT COALESCE(SUM(length(CAST(x6.note AS BLOB))), 0) FROM capture_qc_requests x6 WHERE x6.tenant_id = ${tenantId} AND x6.delivery_id = ${deliveryId}))`;
 /** The bytes a decisions save's audit `details` may take. */
 export const QC_AUDIT_DETAILS_BYTES = 40_000;
+/** Most openings one request asks for (`capture_qc_requests.count`). */
+export const MAX_REQUEST_COUNT = 100;
+/** Most characters of a request's `expected` text. */
+export const MAX_EXPECTED_CHARS = 256;
+/** Most requests one body names. */
+export const MAX_REQUESTS_PER_BODY = 100;
+/** The first contract minor version whose handovers take missing pages and requests (§10). */
+export const MISSING_PAGES_MINOR = 9;
 /** Ids a refusal lists before it counts the rest. */
 const LISTED_IDS = 100;
 
@@ -266,13 +313,13 @@ async function readVolume(db: DrizzleD1Database<any>, tenantId: string, volumeId
 }
 
 /** The volume's current delivery: the one `registered`, which holds it. */
-async function readCurrentDelivery(
+export async function readCurrentDelivery(
   db: DrizzleD1Database<any>,
   tenantId: string,
   volumeId: string,
-): Promise<{ id: string; records: string | null } | undefined> {
+): Promise<{ id: string; records: string | null; contractMinor: number | null } | undefined> {
   return db
-    .select({ id: captureDeliveries.id, records: captureDeliveries.records })
+    .select({ id: captureDeliveries.id, records: captureDeliveries.records, contractMinor: captureDeliveries.contractMinor })
     .from(captureDeliveries)
     .where(
       and(
@@ -284,13 +331,45 @@ async function readCurrentDelivery(
     .get();
 }
 
-export async function readReviewerId(db: DrizzleD1Database<any>, tenantId: string, volumeId: string): Promise<string | null> {
-  const row = await db
-    .select({ reviewerId: captureQcReviewers.reviewerId })
-    .from(captureQcReviewers)
-    .where(and(eq(captureQcReviewers.tenantId, tenantId), eq(captureQcReviewers.pipelineVolumeId, volumeId)))
-    .get();
-  return row?.reviewerId ?? null;
+
+/** The states in which a capture QC review holds its delivery: decisions are drafts then (`qc-drafts.server.ts`). */
+export const QC_HOLDING_STATES = ["assigned", "in_progress", "sent_back", "in_review"] as const;
+
+export interface HoldingTask {
+  id: string;
+  state: string;
+  assigneeId: string | null;
+  writeId: string;
+  reviewerId: string | null;
+  reviewerPool: string | null;
+  projectId: string;
+}
+
+/** The capture QC task holding the delivery, if any. */
+export async function readHoldingQcTask(db: DrizzleD1Database<any>, tenantId: string, deliveryId: string): Promise<HoldingTask | null> {
+  const row = await db.get<{
+    id: string;
+    state: string;
+    assignee_id: string | null;
+    write_id: string;
+    reviewer_id: string | null;
+    reviewer_pool: string | null;
+    project_id: string;
+  }>(
+    sql`SELECT id, state, assignee_id, write_id, reviewer_id, reviewer_pool, project_id FROM tasks WHERE tenant_id = ${tenantId} AND kind = ${CAPTURE_QC_KIND}
+      AND subject_type = 'delivery' AND subject_id = ${deliveryId} AND state IN (${sql.join(QC_HOLDING_STATES.map((v) => sql`${v}`), sql`, `)}) LIMIT 1`,
+  );
+  return row
+    ? {
+        id: row.id,
+        state: row.state,
+        assigneeId: row.assignee_id,
+        writeId: row.write_id,
+        reviewerId: row.reviewer_id,
+        reviewerPool: row.reviewer_pool,
+        projectId: row.project_id,
+      }
+    : null;
 }
 
 /**
@@ -302,8 +381,14 @@ export async function isQcWorker(db: DrizzleD1Database<any>, tenant: Tenant, use
   return canWorkInArea(user, "digitization") || (await isFederationSteward(db, user, tenant));
 }
 
+/** What makes the person a worker of `isQcWorker`, to be asked again with a write or a read (`accessHeldSql`); null when nothing does. */
+export async function qcWorkerHeld(db: DrizzleD1Database<any>, tenant: Tenant, user: User): Promise<HeldAccess | null> {
+  if (canWorkInArea(user, "digitization")) return { userId: user.id, asRequester: true, worksIn: "capture" };
+  return (await isFederationSteward(db, user, tenant)) ? { userId: user.id, asRequester: true, steward: true } : null;
+}
+
 /** Whether no run has started on the volume, by the guard the write carries. */
-async function stillOpen(db: DrizzleD1Database<any>, tenantId: string, volumeId: string, now: number): Promise<boolean> {
+export async function stillOpen(db: DrizzleD1Database<any>, tenantId: string, volumeId: string, now: number): Promise<boolean> {
   const row = await db
     .select({ id: pipelineVolumes.id })
     .from(pipelineVolumes)
@@ -312,7 +397,7 @@ async function stillOpen(db: DrizzleD1Database<any>, tenantId: string, volumeId:
   return row !== undefined;
 }
 
-async function readJsonBody(request: Request, limit: number): Promise<{ ok: true; value: unknown } | { ok: false; response: Response }> {
+export async function readJsonBody(request: Request, limit: number): Promise<{ ok: true; value: unknown } | { ok: false; response: Response }> {
   const bytes = await readCappedBody(request, limit);
   if (bytes === null) return { ok: false, response: refusal(413, "too_large") };
   try {
@@ -322,7 +407,7 @@ async function readJsonBody(request: Request, limit: number): Promise<{ ok: true
   }
 }
 
-function pathsOf(issues: z.core.$ZodIssue[]): string {
+export function pathsOf(issues: z.core.$ZodIssue[]): string {
   return [...new Set(issues.map((i) => i.path.join(".") || "(body)"))].slice(0, LISTED_IDS).join(", ");
 }
 
@@ -346,10 +431,22 @@ const decisionSchema = z
     reason: z.enum(CAPTURE_QC_REASONS).optional(),
     side: z.enum(CAPTURE_QC_SIDES).optional(),
     note: z.string().optional(),
+    problem: z.enum(QC_PROBLEMS).optional(),
     rotations: z.array(rotationSchema).max(2).optional(),
   })
   .strict()
   .superRefine((d, ctx) => {
+    // A missing page names the side that is missing, left or right, and
+    // nothing to retake or turn.
+    if (d.decision === "missing_page") {
+      if (d.side !== "left" && d.side !== "right") {
+        ctx.addIssue({ code: "custom", path: ["side"], message: "a missing page names its side, left or right" });
+      }
+      if (d.reason !== undefined) ctx.addIssue({ code: "custom", path: ["reason"], message: "a missing page takes no reason" });
+      if ((d.rotations ?? []).length > 0) {
+        ctx.addIssue({ code: "custom", path: ["rotations"], message: "a missing page takes no rotations" });
+      }
+    }
     if (d.decision === "rejected" && d.reason === undefined) {
       ctx.addIssue({ code: "custom", path: ["reason"], message: "a rejection needs a reason" });
     }
@@ -369,7 +466,7 @@ const decisionSchema = z
       }
     }
     if (d.decision === null) {
-      for (const key of ["reason", "side", "note"] as const) {
+      for (const key of ["reason", "side", "note", "problem"] as const) {
         if (d[key] !== undefined) ctx.addIssue({ code: "custom", path: [key], message: `a cleared decision takes no ${key}` });
       }
       if ((d.rotations ?? []).length > 0) {
@@ -389,14 +486,49 @@ const decisionSchema = z
     }
   });
 
+/**
+ * A request for openings never captured (contract §10.4), as the body
+ * names it. Its `id`, when the viewer minted one, is the stored id. A
+ * request whose id is already saved is a replay when it is the same
+ * request on the same delivery, and is left out of the write, so a
+ * retried write saves it once; under that id anything else is refused
+ * (409 `request_id_conflict`, listing the ids), as is a body naming one
+ * id twice. A body that only replays saved requests is answered with the
+ * set as it stands, marked `replayed: true`, with no write, after the
+ * write's own authorization and review checks (`recordDecisionsAction`).
+ */
+const requestSchema = z
+  .object({
+    /** The id the viewer minted, so a retried write saves the request once; absent, Fisqua mints one. */
+    id: z.string().regex(/^[A-Za-z0-9-]{8,64}$/).optional(),
+    afterRecordId: z.number().int(),
+    count: z.number().int().min(1).max(MAX_REQUEST_COUNT).nullable().optional(),
+    expected: z.string().min(1).max(MAX_EXPECTED_CHARS).optional(),
+    note: z.string(),
+  })
+  .strict()
+  // Counted in characters at parse time: `MAX_NOTE_CHARS` comes from a
+  // module that imports this one, so it is read here, not at load.
+  .superRefine((r, ctx) => {
+    if (chars(r.note) < 1 || chars(r.note) > MAX_NOTE_CHARS) {
+      ctx.addIssue({ code: "custom", path: ["note"], message: `a note is 1 to ${MAX_NOTE_CHARS} characters` });
+    }
+  });
+
 export const decisionsBodySchema = z
   .object({
     manifestId: z.string().min(1).max(MAX_FIELD_CHARS),
-    records: z.array(decisionSchema).min(1).max(MAX_DECISIONS_PER_REQUEST),
+    records: z.array(decisionSchema).max(MAX_DECISIONS_PER_REQUEST),
+    requests: z.array(requestSchema).max(MAX_REQUESTS_PER_BODY).optional(),
+    /** Draft requests to delete (the drafts route only). */
+    clearRequests: z.array(z.string().min(1).max(MAX_FIELD_CHARS)).max(MAX_REQUESTS_PER_BODY).optional(),
     expectedRevision: z.number().int().min(0).optional(),
   })
   .strict()
   .superRefine((b, ctx) => {
+    if (b.records.length + (b.requests?.length ?? 0) + (b.clearRequests?.length ?? 0) === 0) {
+      ctx.addIssue({ code: "custom", path: ["records"], message: "the body decides, requests or clears something" });
+    }
     const seen = new Set<number>();
     b.records.forEach((r, i) => {
       if (seen.has(r.captuaRecordId)) {
@@ -408,6 +540,15 @@ export const decisionsBodySchema = z
 
 export type DecisionsBody = z.infer<typeof decisionsBodySchema>;
 
+/** A missing-opening request as the batch writes it. */
+export interface PlannedRequest {
+  id: string;
+  afterRecordId: number;
+  count: number | null;
+  expected: string | null;
+  note: string;
+}
+
 /** One opening's decision, each rotated image named by capture id and role, as the batch writes it. */
 export interface PlannedDecision {
   captuaRecordId: number;
@@ -417,6 +558,8 @@ export interface PlannedDecision {
   /** The side to retake, for a rejection of an opening with two images; null otherwise. */
   side: (typeof CAPTURE_QC_SIDES)[number] | null;
   note: string | null;
+  /** The problem code of the shared QC vocabulary, for a draft; absent or null otherwise. */
+  problem?: string | null;
   rotations: Array<{ captureId: string; role: string; quarterTurns: number }>;
 }
 
@@ -433,12 +576,16 @@ export interface DecisionWrite {
   now: number;
   /** The set's revision the writer last saw (0: no set yet); absent, no revision is checked. */
   expectedRevision?: number;
+  /** A further condition every statement carries (the signed-in route's: still allowed, no review holding the delivery). */
+  extraGuard?: SQL;
   /** The openings being cleared; absent or empty when none is. */
   clears?: number[];
   /** How the payloads are measured and capped; absent, `BOUND_PAYLOAD`. */
   payload?: PayloadBudget;
   /** The save's audit row; absent, the batch writes none. */
   audit?: DecisionAudit;
+  /** Missing-opening requests to write, sent with the set; absent, none. */
+  requests?: PlannedRequest[];
 }
 
 /** Who saved the decisions, beyond the user: the route reads both from the request's context. */
@@ -597,7 +744,10 @@ export function buildDecisionStatements(db: DrizzleD1Database<any>, w: DecisionW
   const { tenantId: t, volumeId, deliveryId: d, now } = w;
   const revision = w.expectedRevision === undefined ? undefined : { expected: w.expectedRevision, writeId: w.writeId };
   const budget = w.payload ?? BOUND_PAYLOAD;
-  const ok = () => decisionGuard(t, volumeId, d, now, revision, w.clears, budget);
+  const ok = () => {
+    const base = decisionGuard(t, volumeId, d, now, revision, w.clears, budget);
+    return w.extraGuard ? sql`${base} AND ${w.extraGuard}` : base;
+  };
   const out: BatchItem<"sqlite">[] = [];
 
   // a. The delivery's set, with its first decision.
@@ -644,24 +794,43 @@ export function buildDecisionStatements(db: DrizzleD1Database<any>, w: DecisionW
   // is one transaction, so revisions follow the order writes commit in.
   const rows = w.decisions
     .filter((x) => x.decision !== null)
-    .map((x) => ({ r: x.captuaRecordId, d: x.decision, re: x.reason, s: x.side, n: x.note }));
+    .map((x) => ({ r: x.captuaRecordId, d: x.decision, re: x.reason, s: x.side, n: x.note, p: x.problem ?? null }));
   for (const chunk of payloadChunks(rows, budget)) {
     out.push(
       rawBatchItem(
         db,
         sql`INSERT INTO capture_qc_decisions (tenant_id, delivery_id, captua_record_id, decision, reason, side, note,
-            decided_by, decided_by_name, decided_at, set_revision)
+            problem, decided_by, decided_by_name, decided_at, set_revision)
           SELECT s.tenant_id, s.delivery_id, json_extract(j.value, '$.r'), json_extract(j.value, '$.d'),
             json_extract(j.value, '$.re'), json_extract(j.value, '$.s'), json_extract(j.value, '$.n'),
-            ${w.userId}, ${w.userName}, ${now},
+            json_extract(j.value, '$.p'), ${w.userId}, ${w.userName}, ${now},
             CASE WHEN s.write_id = ${w.writeId} THEN s.revision ELSE s.revision + 1 END
           FROM json_each(${chunk}) j
           JOIN capture_qc_sets s ON s.tenant_id = ${t} AND s.delivery_id = ${d}
           WHERE ${ok()}
           ON CONFLICT (tenant_id, delivery_id, captua_record_id) DO UPDATE SET decision = excluded.decision,
-            reason = excluded.reason, side = excluded.side, note = excluded.note, decided_by = excluded.decided_by,
-            decided_by_name = excluded.decided_by_name, decided_at = excluded.decided_at,
+            reason = excluded.reason, side = excluded.side, note = excluded.note, problem = excluded.problem,
+            decided_by = excluded.decided_by, decided_by_name = excluded.decided_by_name, decided_at = excluded.decided_at,
             set_revision = excluded.set_revision`,
+      ),
+    );
+  }
+
+  // c2. The missing-opening requests, sent with the set; the same one already saved under its id stays as it is.
+  const requests = (w.requests ?? []).map((q) => ({ i: q.id, a: q.afterRecordId, c: q.count, e: q.expected, n: q.note }));
+  for (const chunk of payloadChunks(requests, budget)) {
+    out.push(composeRequestIdsFree(db, t, d, chunk));
+    out.push(
+      rawBatchItem(
+        db,
+        sql`INSERT INTO capture_qc_requests (tenant_id, id, delivery_id, kind, after_record_id, count, expected, note,
+            requested_by, requested_by_name, requested_at, sent_at)
+          SELECT ${t}, json_extract(j.value, '$.i'), ${d}, 'missing_opening', json_extract(j.value, '$.a'),
+            json_extract(j.value, '$.c'), json_extract(j.value, '$.e'), json_extract(j.value, '$.n'),
+            ${w.userId}, ${w.userName}, ${now}, ${now}
+          FROM json_each(${chunk}) j
+          WHERE ${ok()}
+          ON CONFLICT (tenant_id, id) DO NOTHING`,
       ),
     );
   }
@@ -684,7 +853,8 @@ export function buildDecisionStatements(db: DrizzleD1Database<any>, w: DecisionW
     );
   }
 
-  // e. The set's counts, from its decisions. A set past its notes cap
+  // e. The set's counts, from its decisions, and the bytes of its notes,
+  // its requests' included. A set past its notes cap
   // fails its CHECK here, and the whole batch with it.
   out.push(
     rawBatchItem(
@@ -694,11 +864,10 @@ export function buildDecisionStatements(db: DrizzleD1Database<any>, w: DecisionW
           approved_count = (SELECT COUNT(*) FROM capture_qc_decisions x2 WHERE x2.tenant_id = ${t} AND x2.delivery_id = ${d}
             AND x2.decision = 'approved'),
           rejected_count = (SELECT COUNT(*) FROM capture_qc_decisions x3 WHERE x3.tenant_id = ${t} AND x3.delivery_id = ${d}
-            AND x3.decision = 'rejected'),
+            AND x3.decision IN ('rejected', 'missing_page')),
           excluded_count = (SELECT COUNT(*) FROM capture_qc_decisions x5 WHERE x5.tenant_id = ${t} AND x5.delivery_id = ${d}
             AND x5.decision = 'excluded'),
-          notes_bytes = (SELECT COALESCE(SUM(length(CAST(x4.note AS BLOB))), 0) FROM capture_qc_decisions x4
-            WHERE x4.tenant_id = ${t} AND x4.delivery_id = ${d})
+          notes_bytes = ${notesBytesSql(t, d)}
         WHERE tenant_id = ${t} AND delivery_id = ${d} AND ${ok()}`,
     ),
   );
@@ -781,6 +950,54 @@ async function readClearedRevisions(
 }
 
 /** Of the decisions in `revisions`, those a fetch by the unit has carried, in record order. */
+/**
+ * The database's own clock, in the epoch milliseconds the columns hold,
+ * for a time that is compared with another write's: a time taken in the
+ * Worker before a batch can be earlier than a write that went in first.
+ */
+export const databaseNowSql: SQL<number> = sql<number>`CAST(ROUND(unixepoch('subsec') * 1000) AS INTEGER)`;
+
+/**
+ * The openings among `ids` that a scanner's delivery has a retake
+ * request on: one sent and open, or one withdrawn after the unit read
+ * it, whether it came from a published page or from a page check
+ * (`newCaptureDueSql`). The unit is to bring the opening back, so capture QC neither
+ * approves it nor clears its decision on this delivery.
+ */
+export const askedOpeningsSql = (tenantId: string, deliveryId: string, ids: number[]): SQL =>
+  sql`SELECT ar.sent_record_id AS id FROM retake_requests ar
+    JOIN capture_deliveries ad ON ad.tenant_id = ar.tenant_id AND ad.id = ar.sent_delivery_id AND ad.route = 'link'
+    WHERE ar.tenant_id = ${tenantId} AND ar.sent_delivery_id = ${deliveryId} AND ar.stage = 'sent' AND ar.kind = 'replace'
+      AND ar.state IN ('open', 'withdrawn') AND ar.sent_record_id IN (SELECT value FROM json_each(${JSON.stringify(ids)}))
+    UNION SELECT na.value AS id FROM json_each(${JSON.stringify(ids)}) na
+      WHERE EXISTS (SELECT 1 FROM capture_deliveries nd WHERE nd.tenant_id = ${tenantId} AND nd.id = ${deliveryId} AND na.value IN (${newCaptureDueSql("nd")}))
+    ORDER BY id`;
+
+/** The openings a body approves, and with `clears` those whose decision it clears. */
+const settledIn = (body: DecisionsBody, clears: boolean) =>
+  body.records.filter((r) => r.decision === "approved" || (clears && r.decision === null)).map((r) => r.captuaRecordId);
+
+/** The refusal of a body that approves or clears an opening whose retake is still to come (module header); null when it does neither. */
+async function awaitingRetake(
+  db: DrizzleD1Database<any>,
+  tenantId: string,
+  deliveryId: string,
+  body: DecisionsBody,
+  records: DeliveryRecord[],
+  clears: boolean,
+): Promise<Response | null> {
+  const settled = settledIn(body, clears);
+  if (settled.length === 0) return null;
+  const asked = new Set((await db.all<{ id: number }>(askedOpeningsSql(tenantId, deliveryId, settled))).map((r) => Number(r.id)));
+  if (asked.size === 0) return null;
+  const listed = records.filter((r) => asked.has(r.captuaRecordId)).sort((a, b) => a.sequence - b.sequence);
+  return refusal(409, "awaiting_retake", {
+    ...listedRecords(listed.map((r) => r.captuaRecordId)),
+    opening: listed[0].sequence,
+    clearing: body.records.some((r) => r.captuaRecordId === listed[0].captuaRecordId && r.decision === null),
+  });
+}
+
 async function sentDecisions(
   db: DrizzleD1Database<any>,
   tenantId: string,
@@ -801,15 +1018,16 @@ async function sentDecisions(
     .sort((a, b) => a - b);
 }
 
-function decisionSent(ids: number[]): Response {
-  return refusal(409, "decision_sent", {
-    captua_record_ids: ids.slice(0, LISTED_IDS),
-    ...(ids.length > LISTED_IDS ? { omitted: ids.length - LISTED_IDS } : {}),
-  });
-}
+const listedRecords = (ids: number[]) => ({
+  captua_record_ids: ids.slice(0, LISTED_IDS),
+  ...(ids.length > LISTED_IDS ? { omitted: ids.length - LISTED_IDS } : {}),
+});
+
+const decisionSent = (ids: number[]): Response => refusal(409, "decision_sent", listedRecords(ids));
 
 interface DeliveryRecord extends RecordStatusFields {
   captuaRecordId: number;
+  sequence: number;
 }
 
 /**
@@ -830,52 +1048,112 @@ export function displayName(user: Pick<User, "name">): string {
   return Array.from(name).slice(0, MAX_FIELD_CHARS).join("");
 }
 
-export async function recordDecisionsAction(
-  deps: CaptureQcDeps,
-  request: Request,
-  volumeId: string,
-  tenant: Tenant,
-  user: User,
-  actor: QcActor = { homeTenantId: user.tenantId, impersonationSessionId: null },
-): Promise<Response> {
-  if (request.method !== "POST") return new Response(null, { status: 405, headers: { Allow: "POST" } });
-  const { db } = deps;
-  const t = tenant.id;
-
-  // The volume, then who may decide on it.
-  const volume = await readVolume(db, t, volumeId);
-  if (!volume) return refusal(404, "volume_not_found");
-  const reviewerId = await readReviewerId(db, t, volumeId);
-  if (reviewerId !== user.id && !(await isQcWorker(db, tenant, user))) {
-    throw new Response(null, { status: 403 });
+/**
+ * The checks a decisions body passes against the volume's current
+ * delivery, shared by the decisions route and the drafts route
+ * (`qc-drafts.server.ts`): a current delivery, the body's `manifestId`
+ * naming it, no run started, every record an opening, every rotated
+ * image one of its images and a side exactly where a rejection needs
+ * one. With `clears`, an entry without a decision clears the one saved,
+ * and is refused on an opening whose retake is still to come; a draft
+ * only goes. Answers the refusal, or the delivery, its openings and the
+ * planned decisions.
+ */
+/** The saved requests among `ids`, in the workspace, by id. */
+async function readSavedRequests(
+  db: DrizzleD1Database<any>,
+  t: string,
+  ids: string[],
+): Promise<Map<string, { deliveryId: string; afterRecordId: number; count: number | null; expected: string | null; note: string }>> {
+  const out = new Map<string, { deliveryId: string; afterRecordId: number; count: number | null; expected: string | null; note: string }>();
+  for (let i = 0; i < ids.length; i += 90) {
+    const part = ids.slice(i, i + 90);
+    const rows = await db.all<{ id: string; delivery_id: string; after_record_id: number; count: number | null; expected: string | null; note: string }>(
+      sql`SELECT id, delivery_id, after_record_id, count, expected, note FROM capture_qc_requests
+        WHERE tenant_id = ${t} AND id IN (${sql.join(part.map((x) => sql`${x}`), sql`, `)})`,
+    );
+    for (const r of rows) {
+      out.set(r.id, { deliveryId: r.delivery_id, afterRecordId: r.after_record_id, count: r.count, expected: r.expected, note: r.note });
+    }
   }
+  return out;
+}
 
-  // The body.
-  const read = await readJsonBody(request, MAX_DECISIONS_BODY_BYTES);
-  if (!read.ok) return read.response;
-  const parsed = decisionsBodySchema.safeParse(read.value);
-  if (!parsed.success) return refusal(400, "invalid_request", { detail: pathsOf(parsed.error.issues) });
-  const body = parsed.data;
+export const REQUEST_ID_TAKEN = "capture_qc_request_id_taken";
 
+/**
+ * The guard that no request of `chunk` (the JSON a write inserts from)
+ * has the id of a saved request that differs from it in anything: two
+ * requests made at once under one id both pass `checkDecisionBody`, and
+ * the second is refused here instead of being left out unsaid.
+ */
+export function composeRequestIdsFree(db: DrizzleD1Database<any>, t: string, deliveryId: string, chunk: string): BatchItem<"sqlite"> {
+  return composeBatchGuard(
+    db,
+    sql`NOT EXISTS (SELECT 1 FROM json_each(${chunk}) j JOIN capture_qc_requests q ON q.tenant_id = ${t} AND q.id = json_extract(j.value, '$.i')
+      WHERE q.delivery_id <> ${deliveryId} OR q.after_record_id IS NOT json_extract(j.value, '$.a') OR q.count IS NOT json_extract(j.value, '$.c')
+        OR q.expected IS NOT json_extract(j.value, '$.e') OR q.note IS NOT json_extract(j.value, '$.n'))`,
+    REQUEST_ID_TAKEN,
+  );
+}
+
+/** The answer when that guard stopped a write: the body checked again, which now names the ids taken. */
+export async function requestIdsTaken(
+  db: DrizzleD1Database<any>,
+  t: string,
+  volumeId: string,
+  body: DecisionsBody,
+  now: number,
+  requests: readonly PlannedRequest[],
+  clears = false,
+): Promise<Response> {
+  const again = await checkDecisionBody(db, t, volumeId, body, now, clears);
+  return again.ok ? refusal(409, "request_id_conflict", { request_ids: requests.map((q) => q.id).slice(0, LISTED_IDS) }) : again.response;
+}
+
+export async function checkDecisionBody(
+  db: DrizzleD1Database<any>,
+  t: string,
+  volumeId: string,
+  body: DecisionsBody,
+  now: number,
+  clears = false,
+): Promise<
+  | { ok: false; response: Response }
+  | {
+      ok: true;
+      delivery: { id: string; records: string | null };
+      deliveryId: string;
+      records: DeliveryRecord[];
+      openings: Set<number>;
+      decisions: PlannedDecision[];
+      requests: PlannedRequest[];
+      /** Requests of the body already saved under their id, the same in every field; left out of `requests`. */
+      replayed: number;
+    }
+> {
+  const fail = (response: Response) => ({ ok: false as const, response });
   // The current delivery, and no run started.
   const delivery = await readCurrentDelivery(db, t, volumeId);
-  if (!delivery || delivery.records === null) return refusal(409, "no_capture_delivery", { volume_id: volumeId });
+  if (!delivery || delivery.records === null) return fail(refusal(409, "no_capture_delivery", { volume_id: volumeId }));
   if (body.manifestId !== delivery.id) {
-    return refusal(409, "delivery_changed", { manifest_id: delivery.id });
+    return fail(refusal(409, "delivery_changed", { manifest_id: delivery.id }));
   }
-  const now = deps.now();
-  if (!(await stillOpen(db, t, volumeId, now))) return refusal(409, "run_started", { volume_id: volumeId });
+  if (!(await stillOpen(db, t, volumeId, now))) return fail(refusal(409, "run_started", { volume_id: volumeId }));
 
   // Every record an opening, every rotated image one of its images: an
   // image is its capture id and its role, since both images of a spread
   // carry the capture id of the one trigger that wrote them.
-  const openings = openingsOf(JSON.parse(await unpackJson(delivery.records)) as DeliveryRecord[]);
-  const unknown = body.records.map((r) => r.captuaRecordId).filter((id) => !openings.has(id));
+  const records = JSON.parse(await unpackJson(delivery.records)) as DeliveryRecord[];
+  const openings = openingsOf(records);
+  const unknown = [...body.records.map((r) => r.captuaRecordId), ...(body.requests ?? []).map((r) => r.afterRecordId)].filter(
+    (id) => !openings.has(id),
+  );
   if (unknown.length > 0) {
-    return refusal(422, "unknown_records", {
+    return fail(refusal(422, "unknown_records", {
       captua_record_ids: unknown.slice(0, LISTED_IDS),
       ...(unknown.length > LISTED_IDS ? { omitted: unknown.length - LISTED_IDS } : {}),
-    });
+    }));
   }
   const images = await db
     .select({
@@ -897,6 +1175,7 @@ export async function recordDecisionsAction(
     reason: r.reason ?? null,
     side: r.side ?? null,
     note: r.note ?? null,
+    problem: r.problem ?? null,
     rotations: (r.rotations ?? []).map((rot) => {
       if (!known.has(imageKey(r.captuaRecordId, rot.captureId, rot.role))) {
         unknownCaptures.push({ captua_record_id: r.captuaRecordId, capture_id: rot.captureId, role: rot.role });
@@ -905,10 +1184,10 @@ export async function recordDecisionsAction(
     }),
   }));
   if (unknownCaptures.length > 0) {
-    return refusal(422, "unknown_captures", {
+    return fail(refusal(422, "unknown_captures", {
       captures: unknownCaptures.slice(0, LISTED_IDS),
       ...(unknownCaptures.length > LISTED_IDS ? { omitted: unknownCaptures.length - LISTED_IDS } : {}),
-    });
+    }));
   }
 
   // A side for every rejection of an opening with two images, and for no
@@ -919,7 +1198,191 @@ export async function recordDecisionsAction(
     return pair === (r.side !== undefined) ? [] : [`records.${i}.side`];
   });
   if (sidePaths.length > 0) {
-    return refusal(400, "invalid_request", { detail: sidePaths.slice(0, LISTED_IDS).join(", ") });
+    return fail(refusal(400, "invalid_request", { detail: sidePaths.slice(0, LISTED_IDS).join(", ") }));
+  }
+
+  // Missing pages and requests (contract §10.4): only for a handover at
+  // 1.9 or later, and a missing page only on an opening with two images.
+  // The run limit is the guard every write carries (`volumeStillOpen`).
+  const asksMissing = body.records.some((r) => r.decision === "missing_page") || (body.requests ?? []).length > 0;
+  if (asksMissing && (delivery.contractMinor === null || delivery.contractMinor < MISSING_PAGES_MINOR)) {
+    return fail(refusal(409, "contract_too_old", { manifest_id: delivery.id, minimum: `1.${MISSING_PAGES_MINOR}` }));
+  }
+  const singlePaths = body.records.flatMap((r, i) =>
+    r.decision === "missing_page" && (imageCount.get(r.captuaRecordId) ?? 0) < 2 ? [`records.${i}.decision`] : [],
+  );
+  if (singlePaths.length > 0) {
+    return fail(refusal(422, "missing_page_single_record", { detail: singlePaths.slice(0, LISTED_IDS).join(", ") }));
+  }
+  // The pages of a published volume stay in it: an opening of it is
+  // rejected, never excluded, and none of its sides is marked missing.
+  if (body.records.some((r) => r.decision === "excluded" || r.decision === "missing_page")) {
+    const sides = publishedSides(await readPublishedPages(db, t, volumeId));
+    const kept = body.records.filter((r) => {
+      const published = sides.get(r.captuaRecordId);
+      if (!published) return false;
+      return r.decision === "excluded" || (r.decision === "missing_page" && published.includes(r.side ?? ""));
+    });
+    if (kept.length > 0) {
+      return fail(refusal(422, "published_opening", { captua_record_ids: kept.slice(0, LISTED_IDS).map((r) => r.captuaRecordId) }));
+    }
+  }
+  const awaited = await awaitingRetake(db, t, delivery.id, body, records, clears);
+  if (awaited) return fail(awaited);
+  const planned: PlannedRequest[] = (body.requests ?? []).map((r) => ({
+    id: r.id ?? crypto.randomUUID(),
+    afterRecordId: r.afterRecordId,
+    count: r.count ?? null,
+    expected: r.expected ?? null,
+    note: r.note,
+  }));
+  // A request id already saved: the same request on this delivery is a
+  // replay and is left out; anything else under that id is refused.
+  // Two entries of one body under one id: refused whole, before anything is read or written.
+  const givenIds = (body.requests ?? []).flatMap((r) => (r.id ? [r.id] : []));
+  const twice = [...new Set(givenIds.filter((id, i) => givenIds.indexOf(id) !== i))];
+  if (twice.length > 0) return fail(refusal(409, "request_id_conflict", { request_ids: twice.slice(0, LISTED_IDS) }));
+  const saved = await readSavedRequests(db, t, givenIds);
+  const conflicting: string[] = [];
+  const requests = planned.filter((r) => {
+    const was = saved.get(r.id);
+    if (!was) return true;
+    const same =
+      was.deliveryId === delivery.id && was.afterRecordId === r.afterRecordId && was.count === r.count &&
+      was.expected === r.expected && was.note === r.note;
+    if (!same) conflicting.push(r.id);
+    return false;
+  });
+  if (conflicting.length > 0) return fail(refusal(409, "request_id_conflict", { request_ids: conflicting.slice(0, LISTED_IDS) }));
+
+  return { ok: true, delivery, deliveryId: delivery.id, records, openings, decisions, requests, replayed: planned.length - requests.length };
+}
+
+/** No capture QC review holds the delivery (an SQL expression). */
+function noHoldingReviewSql(t: string, deliveryId: string): SQL {
+  return sql`NOT EXISTS (SELECT 1 FROM tasks hk WHERE hk.tenant_id = ${t} AND hk.kind = ${CAPTURE_QC_KIND}
+      AND hk.subject_type = 'delivery' AND hk.subject_id = ${deliveryId}
+      AND hk.state IN (${sql.join(QC_HOLDING_STATES.map((x) => sql`${x}`), sql`, `)}))`;
+}
+
+/**
+ * Who may write decisions on the volume through the signed-in route, and
+ * what the write reads again inside its batch, decided once:
+ *
+ *   - the doer or named reviewer of the delivery's open review: still
+ *     that person, and still admitted to the workspace (`qcPersonHeldSql`);
+ *   - a platform admin, in any live workspace, their stored one included:
+ *     their user row still holds the platform admin flag and the
+ *     workspace is still live (`platformAdminSql`), or, on their stored
+ *     workspace, the row still holds a local admin flag;
+ *   - on their own workspace, someone whose user row holds the workspace
+ *     admin, super admin or digitization admin flag: that row still holds
+ *     one of them, on this workspace;
+ *   - a federation steward, a holder of a federation grant, or an
+ *     operator's impersonation session: their place in the federation,
+ *     or the operator's own row, is read again (`accessHeldSql`);
+ *   - anyone else: null (a bare 403).
+ *
+ * The flag is read from the request's user, so a flag taken away before
+ * this request still refuses the write, in the batch.
+ */
+/**
+ * The actor's workspace for the audit, whatever admitted them: the
+ * workspace their stored user row belongs to, read once, whatever its
+ * flags say (a platform admin's effective user carries the request's
+ * workspace). Under an impersonation session, the route's actor's home.
+ */
+async function actorWorkspaceOf(db: DrizzleD1Database<any>, user: User, actor: QcActor): Promise<string> {
+  if (actor.impersonationSessionId !== null) return actor.homeTenantId;
+  const stored = await db.get<{ tenant_id: string }>(sql`SELECT tenant_id FROM users WHERE id = ${user.id}`);
+  return stored?.tenant_id ?? actor.homeTenantId;
+}
+
+async function decisionsAuthority(
+  db: DrizzleD1Database<any>,
+  tenant: Tenant,
+  volumeId: string,
+  user: User,
+  actor: QcActor,
+): Promise<{ stillAllowed: SQL } | null> {
+  const t = tenant.id;
+  const localAdminSql = sql`EXISTS (SELECT 1 FROM users au WHERE au.id = ${user.id} AND au.tenant_id = ${t}
+        AND (au.is_admin = 1 OR au.is_super_admin = 1 OR au.is_digitization_admin = 1))`;
+  if (user.standing !== null && (await isQcPersonOf(db, t, volumeId, user.id))) {
+    return { stillAllowed: qcPersonHeldSql(tenant, volumeId, user) };
+  }
+  // A platform admin's effective user carries every role flag and the
+  // request workspace, so the stored row says where they belong.
+  if (actor.impersonationSessionId === null && canAdministerArea(user, "digitization") && (await readIsPlatformAdmin(db, user.id))) {
+    return { stillAllowed: sql`(${platformAdminSql(user.id, tenant)} OR ${localAdminSql})` };
+  }
+  const onHome = user.tenantId === t && actor.homeTenantId === t && actor.impersonationSessionId === null;
+  if (onHome && canAdministerArea(user, "digitization")) {
+    return { stillAllowed: localAdminSql };
+  }
+  const held = await qcWorkerHeld(db, tenant, user);
+  return held ? { stillAllowed: accessHeldSql(tenant, held) } : null;
+}
+
+export async function recordDecisionsAction(
+  deps: CaptureQcDeps,
+  request: Request,
+  volumeId: string,
+  tenant: Tenant,
+  user: User,
+  actor: QcActor = { homeTenantId: user.tenantId, impersonationSessionId: null },
+): Promise<Response> {
+  if (request.method !== "POST") return new Response(null, { status: 405, headers: { Allow: "POST" } });
+  const { db } = deps;
+  const t = tenant.id;
+
+  // The volume, then who may decide on it.
+  const volume = await readVolume(db, t, volumeId);
+  if (!volume) return refusal(404, "volume_not_found");
+  // Where the access comes from decides what the write reads again
+  // (`decisionsAuthority`).
+  const authority = await decisionsAuthority(db, tenant, volumeId, user, actor);
+  if (!authority) throw new Response(null, { status: 403 });
+  const stillAllowed = authority.stillAllowed;
+  const actorTenantId = await actorWorkspaceOf(db, user, actor);
+
+  // The body.
+  const read = await readJsonBody(request, MAX_DECISIONS_BODY_BYTES);
+  if (!read.ok) return read.response;
+  const parsed = decisionsBodySchema.safeParse(read.value);
+  if (!parsed.success) return refusal(400, "invalid_request", { detail: pathsOf(parsed.error.issues) });
+  const body = parsed.data;
+
+  // While a review holds the delivery, decisions are its doer's drafts.
+  const held = await readCurrentDelivery(db, t, volumeId);
+  const holding = held ? await readHoldingQcTask(db, t, held.id) : null;
+  if (holding) return refusal(409, "review_in_progress", { task_id: holding.id });
+
+  // Only a review's drafts are cleared as requests; a sent request stands.
+  if ((body.clearRequests ?? []).length > 0) return refusal(400, "invalid_request", { detail: "clearRequests" });
+  const now = deps.now();
+  const checked = await checkDecisionBody(db, t, volumeId, body, now, true);
+  if (!checked.ok) return checked.response;
+  const { delivery, records, openings, decisions, requests } = checked;
+  // A replay of requests already saved, deciding nothing: answered with
+  // the set as it stands, marked `replayed`, with no write, revision or
+  // audit row. One read carries the write's authorization and review
+  // conditions and diagnoses itself; the branch never goes on to a write.
+  if (body.records.length === 0 && requests.length === 0 && checked.replayed > 0) {
+    const snap = await db.get<{ decisionsId: string | null; revision: number | null; allowed: number; taskId: string | null }>(
+      sql`SELECT
+        (SELECT s.decisions_id FROM capture_qc_sets s WHERE s.tenant_id = ${t} AND s.delivery_id = ${delivery.id}) AS decisionsId,
+        (SELECT s.revision FROM capture_qc_sets s WHERE s.tenant_id = ${t} AND s.delivery_id = ${delivery.id}) AS revision,
+        ${stillAllowed} AS allowed,
+        (SELECT hk.id FROM tasks hk WHERE hk.tenant_id = ${t} AND hk.kind = ${CAPTURE_QC_KIND}
+          AND hk.subject_type = 'delivery' AND hk.subject_id = ${delivery.id}
+          AND hk.state IN (${sql.join(QC_HOLDING_STATES.map((x) => sql`${x}`), sql`, `)}) LIMIT 1) AS taskId`,
+    );
+    if (snap?.taskId) return refusal(409, "review_in_progress", { task_id: snap.taskId });
+    if (Number(snap?.allowed ?? 0) !== 1) return refusal(403, ACCESS_CHANGED);
+    if (snap?.decisionsId) return json(200, { decisionsId: snap.decisionsId, revision: Number(snap.revision), replayed: true });
+    // Saved requests with no set to answer from: the page reads the volume again.
+    return refusal(409, "revision_changed", { revision: 0 });
   }
 
   // A decision can be cleared only while the unit has not fetched it: no
@@ -945,19 +1408,27 @@ export async function recordDecisionsAction(
     now,
     expectedRevision: body.expectedRevision,
     clears: clearing,
+    requests,
+    // No review took the delivery after the check above.
+    // Nor was a retake of an opening approved or cleared here sent since.
+    extraGuard: sql`${stillAllowed} AND ${noHoldingReviewSql(t, delivery.id)}
+      AND NOT EXISTS (${askedOpeningsSql(t, delivery.id, settledIn(body, true))})`,
     audit: {
       id: deps.newId(),
       actorUserId: user.id,
       actorEmail: user.email,
-      actorTenantId: actor.homeTenantId,
+      actorTenantId,
       impersonationSessionId: actor.impersonationSessionId,
       details: qcAuditDetails(delivery.id, decisions),
     },
   });
+  // Just before the read-back, which stays last: a volume reopened for a retake nobody asks for any more is published again.
+  statements.splice(-1, 0, ...undoReopenStatements(db, { tenantId: t, volumeId, settledBy: { deliveryId: delivery.id, writeId } }));
   let results: unknown[];
   try {
     results = await db.batch(statements as [BatchItem<"sqlite">, ...BatchItem<"sqlite">[]]);
   } catch (err) {
+    if (isBatchGuardError(err, REQUEST_ID_TAKEN)) return requestIdsTaken(db, t, volumeId, body, now, requests, true);
     if (err instanceof Error && /notes_bytes/.test(err.message)) {
       return refusal(413, "decisions_too_large", { max_notes_bytes: MAX_SET_NOTES_BYTES });
     }
@@ -968,9 +1439,16 @@ export async function recordDecisionsAction(
   const landed = results[results.length - 1] as Array<{ decisionsId: string; revision: number }>;
   if (landed.length === 1) return json(200, { decisionsId: landed[0].decisionsId, revision: landed[0].revision });
 
-  // The guard did not hold: a run started, a newer delivery replaced this
-  // one, or (with an expected revision) another write moved the set on.
+  // The guard did not hold: a review took the delivery, the writer is no
+  // longer allowed, a run started, a newer delivery replaced this one, or
+  // (with an expected revision) another write moved the set on.
+  const tookIt = await readHoldingQcTask(db, t, delivery.id);
+  if (tookIt) return refusal(409, "review_in_progress", { task_id: tookIt.id });
+  const allowed = await db.get<{ ok: number }>(sql`SELECT ${stillAllowed} AS ok`);
+  if (Number(allowed?.ok ?? 0) !== 1) return refusal(403, ACCESS_CHANGED);
   if (!(await stillOpen(db, t, volumeId, deps.now()))) return refusal(409, "run_started", { volume_id: volumeId });
+  const awaited = await awaitingRetake(db, t, delivery.id, body, records, true);
+  if (awaited) return awaited;
   // Read again: another request may have decided an opening being cleared.
   const fetchedSince = await sentDecisions(db, t, delivery.id, await readClearedRevisions(db, t, delivery.id, clearing));
   if (fetchedSince.length > 0) return decisionSent(fetchedSince);
@@ -987,64 +1465,6 @@ export async function recordDecisionsAction(
 }
 
 // ---------------------------------------------------------------------------
-// Assigning the reviewer
-// ---------------------------------------------------------------------------
-
-export const reviewerBodySchema = z.object({ reviewerId: z.string().min(1).max(MAX_FIELD_CHARS).nullable() }).strict();
-
-export async function assignReviewerAction(
-  deps: CaptureQcDeps,
-  request: Request,
-  volumeId: string,
-  tenant: Tenant,
-  user: User,
-): Promise<Response> {
-  if (request.method !== "POST") return new Response(null, { status: 405, headers: { Allow: "POST" } });
-  const { db } = deps;
-  const t = tenant.id;
-  if (!(await isQcWorker(db, tenant, user))) throw new Response(null, { status: 403 });
-
-  const volume = await readVolume(db, t, volumeId);
-  if (!volume) return refusal(404, "volume_not_found");
-  const read = await readJsonBody(request, 4096);
-  if (!read.ok) return read.response;
-  const parsed = reviewerBodySchema.safeParse(read.value);
-  if (!parsed.success) return refusal(400, "invalid_request", { detail: pathsOf(parsed.error.issues) });
-  const { reviewerId } = parsed.data;
-
-  if (!(await readCurrentDelivery(db, t, volumeId))) return refusal(409, "no_capture_delivery", { volume_id: volumeId });
-
-  if (reviewerId === null) {
-    await db
-      .delete(captureQcReviewers)
-      .where(and(eq(captureQcReviewers.tenantId, t), eq(captureQcReviewers.pipelineVolumeId, volumeId)));
-    return json(200, { reviewerId: null });
-  }
-
-  // A user of the tenant, or one with a membership in its federation.
-  const memberOfFederation =
-    tenant.federationId === null || tenant.federationId === undefined
-      ? sql`0`
-      : sql`EXISTS (SELECT 1 FROM federation_memberships m WHERE m.user_id = ${users.id} AND m.federation_id = ${tenant.federationId})`;
-  const eligible = await db
-    .select({ id: users.id })
-    .from(users)
-    .where(and(eq(users.id, reviewerId), or(eq(users.tenantId, t), memberOfFederation)))
-    .get();
-  if (!eligible) return refusal(422, "reviewer_not_eligible", { reviewer_id: reviewerId });
-
-  const now = deps.now();
-  await db
-    .insert(captureQcReviewers)
-    .values({ tenantId: t, pipelineVolumeId: volumeId, reviewerId, assignedBy: user.id, assignedAt: now })
-    .onConflictDoUpdate({
-      target: [captureQcReviewers.tenantId, captureQcReviewers.pipelineVolumeId],
-      set: { reviewerId, assignedBy: user.id, assignedAt: now },
-    });
-  return json(200, { reviewerId });
-}
-
-// ---------------------------------------------------------------------------
 // The decisions endpoint
 // ---------------------------------------------------------------------------
 
@@ -1052,6 +1472,17 @@ export interface DecisionsAnswer {
   decisionsId: string;
   decidedAt: string;
   manifestId: string;
+  /** For a handover at 1.9 or later: the delivery's sent missing-opening requests (§10.4). */
+  requests?: Array<{
+    requestId: string;
+    kind: "missing_opening";
+    afterRecordId: number;
+    count: number | null;
+    expected: string | null;
+    note: string;
+    requestedBy: string;
+    requestedAt: string;
+  }>;
   records: Array<{
     captuaRecordId: number;
     decision: string;
@@ -1082,7 +1513,7 @@ export async function handleVolumeDecisions(deps: CaptureLinkDeps, request: Requ
     ref.length > MAX_FIELD_CHARS
       ? undefined
       : await db
-          .select({ id: captureDeliveries.id })
+          .select({ id: captureDeliveries.id, contractMinor: captureDeliveries.contractMinor })
           .from(captureDeliveries)
           .where(
             and(
@@ -1096,8 +1527,7 @@ export async function handleVolumeDecisions(deps: CaptureLinkDeps, request: Requ
 
   // One batch, so the set, its decisions and its rotations agree, and
   // the fetch recorded is of the set as answered.
-  const now = deps.now();
-  const [sets, decisions, rotations] = await db.batch([
+  const [sets, decisions, rotations, , requests] = await db.batch([
     db
       .select({ decisionsId: captureQcSets.decisionsId, decidedAt: captureQcSets.decidedAt })
       .from(captureQcSets)
@@ -1128,12 +1558,31 @@ export async function handleVolumeDecisions(deps: CaptureLinkDeps, request: Requ
     rawBatchItem(
       db,
       sql`INSERT INTO capture_qc_fetches (tenant_id, delivery_id, decisions_id, set_revision, first_fetched_at, last_fetched_at)
-        SELECT fs.tenant_id, fs.delivery_id, fs.decisions_id, fs.revision, ${now}, ${now}
+        SELECT fs.tenant_id, fs.delivery_id, fs.decisions_id, fs.revision, ${databaseNowSql}, ${databaseNowSql}
         FROM capture_qc_sets fs
         WHERE fs.tenant_id = ${t} AND fs.delivery_id = ${delivery.id}
         ON CONFLICT (tenant_id, decisions_id) DO UPDATE SET
           last_fetched_at = MAX(capture_qc_fetches.last_fetched_at, excluded.last_fetched_at)`,
     ),
+    db
+      .select({
+        id: captureQcRequests.id,
+        afterRecordId: captureQcRequests.afterRecordId,
+        count: captureQcRequests.count,
+        expected: captureQcRequests.expected,
+        note: captureQcRequests.note,
+        requestedByName: captureQcRequests.requestedByName,
+        requestedAt: captureQcRequests.requestedAt,
+      })
+      .from(captureQcRequests)
+      .where(
+        and(
+          eq(captureQcRequests.tenantId, t),
+          eq(captureQcRequests.deliveryId, delivery.id),
+          isNotNull(captureQcRequests.sentAt),
+        ),
+      )
+      .orderBy(asc(captureQcRequests.requestedAt), asc(captureQcRequests.id)),
   ]);
   // A set whose decisions were all cleared is answered with no records.
   const set = sets[0];
@@ -1153,14 +1602,36 @@ export async function handleVolumeDecisions(deps: CaptureLinkDeps, request: Requ
       captuaRecordId: d.captuaRecordId,
       decision: d.decision,
       ...(d.decision === "rejected" && d.reason !== null ? { reason: d.reason } : {}),
-      ...(d.decision === "rejected" && d.side !== null ? { side: d.side } : {}),
+      ...((d.decision === "rejected" || d.decision === "missing_page") && d.side !== null ? { side: d.side } : {}),
       ...(d.note !== null ? { note: d.note } : {}),
       decidedBy: d.decidedByName,
       decidedAt: iso(d.decidedAt),
       rotations: rotationsOf.get(d.captuaRecordId) ?? [],
     })),
+    ...(delivery.contractMinor !== null && delivery.contractMinor >= MISSING_PAGES_MINOR
+      ? {
+          requests: requests.map((q) => ({
+            requestId: q.id,
+            kind: "missing_opening" as const,
+            afterRecordId: q.afterRecordId,
+            count: q.count,
+            expected: q.expected,
+            note: q.note,
+            requestedBy: q.requestedByName,
+            requestedAt: iso(q.requestedAt),
+          })),
+        }
+      : {}),
   };
   return json(200, answer);
 }
 
-// @version v0.9.0
+/** Whether a failed batch broke the set's cap on the bytes of its notes (`capture_qc_sets.notes_bytes`). */
+export function refusedByNotesCap(err: unknown): boolean {
+  for (let e: unknown = err, depth = 0; e instanceof Error && depth <= 5; e = (e as { cause?: unknown }).cause, depth += 1) {
+    if (/CHECK constraint failed/i.test(e.message) && /notes_bytes/.test(e.message)) return true;
+  }
+  return false;
+}
+
+// @version v0.12.0

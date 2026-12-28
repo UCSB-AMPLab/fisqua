@@ -12,7 +12,9 @@
  * path writes the volume, its pages, the delivery and its images, and
  * supersedes the volume's older delivery, carrying over the approvals
  * of the openings whose images did not change (`carry.server.ts`),
- * whichever route the manifest came by, under the same guards.
+ * whichever route the manifest came by, under the same guards. The
+ * delivery keeps the manifest's contract minor version
+ * (`contract_minor`), as one sent over the link does.
  *
  * `fileDeliveryId` names a volume's delivery. A file with one volume
  * uses the manifest's id, as the link does. A file may carry several
@@ -55,7 +57,7 @@
  * has; what can still pass the limit is the delivery row itself, when
  * its packed records and notes do.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
 import { drizzle } from "drizzle-orm/d1";
@@ -77,6 +79,7 @@ import {
   openingIdsOf,
   rejectedRecordCount,
   reorderNotes,
+  minorVersionOf,
   type CaptureManifest,
   type PlannedVolume,
 } from "./manifest";
@@ -211,6 +214,7 @@ export async function fileRegistrationSql(input: FileRegistrationInput): Promise
   );
   const items = buildRegistrationStatements(builder(), {
     tenantId: input.tenantId,
+    contractMinor: minorVersionOf(manifest.version),
     route: "file",
     scannerId: null,
     manifestId: deliveryId,
@@ -243,4 +247,4 @@ export async function fileRegistrationSql(input: FileRegistrationInput): Promise
   return { deliveryId, statements };
 }
 
-// @version v0.9.0
+// @version v0.12.0

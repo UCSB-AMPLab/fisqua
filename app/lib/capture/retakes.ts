@@ -42,10 +42,11 @@
  * after a fetch (another reason, a new note) carries a later revision and
  * is requested again until the unit fetches it.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
 import type { CaptureQcDecision } from "../validation/enums";
+import { decisionClass } from "../qc-problems";
 
 export const RETAKE_STATES = ["requested", "sent", "replaced", "missing"] as const;
 export type RetakeState = (typeof RETAKE_STATES)[number];
@@ -112,14 +113,14 @@ export function retakeStateOf(input: RetakeInput): RetakeStanding | null {
   const { current, earlier } = input;
   if (input.excludedNow) return null;
   if (!input.inCurrent) {
-    return earlier?.decision === "rejected" ? { state: "missing", sentAt: null, fromEarlier: true } : null;
+    return decisionClass(earlier?.decision) === "rejected" ? { state: "missing", sentAt: null, fromEarlier: true } : null;
   }
   if (current !== null) {
-    return current.decision === "rejected" ? sending(current.setRevision, input.currentFetches, false) : null;
+    return decisionClass(current.decision) === "rejected" ? sending(current.setRevision, input.currentFetches, false) : null;
   }
-  if (earlier?.decision !== "rejected") return null;
+  if (!earlier || decisionClass(earlier.decision) !== "rejected") return null;
   if (earlier.sameImages) return sending(earlier.setRevision, earlier.fetches, true);
   return { state: "replaced", sentAt: null, fromEarlier: true };
 }
 
-// @version v0.9.0
+// @version v0.12.0

@@ -11,8 +11,6 @@
  *     while focus is in an input, a select, a textarea or editable
  *     text, every shortcut ignored while a modal is open, and plain
  *     keys ignored with Ctrl, Cmd or Alt held;
- *   - the reject form: a reason is needed, Other needs a note, and an
- *     opening with two images needs the image to retake;
  *   - an opening's entry for the decisions route: none while undecided,
  *     its rotations by capture id and role, a reason and a side only on
  *     a rejection, and two states with different sides told apart; a
@@ -54,8 +52,9 @@
  *
  * Every value here is a test value.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
+import { decisionClass } from "../../app/lib/qc-problems";
 import { describe, it, expect, vi } from "vitest";
 import {
   ACTIONS_MIN_WIDTH,
@@ -71,9 +70,9 @@ import {
   dropFromHistory,
   overlayEntries,
   blocksNavigation,
+  VIEW_MODES,
   hasUnsavedWork,
   canApply,
-  canSubmitReject,
   clampZoom,
   COLUMN_GAP,
   COLUMN_PADDING,
@@ -86,7 +85,6 @@ import {
   layoutRows,
   MARGIN_LEFT,
   MARGIN_RIGHT,
-  MAX_NOTE_CHARS,
   mountedRange,
   openingBox,
   PAIR_GAP,
@@ -201,25 +199,6 @@ describe("keyboard shortcuts", () => {
   });
 });
 
-describe("the reject form", () => {
-  it("needs a reason, and a note for Other", () => {
-    expect(canSubmitReject(null, "")).toBe(false);
-    expect(canSubmitReject("blur", "")).toBe(true);
-    expect(canSubmitReject("other", "")).toBe(false);
-    expect(canSubmitReject("other", "   ")).toBe(false);
-    expect(canSubmitReject("other", "Torn corner")).toBe(true);
-    expect(canSubmitReject("glare", "x".repeat(MAX_NOTE_CHARS + 1))).toBe(false);
-  });
-
-  it("needs the image to retake on an opening with two images, and nothing more on one", () => {
-    expect(canSubmitReject("blur", "", true, null)).toBe(false);
-    expect(canSubmitReject("blur", "", true, "left")).toBe(true);
-    expect(canSubmitReject(null, "", true, "both")).toBe(false);
-    expect(canSubmitReject("other", "", true, "right")).toBe(false);
-    expect(canSubmitReject("blur", "", false, null)).toBe(true);
-  });
-});
-
 describe("decisions, rotations and undo", () => {
   it("turns a quarter clockwise and names the turn", () => {
     expect([0, 1, 2, 3].map(turnClockwise)).toEqual([1, 2, 3, 0]);
@@ -250,6 +229,14 @@ describe("decisions, rotations and undo", () => {
     });
   });
 
+  it("sends a missing page with its side and problem and no rotation", () => {
+    const o = opening(1, 1);
+    expect(
+      entryFor(o, { decision: { ...EXCLUDED, decision: "missing_page", side: "right", problem: "missing" }, turns: { "right:cap-1": 1 } }),
+    ).toEqual({ captuaRecordId: 1, decision: "missing_page", side: "right", problem: "missing", rotations: [] });
+    expect(entryFor(o, { decision: { ...APPROVED, problem: "blank" }, turns: {} })).toMatchObject({ decision: "approved", problem: "blank" });
+  });
+
   it("sends an exclusion with no reason, side or rotation, and its note when it has one", () => {
     const o = opening(1, 1);
     expect(entryFor(o, { decision: EXCLUDED, turns: { "right:cap-1": 1 } })).toEqual({
@@ -263,7 +250,7 @@ describe("decisions, rotations and undo", () => {
       note: "Test shot",
       rotations: [],
     });
-    expect(stateFromEntry({ captuaRecordId: 1, decision: "excluded", rotations: [] })).toEqual({ decision: EXCLUDED, turns: {} });
+    expect(stateFromEntry({ captuaRecordId: 1, decision: "excluded", rotations: [] })).toEqual({ decision: { ...EXCLUDED, problem: null }, turns: {} });
   });
 
   it("holds a pair's rejection recorded without a side as both, and sends it so when rotated", () => {
@@ -445,6 +432,19 @@ describe("decisions, rotations and undo", () => {
     expect([...filterIds(list, states, "excluded")]).toEqual([4]);
     expect([...filterIds(list, states, "all")]).toEqual([1, 2, 3, 4]);
   });
+
+  it("files a missing page under Rejected", () => {
+    const MISSING = { decision: "missing_page" as const, reason: null, side: "left" as const, note: null, problem: "missing" as const, decidedBy: null, decidedAt: null };
+    const list = [opening(1, 1), opening(2, 2)];
+    const states = new Map<number, OpeningState>([
+      [1, { decision: MISSING, turns: {} }],
+      [2, { decision: APPROVED, turns: {} }],
+    ]);
+    expect([...filterIds(list, states, "rejected")]).toEqual([1]);
+    expect([...filterIds(list, states, "undecided")]).toEqual([]);
+    expect(decisionClass("missing_page")).toBe("rejected");
+    expect(decisionClass(null)).toBe("undecided");
+  });
 });
 
 describe("the screen and the server", () => {
@@ -625,6 +625,14 @@ describe("unsaved work", () => {
     expect(blocksNavigation(true, here, { pathname: "/admin/capture/qc" })).toBe(true);
     expect(blocksNavigation(true, here, { pathname: "/admin/capture/qc/v-1" })).toBe(false);
     expect(blocksNavigation(false, here, { pathname: "/admin/capture/qc" })).toBe(false);
+    // The capture review and the page check share an address: from one to the other is leaving.
+    const at = (search: string) => ({ ...here, search });
+    expect(blocksNavigation(true, at("?opening=3"), at("?view=check"))).toBe(true);
+    expect(blocksNavigation(true, at("?view=check&page=2"), at(""))).toBe(true);
+    expect(blocksNavigation(true, at("?view=check&page=2"), at("?view=check&show=all"))).toBe(false);
+    expect(blocksNavigation(true, at("?opening=3"), at("?opening=4"))).toBe(false);
+    // The layouts of capture QC are within it.
+    for (const mode of VIEW_MODES) expect(blocksNavigation(true, at("?opening=3"), at(`?opening=3&view=${mode}`))).toBe(false);
   });
 });
 
@@ -699,4 +707,4 @@ describe("layout and windowing", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.12.0

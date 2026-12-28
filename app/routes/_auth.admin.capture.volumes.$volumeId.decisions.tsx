@@ -19,7 +19,11 @@
  * A tenant without the digitization capability gets a bare 404 first.
  * GET answers 405.
  *
- * @version v0.9.0
+ * A confined volunteer reaches it only while their open capture QC
+ * review covers the volume's current delivery
+ * (`requireVolunteerCaptureAccess`; 404 otherwise).
+ *
+ * @version v0.12.0
  */
 import type { Route } from "./+types/_auth.admin.capture.volumes.$volumeId.decisions";
 import { grantContext, impersonationContext, tenantContext, userContext } from "../context";
@@ -35,6 +39,8 @@ export async function action({ request, context, params }: Route.ActionArgs) {
   const user = context.get(userContext);
   const { drizzle } = await import("drizzle-orm/d1");
   const { recordDecisionsAction } = await import("~/lib/capture/qc.server");
+  const { requireVolunteerCaptureAccess } = await import("~/lib/volunteer.server");
+  await requireVolunteerCaptureAccess(drizzle(context.cloudflare.env.DB), context, params.volumeId, "work");
   return recordDecisionsAction(
     { db: drizzle(context.cloudflare.env.DB), now: () => Date.now(), newId: () => crypto.randomUUID() },
     request,
@@ -52,4 +58,4 @@ export async function loader() {
   return new Response(null, { status: 405, headers: { Allow: "POST" } });
 }
 
-// @version v0.9.0
+// @version v0.12.0

@@ -13,10 +13,12 @@
  * answers with the state, or refuses it with its problems. A delivery
  * this request registered starts its review run after the answer, in
  * `waitUntil` (`startReviewRun`); a start that is declined or fails is
- * logged by its reason and is left to the Volumes screen. `loader`
+ * logged by its reason and is left to the Volumes screen. Its capture QC
+ * review is filed the same way (`fileQcTask`); a filing that is refused
+ * or fails is logged, and the sweep files it later. `loader`
  * answers GET and HEAD with 405 through the same handler.
  *
- * @version v0.8.0
+ * @version v0.12.0
  */
 import type { Route } from "./+types/api.capture.v1.manifests";
 import { handleManifestDelivery, type CaptureLinkDeps } from "../lib/capture/link.server";
@@ -30,7 +32,7 @@ async function deps(env: Env, waitUntil?: (p: Promise<unknown>) => void): Promis
     now: () => Date.now(),
     newId: () => crypto.randomUUID(),
     onRegistered: waitUntil
-      ? (tenant, deliveryId) =>
+      ? (tenant, deliveryId) => {
           waitUntil(
             (async () => {
               const { reviewRunDepsFor, startReviewRun } = await import("../lib/capture/review-run.server");
@@ -39,7 +41,17 @@ async function deps(env: Env, waitUntil?: (p: Promise<unknown>) => void): Promis
             })().catch((err) => {
               console.error(`review run start failed for ${deliveryId}: ${err instanceof Error ? err.name : "error"}`);
             }),
-          )
+          );
+          waitUntil(
+            (async () => {
+              const { fileQcTask } = await import("../lib/capture/qc-tasks.server");
+              const outcome = await fileQcTask(drizzle(env.DB), tenant, deliveryId, Date.now());
+              if (!outcome.ok) console.log(`capture QC review not filed for ${deliveryId}: ${outcome.reason}`);
+            })().catch((err) => {
+              console.error(`capture QC review filing failed for ${deliveryId}: ${err instanceof Error ? err.name : "error"}`);
+            }),
+          );
+        }
       : undefined,
   };
 }
@@ -53,4 +65,4 @@ export async function loader({ request, context }: Route.LoaderArgs) {
   return handleManifestDelivery(await deps(context.cloudflare.env), request);
 }
 
-// @version v0.8.0
+// @version v0.12.0

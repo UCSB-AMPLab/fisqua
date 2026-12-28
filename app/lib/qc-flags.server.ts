@@ -5,13 +5,23 @@
  * lifecycle: raising a new flag against a page, listing open flags
  * for a volume or entry, resolving a flag with a reason, and joining
  * denormalised reporter / resolver display names. Every mutation is
- * behind a project-role guard; callers pass the guarded user in.
+ * behind a project-role guard; callers pass the guarded user in. A flag
+ * resolved as `retake_requested` also files a retake request
+ * (`retake_requests`), which Retakes lists until it is met or withdrawn;
+ * capture QC, its hold and intake do not read it. A flag's problem codes
+ * are the vocabulary capture QC shares (`qc-problems.ts`): `problem`
+ * holds any of its codes and `problem_type` the six it can hold, `other`
+ * for the rest (migration 0161). Reads give `problem`, falling back to
+ * `problem_type`. A note is required for `other` and for a problem
+ * stored as `other`.
  *
- * @version v0.4.2
+ * @version v0.12.0
  */
 import { eq, and, inArray, sql } from "drizzle-orm";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import { qcFlags, volumes } from "../db/schema";
+import { rawBatchItem } from "./pipeline/callback.server";
+import { flagNoteRequired, flagProblemTypeOf, isQcProblem, type QcProblem } from "./qc-problems";
 
 /**
  * Problem taxonomy for a QC flag.
@@ -21,7 +31,8 @@ import { qcFlags, volumes } from "../db/schema";
  * - `out_of_order` — page in the wrong position
  * - `missing` — gap in numbering; an expected page isn't there
  * - `blank` — intentionally blank page (informational)
- * - `other` — catch-all; `description` is required
+ * - `other` — catch-all; `description` is required (for this one only,
+ *   as in capture QC)
  */
 export type QcProblemType =
   | "damaged"
@@ -64,12 +75,17 @@ export async function createQcFlag(
  volumeId: string;
  pageId: string;
  reportedBy: string;
- problemType: QcProblemType;
+ problem: QcProblem;
  description: string;
   }
 ): Promise<{ id: string }> {
-  if (!data.description.trim()) {
- throw new Response("description is required", { status: 400 });
+  // A note is required for `other`, and for a problem stored as `other`
+  // (`flagNoteRequired`).
+  if (!isQcProblem(data.problem)) {
+ throw new Response("invalid problem", { status: 400 });
+  }
+  if (flagNoteRequired(data.problem) && !data.description.trim()) {
+ throw new Response("description is required for this problem", { status: 400 });
   }
 
   const id = crypto.randomUUID();
@@ -92,8 +108,9 @@ export async function createQcFlag(
  volumeId: data.volumeId,
  pageId: data.pageId,
  reportedBy: data.reportedBy,
- problemType: data.problemType,
- description: data.description,
+ problemType: flagProblemTypeOf(data.problem),
+ problem: data.problem,
+ description: data.description.trim(),
  status: "open",
  createdAt: now,
   });
@@ -107,7 +124,10 @@ export async function createQcFlag(
  * The `resolutionAction === 'other'` + empty-note pair is rejected
  * here so the error surfaces as a 400 rather than a DB CHECK failure.
  * The flag is loaded first so we can distinguish 404 (missing) from
- * 409 (already resolved) — the latter is the "two leads race" case.
+ * 409 (already resolved). Two leads may both read it open: the batch
+ * moves only a flag still open, and the resolution that changes no row
+ * is refused with 409 too. `scope`, from the route, limits the flag to
+ * the request's workspace and the volume it was found on.
  *
  * This helper intentionally does NOT perform the leads-only guard —
  * that is the route's responsibility via `requireProjectRole`. Keeping
@@ -120,7 +140,8 @@ export async function resolveQcFlag(
   resolvedBy: string,
   status: Exclude<QcStatus, "open">,
   resolutionAction: QcResolutionAction,
-  resolverNote: string | null
+  resolverNote: string | null,
+  scope: { tenantId: string; volumeId: string } | null = null
 ): Promise<void> {
   if (resolutionAction === "other" && !resolverNote?.trim()) {
  throw new Response(
@@ -129,10 +150,13 @@ export async function resolveQcFlag(
  );
   }
 
+  const where = scope
+ ? and(eq(qcFlags.id, flagId), eq(qcFlags.tenantId, scope.tenantId), eq(qcFlags.volumeId, scope.volumeId))
+ : eq(qcFlags.id, flagId);
   const [flag] = await db
- .select({ id: qcFlags.id, status: qcFlags.status })
+ .select({ id: qcFlags.id, status: qcFlags.status, description: qcFlags.description })
  .from(qcFlags)
- .where(eq(qcFlags.id, flagId))
+ .where(where)
  .limit(1)
  .all();
 
@@ -145,16 +169,35 @@ export async function resolveQcFlag(
   }
 
   const now = Date.now();
-  await db
- .update(qcFlags)
- .set({
- status,
- resolutionAction,
- resolverNote: resolverNote?.trim() ? resolverNote.trim() : null,
- resolvedBy,
- resolvedAt: now,
- })
- .where(eq(qcFlags.id, flagId));
+  const note = resolverNote?.trim() ? resolverNote.trim() : null;
+  const scoped = scope ? sql` AND f.tenant_id = ${scope.tenantId} AND f.volume_id = ${scope.volumeId}` : sql``;
+  const changes = (r: unknown) => (r as { meta?: { changes?: number } }).meta?.changes ?? 0;
+
+  // The transition lands only on a flag still open, inside the batch; a
+  // second resolution that read the flag open too changes nothing and
+  // is refused (409). A retake request is filed first, under its own id,
+  // only while the flag is open, and the flag's transition then requires
+  // that request: the request belongs to the resolution that filed it.
+  // Its note is the resolver's, else the flag's own.
+  const requestId = crypto.randomUUID();
+  const requestNote = note ?? (flag.description.trim() || null);
+  const items = [
+ ...(resolutionAction === "retake_requested"
+ ? [
+ rawBatchItem(db, sql`INSERT INTO retake_requests (id, tenant_id, volume_id, page_id, qc_flag_id, problem, note, requested_by, requested_at, state)
+ SELECT ${requestId}, f.tenant_id, f.volume_id, f.page_id, f.id, COALESCE(f.problem, f.problem_type), ${requestNote}, ${resolvedBy}, ${now}, 'open'
+ FROM qc_flags f WHERE f.id = ${flagId} AND f.status = 'open'${scoped}`),
+ ]
+ : []),
+ rawBatchItem(db, sql`UPDATE qc_flags SET status = ${status}, resolution_action = ${resolutionAction}, resolver_note = ${note},
+ resolved_by = ${resolvedBy}, resolved_at = ${now}
+ WHERE id = ${flagId} AND status = 'open'${scope ? sql` AND tenant_id = ${scope.tenantId} AND volume_id = ${scope.volumeId}` : sql``}
+ ${resolutionAction === "retake_requested" ? sql`AND EXISTS (SELECT 1 FROM retake_requests r WHERE r.id = ${requestId})` : sql``}`),
+  ];
+  const results = await db.batch(items as [any, ...any[]]);
+  if (changes(results[results.length - 1]) === 0) {
+ throw new Response("QC flag is already resolved", { status: 409 });
+  }
 }
 
 /**
@@ -171,6 +214,7 @@ export async function getOpenQcFlags(
  id: qcFlags.id,
  pageId: qcFlags.pageId,
  problemType: qcFlags.problemType,
+ problem: sql<QcProblem>`COALESCE(${qcFlags.problem}, ${qcFlags.problemType})`,
  description: qcFlags.description,
  reportedBy: qcFlags.reportedBy,
  createdAt: qcFlags.createdAt,
@@ -210,11 +254,12 @@ export async function getQcFlagsForVolume(
 ) {
   const statuses = opts.statuses ?? ["open", "resolved", "wontfix"];
   return db
- .select()
- .from(qcFlags)
- .where(
- and(eq(qcFlags.volumeId, volumeId), inArray(qcFlags.status, statuses))
- )
- .all();
+  .select()
+  .from(qcFlags)
+  .where(
+  and(eq(qcFlags.volumeId, volumeId), inArray(qcFlags.status, statuses))
+  )
+  .all()
+  .then((rows) => rows.map((r) => ({ ...r, problem: (r.problem ?? r.problemType) as QcProblem })));
 }
 

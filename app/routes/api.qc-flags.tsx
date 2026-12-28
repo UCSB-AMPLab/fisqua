@@ -5,9 +5,12 @@
  * raises a new QC flag against a page; PATCH resolves an open flag.
  * Both routes are behind the project-role guard, and the PATCH
  * additionally enforces the lead-only resolver rule. GET lists open
- * flags for the requested volume or entry.
+ * flags for the requested volume or entry. For a volunteer, each branch
+ * also checks, on the volume it has resolved (the query's volume, the
+ * page's, the flag's), that one of their tasks covers it
+ * (`requireVolunteerTaskAccess`).
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { userContext, tenantContext } from "../context";
 import { requireCapability } from "../lib/tenant";
@@ -15,6 +18,7 @@ import { apiErrorToken } from "../lib/api-error.server";
 import type { Route } from "./+types/api.qc-flags";
 import {
   QC_PROBLEM_TYPES,
+  QC_PROBLEMS,
   QC_RESOLUTION_ACTIONS,
   PROJECT_ROLES,
 } from "../lib/validation/enums";
@@ -67,12 +71,14 @@ export async function action({ request, context }: Route.ActionArgs) {
  pageId: z
  .string({ error: "pageId is required" })
  .min(1, "pageId is required"),
+ // Any code of the shared QC vocabulary (`problem`); `problemType`, one
+ // of the six `problem_type` codes, is read when `problem` is absent.
+ problem: z.enum(QC_PROBLEMS, { error: "invalid problem" }).optional(),
  problemType: z.enum(ALLOWED_PROBLEM_TYPES, {
  error: "invalid problemType",
- }),
- description: z
- .string({ error: "description is required" })
- .min(1, "description is required"),
+ }).optional(),
+ // A note is required for `other` only (`createQcFlag`).
+ description: z.string().max(2000).default(""),
  });
 
  const parsed = CreateFlagSchema.safeParse(body);
@@ -83,7 +89,11 @@ export async function action({ request, context }: Route.ActionArgs) {
  );
  }
 
- const { volumeId, pageId, problemType, description } = parsed.data;
+ const { volumeId, pageId, description } = parsed.data;
+ const problem = parsed.data.problem ?? parsed.data.problemType;
+ if (!problem) {
+ return Response.json({ error: "problem is required" }, { status: 400 });
+ }
 
  try {
  // Access guard — any project member can raise a flag.
@@ -100,6 +110,8 @@ export async function action({ request, context }: Route.ActionArgs) {
  { status: 400 }
  );
  }
+ const { requireVolunteerTaskAccess } = await import("../lib/volunteer.server");
+ await requireVolunteerTaskAccess(db, context, [{ type: "volume", id: volume.id, needed: "read" }]);
 
  // `requirePageAccess` has already checked the caller's role on the
       // volume through its holding projects (non-members get a 403
@@ -109,7 +121,7 @@ export async function action({ request, context }: Route.ActionArgs) {
  volumeId,
  pageId,
  reportedBy: user.id,
- problemType,
+ problem,
  description,
  });
 
@@ -131,7 +143,7 @@ export async function action({ request, context }: Route.ActionArgs) {
  pageId,
  pageLabel,
  flagId: result.id,
- problemType,
+ problemType: problem,
  }),
  });
 
@@ -204,14 +216,19 @@ export async function action({ request, context }: Route.ActionArgs) {
         user.isAdmin
       );
       const volume = { id: flag.volumeId, projectId: volumeProjectId };
+      const { requireVolunteerTaskAccess } = await import("../lib/volunteer.server");
+      await requireVolunteerTaskAccess(db, context, [{ type: "volume", id: flag.volumeId, needed: "read" }]);
 
+ // A 409 from a resolution another lead landed first is thrown before
+ // anything is logged.
  await resolveQcFlag(
  db,
  flagId,
  user.id,
  status,
  resolutionAction,
- resolverNote ?? null
+ resolverNote ?? null,
+ { tenantId: tenant.id, volumeId: flag.volumeId }
  );
 
  const [pageRow] = await db
@@ -299,6 +316,8 @@ export async function loader({ request, context }: Route.LoaderArgs) {
       user.isAdmin
     );
 
+ const { requireVolunteerTaskAccess } = await import("../lib/volunteer.server");
+ await requireVolunteerTaskAccess(db, context, [{ type: "volume", id: volumeId, needed: "read" }]);
  const flags = await getQcFlagsForVolume(db, volumeId, { statuses });
  return Response.json({ flags });
   } catch (err) {
@@ -311,4 +330,4 @@ export async function loader({ request, context }: Route.LoaderArgs) {
   }
 }
 
-// @version v0.10.0
+// @version v0.12.0

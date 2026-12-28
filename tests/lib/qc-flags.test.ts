@@ -16,7 +16,7 @@
  * and the cascade against the comment thread (comments attached
  * to a flag survive resolution; only the flag's status changes).
  *
- * @version v0.3.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -180,7 +180,7 @@ describe("createQcFlag ()", () => {
       volumeId,
       pageId: pageAId,
       reportedBy: reporterId,
-      problemType: "damaged",
+      problem: "damaged",
       description: "torn corner",
     });
 
@@ -202,7 +202,7 @@ describe("createQcFlag ()", () => {
     expect(row.reportedBy).toBe(reporterId);
   });
 
-  it("throws a 400 Response when description is empty", async () => {
+  it("requires a description for other only, as capture QC requires a note", async () => {
     const { reporterId, volumeId, pageAId } = await seedFixture(db);
 
     await expectResponseStatus(
@@ -211,11 +211,20 @@ describe("createQcFlag ()", () => {
           volumeId,
           pageId: pageAId,
           reportedBy: reporterId,
-          problemType: "damaged",
+          problem: "other",
           description: "   ",
         }),
       400
     );
+    const { id } = await createQcFlag(db, {
+      volumeId,
+      pageId: pageAId,
+      reportedBy: reporterId,
+      problem: "damaged",
+      description: "   ",
+    });
+    const [row] = await db.select().from(schema.qcFlags).where(eq(schema.qcFlags.id, id)).all();
+    expect(row.description).toBe("");
   });
 
   it("accepts problemType='other' when description is non-empty", async () => {
@@ -225,7 +234,7 @@ describe("createQcFlag ()", () => {
       volumeId,
       pageId: pageAId,
       reportedBy: reporterId,
-      problemType: "other",
+      problem: "other",
       description: "see notes: image skew beyond tooling threshold",
     });
 
@@ -258,7 +267,7 @@ describe("resolveQcFlag ()", () => {
       volumeId,
       pageId: pageAId,
       reportedBy: reporterId,
-      problemType: "damaged",
+      problem: "damaged",
       description: "faded text",
     });
 
@@ -284,7 +293,7 @@ describe("resolveQcFlag ()", () => {
       volumeId,
       pageId: pageAId,
       reportedBy: reporterId,
-      problemType: "damaged",
+      problem: "damaged",
       description: "ink bleed",
     });
 
@@ -302,7 +311,7 @@ describe("resolveQcFlag ()", () => {
       volumeId,
       pageId: pageAId,
       reportedBy: reporterId,
-      problemType: "damaged",
+      problem: "damaged",
       description: "blur",
     });
 
@@ -349,7 +358,7 @@ describe("resolveQcFlag ()", () => {
       volumeId,
       pageId: pageAId,
       reportedBy: reporterId,
-      problemType: "damaged",
+      problem: "damaged",
       description: "stain",
     });
 
@@ -396,21 +405,21 @@ describe("getOpenQcFlags / getOpenQcFlagCount / getQcFlagsForVolume ()", () => {
       volumeId,
       pageId: pageAId,
       reportedBy: reporterId,
-      problemType: "damaged",
+      problem: "damaged",
       description: "one",
     });
     await createQcFlag(db, {
       volumeId,
       pageId: pageBId,
       reportedBy: reporterId,
-      problemType: "blank",
+      problem: "blank",
       description: "two",
     });
     const { id: toResolve } = await createQcFlag(db, {
       volumeId,
       pageId: pageBId,
       reportedBy: reporterId,
-      problemType: "repeated",
+      problem: "repeated",
       description: "three -- will be resolved",
     });
     await resolveQcFlag(
@@ -427,7 +436,7 @@ describe("getOpenQcFlags / getOpenQcFlagCount / getQcFlagsForVolume ()", () => {
       volumeId: otherVolumeId,
       pageId: otherPageId,
       reportedBy: reporterId,
-      problemType: "damaged",
+      problem: "damaged",
       description: "other volume, open",
     });
 
@@ -447,14 +456,14 @@ describe("getOpenQcFlags / getOpenQcFlagCount / getQcFlagsForVolume ()", () => {
       volumeId,
       pageId: pageAId,
       reportedBy: reporterId,
-      problemType: "damaged",
+      problem: "damaged",
       description: "open flag",
     });
     const { id: resolvedId } = await createQcFlag(db, {
       volumeId,
       pageId: pageBId,
       reportedBy: reporterId,
-      problemType: "blank",
+      problem: "blank",
       description: "will resolve",
     });
     await resolveQcFlag(

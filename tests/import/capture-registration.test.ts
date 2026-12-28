@@ -12,7 +12,8 @@
  * capture QC's (0094), the delivery route (0095), the retake's
  * carried approvals and fetches (0100), the image's rotation (0109) and
  * the delivery's rejected records (0110), behind stand-ins
- * for the tables they reference. Nothing here
+ * for the tables they reference and for the task tables, with the
+ * reopening's column (0163). Nothing here
  * reaches D1, B2 or a shell.
  *
  *   - the manifest: a valid one parses, at any version `1.N` from 1.1; a
@@ -56,8 +57,10 @@
  *     and the link's answer, and a 1.12 volume's calibration shots and
  *     statement beside its images, a shot missing from the bucket setting
  *     the volume aside as `calibration-object`; a newer manifest
- *     supersedes it, noting `sequence-reordered` when its records keep
- *     the registered delivery's ids in another relative order; a
+ *     supersedes it, withdrawing the earlier delivery's open capture QC
+ *     review in the same file, and noting `sequence-reordered` when its
+ *     records keep the registered delivery's ids in another relative
+ *     order; a
  *     replacement whose only record is an open placeholder registered and
  *     verified against the pages and expected count the volume keeps, its
  *     revision raised, and a lost page or an unapplied file still stopping
@@ -87,7 +90,7 @@
  * Every value here is a test value: no real tenant, bucket, endpoint,
  * reference code or digest.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { describe, it, expect } from "vitest";
 import { createHash } from "node:crypto";
@@ -250,7 +253,7 @@ function calibrationShot(stem: string, c: number, from: string): Json {
 const migration = (name: string) =>
   readFileSync(fileURLToPath(new URL(`../../drizzle/${name}`, import.meta.url)), "utf8");
 
-/** SQLite with the 0082, 0092 to 0095, 0100, 0109 and 0110 tables, behind stand-ins for the tables they reference. */
+/** SQLite with the 0082, 0092 to 0095, 0100, 0109 and 0110 tables and 0160's contract column, behind stand-ins for the tables they reference. */
 function database(): DatabaseSync {
   const db = new DatabaseSync(":memory:");
   db.exec("PRAGMA foreign_keys = ON");
@@ -268,17 +271,46 @@ function database(): DatabaseSync {
   db.exec("CREATE TABLE federation_memberships (id TEXT PRIMARY KEY NOT NULL, user_id TEXT, federation_id TEXT, role TEXT)");
   db.exec(
     "CREATE TABLE descriptions (id TEXT PRIMARY KEY NOT NULL, tenant_id TEXT NOT NULL REFERENCES tenants(id), " +
-      "reference_code TEXT NOT NULL, UNIQUE (tenant_id, reference_code))",
+      "parent_id TEXT, reference_code TEXT NOT NULL, UNIQUE (tenant_id, reference_code))",
   );
+  db.exec("CREATE TABLE pipeline_recipe_declarations (id TEXT PRIMARY KEY NOT NULL, tenant_id TEXT NOT NULL, scope_description_id TEXT NOT NULL)");
   db.exec(
     "CREATE TABLE pipeline_runs (id TEXT PRIMARY KEY NOT NULL, tenant_id TEXT NOT NULL, " +
       "token_revoked_at INTEGER, token_expires_at INTEGER NOT NULL)",
   );
   db.exec(
     "CREATE TABLE pipeline_run_volumes (id TEXT PRIMARY KEY NOT NULL, tenant_id TEXT NOT NULL, " +
-      "pipeline_volume_id TEXT NOT NULL)",
+      "pipeline_volume_id TEXT NOT NULL, created_at INTEGER NOT NULL DEFAULT 0)",
+  );
+  // The task tables, with the columns the registration's withdrawal of a
+  // replaced delivery's capture QC review reads and writes.
+  db.exec("CREATE TABLE pipeline_publications (id TEXT PRIMARY KEY NOT NULL, tenant_id TEXT NOT NULL, status TEXT NOT NULL, superseded_at INTEGER)");
+  db.exec(
+    "CREATE TABLE pipeline_published_pages (tenant_id TEXT NOT NULL, pipeline_volume_id TEXT NOT NULL, publication_id TEXT NOT NULL, " +
+      "seq INTEGER NOT NULL, captua_record_id INTEGER NOT NULL, role TEXT NOT NULL)",
+  );
+  db.exec(
+    "CREATE TABLE tasks (id TEXT PRIMARY KEY NOT NULL, tenant_id TEXT NOT NULL, kind TEXT NOT NULL, subject_type TEXT NOT NULL, " +
+      "subject_id TEXT NOT NULL, state TEXT NOT NULL, closed_at INTEGER, write_id TEXT NOT NULL, updated_at INTEGER NOT NULL)",
+  );
+  db.exec(
+    "CREATE TABLE task_events (id TEXT PRIMARY KEY NOT NULL, task_id TEXT NOT NULL REFERENCES tasks(id), event TEXT NOT NULL, " +
+      "actor_user_id TEXT, actor_label TEXT, named_user_id TEXT, from_state TEXT, to_state TEXT, note TEXT, result TEXT, created_at INTEGER NOT NULL)",
+  );
+  db.exec(
+    "CREATE TABLE capture_qc_drafts (tenant_id TEXT NOT NULL, delivery_id TEXT NOT NULL, captua_record_id INTEGER NOT NULL, " +
+      "PRIMARY KEY (tenant_id, delivery_id, captua_record_id))",
+  );
+  db.exec(
+    "CREATE TABLE capture_qc_requests (tenant_id TEXT NOT NULL, id TEXT NOT NULL, delivery_id TEXT NOT NULL, sent_at INTEGER, " +
+      "PRIMARY KEY (tenant_id, id))",
   );
   db.exec(migration("0082_pipeline_recipes_and_volumes.sql"));
+  db.exec("ALTER TABLE pipeline_volumes ADD COLUMN reopened_at INTEGER");
+  db.exec(
+    "CREATE TABLE pipeline_capture_requests (id TEXT PRIMARY KEY NOT NULL, tenant_id TEXT NOT NULL, pipeline_volume_id TEXT NOT NULL, " +
+      "captua_record_id INTEGER NOT NULL, role TEXT NOT NULL, image_sha256 TEXT NOT NULL, state TEXT NOT NULL, closed_at INTEGER)",
+  );
   db.exec(migration("0092_pipeline_page_sha256.sql"));
   db.exec(migration("0093_capture_link.sql"));
   db.exec(migration("0094_capture_qc.sql"));
@@ -290,6 +322,15 @@ function database(): DatabaseSync {
   db.exec(migration("0110_capture_rejected_records.sql"));
   db.exec(migration("0111_capture_qc_excluded.sql"));
   db.exec(migration("0128_capture_calibration_shots.sql"));
+  // From 0160, the decisions rebuild (its `problem` column) and the
+  // delivery's contract version; its other tables reference tables this
+  // database does not stand in for.
+  const m0160 = migration("0160_capture_qc_missing_pages.sql")
+    .split("--> statement-breakpoint")
+    .map((chunk) => chunk.split("\n").filter((line) => !line.trim().startsWith("--")).join("\n").trim())
+    .filter((statement) => statement.length > 0);
+  for (const statement of m0160.slice(0, m0160.findIndex((x) => x.startsWith("CREATE TABLE capture_qc_requests")))) db.exec(statement);
+  db.exec(m0160.find((statement) => statement.startsWith("ALTER TABLE capture_deliveries ADD COLUMN contract_minor"))!);
   db.prepare("INSERT INTO federations (id, slug, status) VALUES (?, 'acme', 'active')").run(FEDERATION_ID);
   db.prepare("INSERT INTO tenants (id, slug, federation_id, status, digitization_enabled) VALUES (?, ?, ?, 'active', 1)").run(
     FAKE_TENANT_ID,
@@ -1091,8 +1132,11 @@ describe("the registration SQL", () => {
     const statements = await statementsFor(m, planned);
     // The new volume: its row, its pages, the supersede, the delivery and
     // its images; the received one: update and delete in place of the row,
-    // and the six that carry a retake's unchanged approvals.
-    expect(statements.length).toBe(5 + 6 + 6);
+    // the six that carry a retake's unchanged approvals, the four that
+    // withdraw the replaced delivery's capture QC review and delete its
+    // drafts and unsent requests, and the one that closes the new captures
+    // asked for before publication.
+    expect(statements.length).toBe(5 + 6 + 6 + 4 + 1);
     for (const sql of statements) {
       const refs = (sql.match(TABLE_REFS) ?? []).length;
       expect(tenantPredicates(sql, FAKE_TENANT_ID), sql).toBeGreaterThanOrEqual(refs);
@@ -1357,6 +1401,8 @@ describe("the capture delivery", () => {
       answer_status: 200,
       superseded_by: null,
       seq: 1,
+      // The manifest's contract minor version (1.1).
+      contract_minor: 1,
       // Records 11, 12 and 14 are openings; 13 was rejected on the unit.
       openings: 3,
       rejected_records: 1,
@@ -1530,12 +1576,27 @@ describe("the capture delivery", () => {
     );
   });
 
-  it("supersedes the volume's earlier delivery when a newer manifest replaces its pages", async () => {
+  it("supersedes the volume's earlier delivery when a newer manifest replaces its pages, withdrawing its open review", async () => {
     const m = manifest([firstVolume()]);
     const w = world(m);
     await apply(m, w);
+    // The first delivery's capture QC review, open, and a closed one beside it.
+    const task = w.db.prepare(
+      "INSERT INTO tasks (id, tenant_id, kind, subject_type, subject_id, state, write_id, updated_at) VALUES (?, ?, 'capture.qc', 'delivery', ?, ?, 'w', 1)",
+    );
+    task.run("task-open", FAKE_TENANT_ID, MANIFEST_ID, "in_progress");
+    task.run("task-done", FAKE_TENANT_ID, MANIFEST_ID, "done");
+    w.db.prepare("INSERT INTO capture_qc_drafts (tenant_id, delivery_id, captua_record_id) VALUES (?, ?, 11)").run(FAKE_TENANT_ID, MANIFEST_ID);
     const retake = manifest([firstVolume()], { id: "4a1d0b63-8e2f-4c9b-8d4f-6b7c8d9e0f1a" });
     const report = await apply(retake, w);
+    expect(w.db.prepare("SELECT id, state FROM tasks ORDER BY id").all()).toEqual([
+      { id: "task-done", state: "done" },
+      { id: "task-open", state: "withdrawn" },
+    ]);
+    expect(w.db.prepare("SELECT task_id, actor_label, from_state, note FROM task_events").all()).toEqual([
+      { task_id: "task-open", actor_label: "Fisqua (bot)", from_state: "in_progress", note: "A newer delivery replaced this one" },
+    ]);
+    expect(w.db.prepare("SELECT COUNT(*) AS n FROM capture_qc_drafts").get()).toEqual({ n: 0 });
     expect(report.volumes[0].action).toBe("replace");
     expect(deliveriesOf(w.db).map((d) => [d.id, d.state, d.superseded_by])).toEqual([
       [MANIFEST_ID, "superseded", "4a1d0b63-8e2f-4c9b-8d4f-6b7c8d9e0f1a"],
@@ -1633,7 +1694,7 @@ describe("the capture delivery", () => {
   it("leaves alone a volume any run has named, as the link does, and records nothing", async () => {
     const db = database();
     seedVolume(db, "pv-ran");
-    db.exec(`INSERT INTO pipeline_run_volumes VALUES ('rv-1', '${FAKE_TENANT_ID}', 'pv-ran')`);
+    db.exec(`INSERT INTO pipeline_run_volumes (id, tenant_id, pipeline_volume_id) VALUES ('rv-1', '${FAKE_TENANT_ID}', 'pv-ran')`);
     const m = manifest([firstVolume()]);
     const w = world(m, { db });
     const report = await apply(m, w);
@@ -1881,4 +1942,4 @@ describe("who acts, and the guards that open the SQL file", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.12.0

@@ -15,7 +15,9 @@
  * marked "not saved yet" while a rotation on an undecided opening waits
  * for its decision; Clear decision, for a decision the unit has not yet
  * fetched (`sentAt` null), which returns the opening to undecided and
- * keeps its rotations as held ones; the reject form, when it is open;
+ * keeps its rotations as held ones; the problem form (`ProblemForm`),
+ * when it is open; the delivery's requests for openings never captured
+ * after the current opening, a draft one with Remove;
  * the opening's history, from its handover to its decision, or to
  * "Decision cleared." once the reviewer cleared it; the keyboard
  * shortcuts; and, at
@@ -41,14 +43,14 @@
  * rail folds to a narrow strip with its Hide panel button; the live
  * region stays.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
+import { decisionClass } from "../../../lib/qc-problems";
 import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { Eraser, PanelRightClose, PanelRightOpen } from "lucide-react";
 import { useFormatters } from "../../../lib/use-formatters";
-import type { CaptureQcReason, CaptureQcSide } from "../../../lib/validation/enums";
 import {
   heldRotation,
   imageKey,
@@ -56,12 +58,13 @@ import {
   rotationWord,
   type OpeningState,
   type ViewerOpening,
+  type ViewerRequest,
 } from "../../../lib/capture/viewer";
 import type { QueueRefusal } from "../../../lib/capture/use-decision-queue";
 import { BADGE_SHAPE } from "../../workflow/status-badge";
 import { CaptureStateBadge, DecisionBar } from "../capture-parts";
 import { decisionKey } from "./opening-row";
-import { RejectForm } from "./reject-form";
+import { ProblemForm, type ProblemDecision, type ProblemRequest } from "./problem-form";
 
 export interface CaptureQcRailProps {
   referenceCode: string;
@@ -83,8 +86,21 @@ export interface CaptureQcRailProps {
   onClear?: () => void;
   /** The reviewer cleared the opening's decision, and it is still undecided. */
   cleared?: boolean;
-  onReject: (reason: CaptureQcReason, note: string | null, side: CaptureQcSide | null) => void;
+  /** Records the problem the reviewer chose, as the decision it becomes. */
+  onDecide: (d: ProblemDecision) => void;
+  /** Requests openings never captured after the current one; without it the request is not offered. */
+  onRequest?: (r: ProblemRequest) => void;
+  /** A request made is waiting to be saved: its button is disabled. */
+  requestPending?: boolean;
   onCancelReject: () => void;
+  /** Whether missing pages and requests can be sent for this handover, and why not. */
+  missing?: { offered: boolean; why: "contract" | "locked" | null };
+  /** The delivery's requests after the current opening. */
+  requests?: ViewerRequest[];
+  /** Why the last request or removal was refused (its error code); null when none was. */
+  requestError?: string | null;
+  /** Removes a draft request; without it the control is not offered. */
+  onClearRequest?: (id: string) => void;
   refusal: QueueRefusal | null;
   /** Sequences of openings another reviewer changed under the reviewer's own work. */
   changedByOther?: number[];
@@ -100,10 +116,14 @@ export function refusalMessageKey(refusal: QueueRefusal | null): string | null {
       return "viewer.error_too_large";
     case "unknown":
       return "viewer.error_unknown";
+    case "access_changed":
+      return "common:access_changed";
     case "refused":
     case "revision_changed":
     case "decision_sent":
       return "viewer.error_refused";
+    case "awaiting_retake":
+      return refusal.clearing ? "viewer.error_awaiting_retake_clear" : "viewer.error_awaiting_retake";
     default:
       return null;
   }
@@ -141,19 +161,19 @@ export function CaptureQcRail(props: CaptureQcRailProps) {
   const decision = state?.decision ?? null;
   const n = opening?.sequence ?? 0;
   const decisionTone =
-    decision?.decision === "approved"
+    decisionClass(decision?.decision) === "approved"
       ? "text-verdigris-deep"
-      : decision?.decision === "rejected"
+      : decisionClass(decision?.decision) === "rejected"
         ? "text-madder-deep"
-        : decision?.decision === "excluded"
+        : decisionClass(decision?.decision) === "excluded"
           ? "text-stone-700"
           : "text-stone-600";
   const lineTone =
-    decision?.decision === "approved"
+    decisionClass(decision?.decision) === "approved"
       ? "bg-verdigris"
-      : decision?.decision === "rejected"
+      : decisionClass(decision?.decision) === "rejected"
         ? "bg-madder"
-        : decision?.decision === "excluded"
+        : decisionClass(decision?.decision) === "excluded"
           ? "bg-stone-500"
           : "bg-stone-400";
 
@@ -234,22 +254,22 @@ export function CaptureQcRail(props: CaptureQcRailProps) {
             </p>
             {decision ? (
               <p className="mt-1 text-xs text-stone-600">
-                {decision.decision === "rejected" && decision.reason ? (
+                {decisionClass(decision.decision) === "rejected" && decision.reason ? (
                   <b className="font-semibold text-madder-deep">{t(`reason.${decision.reason}`)}</b>
                 ) : null}
-                {decision.decision === "rejected" && decision.side ? (
+                {decisionClass(decision.decision) === "rejected" && decision.side ? (
                   <>
                     {decision.reason ? " · " : null}
                     <b className="font-semibold text-madder-deep">{t(`side.${decision.side}`)}</b>
                   </>
                 ) : null}
-                {decision.decision === "rejected" && (decision.reason || decision.side) && decision.decidedBy ? " · " : null}
+                {decisionClass(decision.decision) === "rejected" && (decision.reason || decision.side) && decision.decidedBy ? " · " : null}
                 {decision.decidedBy && decision.decidedAt !== null
                   ? t("viewer.rail.by", { name: decision.decidedBy, date: formatDate(decision.decidedAt) })
                   : null}
               </p>
             ) : null}
-            {decision?.decision === "excluded" ? (
+            {decisionClass(decision?.decision) === "excluded" ? (
               <p className="mt-1 text-xs text-stone-600">{t("viewer.rail.excluded_gloss")}</p>
             ) : null}
             {decision?.note ? <p className="mt-1 font-serif text-sm text-stone-700">{decision.note}</p> : null}
@@ -295,22 +315,62 @@ export function CaptureQcRail(props: CaptureQcRailProps) {
 
             {props.rejectOpen && props.canDecide ? (
               <div className="mt-4 border-t border-stone-200 pt-4">
-                <RejectForm
+                <ProblemForm
                   key={opening.captuaRecordId}
                   n={n}
                   pair={isPair(opening)}
-                  initialSide={decision?.decision === "rejected" ? decision.side : null}
-                  initialReason={decision?.decision === "rejected" ? decision.reason : null}
-                  initialNote={decision?.decision === "rejected" ? decision.note : null}
-                  onSubmit={props.onReject}
+                  published={opening.published}
+                  initial={decision}
+                  missing={props.missing}
+                  onDecide={props.onDecide}
+                  onRequest={props.onRequest}
+                  requestPending={props.requestPending}
                   onCancel={props.onCancelReject}
                 />
               </div>
             ) : null}
 
+            {props.requestError ? (
+              <p role="alert" className="mt-3 rounded-md bg-madder-tint px-3 py-2 text-xs text-madder-deep">
+                {t(
+                  ["contract_too_old", "run_started", "delivery_changed", "missing_page_single_record", "request_id_conflict"].includes(props.requestError)
+                    ? `viewer.request_refused.${props.requestError}`
+                    : "viewer.request_refused.other",
+                )}
+              </p>
+            ) : null}
+
+            {(props.requests ?? []).length > 0 ? (
+              <div className="mt-4">
+                <Eyebrow>{t("requestsTitle")}</Eyebrow>
+                <ul className="mt-2 space-y-2 text-xs">
+                  {(props.requests ?? []).map((q) => (
+                    <li key={q.id} className="rounded-md border border-stone-200 px-3 py-2">
+                      <p className="font-semibold text-stone-700">
+                        {q.count === null ? t("requestCountUnknown") : t("requestCountN", { count: q.count })}
+                        {q.draft ? <span className="ml-2 font-normal text-saffron-deep">{t("requestDraft")}</span> : null}
+                      </p>
+                      {q.expected ? <p className="text-stone-600">{q.expected}</p> : null}
+                      <p className="text-stone-600">{q.note}</p>
+                      <p className="text-stone-500">{q.requestedBy}</p>
+                      {q.draft && props.onClearRequest ? (
+                        <button
+                          type="button"
+                          onClick={() => props.onClearRequest?.(q.id)}
+                          className="mt-1 font-semibold text-indigo underline-offset-2 hover:underline"
+                        >
+                          {t("requestRemove")}
+                        </button>
+                      ) : null}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+
             {errorKey ? (
               <p role="alert" className="mt-3 rounded-md bg-madder-tint px-3 py-2 text-xs text-madder-deep">
-                {t(errorKey)}
+                {t(errorKey, { n: props.refusal?.kind === "awaiting_retake" ? props.refusal.opening : undefined })}
               </p>
             ) : null}
 
@@ -416,4 +476,4 @@ function KeyHint({ keys, label }: { keys: string[]; label: string }) {
   );
 }
 
-// @version v0.9.0
+// @version v0.12.0

@@ -11,7 +11,7 @@
  * `captureQcPendingSql` is an SQL condition on the `pipeline_volumes`
  * row of the statement it sits in. It holds when the volume has a
  * delivery in state `registered` (the one that holds it), no run has
- * named the volume, and either of two things is true of that delivery:
+ * named the volume since it was last opened to capture, and any of three things is true of that delivery:
  *
  *   - its manifest has a record `rejected` (its `rejected_records`). A
  *     rejected record is an opening with a retake outstanding on the
@@ -25,7 +25,13 @@
  *   - it has at least one opening (its `openings`, the records
  *     `in_review` or `approved`) and its decision set is not `approved`,
  *     which it is only once every opening is approved or excluded (not
- *     a page: a test shot, a duplicate), and none is rejected.
+ *     a page: a test shot, a duplicate), and none is rejected;
+ *   - it carries a missing-opening request that was sent to the unit
+ *     (`capture_qc_requests` with `sent_at` set). A sent request is
+ *     answered only by a newer delivery, so it holds the volume as a
+ *     rejection does, whatever the set says, until that delivery replaces
+ *     this one and is reviewed in turn. A request still drafted in a
+ *     review (no `sent_at`) does not hold.
  *
  * `SET_STATE_SQL` is that rule for a set, from its counts: any
  * rejection asks for retakes (`retakes_requested`), every opening
@@ -43,7 +49,9 @@
  * named: decisions are fixed once a run starts and a newer manifest is
  * refused after it, so a volume that has run was either approved when
  * its first run claimed it or ran before capture QC existed, and holding
- * it would leave it with no way forward. The condition binds nothing; it
+ * it would leave it with no way forward. A published volume reopened for a
+ * retake (`reopen.server.ts`) is held again until its new delivery is
+ * approved, since only runs created after the reopening count. The condition binds nothing; it
  * reads the volume's tenant and id from the row, so a claim statement
  * can carry it within D1's 100 bound parameters.
  *
@@ -60,12 +68,13 @@
  * is: the condition reads the delivery, not its route. A volume with no
  * delivery is material digitised elsewhere and is not held.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
 import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import { pipelineVolumes } from "../../db/schema";
+import { newCaptureDueSql, ranSinceOpenSql } from "./reopen.server";
 
 /**
  * The state a decision set's counts give it (module header), as an SQL
@@ -84,9 +93,12 @@ const READ_ID_CHUNK = 90;
 export function captureQcPendingSql(): SQL {
   return sql`EXISTS (SELECT 1 FROM capture_deliveries hd WHERE hd.tenant_id = pipeline_volumes.tenant_id
     AND hd.pipeline_volume_id = pipeline_volumes.id AND hd.state = 'registered'
-    AND NOT EXISTS (SELECT 1 FROM pipeline_run_volumes hrv WHERE hrv.tenant_id = pipeline_volumes.tenant_id
-      AND hrv.pipeline_volume_id = pipeline_volumes.id)
+    AND NOT ${ranSinceOpenSql(sql.raw("pipeline_volumes.tenant_id"), sql.raw("pipeline_volumes.id"))}
     AND (hd.rejected_records > 0
+      OR EXISTS (SELECT 1 FROM capture_qc_requests hq WHERE hq.tenant_id = pipeline_volumes.tenant_id
+        AND hq.delivery_id = hd.id AND hq.sent_at IS NOT NULL)
+      OR EXISTS (SELECT 1 FROM (${newCaptureDueSql("hd")}) hn WHERE NOT EXISTS (SELECT 1 FROM capture_qc_decisions hx
+        WHERE hx.tenant_id = pipeline_volumes.tenant_id AND hx.delivery_id = hd.id AND hx.captua_record_id = hn.id AND hx.decision = 'excluded'))
       OR (hd.openings > 0
         AND NOT EXISTS (SELECT 1 FROM capture_qc_sets hs WHERE hs.tenant_id = pipeline_volumes.tenant_id
           AND hs.delivery_id = hd.id AND hs.state = 'approved'))))`;
@@ -116,4 +128,4 @@ export async function readCaptureQcPending(
   return ids.filter((id) => held.has(id));
 }
 
-// @version v0.9.0
+// @version v0.12.0

@@ -16,7 +16,7 @@
  *
  * Every value here is a test value.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 import { describe, it, expect } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -31,7 +31,7 @@ import esSidebar from "../../app/locales/es/sidebar";
 import enCommon from "../../app/locales/en/common";
 import esCommon from "../../app/locales/es/common";
 import RetakesPage from "../../app/routes/_auth.admin.capture.retakes";
-import type { RetakeRow, RetakeVolume } from "../../app/lib/capture/retakes.server";
+import type { RetakeRequestRow, RetakeRow, RetakeVolume } from "../../app/lib/capture/retakes.server";
 
 const T0 = Date.UTC(2026, 9, 20, 12);
 
@@ -41,6 +41,7 @@ function row(overrides: Partial<RetakeRow>): RetakeRow {
     sequence: 16,
     pageKeys: ["co-test-0001-img_0031_c1", "co-test-0001-img_0032_c2"],
     reason: "blur",
+    missingPage: false,
     side: null,
     note: null,
     askedBy: "Test Reviewer",
@@ -95,11 +96,11 @@ async function i18n(lang: "en" | "es") {
   return inst;
 }
 
-async function render(lang: "en" | "es", volumes: RetakeVolume[]) {
+async function render(lang: "en" | "es", volumes: RetakeVolume[], requests: RetakeRequestRow[] = [], canManage = false) {
   const Stub = createRoutesStub([
     {
       path: "/admin/capture/retakes",
-      Component: () => React.createElement(RetakesPage, { loaderData: { volumes }, actionData: undefined, params: {}, matches: [] } as any),
+      Component: () => React.createElement(RetakesPage, { loaderData: { volumes, requests, canManage, command: { target: "staging", tenant: "test", actorEmail: "a@example.org" } }, actionData: undefined, params: {}, matches: [] } as any),
     },
   ]);
   return renderToStaticMarkup(
@@ -110,9 +111,14 @@ async function render(lang: "en" | "es", volumes: RetakeVolume[]) {
 describe("Retakes, rendered", () => {
   it("shows the image to retake beside the reason when the rejection names one", async () => {
     const html = await render("en", VOLUMES);
-    expect(html).toMatch(/>Glare\/reflection<\/span> · <span class="font-normal">Left<\/span>/);
+    expect(html).toMatch(/>Glare\/reflection<\/span> · <span class="font-normal">Verso<\/span>/);
     expect(html).not.toMatch(/>Motion blur<\/span> · /);
-    expect(await render("es", VOLUMES)).toMatch(/>Reflejo\/Brillo<\/span> · <span class="font-normal">Izquierdo<\/span>/);
+    expect(await render("es", VOLUMES)).toMatch(/>Reflejo\/Brillo<\/span> · <span class="font-normal">Verso<\/span>/);
+  });
+
+  it("names a missing page and its page", async () => {
+    const html = await render("en", [{ ...VOLUMES[0], rows: [row({ reason: null, missingPage: true, side: "right" })] }]);
+    expect(html).toMatch(/<span>Missing<\/span> · <span class="font-normal">Recto<\/span>/);
   });
 
   it("shows the title, the eyebrow, the introduction and the legend in order, with Lucide arrows", async () => {
@@ -191,6 +197,46 @@ describe("Retakes, rendered", () => {
     const empty = await render("es", []);
     expect(empty).toContain("No hay capturas por repetir");
   });
+
+  it("keeps the actions of each request in view, and Withdraw for one a page check asked for", async () => {
+    const asked: RetakeRequestRow = {
+      id: "q", volumeId: "v-1", volumeName: "Test volume", referenceCode: "co-test-0001", pagePosition: null, checkedPage: "img_1", problem: "blur", note: null,
+      askedBy: "Test Reviewer", askedAt: T0, outstandingDays: 1, status: "sent", choices: null,
+    } as any;
+    for (const status of ["sent", "processing"] as const) {
+      const html = await render("en", [], [{ ...asked, status }], true);
+      expect(html).toContain(">Withdraw</button>");
+      expect(html).toMatch(/<th scope="col" class="sticky right-0 [^"]*bg-stone-50[^"]*"><span class="sr-only">Actions<\/span><\/th>/);
+      expect(html).toMatch(/<td class="sticky right-0 [^"]*border-l[^"]*bg-white[^"]*">/);
+    }
+  });
+
+  it("lists the open retake requests from page flags above the volumes, and not the empty state", async () => {
+    const request: RetakeRequestRow = {
+      id: "req-1",
+      volumeId: "vol-cat-1",
+      referenceCode: "co-test-qc",
+      volumeName: "QC Volume",
+      pagePosition: 3,
+      problem: "damaged",
+      note: "Torn corner",
+      askedBy: "Test Lead",
+      askedAt: T0,
+      outstandingDays: 2,
+      kind: "replace",
+      status: "waiting",
+      captua: true,
+      pagesRevision: 0,
+      choices: null,
+    };
+    const html = await render("en", [], [request]);
+    expect(html).toContain("Retake requests from page flags");
+    expect(html).toContain("Page 3");
+    expect(html).toContain(">Damaged</td>");
+    expect(html).toContain("Torn corner");
+    expect(html).not.toContain("No retakes outstanding");
+    expect(await render("es", [], [request])).toContain("Nuevas capturas solicitadas en marcas de control");
+  });
 });
 
-// @version v0.9.0
+// @version v0.12.0

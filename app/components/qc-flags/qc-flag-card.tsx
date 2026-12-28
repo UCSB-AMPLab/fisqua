@@ -5,13 +5,17 @@
  * reporter and timestamp, the free-text description, and, for leads, the
  * resolve affordance that opens `ResolveQcFlagDialog`. Props-in, JSX-out
  * so the component can render anywhere an open QC flag needs to surface
- * (viewer sidebar, outline, manage page).
+ * (viewer sidebar, outline, manage page). The problem's label is the
+ * shared QC vocabulary's (`capture:<problem>`), read from `problem` and
+ * else from `problemType`; a flag with no description shows that label
+ * in its place.
  *
- * @version v0.8.0
+ * @version v0.12.0
  */
 import { useTranslation } from "react-i18next";
 import { CheckCircle } from "lucide-react";
 import { useFormatters } from "../../lib/use-formatters";
+import { problemLabelKey, type QcProblem } from "../../lib/qc-problems";
 
 export type QcProblemType =
   | "damaged"
@@ -35,6 +39,8 @@ export type QcFlagCardData = {
   pageId: string;
   pagePosition?: number;
   problemType: QcProblemType;
+  /** The problem in the shared QC vocabulary; `problemType` when absent. */
+  problem?: QcProblem;
   description: string;
   status: QcStatus;
   resolutionAction: QcResolutionAction | null;
@@ -75,10 +81,10 @@ const STATUS_CLASSES: Record<QcStatus, string> = {
 };
 
 export function QcFlagCard({ flag, onResolveClick }: QcFlagCardProps) {
-  const { t } = useTranslation(["qc_flags"]);
+  const { t } = useTranslation(["qc_flags", "capture"]);
   const { formatIsoDateTime } = useFormatters();
 
-  const problemTypeLabel = t(`qc_flags:card.problem_type.${flag.problemType}`);
+  const problemTypeLabel = t(`capture:${problemLabelKey(flag.problem ?? flag.problemType)}`);
   const statusLabel = t(`qc_flags:card.status.${flag.status}`);
   const reporterName = flag.reportedByName ?? flag.reportedBy;
 
@@ -102,8 +108,9 @@ export function QcFlagCard({ flag, onResolveClick }: QcFlagCardProps) {
  </div>
 
  {/* Body: reporter description */}
+ {/* A flag may have no description (a note is optional for most problems); its problem stands in. */}
  <p className="mb-2 text-sm leading-relaxed text-stone-700">
- {flag.description}
+ {flag.description.trim() || problemTypeLabel}
  </p>
 
  {/* Reporter line */}
@@ -154,4 +161,4 @@ export function QcFlagCard({ flag, onResolveClick }: QcFlagCardProps) {
   );
 }
 
-/* @version v0.8.0 */
+/* @version v0.12.0 */
