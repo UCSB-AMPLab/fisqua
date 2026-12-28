@@ -12,12 +12,12 @@
  *   - SEPARATE with no entity endpoints produces NO row and is reported
  *     as blocked, not invented.
  *
- * @version v0.8.0
+ * @version v0.12.0
  */
 import { describe, it, expect } from "vitest";
 import { buildRows, splitParentId } from "../../scripts/backfill/rows";
 import { buildMergeGraph } from "../../scripts/backfill/chains";
-import { uuidv5, PHASE_13_CREATED_AT_MS } from "../../scripts/backfill/ids";
+import { uuidv5, IMPORT_CREATED_AT_MS } from "../../scripts/backfill/ids";
 import type { AuditDecision, JoinResult, MergeEdge, PipelineEntity } from "../../scripts/backfill/types";
 
 const FED = "b4462493-6170-44f8-ae07-24666606d1f1";
@@ -65,7 +65,7 @@ describe("backfill/rows buildRows", () => {
     expect(resolves).toHaveLength(2); // acc-99999 unmatched → no row
     const r548 = resolves.find((r) => r.source_id === "uuid-548")!;
     expect(r548.target_id).toBeNull();
-    expect(r548.created_at).toBe(PHASE_13_CREATED_AT_MS);
+    expect(r548.created_at).toBe(IMPORT_CREATED_AT_MS);
     expect(r548.detail).toMatchObject({ origin: "pipeline-backfill", pipelineEntityId: "acc-00548", mentionCount: 2 });
   });
 
@@ -109,4 +109,4 @@ describe("backfill/rows buildRows", () => {
   });
 });
 
-// Version: v0.8.0
+// Version: v0.12.0

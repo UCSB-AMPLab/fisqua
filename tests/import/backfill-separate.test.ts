@@ -8,7 +8,7 @@
  * approximated. Also pins pair semantics (decision groups × rest of
  * cluster), global dedupe, and the deterministic sorted-pair row shape.
  *
- * @version v0.4.2
+ * @version v0.12.0
  */
 import { describe, it, expect } from "vitest";
 import {
@@ -18,7 +18,7 @@ import {
   type RepoArtifacts,
 } from "../../scripts/backfill/separate";
 import { separatePairToRow } from "../../scripts/backfill/rows";
-import { uuidv5, PHASE_13_CREATED_AT_MS } from "../../scripts/backfill/ids";
+import { uuidv5, IMPORT_CREATED_AT_MS } from "../../scripts/backfill/ids";
 import type { PipelineEntity } from "../../scripts/backfill/types";
 
 const pipeline: PipelineEntity[] = [
@@ -156,7 +156,7 @@ describe("backfill/separate separatePairToRow", () => {
     expect(row.source_id).toBe("uuid-10");
     expect(row.target_id).toBe("uuid-20");
     expect(row.id).toBe(uuidv5("separate-cluster:acc:C1:acc-10:acc-20"));
-    expect(row.created_at).toBe(PHASE_13_CREATED_AT_MS);
+    expect(row.created_at).toBe(IMPORT_CREATED_AT_MS);
     expect(row.detail).toMatchObject({
       origin: "pipeline-backfill",
       pipelineSourceId: "acc-10",
@@ -166,4 +166,4 @@ describe("backfill/separate separatePairToRow", () => {
   });
 });
 
-// Version: v0.4.2
+// Version: v0.12.0

@@ -35,13 +35,13 @@
  * `deferred-fingerprint/` as JSON (never SQL) with the hand-review
  * evidence file — clearly marked NOT for apply.
  *
- * @version v0.11.1
+ * @version v0.12.0
  */
 
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { escapeSql } from "../lib/sql";
-import { BACKFILL_ORIGIN, BACKFILL_USER_EMAIL, PHASE_13_CREATED_AT_MS } from "./ids";
+import { BACKFILL_ORIGIN, BACKFILL_USER_EMAIL, IMPORT_CREATED_AT_MS } from "./ids";
 import type {
   AuthorityOperationRow,
   Bookkeeping,
@@ -232,7 +232,7 @@ export async function writeArtefacts(
       `-- Provenance backfill (authorities spec §10) — generated, do NOT hand-edit.\n` +
       `-- Idempotent (WHERE NOT EXISTS on deterministic PKs); no-op if\n` +
       `-- ${BACKFILL_USER_EMAIL} is absent. created_at = import-date constant ` +
-      `${PHASE_13_CREATED_AT_MS} (2026-04-16Z), never the run date.\n` +
+      `${IMPORT_CREATED_AT_MS} (2026-04-16Z), never the run date.\n` +
       `-- detail.origin = "${BACKFILL_ORIGIN}".\n\n` +
       `PRAGMA defer_foreign_keys = true;\n\n`;
     const content = `${header}${chunk.join("\n\n")}\n`;
@@ -366,7 +366,7 @@ export async function writeArtefacts(
       dumpDir: a.dumpDir ?? null,
       dataDir: a.dataDir ?? null,
     },
-    createdAtConstantMs: PHASE_13_CREATED_AT_MS,
+    createdAtConstantMs: IMPORT_CREATED_AT_MS,
     join: (() => {
       const j = a.contentJoin ?? a.join;
       return {
@@ -406,4 +406,4 @@ export async function writeArtefacts(
   return report;
 }
 
-// Version: v0.11.1
+// Version: v0.12.0

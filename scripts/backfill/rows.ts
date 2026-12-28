@@ -28,7 +28,7 @@
  *   1. No timestamps. `audit_log.json` and every per-pass file carry no
  *      date/time/pass field on any of the 91,187 decisions, so
  *      `created_at` is the single documented import-date constant
- *      (`PHASE_13_CREATED_AT_MS`), never a per-op pass date.
+ *      (`IMPORT_CREATED_AT_MS`), never a per-op pass date.
  *   2. SEPARATE has no entity endpoints in the audit log. 11,024 of
  *      11,034 SEPARATE decisions carry an EMPTY `entity_ids` and only
  *      cluster mention `group_ids` (e.g. `C00064-G2`). Only the 10
@@ -43,12 +43,12 @@
  * from the per-pass edges, and the cluster-level agent reasoning survives
  * on each surviving entity's `resolve` row (`decision_reasoning`).
  *
- * @version v0.8.0
+ * @version v0.12.0
  */
 
 import {
   BACKFILL_ORIGIN,
-  PHASE_13_CREATED_AT_MS,
+  IMPORT_CREATED_AT_MS,
   uuidv5,
 } from "./ids";
 import { resolveHead, type MergeGraph } from "./chains";
@@ -108,7 +108,7 @@ export function buildRows(inputs: BuildInputs): BuildOutput {
   const base = {
     federation_id: federationId,
     record_type: "entity" as const,
-    created_at: PHASE_13_CREATED_AT_MS,
+    created_at: IMPORT_CREATED_AT_MS,
   };
 
   // ---- Layer (b): resolve — one per production-matched entity. --------
@@ -311,8 +311,8 @@ export function separatePairToRow(
       decisionRule: pair.rule,
       reasoning: pair.reasoning,
     },
-    created_at: PHASE_13_CREATED_AT_MS,
+    created_at: IMPORT_CREATED_AT_MS,
   };
 }
 
-// Version: v0.8.0
+// Version: v0.12.0

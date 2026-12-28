@@ -18,7 +18,7 @@
  * and every per-pass audit file were measured to carry NO timestamp of
  * any kind (no `date`/`time`/`pass` field on any of the 91,187
  * decisions), so a pipeline pass date is unrecoverable — see the module
- * header of `rows.ts`. `PHASE_13_CREATED_AT_MS` is therefore the single
+ * header of `rows.ts`. `IMPORT_CREATED_AT_MS` is therefore the single
  * documented constant §10 permits: 2026-04-16T00:00:00Z, the earliest
  * `entities.created_at` observed in the production import
  * (measured range 2026-04-16 … 2026-04-22). Every backfilled row carries
@@ -26,7 +26,7 @@
  * `created_at` is the wall clock at the write site) as clearly as the
  * `detail.origin` marker does.
  *
- * @version v0.11.1
+ * @version v0.12.0
  */
 
 import { createHash } from "node:crypto";
@@ -48,7 +48,7 @@ export const BACKFILL_NAMESPACE = "1b671a64-40d5-491e-99b0-da01ff1f3341";
  * until the importers switched to milliseconds; a separate data pass
  * converts those stored values.
  */
-export const PHASE_13_CREATED_AT_MS = Date.UTC(2026, 3, 16, 0, 0, 0, 0);
+export const IMPORT_CREATED_AT_MS = Date.UTC(2026, 3, 16, 0, 0, 0, 0);
 
 /** Email that resolves the acting user at apply time (0056 pattern). */
 export const BACKFILL_USER_EMAIL = "juan@neogranadina.org";
@@ -89,4 +89,4 @@ export function uuidv5(name: string, namespace: string = BACKFILL_NAMESPACE): st
   return bytesToUuid(bytes);
 }
 
-// Version: v0.11.1
+// Version: v0.12.0
