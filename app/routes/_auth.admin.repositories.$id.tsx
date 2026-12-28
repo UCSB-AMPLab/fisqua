@@ -23,7 +23,7 @@
  * Markdown textareas. Other names are written one per line and stored as
  * a JSON array of the non-blank lines; the home order must be an integer.
  *
- * Autosaves to `drafts` via useFetcher
+ * Autosaves to `drafts` through `useAutosaveDraft`
  * on a debounce so a curator's work survives a page reload, and
  * commits a final row to the `changelog` table on explicit save so
  * editors can audit who changed what and when. A draft conflict banner
@@ -74,22 +74,24 @@
  * A save stamps `updatedBy` with the editor (migration 0138); the stamp
  * is attribution, not content, and is left out of the save's diff.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 
-import { useState, useEffect, useRef, useCallback } from "react";
+import { useState, useEffect } from "react";
 import {
   Form,
   useLoaderData,
   useActionData,
-  useFetcher,
   redirect,
   Link,
 } from "react-router";
 import { useTranslation } from "react-i18next";
+import { CommentsLink } from "~/components/admin/comments-link";
+import { HistoryLink } from "~/components/admin/history-link";
 import { ChevronRight, Pencil, Trash2 } from "lucide-react";
 import { tenantContext, userContext } from "../context";
 import { DraftsBanner } from "~/components/admin/drafts-banner";
+import { useAutosaveDraft } from "~/components/admin/use-autosave-draft";
 import { ConflictDialog } from "~/components/admin/conflict-dialog";
 import { useFormVersion, useRecordEditMode } from "~/lib/use-form-version";
 import {
@@ -206,7 +208,10 @@ export async function loader({ params, context }: Route.LoaderArgs) {
     .where(eq(repositories.tenantId, tenant.id))
     .all();
 
-  return { repository, descriptionCount, topLevelDescriptions, conflictDraft, repositoryCount };
+  const { threadCount } = await import("~/lib/record-threads.server");
+  const openThreads = await threadCount(db, user, tenant, { type: "repository", id });
+
+  return { repository, descriptionCount, topLevelDescriptions, conflictDraft, repositoryCount, openThreads };
 }
 
 // ---------------------------------------------------------------------------
@@ -259,6 +264,7 @@ function repositoryDescriptionsFollow(
 }
 
 export async function action({ params, request, context }: Route.ActionArgs) {
+  const receivedAt = Date.now();
   const { requireArea, requireAreaWork } = await import("~/lib/user-access.server");
   const { drizzle } = await import("drizzle-orm/d1");
   const { and, eq, sql } = await import("drizzle-orm");
@@ -277,10 +283,12 @@ export async function action({ params, request, context }: Route.ActionArgs) {
 
   switch (intent) {
     case "autosave": {
-      const { saveDraft } = await import("~/lib/drafts.server");
+      const { formOpenedAtOf, saveDraft } = await import("~/lib/drafts.server");
       const snapshot = formData.get("snapshot") as string;
       if (snapshot) {
-        await saveDraft(db, tenant.id, id, "repository", user.id, snapshot);
+        const saved = await saveDraft(db, tenant.id, id, "repository", user.id, snapshot, formOpenedAtOf(formData));
+        // A tab opened later holds the draft: the page does not say this one was saved.
+        if (!saved) return { ok: true as const };
       }
       return { ok: true as const, autosaved: true };
     }
@@ -499,8 +507,13 @@ export async function action({ params, request, context }: Route.ActionArgs) {
         eq(repositories.updatedAt, original.updatedAt)
       )!;
       const diff = computeDiff(stored, changed);
+      const { composeDraftDelete, formOpenedAtOf } = await import("~/lib/drafts.server");
+      const saveApplies = sql`EXISTS (SELECT 1 FROM ${repositories} WHERE ${saveWhere})`;
       try {
         const results = await db.batch([
+          // The saved fields supersede the person's own autosaved draft. A
+          // request that carried none of them saved nothing, and it is kept.
+          composeDraftDelete(db, { tenantId: tenant.id, recordId: id, recordType: "repository", userId: user.id, upTo: receivedAt, formOpenedAt: formOpenedAtOf(formData), when: carriesFields ? saveApplies : sql`0` }),
           ...(diff
             ? [
                 composeGuardedJournalEntry(
@@ -514,7 +527,7 @@ export async function action({ params, request, context }: Route.ActionArgs) {
                     note: (formData.get("commitNote") as string)?.trim() || null,
                     now: savedVersion,
                   },
-                  sql`EXISTS (SELECT 1 FROM ${repositories} WHERE ${saveWhere})`
+                  saveApplies
                 ),
               ]
             : []),
@@ -528,7 +541,7 @@ export async function action({ params, request, context }: Route.ActionArgs) {
             .where(saveWhere),
           ...(publishedFieldChanged ? [repositoryDescriptionsFollow(db, tenant.id, id, savedVersion)] : []),
         ] as unknown as [BatchItem<"sqlite">, ...BatchItem<"sqlite">[]]);
-        const result = results[diff ? 1 : 0] as { meta?: { changes?: number } };
+        const result = results[diff ? 2 : 1] as { meta?: { changes?: number } };
         if ((result.meta?.changes ?? 0) === 0) {
           const current = await db
             .select({ updatedAt: repositories.updatedAt })
@@ -546,13 +559,6 @@ export async function action({ params, request, context }: Route.ActionArgs) {
           return { ok: false as const, error: "duplicate_code" };
         }
         return { ok: false as const, error: "generic" };
-      }
-
-      // The saved fields supersede the autosaved draft. A request that
-      // carried none of them saved nothing, and the draft is kept.
-      if (carriesFields) {
-        const { deleteDraft } = await import("~/lib/drafts.server");
-        await deleteDraft(db, tenant.id, id, "repository");
       }
 
       // The new version, which the form submits with its next save.
@@ -589,7 +595,7 @@ export async function action({ params, request, context }: Route.ActionArgs) {
 export default function RepositoryDetailPage({
   loaderData,
 }: Route.ComponentProps) {
-  const { repository, descriptionCount, topLevelDescriptions, conflictDraft, repositoryCount } =
+  const { repository, descriptionCount, topLevelDescriptions, conflictDraft, repositoryCount, openThreads } =
     loaderData;
   const actionData = useActionData<typeof action>();
   const { t } = useTranslation("repositories");
@@ -615,44 +621,8 @@ export default function RepositoryDetailPage({
   // submits; a loader revalidation does not move it.
   const formVersion = useFormVersion(`${repository.id}:${isEditing}`, repository.updatedAt, actionData);
 
-  // Autosave via useFetcher
-  const draftFetcher = useFetcher();
-  const formRef = useRef<HTMLFormElement>(null);
-  const debounceRef = useRef<ReturnType<typeof setTimeout>>(null);
-
-  const triggerAutosave = useCallback(() => {
-    if (!formRef.current || !isEditing) return;
-    const fd = new FormData(formRef.current);
-    const snapshot: Record<string, string> = {};
-    for (const [key, value] of fd.entries()) {
-      if (!key.startsWith("_")) {
-        snapshot[key] = value as string;
-      }
-    }
-    draftFetcher.submit(
-      { _action: "autosave", snapshot: JSON.stringify(snapshot) },
-      { method: "post" }
-    );
-  }, [isEditing, draftFetcher]);
-
-  const handleFormChange = useCallback(() => {
-    if (!isEditing) return;
-    if (debounceRef.current) clearTimeout(debounceRef.current);
-    debounceRef.current = setTimeout(triggerAutosave, 2000);
-  }, [isEditing, triggerAutosave]);
-
-  useEffect(() => {
-    return () => {
-      if (debounceRef.current) clearTimeout(debounceRef.current);
-    };
-  }, [isEditing]);
-
-  const draftStatus =
-    draftFetcher.state === "submitting"
-      ? "saving"
-      : draftFetcher.data && "autosaved" in draftFetcher.data
-        ? "saved"
-        : null;
+  // Autosave via shared debounced-draft hook
+  const { formRef, handleFormChange, draftStatus } = useAutosaveDraft(isEditing);
 
   const globalError =
     actionData && "error" in actionData ? actionData.error : undefined;
@@ -691,6 +661,8 @@ export default function RepositoryDetailPage({
 
         {!isEditing ? (
           <div className="flex gap-2">
+            <CommentsLink to={`/admin/repositories/${repository.id}/comments`} open={openThreads} />
+            <HistoryLink to={`/admin/repositories/${repository.id}/history`} />
             <button
               type="button"
               onClick={() => setIsEditing(true)}
@@ -764,7 +736,9 @@ export default function RepositoryDetailPage({
               ? t("delete_blocked", { count: descriptionCount })
               : globalError === "last_repository"
                 ? t("last_repository_note")
-                : t("error_generic")}
+                : globalError === "has_open_thread"
+                  ? t("delete_has_open_thread")
+                  : t("error_generic")}
         </div>
       )}
 
@@ -1570,4 +1544,4 @@ function EditTextarea({
   );
 }
 
-// @version v0.10.0
+// @version v0.12.0

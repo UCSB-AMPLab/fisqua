@@ -19,7 +19,8 @@
  *      `complete: false`; the log line names the run and the volume,
  *      never an object key.
  *   3. It keeps the report's open flags — those the runner did not
- *      resolve by corroboration — and drops the ones already stored as
+ *      resolve by corroboration, and that name a page, as the callback
+ *      requires — and drops the ones already stored as
  *      review items for this run and volume, so every call makes
  *      progress and a retry never repeats work.
  *   4. It inserts the remainder with `INSERT ... ON CONFLICT DO
@@ -39,7 +40,7 @@
  * The result also counts the insert statements the call ran, so the
  * scheduled sweep can share one budget across several volumes.
  *
- * @version v0.8.0
+ * @version v0.12.0
  */
 
 import { and, eq, isNull, sql } from "drizzle-orm";
@@ -139,6 +140,7 @@ function openFlags(reportText: string): ReportFlag[] | null {
       f !== null &&
       (f as ReportFlag).corroboration == null &&
       typeof (f as ReportFlag).page_key === "string" &&
+      (f as ReportFlag).page_key !== "" &&
       typeof (f as ReportFlag).code === "string" &&
       typeof (f as ReportFlag).summary === "string" &&
       STAGES.has((f as ReportFlag).stage),
@@ -248,7 +250,7 @@ export async function ingestTruncatedFlags(
     db
       .update(pipelineVolumes)
       .set({
-        openReviewCount: sql`(SELECT COUNT(*) FROM pipeline_review_items WHERE pipeline_volume_id = ${row.pipelineVolumeId} AND tenant_id = ${target.tenantId} AND verdict IS NULL)`,
+        openReviewCount: sql`(SELECT COUNT(*) FROM pipeline_review_items WHERE pipeline_volume_id = ${row.pipelineVolumeId} AND tenant_id = ${target.tenantId} AND run_id = COALESCE(${pipelineVolumes.lastRunId}, ${row.runId}) AND verdict IS NULL)`,
         updatedAt: now,
       })
       .where(
@@ -271,4 +273,4 @@ export async function ingestTruncatedFlags(
   return { inserted: take.length, complete: true, statements: inserts.length };
 }
 
-// @version v0.8.0
+// @version v0.12.0

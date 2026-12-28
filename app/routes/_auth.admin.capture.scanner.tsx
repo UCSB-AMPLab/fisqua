@@ -25,7 +25,9 @@
  * confirmation of what the unit sent with its code, and Approve; without
  * them, or once they are erased, a sentence that Fisqua holds no bucket
  * keys for the workspace (and when they were erased), and no field.
- * Token: one of four states. With no token, Make token. Just made, the
+ * Token: one of four states. With no token, Make token; with no
+ * scanner yet and stored keys that can be delivered, no button, and a
+ * sentence that the token is made when a unit is paired. Just made, the
  * token itself in a read-only field, shown once, with Copy token and
  * Done. Active, when the token was made and last used, with Replace token
  * and Revoke. Revoked, when, and that the unit's calls are refused, with
@@ -39,7 +41,7 @@
  * compromised) and posts the reason. After Look up, the page shows the
  * code's confirmation the same way. The page keeps one confirmation open
  * at a time. These confirmations and the error messages are in
- * `scanner-parts.tsx`. With no scanner yet, Make token first asks for the
+ * `scanner-parts.tsx`. With no scanner and no such keys, Make token first asks for the
  * unit's appliance id, the name in its key file, which the scanner then
  * keeps; the page checks it as the server does. Every action posts to
  * this route's action, the token and pairing actions with the scanner's
@@ -56,8 +58,9 @@
  * focused element is then neither the page's body nor absent).
  * Cancel also dismisses an error shown with the confirmation. After an
  * approval the code field is emptied and the page says when the unit
- * collects its settings; the page does not poll, and the device section
- * shows the new unit after the next load. After a compromised revoke or
+ * collects its settings; its data is read again every few seconds, for a
+ * few minutes at most and never while the page is hidden, until a unit
+ * has collected, so the device section shows the new unit. After a compromised revoke or
  * an erasure the page says whether the stored keys were erased and
  * whether Fisqua's operators were told, and, when none was, asks the
  * administrator to contact one directly (`actionNotice`). React Router
@@ -87,11 +90,11 @@
  * cannot be opened, and the sender of the keys-erased notice to the
  * operators.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
 import { useEffect, useId, useRef, useState, type ReactNode, type RefObject } from "react";
-import { data, useFetcher } from "react-router";
+import { data, useFetcher, useRevalidator } from "react-router";
 import { useTranslation } from "react-i18next";
 import { Copy, Lock } from "lucide-react";
 import { grantContext, impersonationContext, tenantContext, userContext } from "../context";
@@ -199,6 +202,10 @@ const DEVICE_STYLES: Record<DeviceState, string> = {
   revoked: "bg-madder-tint text-madder-deep",
 };
 
+/** How often the page reads its data again after an approval, and for how long. */
+const REREAD_MS = 5_000;
+const REREAD_FOR_MS = 4 * 60_000;
+
 type Confirming = "replace" | "revoke" | "erase" | "pair" | null;
 
 export default function CaptureScannerPage({ loaderData }: Route.ComponentProps) {
@@ -214,6 +221,8 @@ export default function CaptureScannerPage({ loaderData }: Route.ComponentProps)
   const [code, setCode] = useState("");
   const [pairing, setPairing] = useState<PairingView | null>(null);
   const [notice, setNotice] = useState<ActionNotice | null>(null);
+  // The scanner's version when a code was approved, until a unit collects.
+  const [awaiting, setAwaiting] = useState<{ version: string } | null>(null);
   const revokeReason = useRef<RevokeReason | null>(null);
   const busy = fetcher.state !== "idle";
 
@@ -238,11 +247,35 @@ export default function CaptureScannerPage({ loaderData }: Route.ComponentProps)
     setConfirming(null);
     setPairing(null);
     if ("token" in answer && answer.token) setToken(answer.token);
-    if (answer.step === "pair_approve") setCode("");
+    if (answer.step === "pair_approve") {
+      setCode("");
+      setAwaiting({ version });
+    }
     const shown = actionNotice(answer, revokeReason.current);
     if (shown) setNotice(shown);
     // `sentFrom` is read as it was when this answer's request was sent.
   }, [answer]);
+
+  // After an approval the page's data is read again until the scanner's
+  // version changes, which is when a unit has collected its settings.
+  // Nothing is read while the page is hidden. Each approval is a new
+  // value, so a second one is given the whole time again.
+  const { revalidate } = useRevalidator();
+  const collected = awaiting !== null && awaiting.version !== version;
+  useEffect(() => {
+    if (awaiting === null) return;
+    if (collected) {
+      setAwaiting(null);
+      setNotice((n) => (n?.key === "pair_approved" ? null : n));
+      return;
+    }
+    const until = Date.now() + REREAD_FOR_MS;
+    const timer = setInterval(() => {
+      if (Date.now() > until) return setAwaiting(null);
+      if (document.visibilityState !== "hidden") void revalidate();
+    }, REREAD_MS);
+    return () => clearInterval(timer);
+  }, [awaiting, collected, revalidate]);
 
   // When a confirmation closes (Cancel, an error that closes it, or
   // success), focus goes back to what opened it: its button, or the code
@@ -515,7 +548,7 @@ export default function CaptureScannerPage({ loaderData }: Route.ComponentProps)
                   <p className="mt-4 font-sans text-sm text-stone-600">{t("scanner.revoked_body")}</p>
                 </>
               ) : (
-                <p className="mt-4 font-sans text-sm text-stone-600">{t("scanner.none_body")}</p>
+                <p className="mt-4 font-sans text-sm text-stone-600">{t(!scanner && storedKeys?.usable ? "scanner.token_when_paired" : "scanner.none_body")}</p>
               )}
               {scanner ? (
                 <div className="mt-4">
@@ -523,7 +556,7 @@ export default function CaptureScannerPage({ loaderData }: Route.ComponentProps)
                     {t("scanner.make")}
                   </button>
                 </div>
-              ) : (
+              ) : storedKeys?.usable ? null : (
                 <FirstToken busy={busy} onMake={(name) => post("make", { name })} />
               )}
             </>
@@ -755,4 +788,4 @@ function NewToken({ token, onDone }: { token: string; onDone: () => void }) {
   );
 }
 
-// @version v0.9.0
+// @version v0.12.0

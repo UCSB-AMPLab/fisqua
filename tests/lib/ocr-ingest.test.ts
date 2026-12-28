@@ -23,10 +23,12 @@
  * it. The object store is an in-memory fake, so nothing here touches
  * the network.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
+import { drizzle } from "drizzle-orm/d1";
+import * as schema from "../../app/db/schema";
 import { applyMigrations, cleanDatabase, getTestDb } from "../helpers/db";
 import { seedOcrFixtures, OCR_IDS } from "../helpers/ocr-fixtures";
 import {
@@ -373,11 +375,34 @@ describe("ingestOcrPages", () => {
     const threeKb = (n: number) => Array.from({ length: n }, () => 3_000);
     expect(planStagingChunks(threeKb(734), (b) => b)).toHaveLength(67);
     expect(planStagingChunks(threeKb(2_000), (b) => b)).toHaveLength(182);
-    expect(planStagingChunks([50_000, 50_000, 50_000], (b) => b)).toHaveLength(3);
+    // Dense pages take no more statements than thin ones.
+    expect(planStagingChunks(Array.from({ length: 734 }, () => 30_000), (b) => b)).toHaveLength(67);
+    expect(planStagingChunks([500_000, 500_000, 500_000], (b) => b)).toHaveLength(2);
     for (const group of planStagingChunks(threeKb(734), (b) => b)) {
       expect(group.length).toBeLessThanOrEqual(11);
-      expect(group.reduce((s, b) => s + b, 0)).toBeLessThanOrEqual(80_000);
+      expect(group.reduce((s, b) => s + b, 0)).toBeLessThanOrEqual(1_000_000);
     }
+  });
+
+  it("stages eleven dense pages, far over 100 KB of text, in one statement", async () => {
+    const text = "ñandú ".repeat(8_000);
+    for (const p of pages("dense", 11)) reader.objects.set(`${BUCKET}/${p.textKey}`, `${p.seq} ${text}`);
+    let inserts = 0;
+    const counting = new Proxy(env.DB, {
+      get(target, prop) {
+        if (prop === "prepare") {
+          return (query: string) => {
+            if (/insert into "ocr_pages_staging"/i.test(query)) inserts += 1;
+            return target.prepare(query);
+          };
+        }
+        const v = Reflect.get(target, prop);
+        return typeof v === "function" ? v.bind(target) : v;
+      },
+    });
+    await ingestOcrPages(drizzle(counting, { schema }) as any, reader, { ...base, runId: "run-1", pages: pages("dense", 11) });
+    expect(inserts).toBe(1);
+    expect((await rows(OCR_IDS.descA1)).map((r) => r.text)).toEqual(oneToN(11).map((n) => `${n} ${text}`));
   });
 
   it("two overlapping calls for the same run each commit a whole page set", async () => {
@@ -413,4 +438,4 @@ describe("ingestOcrPages", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.12.0

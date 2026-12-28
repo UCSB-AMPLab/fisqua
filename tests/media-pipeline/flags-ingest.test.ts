@@ -7,7 +7,8 @@
  * suite pins that ingest:
  *
  *   - every open flag in the report becomes a review item, and flags
- *     the runner resolved by corroboration do not;
+ *     the runner resolved by corroboration, or that name no page, do
+ *     not;
  *   - a second call finds the volume already ingested and inserts
  *     nothing;
  *   - a report that cannot be read leaves the volume marked as not yet
@@ -18,7 +19,7 @@
  *     is recomputed and it is marked ingested;
  *   - no statement binds more than 100 parameters.
  *
- * @version v0.8.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach, vi, afterEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -115,6 +116,13 @@ describe("truncated-flag ingest", () => {
     expect(c.items).toBe(520);
     expect(c.open).toBe(520);
     expect(c.ingested).not.toBeNull();
+  });
+
+  it("leaves out a flag that names no page, which nobody could answer", async () => {
+    const read = JSON.parse(report(3));
+    read.flags[1].page_key = "";
+    expect(await ingestTruncatedFlags(deps(fakeReader(JSON.stringify(read))), target())).toMatchObject({ inserted: 2, complete: true });
+    expect((await counts()).items).toBe(2);
   });
 
   it("records the recipe triple of the run volume on every item", async () => {
@@ -225,4 +233,4 @@ describe("truncated-flag ingest", () => {
   });
 });
 
-// @version v0.8.0
+// @version v0.12.0

@@ -8,9 +8,12 @@
  * bare keys like `t("button.save")` resolve here without an explicit
  * prefix.
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 export default {
+  test_site: "Sitio de pruebas",
+  access_changed: "Se modificó tu acceso a este espacio de trabajo mientras tenías esta página abierta, así que no se guardó nada. Vuelve a cargarla.",
+  person_access_changed: "Se modificó el acceso de la persona que elegiste, así que no se guardó nada. Vuelve a cargar la página y elige de nuevo.",
   app_name: "Fisqua",
   button: {
     save: "Guardar",
@@ -100,3 +103,5 @@ export default {
     showing_other: "Mostrando {{count}} {{label}}",
   },
 } as const;
+
+// @version v0.12.0

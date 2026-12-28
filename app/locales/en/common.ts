@@ -7,9 +7,12 @@
  * Clear). i18next loads it as the default namespace, so bare keys
  * like `t("button.save")` resolve here without an explicit prefix.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 export default {
+  test_site: "Test site",
+  access_changed: "Your access to this workspace changed while you were working, so nothing was saved. Reload the page.",
+  person_access_changed: "The access of the person you chose has changed, so nothing was saved. Reload the page and choose again.",
   app_name: "Fisqua",
   button: {
     save: "Save",
@@ -99,3 +102,5 @@ export default {
     showing_other: "Showing {{count}} {{label}}",
   },
 } as const;
+
+// @version v0.12.0

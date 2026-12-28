@@ -12,7 +12,7 @@
  * writes them past the stale lock; one that carries none is refused,
  * writes nothing and keeps the autosaved draft.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -186,8 +186,20 @@ describe("repository edit save", () => {
     expect(res.ok).toBe(false);
     expect(res.error).toBe("generic");
     expect(await read(repo.id)).toEqual(before);
-    expect(await getDraft(db, DEFAULT_TEST_TENANT_ID, repo.id, "repository")).not.toBeNull();
+    expect(await getDraft(db, DEFAULT_TEST_TENANT_ID, repo.id, "repository", admin.id)).not.toBeNull();
+  });
+
+  it("deletes the draft of whoever saves, and no one else's", async () => {
+    const repo = await createTestRepository(STORED);
+    const db = drizzle(env.DB);
+    const other = await createTestUser({ isAdmin: true });
+    await saveDraft(db, DEFAULT_TEST_TENANT_ID, repo.id, "repository", other.id, "{}");
+    await save(admin, repo.id, [["_action", "autosave"], ["snapshot", "{}"]]);
+    const held = async () => (await env.DB.prepare("SELECT user_id FROM drafts").all<{ user_id: string }>()).results.map((r) => r.user_id).sort();
+    expect(await held()).toEqual([admin.id, other.id].sort());
+    expect(await save(admin, repo.id, [["_action", "update"], ["_force", "true"], ["_updatedAt", "1"], ["notes", "Nota editada"]])).toMatchObject({ ok: true });
+    expect(await held()).toEqual([other.id]);
   });
 });
 
-// @version v0.10.0
+// @version v0.12.0

@@ -80,9 +80,14 @@
  * with the `update` rows of the journal for the records it moves, under
  * the write's own condition, so a reorder or move that lost a race to
  * another write changes nothing, leaves no row and answers with the
- * generic refusal.
+ * generic refusal. A move that would change the processing settings of a
+ * volume being published answers `move_publishing`, which the preview shows.
  *
- * @version v0.10.0
+ * A delete refused because an open record proposal cites the description
+ * answers `delete_has_open_proposals`, and one with an open query
+ * `delete_has_open_query`, which the preview shows.
+ *
+ * @version v0.12.0
  */
 
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
@@ -557,7 +562,7 @@ export async function action({ request, context }: Route.ActionArgs) {
       // (`description-tree.server.ts`).
       const { moveDescription } = await import("~/lib/description-tree.server");
       const outcome = await moveDescription(db, { tenantId: tenant.id, desc, newParent, userId: user.id, now: Date.now() });
-      if (!outcome.ok) return Response.json({ ok: false, error: "generic" });
+      if (!outcome.ok) return Response.json({ ok: false, error: outcome.reason === "publishing" ? "move_publishing" : "generic" });
 
       return Response.json({ ok: true });
     }
@@ -585,6 +590,9 @@ export async function action({ request, context }: Route.ActionArgs) {
           return Response.json({ ok: false, error: "delete_blocked", count: outcome.count });
         }
         if (outcome.reason === "has_volume") return Response.json({ ok: false, error: "delete_has_volume" });
+        if (outcome.reason === "has_open_proposals") return Response.json({ ok: false, error: "delete_has_open_proposals" });
+        if (outcome.reason === "has_open_thread") return Response.json({ ok: false, error: "delete_has_open_thread" });
+        if (outcome.reason === "has_open_query") return Response.json({ ok: false, error: "delete_has_open_query" });
         return Response.json({ ok: false, error: "generic" });
       }
 
@@ -1017,4 +1025,4 @@ function ColumnView({ loaderData }: { loaderData: any }) {
   );
 }
 
-// @version v0.10.0
+// @version v0.12.0

@@ -74,7 +74,7 @@
  *
  * Times are epoch milliseconds.
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 
 import type {
@@ -253,6 +253,17 @@ export interface FederationPage {
 
 const byString = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 
+/**
+ * The order copies are listed in: retired ones last, then by location
+ * type (`LOCATION_TYPES`), locator and id. `copyOrderSql` in
+ * `./registry-read.server.ts` gives the same order in SQL.
+ */
+const byCopyOrder = (a: RegistryCopy, b: RegistryCopy) =>
+  Number(a.state === "retired") - Number(b.state === "retired") ||
+  LOCATION_TYPES.indexOf(a.locationType) - LOCATION_TYPES.indexOf(b.locationType) ||
+  byString(a.locator, b.locator) ||
+  byString(a.id, b.id);
+
 /** Each copy's status, from the ledger. */
 function statusesOf(registry: FederationRegistry, policy: PreservationPolicy, now: number): Map<string, CopyStatusName> {
   const objects = new Map(registry.objects.map((o) => [o.id, o]));
@@ -287,7 +298,7 @@ export function buildFederationPage(
   const status = statusesOf(registry, policy, now);
 
   const copiesOf = new Map<string, RegistryCopy[]>();
-  for (const c of copies) {
+  for (const c of [...copies].sort(byCopyOrder)) {
     if (c.state === "retired") continue;
     const list = copiesOf.get(c.objectId);
     if (list) list.push(c);
@@ -479,4 +490,4 @@ export function buildObjectPage(
   };
 }
 
-// @version v0.11.0
+// @version v0.12.0

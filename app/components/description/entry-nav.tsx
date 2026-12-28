@@ -15,7 +15,7 @@
  * the volume keeps the cataloguer from triggering no-op transitions
  * that would clear unsaved changes for nothing.
  *
- * @version v0.4.2
+ * @version v0.12.0
  */
 
 import { useTranslation } from "react-i18next";
@@ -31,7 +31,8 @@ type EntryNavProps = {
   currentEntry: {
     title: string | null;
     referenceCode?: string;
-    descriptionStatus: DescriptionStatus;
+    /** Null until someone is assigned to describe the entry. */
+    descriptionStatus: DescriptionStatus | null;
   };
   onPrev: () => void;
   onNext: () => void;
@@ -86,10 +87,9 @@ export function EntryNav({
 }: EntryNavProps) {
   const { t } = useTranslation("description");
 
-  const statusStyle =
-    DESCRIPTION_STATUS_STYLES[currentEntry.descriptionStatus];
-  const statusLabelKey =
-    DESCRIPTION_STATUS_LABELS[currentEntry.descriptionStatus];
+  const status = currentEntry.descriptionStatus ?? "unassigned";
+  const statusStyle = DESCRIPTION_STATUS_STYLES[status];
+  const statusLabelKey = DESCRIPTION_STATUS_LABELS[status];
 
   return (
     <div className="flex items-center gap-3 border-b border-stone-200 bg-white px-4 py-2">
