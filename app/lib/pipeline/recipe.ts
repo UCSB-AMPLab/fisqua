@@ -32,9 +32,14 @@
  *
  * Presets and the accepted-key lists are passed in. `TONAL_DEFAULT_PRESET`
  * and `BILEVEL_DEFAULT_PRESET` hold the two output classes' defaults.
- * The bilevel default binarises with Sauvola (window 51, k 0.2) and
- * applies CLAHE at 2.0; every other key takes the tonal value, which is
- * the runner's script default. The per-version accepted keys come from
+ * The tonal default isolates the page once, in preprocess: it is cut at
+ * the fold, straightened and set on black (`surround`), so render trims
+ * and masks nothing. Its only change of tone is one brightness factor
+ * per camera (`brighten`); local contrast and autolevel are off, which
+ * keeps the relation between ink and paper as it was photographed. Both
+ * keys need runner v1.9.0. The bilevel default binarises with Sauvola
+ * (window 51, k 0.2), applies CLAHE at 2.0 and trims in render; its
+ * other keys are the runner's script defaults. The per-version accepted keys come from
  * the runner repository. An output class with no preset in the set
  * passed in is refused with `preset_unavailable`. A refused input
  * throws a `RecipeError` with a code.
@@ -63,13 +68,15 @@ export interface RecipePreset {
   render: Params;
 }
 
-/** The documented tonal default. */
+/** The tonal default: the page on black, brightened evenly. */
 export const TONAL_DEFAULT_PRESET: RecipePreset = {
   preprocess: {
     pad: 4,
     pad_frac: 0.015,
-    clahe_clip: 1.2,
-    autolevel_mode: "uniform",
+    surround: "black",
+    brighten: "on",
+    clahe_clip: 0,
+    autolevel_mode: "off",
     autolevel_lo: 2.0,
     autolevel_hi: 98.0,
     interp: "linear",
@@ -79,8 +86,8 @@ export const TONAL_DEFAULT_PRESET: RecipePreset = {
   },
   render: {
     binarise: "none",
-    trim: "on",
-    mask: "require",
+    trim: "off",
+    mask: "off",
     margin_frac: 0.006,
     width_tol: 0.05,
     format: "png",
@@ -139,7 +146,7 @@ export type RecipePageOverride = RunSpecRecipe["page_overrides"][number];
  * What a page kept whole asks of the runner, by stage. Preprocess does not
  * look for the page's edges, straighten it or cut it at the fold; render
  * trims nothing, draws no outline and leaves the page out of the volume's
- * width. Rotation, contrast and levels still apply. The runner accepts
+ * width. Rotation, brightness and levels still apply. The runner accepts
  * these for a page only (`RUN_PRESETS.acceptedKeys` leaves out `crop` and
  * `width_prior`).
  */

@@ -69,7 +69,7 @@
  * default. The accepted keys are the runner's published list
  * (`schema/recipe-params.json`) for the pinned script version.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
 import { BILEVEL_DEFAULT_PRESET, TONAL_DEFAULT_PRESET, type RecipePresets } from "./recipe";
@@ -109,6 +109,7 @@ export const RUN_PRESETS: RecipePresets = {
       "autolevel_hi",
       "autolevel_lo",
       "autolevel_mode",
+      "brighten",
       "clahe_clip",
       "detect_max_px",
       "format",
@@ -116,6 +117,7 @@ export const RUN_PRESETS: RecipePresets = {
       "max_fallback_frac",
       "pad",
       "pad_frac",
+      "surround",
     ],
     render: [
       "binarise",
@@ -137,4 +139,4 @@ export const RUN_LIMITS = {
   targetImagesPerJob: 734,
 } as const;
 
-// @version v0.9.0
+// @version v0.12.0

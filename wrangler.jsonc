@@ -192,7 +192,7 @@
     // main at b233e2a, which writes each preserved volume as a version of
     // its OCFL object, reaches a Dropbox team folder through its root
     // namespace, and keeps credentials out of its callbacks and logs, and
-    // the script version that image reports. Staging pins v1.8.0 below.
+    // the script version that image reports. Staging pins v1.9.1 below.
     "PIPELINE_RUNNER_IMAGE": "ghcr.io/ucsb-amplab/fisqua-media-pipeline@sha256:e4b9f63596bab0beaac7317cd7d762e23bf62cd6b903a9c5ba40112cd7196803",
     "PIPELINE_SCRIPT_VERSION": "v1.7.0",
     // The registry dump's bucket: outside Object Lock, so old dumps can be
@@ -345,13 +345,13 @@
         // The shared working bucket, made by provision-working-bucket.ts.
         "PIPELINE_WORKING_BUCKET": "fisqua-pipeline-working-staging",
         "PIPELINE_WORKING_S3_ENDPOINT": "https://s3.us-west-001.backblazeb2.com",
-        // The runner pin for new runs: the image by digest (the v1.8.0
-        // tag's build of the runner's main at 1d1cb9a, which keeps a
-        // page's full image when a reviewer asks for it and reports a
-        // digest of each page) and the script version that image reports.
+        // The runner pin for new runs: the image by digest (the v1.9.1
+        // tag's build of the runner's main at 6b4827b, which can set each
+        // page on black and brighten a volume evenly, as the tonal preset
+        // asks) and the script version that image reports.
         // Production is still on v1.7.0.
-        "PIPELINE_RUNNER_IMAGE": "ghcr.io/ucsb-amplab/fisqua-media-pipeline@sha256:7c0ad2c24b726df53f5140dceb057bd32b6e3874b869d2f54ce7691324377ea9",
-        "PIPELINE_SCRIPT_VERSION": "v1.8.0",
+        "PIPELINE_RUNNER_IMAGE": "ghcr.io/ucsb-amplab/fisqua-media-pipeline@sha256:605b80dc6cbdd2fcada82928433f13240e21c8166f5b065630e505b4c2620950",
+        "PIPELINE_SCRIPT_VERSION": "v1.9.1",
         // The registry dump goes to a bucket of staging's own.
         "PRESERVATION_DUMP_ENDPOINT": "https://s3.us-west-001.backblazeb2.com",
         "PRESERVATION_DUMP_BUCKET": "zasqua-backups-staging"

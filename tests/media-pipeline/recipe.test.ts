@@ -26,7 +26,7 @@
  * interface lists, as test values; the real lists come from the runner
  * repository for each script version.
  *
- * @version v0.8.0
+ * @version v0.12.0
  */
 import { describe, it, expect } from "vitest";
 import {
@@ -45,7 +45,7 @@ import smallSpec from "../fixtures/media-pipeline/spec-valid-small.json";
 const ACCEPTED = {
   preprocess: [
     "pad", "pad_frac", "clahe_clip", "autolevel_mode", "autolevel_lo", "autolevel_hi",
-    "interp", "format", "detect_max_px", "max_fallback_frac",
+    "interp", "format", "detect_max_px", "max_fallback_frac", "surround", "brighten",
   ],
   render: [
     "binarise", "sauvola_window", "sauvola_k", "trim", "mask", "margin_frac", "width_tol",
@@ -80,6 +80,21 @@ describe("recipe resolution", () => {
     const expected = structuredClone((smallSpec as any).volumes[0].recipe);
     expected.declaration_id = "decl-7";
     expected.declaration_version = 3;
+    expected.stages.preprocess.params = {
+      pad: 4,
+      pad_frac: 0.015,
+      surround: "black",
+      brighten: "on",
+      clahe_clip: 0,
+      autolevel_mode: "off",
+      autolevel_lo: 2.0,
+      autolevel_hi: 98.0,
+      interp: "linear",
+      format: "png",
+      detect_max_px: 1000,
+      max_fallback_frac: 1.0,
+    };
+    Object.assign(expected.stages.render.params, { trim: "off", mask: "off" });
     const recipe = resolveRecipe("volume_run", declaration({ id: "decl-7", version: 3 }), presets(), []);
     expect(recipe).toEqual(expected);
   });
@@ -218,4 +233,4 @@ describe("recipe resolution", () => {
   it.todo("reads the accepted parameter keys for the pinned script version from the runner repository");
 });
 
-// @version v0.8.0
+// @version v0.12.0

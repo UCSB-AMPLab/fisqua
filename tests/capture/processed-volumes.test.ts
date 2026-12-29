@@ -179,7 +179,7 @@ describe("the states", () => {
     await processed();
     await finish();
     expect((await states())[0]).toBe("waiting_sample");
-    const [later] = await loadCaptureVolumes(db(), T, now(), "v1.9.0");
+    const [later] = await loadCaptureVolumes(db(), T, now(), "v1.10.0");
     expect(later.state).toBe("process_again");
   });
 

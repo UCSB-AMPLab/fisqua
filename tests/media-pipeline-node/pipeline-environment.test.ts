@@ -12,7 +12,7 @@
  * the top level says `production` and the staging block says `staging`,
  * and that the names come out as the runner expects. It also pins each
  * deployment's runner by digest and script version: production on
- * v1.7.0, staging on v1.8.0.
+ * v1.7.0, staging on v1.9.1.
  *
  * The file is JSON with comments, so it is read with TypeScript's
  * config-file parser, which accepts comments and trailing commas.
@@ -49,11 +49,11 @@ describe("PIPELINE_ENVIRONMENT in wrangler.jsonc", () => {
 describe("the runner pin in wrangler.jsonc", () => {
   const image = (digest: string) => `ghcr.io/ucsb-amplab/fisqua-media-pipeline@sha256:${digest}`;
 
-  it("pins staging to runner v1.8.0 by digest", () => {
+  it("pins staging to runner v1.9.1 by digest", () => {
     expect(config.env?.staging?.vars?.PIPELINE_RUNNER_IMAGE).toBe(
-      image("7c0ad2c24b726df53f5140dceb057bd32b6e3874b869d2f54ce7691324377ea9"),
+      image("605b80dc6cbdd2fcada82928433f13240e21c8166f5b065630e505b4c2620950"),
     );
-    expect(config.env?.staging?.vars?.PIPELINE_SCRIPT_VERSION).toBe("v1.8.0");
+    expect(config.env?.staging?.vars?.PIPELINE_SCRIPT_VERSION).toBe("v1.9.1");
   });
 
   it("pins production to runner v1.7.0 by digest", () => {

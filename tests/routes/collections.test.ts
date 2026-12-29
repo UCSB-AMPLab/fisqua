@@ -130,7 +130,7 @@ describe("the sample", () => {
     expect((await read()).cards[0].sample[0].checked).toBe(true);
     expect(await post(world.steward, { _action: "pass", declarationId: card.declarationId })).toEqual({ ok: true, intent: "pass" });
     expect((await read()).cards[0].passedAt).not.toBeNull();
-    expect((await read("v1.9.0")).cards[0]).toMatchObject({ passedAt: null, newRunner: true, sample: [] });
+    expect((await read("v1.10.0")).cards[0]).toMatchObject({ passedAt: null, newRunner: true, sample: [] });
   });
 });
 

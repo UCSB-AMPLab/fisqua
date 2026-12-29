@@ -12,7 +12,9 @@
  * a digest of each processed page to its report. A page without the
  * setting is processed as v1.7.0 processed it, which is why a v1.7.0
  * pass holds for it. The command is for use only once a volume processed
- * with both versions has been shown to have identical pages.
+ * with both versions has been shown to have identical pages. No pass is
+ * copied to v1.9.0: a tonal volume is processed differently from that
+ * version on, so its collection's sample has to be run and passed again.
  *
  * `carryGatePassesSql` copies every pass on `from` with no pass on `to`
  * for its declaration: same tenant, declaration, sample run, `passed_by`

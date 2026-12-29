@@ -44,7 +44,7 @@ export const FONDS = "level-fonds";
 export const SECTION = "level-section";
 export const OTHER_SECTION = "level-other-section";
 /** The runner version the world's runs use, the first that keeps full images. */
-export const RUNNER = "v1.8.0";
+export const RUNNER = "v1.9.1";
 
 const testManifest: ManifestResolver = (v) => ({
   id: `https://manifests.test.example/neogranadina/${v.referenceCode}/manifest.json`,
