@@ -89,6 +89,7 @@ export class ImportRevertWorkflow extends WorkflowEntrypoint<
         skippedForeignChildren: 0,
         skippedOpenThread: 0,
         skippedOpenQuery: 0,
+        skippedPreservationObject: 0,
         skippedConflict: 0,
       };
 
@@ -148,6 +149,7 @@ export class ImportRevertWorkflow extends WorkflowEntrypoint<
               executed.skippedForeignChildren + res.skippedForeignChildren,
             skippedOpenThread: executed.skippedOpenThread + res.skippedOpenThread,
             skippedOpenQuery: (executed.skippedOpenQuery ?? 0) + res.skippedOpenQuery,
+            skippedPreservationObject: (executed.skippedPreservationObject ?? 0) + res.skippedPreservationObject,
           }), done);
           return res;
         });
@@ -157,6 +159,7 @@ export class ImportRevertWorkflow extends WorkflowEntrypoint<
         // A step that ran before a release that counts them returned no count.
         executed.skippedOpenThread += r.skippedOpenThread ?? 0;
         executed.skippedOpenQuery = (executed.skippedOpenQuery ?? 0) + (r.skippedOpenQuery ?? 0);
+        executed.skippedPreservationObject = (executed.skippedPreservationObject ?? 0) + (r.skippedPreservationObject ?? 0);
       }
 
       // Re-inserts next, root-first (the plan is pre-sorted depth ASC).
@@ -237,7 +240,7 @@ function revertCountsAsRun(counts: RevertCounts): {
     updated: counts.restored,
     unchanged: 0,
     skipped:
-      counts.skippedEdited + counts.skippedForeignChildren + counts.skippedOpenThread + (counts.skippedOpenQuery ?? 0) + counts.skippedConflict,
+      counts.skippedEdited + counts.skippedForeignChildren + counts.skippedOpenThread + (counts.skippedOpenQuery ?? 0) + (counts.skippedPreservationObject ?? 0) + counts.skippedConflict,
     rejected: 0,
   };
 }

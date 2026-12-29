@@ -159,7 +159,8 @@ describe("queries as tasks", () => {
     expect(await has(capture, w.cat2.userId)).toBe(false);
     await run("UPDATE tasks SET volume_description_id = NULL WHERE id = ?", capture);
     await run("DELETE FROM volumes WHERE id = ?", catalogued);
-    // The description can still be deleted; the task keeps its record and lets the volume go.
+    // Once no preservation object is linked to it, the description can be deleted; the task keeps its record and lets the volume go.
+    await run("UPDATE preservation_objects SET description_id = NULL");
     await run("UPDATE descriptions SET child_count = 0, parent_id = NULL");
     expect(await deleteDescription(ctx(null).db, { tenantId: w.cat.tenantId, descriptionId: w.volDesc, userId: w.lead.userId, now: Date.now() })).toEqual({ ok: true });
     expect(await task(taskId)).toMatchObject({ volumeDescriptionId: null, state: "backlog" });

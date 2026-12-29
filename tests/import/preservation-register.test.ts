@@ -26,6 +26,8 @@
  *     its listing, its versions' inventories (a manifest that leaves out
  *     a file of the version's content directory among them), its id and
  *     its path;
+ *   - a registered object keeps its code and its link once the code of
+ *     its description changes, and is read back by the link;
  *   - a registered object whose head grew records the new versions; one
  *     whose earlier version changed, or whose head went backwards, is
  *     refused;
@@ -50,7 +52,7 @@
  *
  * Every value here is a test value.
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 import { describe, it, expect } from "vitest";
 import { readFileSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, appendFileSync } from "node:fs";
@@ -631,14 +633,30 @@ describe("workspaces and descriptions", () => {
     expect(refusalOf(report, "us-xyz/MS 1")).toMatch(/no workspace of testfed has the slug xyz/);
   });
 
-  it("refuses for review a registered object whose linked description's code is no longer the object's", async () => {
-    const db = database();
-    const root = await standardRoot();
-    await run(db, root, { apply: true });
-    db.exec("UPDATE descriptions SET reference_code = 'co-ahrb-not-n1-001-bis' WHERE id = 'd-n1'");
-    const { report } = await run(db, root);
-    expect(report.objects.find((o) => o.ocflId === N1)!.status).toBe("refused");
-    expect(refusalOf(report, N1)).toMatch(/linked to description d-n1, whose reference code is co-ahrb-not-n1-001-bis, not co-ahrb-not-n1-001/);
+  it("keeps a registered object with its description, and grows it, once the description's code has changed", async () => {
+    // To a code nobody had, and in an exchange that leaves the object's code with another description.
+    for (const change of [
+      "UPDATE descriptions SET reference_code = 'co-ahrb-not-n1-001-bis' WHERE id = 'd-n1'",
+      `UPDATE descriptions SET reference_code = 'co-ahrb-not-n1-009' WHERE id = 'd-n1';
+       INSERT INTO descriptions (id, tenant_id, reference_code) SELECT 'd-other', tenant_id, 'co-ahrb-not-n1-001' FROM descriptions WHERE id = 'd-n1'`,
+    ]) {
+      const db = database();
+      await run(db, await standardRoot(), { apply: true });
+      const object = () => rowsOf(db, `SELECT tenant_id, reference_code, description_id, head_version FROM preservation_objects WHERE ocfl_id = '${N1}'`)[0];
+      const before = object();
+      expect(before).toMatchObject({ reference_code: "co-ahrb-not-n1-001", description_id: "d-n1", head_version: 1 });
+      db.exec(change);
+      const same = await run(db, await standardRoot());
+      expect(refusalOf(same.report, N1)).toBe("");
+      expect(same.report.objects.find((o) => o.ocflId === N1)!.status).toBe("already registered");
+      const grown = storageRoot();
+      await writeObject(grown, N1, [V1, V2]);
+      await writeObject(grown, N2, [V1]);
+      const { report } = await run(db, grown, { apply: true });
+      expect(report.problems).toEqual([]);
+      expect(report.outcome).toBe("verified");
+      expect(object()).toEqual({ ...before, head_version: 2 });
+    }
   });
 
   it("refuses an object whose description another object already holds", async () => {
@@ -1346,4 +1364,4 @@ describe("arguments", () => {
   });
 });
 
-// @version v0.11.0
+// @version v0.12.0

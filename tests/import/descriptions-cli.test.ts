@@ -395,7 +395,7 @@ describe("refusals", () => {
     ], { header: ["op", ...HEADER] });
     expect(reasons(report)).toBe([
       `${FILE} line 2: field "description_level" is not one of the editor's fields that update-field changes`,
-      `${FILE} line 3: op "delete-field" is not update-field, create-description, set-images, add-former-code, delete-description, add-description-link, drop-description-link`,
+      `${FILE} line 3: op "delete-field" is not update-field, create-description, set-images, add-former-code, delete-description, add-description-link, drop-description-link, recode-description, update-manifest`,
     ].join("\n"));
   });
 

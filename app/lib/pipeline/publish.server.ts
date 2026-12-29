@@ -129,7 +129,9 @@ import {
   pipelineRuns,
   pipelineVolumes,
 } from "../../db/schema";
-import { parseManifestPages, ManifestError, withoutFragment, withoutFragmentSql, type ParsedManifest } from "../iiif.server";
+import { parseManifestPages, ManifestError, type ParsedManifest } from "../iiif.server";
+import { ownSuffixed, sameManifest, whoNames } from "../manifest-address";
+import { manifestObjectPath } from "../promote/manifest-builder";
 import {
   discardStagedPages,
   ingestOcrPages,
@@ -605,15 +607,14 @@ export async function inFlightPublication(
   return row ?? null;
 }
 
-/** The address a description holds names the canonical manifest, with a fragment or without. */
-const namesManifest = (url: string | null, canonicalUrl: string): boolean =>
-  url !== null && withoutFragment(url) === withoutFragment(canonicalUrl);
+/** The address a description holds names the canonical manifest, however it is written. */
+const namesManifest = (url: string | null, canonicalUrl: string): boolean => url !== null && sameManifest(url, canonicalUrl);
 
 /**
  * Whether another tenant holds a canonical key or URL. These two reads
  * are cross-tenant on purpose: the canonical key space is shared, and a
- * publish must not overwrite another tenant's manifest. Each reads only
- * whether a row exists, never its content.
+ * publish must not overwrite another tenant's manifest. The caller learns
+ * only whether there is such a row, never which.
  */
 export async function canonicalHeldElsewhere(
   db: PublishDb,
@@ -634,13 +635,8 @@ export async function canonicalHeldElsewhere(
     .limit(1)
     .get();
   if (pub) return true;
-  const desc = await db
-    .select({ id: descriptions.id })
-    .from(descriptions)
-    .where(and(ne(descriptions.tenantId, tenantId), eq(withoutFragmentSql(descriptions.iiifManifestUrl), withoutFragment(canonicalUrl))))
-    .limit(1)
-    .get();
-  return Boolean(desc);
+  const { byAddress } = await whoNames((q) => db.all(q), "descriptions", [canonicalUrl]);
+  return (byAddress.get(canonicalUrl) ?? []).some((d) => d.tenantId !== tenantId);
 }
 
 function reportPages(
@@ -870,6 +866,11 @@ export async function loadPublishContext(
     }
     throw err;
   }
+  // The locator goes by the form of the address: a suffixed one also has to be the description's own.
+  if (!`/${canonicalKey}`.endsWith(`/${manifestObjectPath(volume.referenceCode)}`)) {
+    const suffixed = { descriptionId: volume.descriptionId, address: canonicalUrl, segment: canonicalKey.split("/").at(-2)! };
+    if ((await ownSuffixed((q) => db.all(q), [suffixed])).size === 0) throw new PublishRefusal("manifest_inputs_unavailable", {}, 400);
+  }
 
   // 11. The held keys sit under this run's working prefix.
   const heldPrefix = `${pipelineKey.workingPrefix(tenantId, run.id)}volumes/${volume.id}/`;
@@ -942,6 +943,11 @@ export async function loadPublishContext(
   }
   let current: PublishContext["current"] = null;
   if (got !== null) {
+    // An object another description names, of any workspace, is not this volume's to replace.
+    const { byAddress } = await whoNames((q) => db.all(q), "descriptions", [canonicalUrl]);
+    if (byAddress.get(canonicalUrl)!.some((d) => d.id !== description.id)) {
+      throw new PublishRefusal("canonical_not_owned", {}, 409);
+    }
     current = { etag: got.etag, bytes: got.bytes, sha256: await sha256Hex(got.bytes) };
     let ownEarlierCopy = false;
     if (current.sha256 === manifestSha256) {

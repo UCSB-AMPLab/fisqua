@@ -77,7 +77,8 @@ import { readStoredRecords, type StoredRecord } from "../capture/link.server";
 import { withoutFragment, type ParsedManifest } from "../iiif.server";
 import { rawBatchItem } from "../pipeline/callback.server";
 import type { ManifestWriter } from "../pipeline/canonical.server";
-import { buildDocumentManifest, manifestObjectPath } from "../promote/manifest-builder";
+import { ownSuffixed } from "../manifest-address";
+import { buildDocumentManifest, manifestObjectPath, ownManifestSegment } from "../promote/manifest-builder";
 import { countInvocationQueries } from "../invocation-queries.server";
 import { jsonChunks, writePendingManifests, type ManifestTarget } from "../promote/promote.server";
 import { nextVersionSql } from "../record-version.server";
@@ -698,11 +699,18 @@ async function rebuildManifests(
     );
     if (next.length === 0) break;
     const list = pages.list;
+    // The ids inside a manifest follow a suffixed address that is the description's own; the writer rebuilds one that is not.
+    const suffixed = next.flatMap((d) => {
+      const segment = d.url?.startsWith(base) ? ownManifestSegment(d.url.slice(base.length), d.code) : null;
+      return segment !== null && segment !== d.code ? [{ descriptionId: d.id, address: d.url!, segment }] : [];
+    });
+    const own = await ownSuffixed((q) => db.all(q), suffixed);
+    const segmentOf = new Map(suffixed.filter((s) => own.has(s.descriptionId)).map((s) => [s.descriptionId, s.segment]));
     const built = next.flatMap((d) => {
       // A description that shows a manifest from elsewhere keeps it.
       if (!d.url?.startsWith(base)) return [];
       const manifest = buildDocumentManifest(
-        { referenceCode: d.code, title: d.title, startPage: d.start_page, startY: d.start_y, endPage: d.end_page, endY: d.end_y },
+        { referenceCode: segmentOf.get(d.id) ?? d.code, title: d.title, startPage: d.start_page, startY: d.start_y, endPage: d.end_page, endY: d.end_y },
         list,
         `${destination.manifestBaseUrl}/iiif`,
       ) as { items?: unknown[] };

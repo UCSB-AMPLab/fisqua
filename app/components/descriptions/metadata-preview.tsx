@@ -113,7 +113,7 @@ export function MetadataPreview({
   // A delete the server refused for a reason the button cannot show beforehand.
   const answer = fetcher?.data as { ok?: boolean; error?: string } | undefined;
   const deleteRefusal =
-    answer?.ok === false && ["delete_has_volume", "delete_has_open_proposals", "delete_has_open_thread", "delete_has_open_query"].includes(answer.error ?? "") ? `error_${answer.error}` : null;
+    answer?.ok === false && ["delete_has_volume", "delete_has_open_proposals", "delete_has_open_thread", "delete_has_open_query", "delete_has_preservation_object"].includes(answer.error ?? "") ? `error_${answer.error}` : null;
 
   const moveRefusal = answer?.ok === false && answer.error === "move_publishing" ? "error_move_publishing" : null;
 

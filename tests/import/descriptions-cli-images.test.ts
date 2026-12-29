@@ -108,6 +108,7 @@ CREATE TABLE task_records (task_id TEXT, record_type TEXT, record_id TEXT, acces
 CREATE TABLE query_tasks (task_id TEXT PRIMARY KEY);
 ${commentsDdl(["descriptions"])}
 CREATE TABLE volumes (id TEXT PRIMARY KEY, description_id TEXT REFERENCES descriptions(id) ON DELETE RESTRICT);
+CREATE TABLE preservation_objects (id TEXT PRIMARY KEY, description_id TEXT REFERENCES descriptions(id) ON DELETE SET NULL);
 CREATE TABLE entries (id TEXT PRIMARY KEY, promoted_description_id TEXT REFERENCES descriptions(id));
 CREATE VIRTUAL TABLE descriptions_fts USING fts5(reference_code, title, scope_content, notes, legacy_ids, tokenize='unicode61');
 CREATE TRIGGER descriptions_fts_ai AFTER INSERT ON descriptions BEGIN
@@ -873,6 +874,15 @@ describe("delete-description", () => {
       await refusedDelete([remove(String(D2.reference_code), into)], why, seeds, (db) => db.exec(query("description", String(D2.id))));
       await refusedDelete([remove(String(D2.reference_code), into)], why, seeds, (db) =>
         db.exec(`INSERT INTO description_entities (id, description_id, entity_id) VALUES ('de-q', '${D2.id}', 'e-1'); ${query("entity-link", "de-q")}`));
+    });
+    it("a record with a linked preservation object, at the plan and when one is linked after it", async () => {
+      const seeds = [F, L, recorded(String(D2.reference_code)), D2, D3, D4];
+      const link = `INSERT INTO preservation_objects VALUES ('po-1', '${D2.id}')`;
+      await refusedDelete([remove(String(D2.reference_code), into)], new RegExp(`${D2.reference_code} has a linked preservation object, which would lose its link`), seeds, (db) => db.exec(link));
+      const db = database(seeds);
+      await expect(run(db, storeWith(), [remove(String(D2.reference_code), into)], { apply: true, beforeApply: (x) => x.exec(link) })).rejects.toThrow(/malformed JSON/);
+      expect(all(db, "SELECT description_id FROM preservation_objects")).toEqual([{ description_id: D2.id }]);
+      expect(all(db, `SELECT id FROM descriptions WHERE id = '${D2.id}'`)).toHaveLength(1);
     });
     it("a survivor that does not exist, is the record itself, is deleted in the same file, or is blank", async () => {
       const seeds = [F, L, recorded(String(D2.reference_code)), D2, D3, D4];

@@ -57,10 +57,16 @@
  * character or segment, and a key elsewhere in the bucket are refused
  * with the reason.
  *
+ * `refreshLockKey(slug)` names the object that an apply run of a
+ * federation holds as its lock, and `RefreshLock` is its content. They
+ * are here so that the command line, which only reads the lock, can use
+ * them without the run's modules; `manifest-refresh-run.server.ts`
+ * takes and releases it.
+ *
  * Nothing here reads or writes storage, and nothing names an archive or
  * a site.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
 import type { RunSpecManifest } from "./run-spec";
@@ -408,4 +414,22 @@ export function manifestKeyOf(
   return { key };
 }
 
-// @version v0.9.0
+// ---------------------------------------------------------------------------
+// The lock
+// ---------------------------------------------------------------------------
+
+export const REFRESH_REPORT_PREFIX = "reports/manifest-refresh/";
+
+/** The lock an apply run of a federation holds while it runs. */
+export function refreshLockKey(federationSlug: string): string {
+  return `${REFRESH_REPORT_PREFIX}${federationSlug}/apply.lock`;
+}
+
+export interface RefreshLock {
+  instance_id: string;
+  started_at: number;
+  /** Set when the holder released it; a released lock is free. */
+  released_at?: number;
+}
+
+// @version v0.12.0

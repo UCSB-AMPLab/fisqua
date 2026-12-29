@@ -101,7 +101,9 @@
  * description. The batch asks again (`openThreadSql`), so a thread
  * started after the read fails it, and the step runs again and keeps the
  * description. One with an open query (`openQuerySql`) is kept in the
- * same way, and counted apart (`skippedOpenQuery`).
+ * same way, and counted apart (`skippedOpenQuery`), as is one with a
+ * linked preservation object (`linkedObjectSql`,
+ * `skippedPreservationObject`), whose link the delete would clear.
  *
  * ## Descriptions that are volumes in cataloguing
  *
@@ -173,6 +175,7 @@ import type { BatchItem } from "drizzle-orm/batch";
 import { changelog, descriptions, stewardshipRuns, volumes } from "../../db/schema";
 import { openThreadSql } from "../record-threads.server";
 import { openQuerySql } from "../tasks/open-query";
+import { linkedObjectSql } from "../preservation/linked-object";
 import { nextVersion } from "../record-version.server";
 import { composeBatchGuard, isBatchGuardError } from "../batch-guard.server";
 import { composeTasksLetGo } from "../description-delete.server";
@@ -324,6 +327,8 @@ export interface RevertCounts {
   skippedOpenThread: number;
   /** Created descriptions with an open query; absent from a run that ended before they were counted. */
   skippedOpenQuery?: number;
+  /** Created descriptions with a linked preservation object; absent from a run that ended before they were counted. */
+  skippedPreservationObject?: number;
   /** Re-inserts blocked by a since-created row on the same natural key. */
   skippedConflict: number;
   /** Fields a ruling's run changed whose record or link is gone; absent for an import. */
@@ -719,9 +724,9 @@ export async function processDeleteBatch(
   db: DrizzleD1Database<any>,
   config: RevertConfig,
   batch: readonly DeletePlan[],
-): Promise<{ deleted: number; skippedEdited: number; skippedForeignChildren: number; skippedOpenThread: number; skippedOpenQuery: number }> {
+): Promise<{ deleted: number; skippedEdited: number; skippedForeignChildren: number; skippedOpenThread: number; skippedOpenQuery: number; skippedPreservationObject: number }> {
   if (batch.length === 0) {
-    return { deleted: 0, skippedEdited: 0, skippedForeignChildren: 0, skippedOpenThread: 0, skippedOpenQuery: 0 };
+    return { deleted: 0, skippedEdited: 0, skippedForeignChildren: 0, skippedOpenThread: 0, skippedOpenQuery: 0, skippedPreservationObject: 0 };
   }
   await resumeRevertStep(db, config);
   const ids = batch.map((p) => p.recordId);
@@ -756,6 +761,9 @@ export async function processDeleteBatch(
   const inQuery = new Set(
     (await db.select({ id: descriptions.id }).from(descriptions).where(and(inArray(descriptions.id, ids), openQuerySql(sql`${descriptions.id}`))).all()).map((r) => r.id),
   );
+  const preserved = new Set(
+    (await db.select({ id: descriptions.id }).from(descriptions).where(and(inArray(descriptions.id, ids), linkedObjectSql(sql`${descriptions.id}`))).all()).map((r) => r.id),
+  );
 
   const now = Date.now();
   const statements: BatchItem<"sqlite">[] = [];
@@ -766,6 +774,7 @@ export async function processDeleteBatch(
   let skippedForeignChildren = 0;
   let skippedOpenThread = 0;
   let skippedOpenQuery = 0;
+  let skippedPreservationObject = 0;
   // Batch is pre-sorted leaf-first, so a child precedes its parent here.
   for (const plan of batch) {
     const row = currentById.get(plan.recordId);
@@ -782,6 +791,10 @@ export async function processDeleteBatch(
     }
     if (inQuery.has(plan.recordId)) {
       skippedOpenQuery++;
+      continue;
+    }
+    if (preserved.has(plan.recordId)) {
+      skippedPreservationObject++;
       continue;
     }
 
@@ -834,10 +847,11 @@ export async function processDeleteBatch(
       descriptionsAsReadGuard(db, config.tenantId, asRead),
       composeBatchGuard(db, sql`NOT EXISTS (SELECT 1 FROM json_each(${deleting}) del WHERE ${openThreadSql("description", sql`del.value`)})`, "open_thread"),
       composeBatchGuard(db, sql`NOT EXISTS (SELECT 1 FROM json_each(${deleting}) del WHERE ${openQuerySql(sql`del.value`)})`, "open_query"),
+      composeBatchGuard(db, sql`NOT EXISTS (SELECT 1 FROM json_each(${deleting}) del WHERE ${linkedObjectSql(sql`del.value`)})`, "preservation_object"),
     );
   }
   if (statements.length > 0) await db.batch([composeRevertHoldsGuard(db, config), ...statements] as [any, ...any[]]);
-  return { deleted, skippedEdited, skippedForeignChildren, skippedOpenThread, skippedOpenQuery };
+  return { deleted, skippedEdited, skippedForeignChildren, skippedOpenThread, skippedOpenQuery, skippedPreservationObject };
 }
 
 /**
@@ -1067,7 +1081,7 @@ export async function finalizeRevertRun(
   // Workflow restarted at this step after it errored can finish.
   await resumeRevertStep(db, config);
   const reverted = counts.deleted + counts.restored + counts.reinserted;
-  const kept = counts.skippedEdited + counts.skippedForeignChildren + counts.skippedOpenThread + (counts.skippedOpenQuery ?? 0) + counts.skippedConflict + (counts.skippedGone ?? 0) + (counts.skippedShared ?? 0) + (counts.skippedNoRoom ?? 0);
+  const kept = counts.skippedEdited + counts.skippedForeignChildren + counts.skippedOpenThread + (counts.skippedOpenQuery ?? 0) + (counts.skippedPreservationObject ?? 0) + counts.skippedConflict + (counts.skippedGone ?? 0) + (counts.skippedShared ?? 0) + (counts.skippedNoRoom ?? 0);
   const report = {
     kind: "revert" as const,
     runId: config.runId,

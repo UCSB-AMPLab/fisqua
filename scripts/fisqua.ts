@@ -29,8 +29,10 @@
  *                 the digital flag), one row per record created or field
  *                 changed, written as the editor's create and save write
  *                 them; a description's own image manifest, made from
- *                 canvases of published manifests; former reference codes;
- *                 and deletes of descriptions joined into another
+ *                 canvases of published manifests; a published manifest
+ *                 replaced by one built again; former reference codes;
+ *                 deletes of descriptions joined into another; and changes
+ *                 of reference code, in a file of their own
  *                 (`scripts/lib/descriptions-cli/`);
  *   export        a fonds' descriptions, its entity or place links, or the
  *                 federation's pool of authorities, read into CSV files
@@ -134,14 +136,20 @@
  *          to D1.
  *   apply  plans, checks that the SQL file on disk hashes to the SQL the
  *          run planned, uploads the image manifests a descriptions file
- *          builds that differ from what their address holds (`wrangler
- *          r2 object put` to the federation's `manifest_bucket`, each
- *          fetched back from its public address; nothing is ever deleted
- *          from the bucket), applies the SQL file with `wrangler d1
- *          execute --file` as one unit, reads everything again and plans again; the
- *          command exits 1 when anything planned does not read back, or
- *          the second plan finds anything to write. Against production it
- *          also needs `--confirm-production`.
+ *          builds that differ from what their address holds (`wrangler r2
+ *          object put` to the federation's `manifest_bucket`, each
+ *          fetched back from its public address; one that replaces
+ *          another is put only while the address holds what the plan
+ *          read, which the run keeps in its own files and, for a later
+ *          run of the same file, in `.import/replaced/`; a file that
+ *          replaces manifests is not applied while a publication or a
+ *          manifest refresh of the federation is running, whose lock is
+ *          read with `wrangler r2 object get`; nothing is ever deleted
+ *          from the bucket), applies the SQL file with `wrangler
+ *          d1 execute --file` as one unit, reads everything again and
+ *          plans again; the command exits 1 when anything planned does
+ *          not read back, or the second plan finds anything to write.
+ *          Against production it also needs `--confirm-production`.
  *
  * A run made again writes nothing and reports every row it wrote as already done.
  * Any refusal stops the run before anything is written. `.import/` is
@@ -273,6 +281,8 @@ import {
 import { publishWrangler } from "./lib/publish-cli/wrangler";
 import { readChangeFile, type CliArgs, type RunProviders } from "./lib/cli/run-file";
 import { parseDescriptionChangeFile } from "./lib/descriptions-cli/change-file";
+import { manifestText } from "./lib/descriptions-cli/manifests";
+import { sha256Of } from "./lib/descriptions-cli/kept-manifests";
 import { parseQueriesArgs, queriesReportMarkdown, runQueriesFile } from "./lib/queries-cli/file";
 import { cropCheck, fetchJsonOverHttp } from "../app/lib/iiif-crops.server";
 import {
@@ -687,15 +697,29 @@ async function main(): Promise<void> {
     const args = parseDescriptionsArgs(argv);
     const file = path.basename(args.file);
     const apply = args.command === "apply";
+    const changes = readChangeFile(args.file);
     const report = await runDescriptions(
-      { file, rows: parseDescriptionChangeFile(readChangeFile(args.file), file) },
+      { file, rows: parseDescriptionChangeFile(changes, file), sha256: sha256Of(changes) },
       { target: args.target, tenant: args.tenant, actorEmail: args.actorEmail, apply, confirmProduction: args.confirmProduction },
       {
         ...providersFor(args),
         // A manifest's address, read without a cache.
         fetchManifest: async (url) => {
           const res = await fetch(url, { cache: "no-store", headers: { "cache-control": "no-cache" }, signal: AbortSignal.timeout(30_000) });
-          return res.status === 200 ? { status: 200, text: await res.text() } : { status: res.status };
+          return res.status === 200 ? manifestText(await res.arrayBuffer()) : { status: res.status };
+        },
+        readIfPresent: (file) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null),
+        renameFile: (from, to) => fs.renameSync(from, to),
+        // The manifest refresh keeps its lock in the bucket bound to the Worker as BUCKET.
+        readLock: (key) => {
+          const bucket = args.target === "staging" ? "fisqua-bucket-staging" : "fisqua-bucket";
+          try {
+            return runWrangler("npx", ["wrangler", "r2", "object", "get", `${bucket}/${key}`, "--pipe", "--remote"], {}) as string;
+          } catch (err) {
+            const said = [(err as { stderr?: unknown }).stderr, (err as { stdout?: unknown }).stdout, (err as Error).message].map(String).join("\n");
+            if (said.includes("The specified key does not exist")) return null;
+            throw new Error(`the lock of the manifest refresh, ${bucket}/${key}, could not be read: ${said.trim().slice(0, 500)}`);
+          }
         },
         // Only an apply puts; the file holds exactly the bytes the run built.
         putObject: (bucket, key, _body, file) => {

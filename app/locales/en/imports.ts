@@ -536,6 +536,7 @@ export default {
     skippedForeignChildren: "Kept · new child units",
     skippedOpenThread: "Kept · open comment thread",
     skippedOpenQuery: "Kept · open query",
+    skippedPreservationObject: "Kept · linked preservation object",
     skippedConflict: "Kept · reference in use",
     skippedGone: "Kept · record no longer there, or merged",
     skippedShared: "Kept · shared by the federation",

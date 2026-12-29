@@ -2,7 +2,7 @@
  * Scripts — the change file of the command line's descriptions
  *
  * This module reads the file `scripts/fisqua.ts descriptions` takes: one
- * CSV, one row per operation, applied whole or not at all. Seven
+ * CSV, one row per operation, applied whole or not at all. Nine
  * operations, named in `op`:
  *
  *   update-field        one field of one description changed: the
@@ -29,7 +29,16 @@
  *                       `source_manifest` (the published manifests they
  *                       are taken from, space-separated), with
  *                       `first_image`, `last_image` and `n_images` as
- *                       checks of `images`.
+ *                       checks of `images`. The address is made from
+ *                       the code, with a suffix when it stays with a
+ *                       record that had the code before
+ *                       (`./given-addresses.ts`).
+ *   update-manifest     the manifest published at a description's own
+ *                       address replaced by one built again:
+ *                       `fisqua_id` and `reference_code`, which must
+ *                       name the same description, and, for other
+ *                       images than the ones published, the columns of
+ *                       `set-images` (`./replace-manifests.ts`).
  *   add-former-code     a former reference code recorded on a
  *                       description: `reference_code`, `former_code`.
  *   delete-description  a description deleted because it was joined into
@@ -39,6 +48,10 @@
  *   drop-description-link  the tenant, added or dropped:
  *                       `reference_code` and `related_code`
  *                       (`./description-links.ts`).
+ *   recode-description  the reference code of a description changed:
+ *                       `fisqua_id`, `reference_code` (the present
+ *                       code) and `new_code`. A file with such a row
+ *                       holds no other operation (`./recode.ts`).
  *
  * Each operation fills only its own columns (`OP_COLUMNS`) besides
  * `op`, `reference_code` and the note and reviewer columns; `./plan.ts`
@@ -78,6 +91,7 @@ export class DescriptionsStop extends Error {
 
 export const OPS = [
   "update-field", "create-description", "set-images", "add-former-code", "delete-description", "add-description-link", "drop-description-link",
+  "recode-description", "update-manifest",
 ] as const;
 export type Op = (typeof OPS)[number];
 
@@ -152,19 +166,22 @@ export const UPDATE_ONLY_COLUMNS = ["fisqua_id", "field", "current_value", "new_
 export const CREATE_ONLY_COLUMNS: readonly string[] = [
   "parent_code", "description_level", "after", "is_published", ...FIELDS.filter((f) => f.key !== "repositoryId").map((f) => f.field),
 ];
-/** The columns of `set-images`, `add-former-code` and `delete-description`, besides `reference_code`. */
+/** The columns of `set-images` and `update-manifest`, of `add-former-code` and of `delete-description`, besides `reference_code`. */
 export const IMAGES_COLUMNS = ["images", "source_manifest", "first_image", "last_image", "n_images"] as const;
 export const FORMER_CODE_COLUMNS = ["former_code"] as const;
 export const DELETE_COLUMNS = ["merged_into"] as const;
 export const LINK_COLUMNS = ["related_code"] as const;
+export const RECODE_COLUMNS = ["new_code"] as const;
 export const REQUIRED_IMAGES_COLUMNS = ["op", "reference_code", ...IMAGES_COLUMNS] as const;
 export const REQUIRED_FORMER_CODE_COLUMNS = ["op", "reference_code", ...FORMER_CODE_COLUMNS] as const;
 export const REQUIRED_DELETE_COLUMNS = ["op", "reference_code", ...DELETE_COLUMNS] as const;
 export const REQUIRED_LINK_COLUMNS = ["op", "reference_code", ...LINK_COLUMNS] as const;
+export const REQUIRED_MANIFEST_COLUMNS = ["op", "fisqua_id", "reference_code"] as const;
+export const REQUIRED_RECODE_COLUMNS = ["op", "fisqua_id", "reference_code", ...RECODE_COLUMNS] as const;
 /** Columns read and never written. */
 export const REVIEWER_COLUMNS = ["rule", "evidence", "flag", "source_text", "title_a", "title_b"] as const;
 export const CHANGE_COLUMNS: readonly string[] = [
-  "op", ...REQUIRED_UPDATE_COLUMNS, ...CREATE_ONLY_COLUMNS, ...IMAGES_COLUMNS, ...FORMER_CODE_COLUMNS, ...DELETE_COLUMNS, ...LINK_COLUMNS,
+  "op", ...REQUIRED_UPDATE_COLUMNS, ...CREATE_ONLY_COLUMNS, ...IMAGES_COLUMNS, ...FORMER_CODE_COLUMNS, ...DELETE_COLUMNS, ...LINK_COLUMNS, ...RECODE_COLUMNS,
   "changelog_note", TASK_COLUMN, ...REVIEWER_COLUMNS,
 ];
 /** The columns each operation fills besides `op`, `reference_code`, `changelog_note` and the reviewer's. */
@@ -176,6 +193,8 @@ export const OP_COLUMNS: Record<Op, readonly string[]> = {
   "delete-description": DELETE_COLUMNS,
   "add-description-link": LINK_COLUMNS,
   "drop-description-link": LINK_COLUMNS,
+  "recode-description": ["fisqua_id", ...RECODE_COLUMNS],
+  "update-manifest": ["fisqua_id", ...IMAGES_COLUMNS],
 };
 /** The columns an operation leaves blank: every other operation's own. */
 export function foreignColumns(op: Op): string[] {
@@ -238,6 +257,8 @@ export function parseDescriptionChangeFile(text: string, file: string): Descript
     ...(ops.has("add-former-code") ? REQUIRED_FORMER_CODE_COLUMNS : []),
     ...(ops.has("delete-description") ? REQUIRED_DELETE_COLUMNS : []),
     ...(ops.has("add-description-link") || ops.has("drop-description-link") ? REQUIRED_LINK_COLUMNS : []),
+    ...(ops.has("recode-description") ? REQUIRED_RECODE_COLUMNS : []),
+    ...(ops.has("update-manifest") ? REQUIRED_MANIFEST_COLUMNS : []),
   ];
   const missing = [...new Set(required)].filter((c) => !header.includes(c));
   if (missing.length || unknown.length || repeated.length) {

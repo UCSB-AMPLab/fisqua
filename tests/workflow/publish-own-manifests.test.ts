@@ -27,10 +27,21 @@
  *     manifest to refresh, as does one with a bucket and an address of
  *     whitespace alone; one with no manifest bucket, with or without an
  *     address, skips the refresh with a warning and reads nothing;
+ *   - a description whose code changed has the manifest at its former
+ *     code refreshed where it is stored, with its page under the present
+ *     code, and nothing is read or written at the present code's address;
+ *     not when another description names that address, nor when the
+ *     address is made from a code it never had;
+ *   - a manifest at a suffixed address of the record's code is refreshed,
+ *     but not one that a volume in cataloguing of another record names,
+ *     and who names one is asked only for an address with a suffix;
+ *   - a homepage at another record's page of the site becomes the
+ *     record's own, and one anywhere else stays;
+ *   - a manifest another description names in another spelling is skipped;
  *   - destination fields padded with spaces are read trimmed, so a padded
  *     secret prefix whose secrets are set still writes.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, vi } from "vitest";
 import { env } from "cloudflare:test";
@@ -42,8 +53,10 @@ import {
   DEFAULT_TEST_TENANT_ID,
   DEFAULT_TEST_FEDERATION_ID,
 } from "../helpers/db";
-import { seedTenantDestination, TEST_MANIFEST_BASE, TEST_MANIFEST_BUCKET } from "../helpers/media-pipeline";
+import { insertRow, seedTenantDestination, TEST_MANIFEST_BASE, TEST_MANIFEST_BUCKET } from "../helpers/media-pipeline";
 import { fakeS3, type FakeS3 } from "../helpers/fake-s3";
+import { recordingD1 } from "../helpers/recording-d1";
+import { SUFFIX_CHECK } from "../helpers/suffixed-address";
 import { PublishExportWorkflow } from "../../app/workflows/publish-export";
 import { countPublishSteps } from "../../app/lib/export/publish-steps";
 import { refreshOwnManifests } from "../../app/lib/export/own-manifests.server";
@@ -297,6 +310,119 @@ describe("the own-manifest step's checks", () => {
     expect(fake.requests).toEqual([]);
   });
 
+  /** Gives the description at `from` another code, recorded or not, and leaves its manifest where it is. */
+  const recode = (from: string, to: string, recorded: boolean) =>
+    env.DB.prepare("UPDATE descriptions SET reference_code = ?, legacy_ids = ? WHERE reference_code = ?")
+      .bind(to, recorded ? JSON.stringify([{ provider: "test", id: from }, { provider: "former-reference-code", id: from }]) : "{", from).run();
+
+  it("refreshes the manifest at a former code where it is stored, with the page of the present code", async () => {
+    await seed(1);
+    await env.DB.prepare("UPDATE tenants SET public_site_url = ? WHERE id = ?").bind(SITE, tenant.id).run();
+    await recode("co-chk-001", "co-chk-901", true);
+    const fake = fakeS3([TEST_MANIFEST_BUCKET]);
+    put(fake, keyOf("co-chk-001"), manifestText("co-chk-001", "Viejo 1", null));
+    // Whatever is at the present code's address belongs to another record.
+    put(fake, keyOf("co-chk-901"), "{}");
+    const state = await refreshOwnManifests(deps(fake), tenant, "co-chk", { force: true });
+    expect(state.counts).toEqual({ written: 1 });
+    expect([...new Set(fake.requests.map((r) => r.key))]).toEqual([keyOf("co-chk-001")]);
+    const held = JSON.parse(fake.text(TEST_MANIFEST_BUCKET, keyOf("co-chk-001"))!);
+    expect(held.id).toBe(urlOf("co-chk-001"));
+    expect(held.label).toEqual({ es: ["Nuevo 1"] });
+    expect(held.homepage).toEqual([{ id: `${SITE}/co-chk-901/`, type: "Text", label: { es: ["Nuevo 1"] }, format: "text/html" }]);
+    expect(fake.text(TEST_MANIFEST_BUCKET, keyOf("co-chk-901"))).toBe("{}");
+    expect((await refreshOwnManifests(deps(fake), tenant, "co-chk", { force: true })).counts).toEqual({ unchanged: 1 });
+  });
+
+  it("leaves the manifest at a former code when another description names it, or the code was never the record's", async () => {
+    const db = await seed(2);
+    await recode("co-chk-001", "co-chk-901", true);
+    await recode("co-chk-002", "co-chk-902", false);
+    await db.insert(schema.descriptions).values({
+      id: ids(450), tenantId: tenant.id, repositoryId: repoId, parentId: rootId, rootDescriptionId: rootId, descriptionLevel: "item",
+      referenceCode: "co-chk-901-d", title: "Documento", isPublished: true, iiifManifestUrl: urlOf("co-chk-001"), createdAt: Date.now(), updatedAt: Date.now(),
+    });
+    const fake = fakeS3([TEST_MANIFEST_BUCKET]);
+    for (const ref of ["co-chk-001", "co-chk-002"]) put(fake, keyOf(ref), manifestText(ref, "Viejo", null));
+    expect((await refreshOwnManifests(deps(fake), tenant, "co-chk", { force: true })).counts).toEqual({ skipped: 1 });
+    expect(fake.requests).toEqual([]);
+  });
+
+  it("refreshes a suffixed manifest, and not one that a volume in cataloguing of another record names", async () => {
+    const db = await seed(1);
+    const at = "co-chk-001--2";
+    await env.DB.prepare("UPDATE descriptions SET iiif_manifest_url = ? WHERE reference_code = 'co-chk-001'").bind(urlOf(at)).run();
+    await db.insert(schema.users).values({ id: "u-own-suffix", tenantId: tenant.id, email: "suffix@example.com", createdAt: 1, updatedAt: 1 });
+    await insertRow("projects", { id: "p-suffix", tenant_id: tenant.id, name: "Prueba", created_by: "u-own-suffix", created_at: 1, updated_at: 1 });
+    await insertRow("volumes", {
+      id: "v-suffix", tenant_id: tenant.id, project_id: "p-suffix", name: "Volumen", reference_code: at, manifest_url: urlOf(at), page_count: 1, created_at: 1, updated_at: 1,
+    });
+    const refresh = async () => {
+      const fake = fakeS3([TEST_MANIFEST_BUCKET]);
+      put(fake, keyOf(at), manifestText(at, "Viejo 1", null));
+      const { counts } = await refreshOwnManifests(deps(fake), tenant, "co-chk", { force: true });
+      return { counts, requests: fake.requests.length };
+    };
+    // The volume has no description, then another one's, then this one's.
+    expect(await refresh()).toEqual({ counts: {}, requests: 0 });
+    await env.DB.prepare("UPDATE volumes SET description_id = ?").bind(rootId).run();
+    expect(await refresh()).toEqual({ counts: {}, requests: 0 });
+    await env.DB.prepare("UPDATE volumes SET description_id = ?").bind(ids(201)).run();
+    expect((await refresh()).counts).toEqual({ written: 1 });
+  });
+
+  it("asks who else has a suffixed address only for one that has a suffix", async () => {
+    await seed(2);
+    await recode("co-chk-002", "co-chk-902", true);
+    const recorded = recordingD1();
+    const refresh = () => refreshOwnManifests({ ...deps(fakeS3([TEST_MANIFEST_BUCKET])), db: drizzle(recorded.db, { schema }) }, tenant, "co-chk", { force: true });
+    expect((await refresh()).counts).toEqual({ missing: 2 });
+    // The one read of who names the batch's addresses is made for every address.
+    expect(recorded.statements.filter((s) => SUFFIX_CHECK.test(s.sql))).toHaveLength(1);
+    await env.DB.prepare("UPDATE descriptions SET iiif_manifest_url = ? WHERE reference_code = 'co-chk-001'").bind(urlOf("co-chk-001--2")).run();
+    await refresh();
+    expect(recorded.statements.filter((s) => SUFFIX_CHECK.test(s.sql))).toHaveLength(1 + 4);
+  });
+
+  it("replaces the homepage at another record's page, and no other homepage", async () => {
+    await seed(2);
+    await recode("co-chk-002", "co-chk-902", true);
+    await env.DB.prepare("UPDATE tenants SET public_site_url = ? WHERE id = ?").bind(SITE, tenant.id).run();
+    const own = { id: `${SITE}/co-chk-001/`, type: "Text", label: { es: ["Nuevo 1"] }, format: "text/html" };
+    const homepageAfter = async (homepage: unknown) => {
+      const fake = fakeS3([TEST_MANIFEST_BUCKET]);
+      const text = manifestText("co-chk-001", "Viejo 1", null).replace(/"homepage": \[.*?\], "behavior"/, `"homepage": ${JSON.stringify(homepage).replace(/":/g, '": ').replace(/,"/g, ', "').replace(/\},\{/g, "}, {")}, "behavior"`);
+      put(fake, keyOf("co-chk-001"), text);
+      expect((await refreshOwnManifests(deps(fake), tenant, "co-chk", { force: true })).counts).toEqual({ written: 1, missing: 1 });
+      return JSON.parse(fake.text(TEST_MANIFEST_BUCKET, keyOf("co-chk-001"))!).homepage;
+    };
+    const entry = (id: string) => ({ id, type: "Text", label: { es: ["Viejo"] }, format: "text/html" });
+    // After two exchanges of codes nothing recorded says that this page was the record's.
+    expect(await homepageAfter([entry(`${SITE}/co-chk-002/`)])).toEqual([own]);
+    expect(await homepageAfter([entry(`${SITE}/co-chk-002`)])).toEqual([own]);
+    expect(await homepageAfter([entry("https://elsewhere.example/x/"), entry(`${SITE}/co-chk-002/`), entry(`${SITE}/co-chk-001/`)])).toEqual([entry("https://elsewhere.example/x/"), own]);
+    expect(await homepageAfter([entry(`${SITE}/co-chk-902/`)])).toEqual([own]);
+    // Pages of the site that are no record's stay, before the record's own or after it.
+    expect(await homepageAfter([entry(`${SITE}/about/`), entry(`${SITE}/co-chk-001/`), entry(`${SITE}/collections/`)])).toEqual([entry(`${SITE}/about/`), own, entry(`${SITE}/collections/`)]);
+    for (const id of [`${SITE}/about/`, `${SITE}/co-chk-003/`, `${SITE}/`, `${SITE}/a/b/`, "https://elsewhere.example/co-chk-002/"]) expect(await homepageAfter([entry(id)])).toEqual([entry(id)]);
+  });
+
+  it("skips a manifest another description names in another spelling", async () => {
+    const db = await seed(1);
+    const url = urlOf("co-chk-001");
+    await db.insert(schema.descriptions).values({
+      id: ids(451), tenantId: tenant.id, repositoryId: repoId, parentId: rootId, rootDescriptionId: rootId, descriptionLevel: "item",
+      referenceCode: "co-chk-001-d", title: "Documento", isPublished: true, iiifManifestUrl: url, createdAt: Date.now(), updatedAt: Date.now(),
+    });
+    for (const address of [`${url}#canvas-2`, `${url}?v=1`, url.replace("co-chk", "co%2Dchk"), url.replace("https:", "http:")]) {
+      await env.DB.prepare("UPDATE descriptions SET iiif_manifest_url = ? WHERE id = ?").bind(address, ids(451)).run();
+      const fake = fakeS3([TEST_MANIFEST_BUCKET]);
+      put(fake, keyOf("co-chk-001"), manifestText("co-chk-001", "Viejo 1", null));
+      expect((await refreshOwnManifests(deps(fake), tenant, "co-chk", { force: true })).counts, address).toMatchObject({ skipped: 1 });
+      expect(fake.requests).toEqual([]);
+    }
+  });
+
   it("fails, naming what is missing, when the federation has a bucket but no write secret", async () => {
     await seed(1);
     const fake = fakeS3([TEST_MANIFEST_BUCKET]);
@@ -366,4 +492,4 @@ describe("the own-manifest step's checks", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.12.0

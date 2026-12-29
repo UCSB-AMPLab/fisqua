@@ -7,13 +7,22 @@
  * own reference code under the federation's manifest address,
  * `{manifest_base_url}/iiif/{reference_code}/manifest.json`, or the same
  * under its tenant's slug, as `resolveManifestInputs` names it
- * (`app/lib/pipeline/manifest-inputs.ts`). It carries three values from
- * the record, built by `manifestRecordFields`:
+ * (`app/lib/pipeline/manifest-inputs.ts`). A description whose code was
+ * changed keeps the manifest at its former code
+ * (`former-reference-code` in `legacy_ids`): that address is its own as
+ * well, and is read and written where it is stored, never at an address
+ * made from the present code. The manifest carries three values from
+ * the record, built by `manifestRecordFields` with the present code:
  *
  *   - `label`: the title;
  *   - `summary`: the scope and content, left out when it is not set;
- *   - the label of the homepage entry whose `id` is the description's
- *     page on the tenant's public site.
+ *   - the homepage entry at a record's page on the tenant's public site
+ *     whose code is the present or a former one of a record of the
+ *     federation, whichever record it is: it takes the `id` and
+ *     the label of the description's own page. After two records have
+ *     exchanged codes and exchanged them back, a manifest names the
+ *     other record's page, and no list of the codes the record had says
+ *     so. A second entry at a record's page is left out.
  *
  * `refreshOwnManifests` reads the stored manifest, compares those three
  * with the values built from the row as it stands, and, when one
@@ -27,11 +36,11 @@
  * compared byte for byte. Values are written in the text's style
  * (`textStyleOf`, `serializeInStyle` in `manifest-refresh.ts`). A
  * homepage value whose text is not what that style writes is not
- * rewritten (`format_unsupported`), so nothing in it but its label can
- * change. A field the manifest lacks is inserted where the held-manifest
- * order puts it; a summary whose scope was cleared is removed. A
- * manifest with no homepage, or none at the description's page, keeps
- * its homepage as it is.
+ * rewritten (`format_unsupported`), so nothing in it but the entry at a
+ * record's page can change. A field the manifest lacks is inserted where
+ * the held-manifest order puts it; a summary whose scope was cleared is removed. A
+ * manifest with no homepage, or none at a record's page of the site,
+ * keeps its homepage as it is.
  *
  * Which descriptions are read. Only the published descriptions of the
  * fonds that have their own manifest, and of those only the ones whose
@@ -51,7 +60,10 @@
  * once); each call takes the state the last one returned and returns
  * the next, `done` when the descriptions ran out. A batch takes two D1
  * reads (the fonds' root and its descriptions) and, when it has rows, a
- * third (manifest URLs shared with another description). A manifest
+ * third (the manifests another description names), with three more when
+ * an address has a suffix (`ownSuffixed`): one that is another record's
+ * is passed over, uncounted, as every address not made from the record's
+ * codes. A manifest
  * already current takes one read of the bucket; one rewritten takes
  * three (read, write, read back), without retries. The first call also
  * reads the marker and the run it names.
@@ -62,7 +74,8 @@
  *   - `written`: rewritten and read back as written;
  *   - `missing`: no object at the key;
  *   - `skipped`: the URL names a key the attribution refresh would not
- *     touch (`manifestKeyOf`), another description names the same URL,
+ *     touch (`manifestKeyOf`), another description, of any workspace,
+ *     names the same manifest, however its address is written,
  *     the object is content-encoded, not UTF-8, not a JSON object, or its
  *     `id` is not the description's URL, or the splice refuses its text;
  *   - `unavailable`: the federation has no manifest bucket, so no
@@ -83,8 +96,8 @@
  * not recorded, and the next publish reads the same records again. A
  * federation with a bucket but no manifest address fails the same way
  * before anything is read, since its own manifests cannot be named. A
- * URL another description also names is checked over every URL of the
- * batch (`sharedUrlsAmong`, asked for as many as the batch has rows).
+ * manifest another description also names is looked for over every
+ * address of the batch (`sharedAddresses` in `../manifest-address.ts`).
  *
  * A write refused by its condition (someone wrote the object after it
  * was read), a read-back that does not hold the bytes written, and a
@@ -96,13 +109,15 @@
  * finds the manifest current and counts it `unchanged`. The manifest
  * holds the right values either way.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
-import { and, asc, eq, gt, gte, sql } from "drizzle-orm";
+import { and, asc, eq, gt, gte, sql, type SQL } from "drizzle-orm";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import { descriptions, exportRuns, tenants } from "../../db/schema";
-import { manifestRecordFields } from "../pipeline/manifest-inputs";
+import { ownSuffixed, sharedAddresses } from "../manifest-address";
+import { madeManifestSql, ownManifestSql } from "../promote/manifest-builder";
+import { recordPageCode, manifestRecordFields } from "../pipeline/manifest-inputs";
 import {
   HELD_MANIFEST_ORDER,
   ManifestSpliceError,
@@ -116,7 +131,6 @@ import {
   manifestWriteMissing,
   s3ManifestObjectStore,
   sameBytes,
-  sharedUrlsAmong,
   withRetry,
   type ManifestObjectStore,
   type StoredManifest,
@@ -125,6 +139,7 @@ import { firstDifference } from "../pipeline/json-difference";
 import { destinationSecretNames, readSecret } from "../pipeline/tenant-destination.server";
 import { sha256Hex } from "../pipeline/publish.server";
 import { readFingerprints, type FingerprintStorage } from "./fingerprint.server";
+import { FORMER_REFERENCE_PROVIDER, legacyIdsOf, recordsFormerCode } from "./former-codes.server";
 import type { ExportTenant } from "./types";
 
 /** Descriptions read per batch, and so per workflow step. */
@@ -305,12 +320,30 @@ interface OwnRow {
   title: string;
   scopeContent: string | null;
   manifestUrl: string;
+  legacyIds: string | null;
   tenantSlug: string;
   publicSiteUrl: string | null;
 }
 
+/** Whether a code is the present or a former one of a record of the federation. */
+type IsRecordCode = (code: string) => Promise<boolean>;
+
+/** `IsRecordCode` over the database, which it asks once for each code. */
+function recordCodesOf(db: DrizzleD1Database<any>, federationId: string): IsRecordCode {
+  const known = new Map<string, Promise<boolean>>();
+  const holds = async (is: SQL) =>
+    (await db.select({ id: descriptions.id }).from(descriptions)
+      .where(sql`${descriptions.tenantId} IN (SELECT m.id FROM tenants m WHERE m.federation_id = ${federationId}) AND ${is}`)
+      .limit(1).get()) !== undefined;
+  return (code) => {
+    // The present codes first: they are indexed, and the former ones take a read of every record.
+    if (!known.has(code)) known.set(code, holds(sql`${descriptions.referenceCode} = ${code}`).then((is) => is || holds(recordsFormerCode((former) => sql`${former} = ${code}`))));
+    return known.get(code)!;
+  };
+}
+
 /** The values the manifest should hold for each field it differs in; empty when current. */
-function changesFor(doc: Record<string, unknown>, row: OwnRow): Partial<Record<RecordField, unknown | null>> {
+async function changesFor(doc: Record<string, unknown>, row: OwnRow, isRecordCode: IsRecordCode): Promise<Partial<Record<RecordField, unknown | null>>> {
   const built = manifestRecordFields(row, row);
   const changes: Partial<Record<RecordField, unknown | null>> = {};
   if (!has(doc, "label") || firstDifference(doc.label, built.label) !== null) changes.label = built.label;
@@ -322,11 +355,25 @@ function changesFor(doc: Record<string, unknown>, row: OwnRow): Partial<Record<R
   const home = built.homepage;
   if (home !== null && Array.isArray(doc.homepage)) {
     let differs = false;
-    const next = doc.homepage.map((entry) => {
-      if (typeof entry !== "object" || entry === null || (entry as { id?: unknown }).id !== home.id) return entry;
-      if (firstDifference((entry as { label?: unknown }).label, home.label) === null) return entry;
+    let placed = false;
+    const idOf = (entry: unknown) => (typeof entry === "object" && entry !== null ? (entry as { id?: unknown }).id : undefined);
+    const own = [row.referenceCode, ...legacyIdsOf(row.legacyIds, FORMER_REFERENCE_PROVIDER)];
+    const recordCodes = new Set<string>();
+    for (const entry of doc.homepage) {
+      const code = recordPageCode(idOf(entry), row);
+      if (code !== null && (own.includes(code) || (await isRecordCode(code)))) recordCodes.add(code);
+    }
+    const next = doc.homepage.flatMap((entry) => {
+      const id = idOf(entry);
+      if (!recordCodes.has(recordPageCode(id, row) ?? "")) return [entry];
+      if (placed) {
+        differs = true;
+        return [];
+      }
+      placed = true;
+      if (id === home.id && firstDifference((entry as { label?: unknown }).label, home.label) === null) return [entry];
       differs = true;
-      return { ...(entry as Record<string, unknown>), label: home.label };
+      return [{ ...(entry as Record<string, unknown>), id: home.id, label: home.label }];
     });
     if (differs) changes.homepage = next;
   }
@@ -338,6 +385,7 @@ async function refreshOne(
   store: ManifestObjectStore,
   baseUrl: string,
   row: OwnRow,
+  isRecordCode: IsRecordCode,
 ): Promise<OwnManifestOutcome> {
   const located = manifestKeyOf(row.manifestUrl, baseUrl, row.tenantSlug);
   if ("refusal" in located) return "skipped";
@@ -362,7 +410,7 @@ async function refreshOne(
   const manifest = doc as Record<string, unknown>;
   if (manifest.id !== row.manifestUrl) return "skipped";
 
-  const changes = changesFor(manifest, row);
+  const changes = await changesFor(manifest, row, isRecordCode);
   if (Object.keys(changes).length === 0) return "unchanged";
 
   let next: string;
@@ -468,16 +516,21 @@ export async function refreshOwnManifests(
   if (!root) return finish();
 
   const size = options.batchSize ?? OWN_MANIFEST_BATCH_SIZE;
-  const own = sql`${descriptions.iiifManifestUrl} IN (
-    ${baseUrl} || '/iiif/' || ${descriptions.referenceCode} || '/manifest.json',
-    ${baseUrl} || '/' || ${tenants.slug} || '/iiif/' || ${descriptions.referenceCode} || '/manifest.json')`;
-  const rows = (await db
+  const bases = [sql`${`${baseUrl}/`}`, sql`${`${baseUrl}/`} || ${tenants.slug} || '/'`];
+  /** Holds when a form of address is the one made from the record's code or from a former one. */
+  const ofRecord = (form: typeof ownManifestSql) => {
+    const madeFrom = (code: SQL) => form(sql`${descriptions.iiifManifestUrl}`, bases, code);
+    return sql<number>`(${madeFrom(sql`${descriptions.referenceCode}`)} OR ${recordsFormerCode(madeFrom)})`;
+  };
+  const read = (await db
     .select({
+      made: ofRecord(madeManifestSql),
       id: descriptions.id,
       referenceCode: descriptions.referenceCode,
       title: descriptions.title,
       scopeContent: descriptions.scopeContent,
       manifestUrl: descriptions.iiifManifestUrl,
+      legacyIds: descriptions.legacyIds,
       tenantSlug: tenants.slug,
       publicSiteUrl: tenants.publicSiteUrl,
     })
@@ -488,17 +541,22 @@ export async function refreshOwnManifests(
         eq(descriptions.tenantId, tenant.id),
         eq(descriptions.rootDescriptionId, root.id),
         eq(descriptions.isPublished, true),
-        own,
+        ofRecord(ownManifestSql),
         state.since === null ? undefined : gte(descriptions.updatedAt, state.since),
         state.after === null ? undefined : gt(descriptions.id, state.after),
       ),
     )
     .orderBy(asc(descriptions.id))
     .limit(size)
-    .all()) as OwnRow[];
-  if (rows.length === 0) return finish();
-  state.after = rows[rows.length - 1].id;
-  if (rows.length < size) state.done = true;
+    .all()) as Array<OwnRow & { made: number }>;
+  if (read.length === 0) return finish();
+  state.after = read[read.length - 1].id;
+  if (read.length < size) state.done = true;
+  // A suffixed address that is another record's is not this one's to refresh, as any other address that is not its own.
+  const suffixed = read.filter((r) => !r.made);
+  const own = await ownSuffixed((q) => db.all(q), suffixed.map((r) => ({ descriptionId: r.id, address: r.manifestUrl, segment: r.manifestUrl.split("/").at(-2)! })));
+  const rows = read.filter((r) => r.made || own.has(r.id));
+  if (rows.length === 0) return state;
 
   // A federation with no manifest bucket has no destination to refresh;
   // one with a bucket but an incomplete destination fails the step, so
@@ -523,15 +581,15 @@ export async function refreshOwnManifests(
     deps.fetchImpl,
   );
 
-  // A URL another description of the federation names is decided by neither.
-  // Asked for as many as the batch has rows, so the list is complete.
-  const shared = new Set(await sharedUrlsAmong(db, tenant.federationId, rows.map((r) => r.manifestUrl), rows.length));
+  // A manifest another description names is decided by neither.
+  const shared = new Set(await sharedAddresses((q) => db.all(q), rows.map((r) => r.manifestUrl)));
+  const isRecordCode = recordCodesOf(db, tenant.federationId);
   const outcomes: OwnManifestOutcome[] = new Array(rows.length);
   let next = 0;
   const worker = async () => {
     while (next < rows.length) {
       const i = next++;
-      outcomes[i] = shared.has(rows[i].manifestUrl) ? "skipped" : await refreshOne(deps, store, baseUrl, rows[i]);
+      outcomes[i] = shared.has(rows[i].manifestUrl) ? "skipped" : await refreshOne(deps, store, baseUrl, rows[i], isRecordCode);
     }
   };
   await Promise.all(Array.from({ length: Math.min(OWN_MANIFEST_CONCURRENCY, rows.length) }, worker));
@@ -539,4 +597,4 @@ export async function refreshOwnManifests(
   return state;
 }
 
-// @version v0.9.0
+// @version v0.12.0

@@ -242,6 +242,7 @@ const ALLOWLIST: ReadonlyArray<AllowlistEntry> = [
   { key: `${S}lib/authorities-cli/link-moves.ts|delete|descriptionEntities`, count: 1, reason: "A link removed, journalled as an unlink row through the function's own journal helper." },
   { key: `${S}lib/authorities-cli/link-moves.ts|delete|descriptionPlaces`, count: 1, reason: "A place link removed, journalled as an unlink row through the function's own journal helper." },
   { key: `${S}lib/authorities-cli/link-moves.ts|deleteRaw|descriptionEntities`, count: 1, reason: "Both sides of a relation removed in one statement, journalled as an unlink row each through the function's own journal helper." },
+  { key: `${S}lib/descriptions-cli/recode.ts|updateRaw|descriptions`, count: 1, reason: "The temporary code each record of a recode file takes until its new one is free, in the same SQL file as the update that writes the new code and its changelog row; no temporary code outlives the file." },
   { key: `${S}lib/authorities-cli/places.ts|insert|places`, count: 1, reason: "A new place, journalled as its create row through the function's own journal helper." },
   { key: `${S}lib/authorities-cli/places.ts|update|places`, count: 2, reason: "A place updated, or a merge's survivor folded, each followed by its update row (the journal helper, or composeJournalEntry rendered)." },
   { key: `${S}lib/merged-functions-carry.ts|updateRaw|entities`, count: 2, reason: "Moves the versions of survivors and donors whose entity_functions rows the carry moves (outside the journal's scope); no entity field is written." },

@@ -210,6 +210,8 @@ import { PIPELINE_RUN_KINDS, PIPELINE_RUN_PURPOSES } from "../validation/enums";
 import { captureQcPendingSql, readCaptureQcPending } from "../capture/hold.server";
 import type { FederationHosting } from "../export/attribution";
 import { composeBatchGuard, isBatchGuardError } from "../batch-guard.server";
+import { ownSuffixed } from "../manifest-address";
+import { ownManifestSegment } from "../promote/manifest-builder";
 import { requireMediaPipelineAccess } from "./access.server";
 import {
   GitHubAppTokenError,
@@ -1935,12 +1937,24 @@ export async function startPipelineRun(
     tenantId,
     unique([...descriptionRows.values()].map((d) => d.repositoryId)),
   );
+  // A volume's manifest goes to the address made from its code, or to the one with a suffix that its description names
+  // when that is the description's own.
+  const manifestBase = `${destination.manifestBaseUrl.replace(/\/+$/, "")}/`;
+  const suffixed = volumes.flatMap((v) => {
+    const url = descriptionRows.get(v.descriptionId)!.iiifManifestUrl;
+    const segment = url?.startsWith(manifestBase) ? ownManifestSegment(url.slice(manifestBase.length), v.referenceCode) : null;
+    return segment !== null && segment !== v.referenceCode ? [{ descriptionId: v.descriptionId, address: url!, segment }] : [];
+  });
+  const ownSuffix = await ownSuffixed((q) => db.all(q), suffixed);
+  const suffixedOf = new Map(suffixed.filter((s) => ownSuffix.has(s.descriptionId)).map((s) => [s.descriptionId, s.address]));
   const manifestOf = new Map<string, ReturnType<ManifestResolver>>();
   for (const v of volumes) {
     const description = descriptionRows.get(v.descriptionId) ?? null;
     const repository = description ? (repositoryRows.get(description.repositoryId) ?? null) : null;
     try {
-      manifestOf.set(v.id, manifestResolver(v, description, repository, input.tenant));
+      const manifest = manifestResolver(v, description, repository, input.tenant);
+      const own = suffixedOf.get(v.descriptionId);
+      manifestOf.set(v.id, own === undefined ? manifest : { ...manifest, id: own });
     } catch (err) {
       if (!(err instanceof ManifestInputsError)) throw err;
       throw new StartRunRefusal(err.code, { volume_id: v.id, ...err.detail });

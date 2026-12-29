@@ -325,6 +325,7 @@ export default {
 
     // Digital surrogate
     iiifManifestUrl: "IIIF manifest URL",
+    manifestSha256: "IIIF manifest content (SHA-256)",
     hasDigital: "Has digital surrogate",
   },
 
@@ -463,6 +464,8 @@ export default {
     "This description has an open comment thread. You can delete it once the thread is resolved.",
   error_delete_has_open_query:
     "This description has an open query. You can delete it once the query is closed.",
+  error_delete_has_preservation_object:
+    "A preservation object is linked to this description, so it can't be deleted.",
   error_delete_has_volume:
     "This description is a volume in cataloguing. Remove the volume from its projects before deleting the description.",
   error_delete_cascade:

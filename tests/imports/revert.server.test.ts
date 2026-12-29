@@ -22,7 +22,8 @@
  * description recording a deleted or re-created code as a former
  * reference code keeps its version through both reverts. Any version
  * past the run's is an edit: a row given a column the import left out,
- * or new OCR pages, is kept. Two rows created by one import, one
+ * or new OCR pages, is kept, and so is one a change file gave another
+ * reference code, whose changelog row has no run. Two rows created by one import, one
  * recording the other's code as a former one, are both deleted, in one
  * batch or across batches. A re-inserted row takes a version past its
  * deleted one and the clock. A restore batch or a container
@@ -408,6 +409,27 @@ describe("import revert — update round-trip (restore before-images)", () => {
     expect(JSON.parse(updateRow.diff)).toMatchObject({
       title: { old: "Mexico. 1521-1605.", new: "Old title" },
     });
+  });
+
+  it("keeps a row a change file recoded after the import, and reads nothing from that file's changelog row", async () => {
+    const store = memStore();
+    const tenantId = DEFAULT_TEST_TENANT_ID;
+    const repo = await createTestRepository({ tenantId });
+    const seeded = await createTestDescription({ tenantId, repositoryId: repo.id, referenceCode: "CMD 1", title: "Old title", descriptionLevel: "item" });
+    const s = await setupImport({ csv: makeSbmalCsv(SBMAL_REAL_ROWS), bindings: SBMAL_DACS_BINDINGS, updateExisting: true, store });
+    await driveCommit({ ...s, store }, true);
+    const row = async () => (await db().select().from(descriptions).where(eq(descriptions.id, seeded.id)).get())!;
+    // As `fisqua descriptions apply` writes a recode-description row.
+    const version = (await row()).updatedAt + 1;
+    await db().update(descriptions).set({ referenceCode: "co-test-1", updatedAt: version }).where(eq(descriptions.id, seeded.id));
+    await db().insert(changelog).values({
+      id: "recode-row", recordId: seeded.id, recordType: "description", userId: s.userId, kind: "update", createdAt: version, runId: null,
+      diff: JSON.stringify({ referenceCode: { old: "CMD 1", new: "co-test-1" } }),
+    });
+    const before = await row();
+    const result = (await driveRevert({ ...s, store, targetRunId: s.importRunId }))!;
+    expect(result.counts).toMatchObject({ restored: 0, skippedEdited: 1 });
+    expect(await row()).toEqual(before);
   });
 
   // A version ahead of the clock, as a save that moved it past the clock

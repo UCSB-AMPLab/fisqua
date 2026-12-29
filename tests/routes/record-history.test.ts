@@ -12,7 +12,9 @@
  * change names its fields, with the records they point at and the run
  * or the task it came from; that a field's structured value shows the
  * records it names and no id, and one the page does not know is said to
- * have changed and no more; that a task is linked, and its note given,
+ * have changed and no more; that a change of reference code by a change
+ * file is shown with both codes and the former code added, and a manifest
+ * it replaced with the SHA-256 of both; that a task is linked, and its note given,
  * only when its own page opens for the reader; that a note no task
  * caused, on a shared person, is given only where it was written and to
  * stewards; that a reviewer is named only for a review that took place;
@@ -36,6 +38,8 @@ import { createTestEntity } from "../helpers/entities";
 import { createTestPlace } from "../helpers/places";
 import { makeTenantContext, makeUserContext } from "../helpers/context";
 import { insertRow } from "../helpers/media-pipeline";
+import en from "../../app/locales/en/descriptions";
+import es from "../../app/locales/es/descriptions";
 import { seedMember, seedProject, seedRepository } from "../helpers/project-volumes";
 import { seedTaskRow } from "../helpers/task-envelope";
 import { seedThread, shareFederation } from "../helpers/record-threads";
@@ -637,6 +641,37 @@ describe("what each entry says", () => {
       { field: "primaryFunctionId", before: changed, after: changed },
       { field: "wikidataId", before: empty, after: text("Q1") },
     ]);
+  });
+
+  it("shows a change of reference code with both codes, and the code the record leaves among its former ones", async () => {
+    const kept = [{ provider: "agn", id: "x-1" }];
+    await change("description", descriptionId, 1000, {
+      note: "Test exchange",
+      diff: {
+        referenceCode: { old: "co-test-1", new: "co-test-2" },
+        legacyIds: { old: JSON.stringify(kept), new: JSON.stringify([...kept, { provider: "former-reference-code", id: "co-test-1" }]) },
+      },
+    });
+    const [entry] = (await load("descriptions", descriptionId, records)).data.entries;
+    expect(entry).toMatchObject({ type: "change", action: "update", note: "Test exchange", run: null });
+    expect(entry.fields).toEqual([
+      { field: "referenceCode", before: { is: "text", text: "co-test-1" }, after: { is: "text", text: "co-test-2" } },
+      {
+        field: "legacyIds", before: { is: "text", text: "agn: x-1" }, after: { is: "text", text: "agn: x-1; former-reference-code: co-test-1" },
+        items: { removed: [], added: ["former-reference-code: co-test-1"] },
+      },
+    ]);
+  });
+
+  it("shows a manifest replaced with the SHA-256 of both, and one whose earlier SHA-256 is not known", async () => {
+    await change("description", descriptionId, 1000, { diff: { manifestSha256: { old: "a1b2", new: "c3d4" } } });
+    await change("description", descriptionId, 2000, { diff: { manifestSha256: { old: null, new: "e5f6" } } });
+    const { entries } = (await load("descriptions", descriptionId, records)).data;
+    expect(entries.map((e: any) => e.fields)).toEqual([
+      [{ field: "manifestSha256", before: { is: "empty" }, after: { is: "text", text: "e5f6" } }],
+      [{ field: "manifestSha256", before: { is: "text", text: "a1b2" }, after: { is: "text", text: "c3d4" } }],
+    ]);
+    for (const language of [en, es]) expect(language.fields.manifestSha256).toMatch(/SHA-256/);
   });
 
   it("gives a creation without its fields", async () => {

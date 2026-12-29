@@ -10,7 +10,9 @@
  * between the page's reads and its write refuses it too; and that the
  * resolved and the deleted threads go with the record. For the reversal
  * of an import it pins that a description with an open thread is kept,
- * with what is above it, and counted among those kept.
+ * with what is above it, and counted among those kept. It pins the same
+ * for a description with an open query and for one with a linked
+ * preservation object, whose link the deletion would clear.
  *
  * Every value here is a test value.
  *
@@ -74,6 +76,17 @@ async function seedQuery(type: "description" | "entity-link", recordId: string, 
   await insertRow("query_tasks", { task_id: id, tenant_id: T, query_kind: "reading", area, payload: "{}", created_at: 1 });
   return id;
 }
+
+/** A preservation object linked to the description. Gives its id. */
+async function seedObject(descriptionId: string): Promise<string> {
+  const id = crypto.randomUUID();
+  await insertRow("preservation_objects", {
+    id, federation_id: DEFAULT_TEST_FEDERATION_ID, tenant_id: T, ocfl_id: `test/${id}`, reference_code: `test-${id}`, description_id: descriptionId,
+    unit_kind: "volume", head_version: 1, inventory_sha256: "0".repeat(64), created_at: 1, updated_at: 1,
+  });
+  return id;
+}
+const objectOf = async (id: string) => (await rows("SELECT description_id FROM preservation_objects WHERE id = ?", id))[0].description_id;
 
 const makeDescription = () => seedDescription({ repositoryId, referenceCode: `co-test-${code()}` });
 const PATHS: Path[] = [
@@ -179,7 +192,7 @@ describe("reverting an import", () => {
     await seedThread("description", items[1], USER, { resolved_at: 5, resolved_by: USER });
     const minted = await mintRevertRun(db, { tenantId: T, userId: USER, message: "Undo", targetRunId: runId });
     const config = await loadRevertConfig(db, { runId: minted!.runId });
-    expect(await processDeleteBatch(db, config, config.deletes)).toEqual({ deleted: 1, skippedEdited: 0, skippedForeignChildren: 1, skippedOpenThread: 1, skippedOpenQuery: 0 });
+    expect(await processDeleteBatch(db, config, config.deletes)).toEqual({ deleted: 1, skippedEdited: 0, skippedForeignChildren: 1, skippedOpenThread: 1, skippedOpenQuery: 0, skippedPreservationObject: 0 });
     expect((await left([parent, ...items])).sort()).toEqual([parent, items[0]].sort());
     expect(await rows("SELECT id FROM comments WHERE description_id = ?", items[1])).toEqual([]);
     expect(await rows("SELECT id FROM changelog WHERE record_id = ? AND run_id = ?", items[0], minted!.runId)).toEqual([]);
@@ -208,12 +221,52 @@ describe("reverting an import", () => {
     await expect(processDeleteBatch(racing, config, config.deletes)).rejects.toThrow();
     expect(await left([parent, ...items])).toHaveLength(3);
     await env.DB.prepare("UPDATE tasks SET state = 'withdrawn', closed_at = 5 WHERE id IN (SELECT task_id FROM task_records WHERE record_id = ?)").bind(items[1]).run();
-    expect(await processDeleteBatch(db, config, config.deletes)).toEqual({ deleted: 1, skippedEdited: 0, skippedForeignChildren: 1, skippedOpenThread: 0, skippedOpenQuery: 1 });
+    expect(await processDeleteBatch(db, config, config.deletes)).toEqual({ deleted: 1, skippedEdited: 0, skippedForeignChildren: 1, skippedOpenThread: 0, skippedOpenQuery: 1, skippedPreservationObject: 0 });
     expect((await left([parent, ...items])).sort()).toEqual([parent, items[0]].sort());
+  });
+
+  it("keeps a description with a linked preservation object, and what is above it, and counts it apart", async () => {
+    const { runId, parent, items } = await imported();
+    const object = await seedObject(items[0]);
+    const minted = await mintRevertRun(db, { tenantId: T, userId: USER, message: "Undo", targetRunId: runId });
+    const config = await loadRevertConfig(db, { runId: minted!.runId });
+    let late = "";
+    const racing = drizzle(racingDb(async () => void (late = await seedObject(items[1]))));
+    await expect(processDeleteBatch(racing, config, config.deletes)).rejects.toThrow();
+    expect(await left([parent, ...items])).toHaveLength(3);
+    expect(await objectOf(late)).toBe(items[1]);
+    await env.DB.prepare("UPDATE preservation_objects SET description_id = NULL WHERE id = ?").bind(late).run();
+    expect(await processDeleteBatch(db, config, config.deletes)).toEqual({ deleted: 1, skippedEdited: 0, skippedForeignChildren: 1, skippedOpenThread: 0, skippedOpenQuery: 0, skippedPreservationObject: 1 });
+    expect((await left([parent, ...items])).sort()).toEqual([parent, items[0]].sort());
+    expect(await objectOf(object)).toBe(items[0]);
+    const reports: string[] = [];
+    const store = { put: async (_key: string, body: string) => void reports.push(body) } as unknown as StagingStore;
+    await finalizeRevertRun(db, store, config, { deleted: 1, restored: 0, reinserted: 0, skippedEdited: 0, skippedForeignChildren: 1, skippedOpenThread: 0, skippedPreservationObject: 1, skippedConflict: 0 });
+    expect(JSON.parse(reports[0])).toMatchObject({ kept: 2 });
   });
 });
 
 for (const path of PATHS.filter((p) => p.type === "description")) {
+  describe(`deleting from ${path.name} a description with a preservation object`, () => {
+    it("is refused, and the object keeps its link", async () => {
+      const id = await path.make();
+      const object = await seedObject(id);
+      expect(await path.remove(id, env.DB)).toEqual({ ok: false, error: "delete_has_preservation_object" });
+      expect(await objectOf(object)).toBe(id);
+      expect(await rows("SELECT id FROM changelog WHERE record_id = ?", id)).toEqual([]);
+      await env.DB.prepare("UPDATE preservation_objects SET description_id = NULL WHERE id = ?").bind(object).run();
+      expect(await path.remove(id, env.DB)).toEqual({ ok: true });
+    });
+
+    it("is refused by an object linked between the reads and the write", async () => {
+      const id = await path.make();
+      let object = "";
+      const answer = await path.remove(id, racingDb(async () => void (object = await seedObject(id))));
+      expect(answer).toEqual({ ok: false, error: "delete_has_preservation_object" });
+      expect(await objectOf(object)).toBe(id);
+    });
+  });
+
   describe(`deleting from ${path.name} a description with a query`, () => {
     const there = async (id: string) => (await rows("SELECT id FROM descriptions WHERE id = ?", id)).length === 1;
 

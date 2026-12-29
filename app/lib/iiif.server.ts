@@ -38,7 +38,8 @@
  *
  * A fragment on a manifest's address names a place in it, not another
  * manifest: `withoutFragment` drops it, for an address that is stored or
- * compared with another, and `withoutFragmentSql` does so in a statement.
+ * that a volume is anchored by. Who else names an address is asked in
+ * `manifest-address.ts`.
  *
  * The filing of cataloguing queries reads two more things, to check a
  * crop of a page image before it is stored. `presentationVersion` tells
@@ -61,7 +62,6 @@
  * @version v0.12.0
  */
 
-import { sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import type { TileGrid } from "./iiif-region";
 
 export interface ParsedManifest {
@@ -80,9 +80,6 @@ export interface ParsedManifest {
 
 /** The address without its fragment (module header). */
 export const withoutFragment = (url: string): string => url.split("#", 1)[0];
-
-/** `withoutFragment` of an address a statement reads. */
-export const withoutFragmentSql = (url: SQLWrapper): SQL => sql`substr(${url}, 1, instr(${url} || '#', '#') - 1)`;
 
 const DEFAULT_MANIFEST_HOSTS = ["manifests.zasqua.org"];
 

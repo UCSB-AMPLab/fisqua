@@ -15,7 +15,7 @@
  * locator maps a URL under its base to the promotion key form and
  * refuses anything else.
  *
- * @version v0.8.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -102,7 +102,15 @@ describe("canonical manifest locator", () => {
     expect(locate("https://manifests.test.example/iiif/co-x-001/manifest.json", "co-x-001")).toBe(
       "iiif/co-x-001/manifest.json",
     );
+    // A second address of the record itself, up to the last suffix.
+    for (const n of [2, 9]) {
+      expect(locate(`https://manifests.test.example/iiif/co-x-001--${n}/manifest.json`, "co-x-001")).toBe(`iiif/co-x-001--${n}/manifest.json`);
+      expect(prefixLocator("https://manifests.test.example", "t/")(`https://manifests.test.example/t/iiif/co-x-001--${n}/manifest.json`, "co-x-001")).toBe(`t/iiif/co-x-001--${n}/manifest.json`);
+    }
     for (const [url, ref] of [
+      ["https://manifests.test.example/iiif/co-x-001--1/manifest.json", "co-x-001"],
+      ["https://manifests.test.example/iiif/co-x-001--10/manifest.json", "co-x-001"],
+      ["https://manifests.test.example/iiif/co-x-001/manifest.json", "co-x-001--2"],
       ["https://other.test.example/iiif/co-x-001/manifest.json", "co-x-001"],
       ["https://manifests.test.example/iiif/co-x-002/manifest.json", "co-x-001"],
       ["https://manifests.test.example/iiif/../co-x-001/manifest.json", "co-x-001"],

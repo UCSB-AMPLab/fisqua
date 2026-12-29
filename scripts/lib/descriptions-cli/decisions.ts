@@ -26,8 +26,8 @@
  *
  * One journal row per record. The descriptions apply writes one
  * changelog row for each record it changes (`./statements.ts`), folding
- * in every `update-field`, `set-images` and `add-former-code` row of the
- * record, and that row carries one `cited_task_id`. A record whose rows
+ * in every `update-field`, `set-images`, `update-manifest` and
+ * `add-former-code` row of the record, and that row carries one `cited_task_id`. A record whose rows
  * cite different tasks, or some a task and some none, is refused row by
  * row, with a message saying to put the rows of each task in a separate
  * change file. Otherwise the record's changelog row takes the task its
@@ -70,7 +70,7 @@ export interface DescriptionCitations {
 }
 
 /** The rows folded into a record's one changelog row. */
-const JOURNALED_TOGETHER = ["update-field", "set-images", "add-former-code"];
+const JOURNALED_TOGETHER = ["update-field", "set-images", "update-manifest", "add-former-code"];
 
 const text = (v: unknown) => (v === null || v === undefined ? "" : String(v));
 

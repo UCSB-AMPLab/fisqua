@@ -62,7 +62,10 @@
  *   - the runner's key store: the spec names
  *     `fisqua-pipeline-{tenantId}` in production and
  *     `fisqua-pipeline-staging-{tenantId}` on staging, and a deployment
- *     whose `PIPELINE_ENVIRONMENT` is unset or neither name is refused.
+ *     whose `PIPELINE_ENVIRONMENT` is unset or neither name is refused;
+ *   - a volume's manifest goes to the suffixed address its description
+ *     names only while no volume in cataloguing of another record names
+ *     it, and an ordinary address takes no read more.
  *
  * The run-size limits, lifetime constants, grouping target and presets
  * are passed in; the values here are test values.
@@ -85,6 +88,8 @@ import {
 } from "../helpers/db";
 import { createTestUser } from "../helpers/auth";
 import { makeUserContext } from "../helpers/context";
+import { recordingD1 } from "../helpers/recording-d1";
+import { SUFFIX_CHECK } from "../helpers/suffixed-address";
 import {
   seedReceivedVolumes,
   seedPipelineRun,
@@ -1763,6 +1768,31 @@ describe("startPipelineRun", () => {
     expect(m.provider).toEqual([]);
     expect("homepage" in m).toBe(false);
     expect("see_also" in m).toBe(false);
+  });
+
+  it("sends a volume to the suffixed address its description names, unless a volume in cataloguing of another record names it", async () => {
+    const idFor = async (over: { suffix?: boolean; named?: boolean }) => {
+      const s = await setup({ count: 1 });
+      await setRepository(s.seeded.repositoryId, { manifest_rights: "https://rights.example.test/", attribution_en: "English attribution", attribution_es: "Atribución en español" });
+      const v = await env.DB.prepare("SELECT reference_code AS code, description_id AS description FROM pipeline_volumes WHERE id = ?").bind(s.seeded.volumes[0].id).first<{ code: string; description: string }>();
+      const at = (segment: string) => `${TEST_MANIFEST_BASE}/neogranadina/iiif/${segment}/manifest.json`;
+      const url = at(over.suffix ? `${v!.code}--2` : v!.code);
+      await env.DB.prepare("UPDATE descriptions SET iiif_manifest_url = ? WHERE id = ?").bind(url, v!.description).run();
+      if (over.named) {
+        await insertRow("projects", { id: "p-suffix", tenant_id: s.tenant.id, name: "Test", created_by: s.user.id, created_at: 1, updated_at: 1 });
+        await insertRow("volumes", { id: "v-suffix", tenant_id: s.tenant.id, project_id: "p-suffix", name: "Test", reference_code: `${v!.code}--2`, manifest_url: url, page_count: 1, created_at: 1, updated_at: 1 });
+      }
+      const recorded = recordingD1();
+      const { runId } = await startPipelineRun(deps({ manifestResolverFor: manifestResolver, db: drizzle(recorded.db) }), input(s));
+      return {
+        id: (await storedSpec(runId)).json.volumes[0].manifest.id.replace(v!.code, "CODE"),
+        reads: recorded.statements.filter((x) => SUFFIX_CHECK.test(x.sql)).length,
+      };
+    };
+    const made = `${TEST_MANIFEST_BASE}/neogranadina/iiif/CODE/manifest.json`;
+    expect(await idFor({})).toEqual({ id: made, reads: 0 });
+    expect(await idFor({ suffix: true })).toEqual({ id: made.replace("CODE", "CODE--2"), reads: 3 });
+    expect(await idFor({ suffix: true, named: true })).toEqual({ id: made, reads: 3 });
   });
 
   it("dispatches an item-PDF run whose stored spec carries the source key, PDF pages and the fixed recipe", async () => {

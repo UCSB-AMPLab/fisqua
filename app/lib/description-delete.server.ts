@@ -21,7 +21,11 @@
  * the batch in the same way; its other threads are deleted with it, by
  * the schema's cascade. An open query about the record, or about one of
  * its links to people, refuses it too (`has_open_query`,
- * `tasks/open-query.ts`), and the batch asks again. It then sends one batch, in this order:
+ * `tasks/open-query.ts`), and the batch asks again. A preservation
+ * object linked to the record refuses it (`has_preservation_object`,
+ * `preservation/linked-object.ts`), asked again in the batch: the schema
+ * would clear the link, and the object would be left to its code alone.
+ * It then sends one batch, in this order:
  *
  *   1. a guard that fails the batch unless the description still holds
  *      the version read, so nothing below runs for a record edited or
@@ -64,6 +68,7 @@ import { composeDescriptionLinkUnlinks } from "./description-links.server";
 import { parentCountDown } from "./description-tree.server";
 import { hasOpenThread, openThreadSql } from "./record-threads.server";
 import { openQuerySql } from "./tasks/open-query";
+import { linkedObjectSql } from "./preservation/linked-object";
 
 export type DescriptionDeleteOutcome =
   | { ok: true }
@@ -73,12 +78,14 @@ export type DescriptionDeleteOutcome =
   | { ok: false; reason: "has_open_proposals"; count: number }
   | { ok: false; reason: "has_open_thread" }
   | { ok: false; reason: "has_open_query" }
+  | { ok: false; reason: "has_preservation_object" }
   | { ok: false; reason: "changed" };
 
 const CHANGED = "the description changed since it was read";
 const OPEN_PROPOSALS = "open_proposals";
 const OPEN_THREAD = "open_thread";
 const OPEN_QUERY = "open_query";
+const LINKED_OBJECT = "preservation_object";
 
 /** The update that clears the descriptions as the volume of the tenant's tasks, which otherwise hold them (RESTRICT). */
 export const composeTasksLetGo = (db: DrizzleD1Database<any>, tenantId: string, ids: readonly string[], guard?: SQL) =>
@@ -123,8 +130,9 @@ export async function deleteDescription(
   if (open && Number(open.n) > 0) return { ok: false, reason: "has_open_proposals", count: Number(open.n) };
 
   if (await hasOpenThread(db, "description", id)) return { ok: false, reason: "has_open_thread" };
-  const query = await db.select({ open: sql<number>`${openQuerySql(id)}` }).from(sql`(SELECT 1)`).get();
-  if (Number(query?.open) === 1) return { ok: false, reason: "has_open_query" };
+  const held = await db.select({ query: sql<number>`${openQuerySql(id)}`, object: sql<number>`${linkedObjectSql(id)}` }).from(sql`(SELECT 1)`).get();
+  if (Number(held?.query) === 1) return { ok: false, reason: "has_open_query" };
+  if (Number(held?.object) === 1) return { ok: false, reason: "has_preservation_object" };
 
   await args.afterRead?.();
   // Checked again as the batch runs: a proposal filed after the read holds the description too.
@@ -137,6 +145,7 @@ export async function deleteDescription(
     composeBatchGuard(db, sql`NOT ${openProposals}`, OPEN_PROPOSALS),
     composeBatchGuard(db, sql`NOT ${openThreadSql("description", id)}`, OPEN_THREAD),
     composeBatchGuard(db, sql`NOT ${openQuerySql(id)}`, OPEN_QUERY),
+    composeBatchGuard(db, sql`NOT ${linkedObjectSql(id)}`, LINKED_OBJECT),
     composeStoredLinkJournal(db, { ...journal, junction: "entity", where: and(eq(descriptionEntities.descriptionId, id), asRead)!, kind: "unlink" }),
     composeStoredLinkJournal(db, { ...journal, junction: "place", where: and(eq(descriptionPlaces.descriptionId, id), asRead)!, kind: "unlink" }),
     composeDescriptionLinkUnlinks(db, { descriptionId: id, tenantId, guard: asRead }, journal),
@@ -160,6 +169,7 @@ export async function deleteDescription(
     }
     if (isBatchGuardError(err, OPEN_THREAD)) return { ok: false, reason: "has_open_thread" };
     if (isBatchGuardError(err, OPEN_QUERY)) return { ok: false, reason: "has_open_query" };
+    if (isBatchGuardError(err, LINKED_OBJECT)) return { ok: false, reason: "has_preservation_object" };
     const current = await db.select({ updatedAt: descriptions.updatedAt }).from(descriptions).where(here).get();
     if (!current || current.updatedAt !== read.updatedAt) return { ok: false, reason: "changed" };
     throw err;

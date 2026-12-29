@@ -142,12 +142,18 @@
  * among its fields and the digital flag, and both are among the values
  * the create's changelog row records.
  *
- * ## set-images, add-former-code, delete-description
+ * ## set-images, update-manifest, add-former-code, delete-description
  *
- * Planned in `./images.ts`, once the field updates and the creates are
+ * Planned in `./images.ts` (`update-manifest` in
+ * `./replace-manifests.ts`, called from it), once the field updates and the creates are
  * planned: a manifest is built from the fields as the file leaves them,
  * and a create, a delete or a former code of one row is seen by the
  * others.
+ *
+ * ## recode-description
+ *
+ * Planned in `./recode.ts`, before the other checks of a record to
+ * write. A file with such a row holds no other operation.
  *
  * ## task
  *
@@ -203,7 +209,10 @@
  * `delete-description` rows and the survivors a delete names are looked
  * up with the others, and the parents of the descriptions to delete are
  * read by id as well; `readOpsState` (`./images.ts`) reads the rest.
- * `readLinkState` (`./description-links.ts`) reads what link rows need.
+ * `readLinkState` (`./description-links.ts`) reads what link rows need,
+ * and `readRecodeState` (`./recode.ts`) what `recode-description` rows
+ * need besides the records themselves, which are read by id, as those of
+ * `update-manifest` rows are.
  *
  * @version v0.12.0
  */
@@ -219,7 +228,6 @@ import { DESCRIPTION_LEVELS } from "../../../app/lib/validation/enums";
 import { newRecordId, type RowReader } from "../authority-links";
 import { chunks, idList, storedValue, typed } from "../authority-merges";
 import { MAX_PATH_CACHE_LENGTH } from "../../../app/lib/import/commit.server";
-import { manifestUrl } from "../../../app/lib/pipeline/manifest-inputs";
 import { escapeSql } from "../sql";
 import { isCalendarDate, startAfterEnd } from "../../../app/lib/date-bounds";
 import {
@@ -252,6 +260,9 @@ import { appendAll, maxOf } from "../arrays";
 import { citedIds, readCitedTasks, type CitedTask } from "../cli/task-citations";
 import { planDescriptionCitations, type DescriptionCitations } from "./decisions";
 import { doneByThisFile, isLinkRow, LINK_OPS, planLinks, readLinkState, type LinkRowPlan, type LinkState } from "./description-links";
+import { isReplacement, type ReplacementPlan } from "./replace-manifests";
+import type { Kept } from "./kept-manifests";
+import { isRecode, planRecodes, readRecodeState, type RecodePlan, type RecodeState } from "./recode";
 
 export { changedSince };
 
@@ -358,10 +369,12 @@ export interface DescriptionsState {
   idsTaken: Map<string, StoredDescription>;
   /** The tenant's repositories update-field rows name, by id. */
   repositories: Map<string, StoredDescription>;
-  /** What set-images, add-former-code and delete-description rows need (`./images.ts`); null when the file has none. */
+  /** What set-images, update-manifest, add-former-code and delete-description rows need (`./images.ts`); null when the file has none. */
   ops: OpsState | null;
   /** What link rows need (`./description-links.ts`); null when the file has none. */
   links: LinkState | null;
+  /** What recode-description rows need (`./recode.ts`); null when the file has none. */
+  recodes: RecodeState | null;
   /** The tasks the rows cite, by id: those found in the workspace (`../cli/task-citations.ts`). */
   decisions: Map<string, CitedTask>;
   /** The tenant's federation, as read, which a cited decision must belong to. */
@@ -404,7 +417,7 @@ export async function readDescriptionsState(
   rows: RowReader,
   input: { file: string; rows: DescriptionChangeRow[] },
   scope: { tenantId: string; tenantSlug: string },
-  options: { fetchManifest?: FetchManifest; bust?: string | null; stop?: (message: string) => Error } = {},
+  options: { fetchManifest?: FetchManifest; bust?: string | null; kept?: Kept | null; stop?: (message: string) => Error } = {},
 ): Promise<DescriptionsState> {
   const T = escapeSql(scope.tenantId);
   const [t] = await rows(`SELECT descriptive_standard, federation_id FROM tenants WHERE id = ${T}`);
@@ -424,7 +437,7 @@ export async function readDescriptionsState(
   // D1 returns at most 100 columns, and `typed` reads two per column, so the columns are read in groups,
   // each with the id, and joined on it: one snapshot per description all the same.
   const byId = new Map<string, StoredDescription>();
-  const snapshotIds = [...updates.map((x) => x.cells.fisqua_id), ...codeIds.values()];
+  const snapshotIds = [...[...updates, ...input.rows.filter((x) => isRecode(x) || isReplacement(x))].map((x) => x.cells.fisqua_id), ...codeIds.values()];
   const readSnapshots = async (ids: string[]) => {
     const joined = new Map<string, Record<string, unknown>>();
     for (const group of readGroups(READ)) {
@@ -483,11 +496,12 @@ export async function readDescriptionsState(
   }
   // What link rows need: the descriptions they name, the pairs and this file's changelog rows for them.
   const links = input.rows.some(isLinkRow) ? await readLinkState(rows, input, scope.tenantId) : null;
-  // What set-images, add-former-code and delete-description rows need besides.
+  const recodes = input.rows.some(isRecode) ? await readRecodeState(rows, input, scope.tenantId) : null;
+  // What set-images, update-manifest, add-former-code and delete-description rows need besides.
   const hasOps = input.rows.some((x) => IMAGE_OPS.includes(opOf(x.cells) as Op));
   const ops = hasOps
-    ? await readOpsState(rows, input, { tenantId: scope.tenantId, byCode, byId, createIds }, {
-      fetchManifest: options.fetchManifest, bust: options.bust ?? null,
+    ? await readOpsState(rows, input, { tenantId: scope.tenantId, tenantSlug: scope.tenantSlug, byCode, byId, createIds }, {
+      fetchManifest: options.fetchManifest, bust: options.bust ?? null, kept: options.kept ?? null,
     }, options.stop ?? ((m) => new Error(m)))
     : null;
   // This file's changelog rows.
@@ -528,7 +542,7 @@ export async function readDescriptionsState(
   const decisions = await readCitedTasks(rows, scope.tenantId, citedIds(input.rows));
   return {
     tenantId: scope.tenantId, tenantSlug: scope.tenantSlug, standard: t && !blank(t.descriptive_standard) ? text(t.descriptive_standard) : null,
-    byId, byCode, unsettledCodes, journalIds, journalFound, drafts, children, createIds, idsTaken, repositories, ops, links, decisions,
+    byId, byCode, unsettledCodes, journalIds, journalFound, drafts, children, createIds, idsTaken, repositories, ops, links, recodes, decisions,
     federationId: t && !blank(t.federation_id) ? text(t.federation_id) : null,
   };
 }
@@ -657,12 +671,16 @@ export interface RowPlan {
   create?: CreatePlan;
   /** A set-images row's manifest, once planned. */
   images?: ImagesPlan;
+  /** An update-manifest row's manifest, once planned (`./replace-manifests.ts`). */
+  replacement?: ReplacementPlan;
   /** An add-former-code row's code, once planned. */
   formerCode?: string;
   /** A delete-description row's record, once planned. */
   deletion?: DeletePlan;
   /** An add- or drop-description-link row's pair, once planned (`./description-links.ts`). */
   descriptionLink?: LinkRowPlan;
+  /** A recode-description row's change of code, once planned (`./recode.ts`). */
+  recode?: RecodePlan;
 }
 
 export interface DescriptionsPlan {
@@ -748,6 +766,7 @@ export function planDescriptions(input: { file: string; rows: DescriptionChangeR
     if (op === "create-description") { createRows.push(plan); continue; }
     if (IMAGE_OPS.includes(op as Op)) continue;
     if (LINK_OPS.includes(op as Op)) continue;
+    if (isRecode(r)) continue;
 
     const given = CREATE_ONLY_COLUMNS.filter((col) => c[col] !== "");
     if (given.length > 0) { no(`an update-field row leaves the create-description columns blank; this one gives ${given.join(", ")}`); continue; }
@@ -856,12 +875,16 @@ export function planDescriptions(input: { file: string; rows: DescriptionChangeR
   }
 
   // The date bounds a record will hold, its updates applied.
+  const dateRows = new Map(
+    plans.filter((p) => p.status === "update" && (p.spec!.key === "dateStart" || p.spec!.key === "dateEnd"))
+      .map((p) => [`${text(p.description!.id)}|${p.spec!.key}`, p]),
+  );
   for (const p of plans) {
     if (p.status !== "update" || (p.spec!.key !== "dateStart" && p.spec!.key !== "dateEnd")) continue;
     const d = p.description!;
     const bound = (key: "dateStart" | "dateEnd", column: string) => {
-      const u = plans.find((x) => x.status === "update" && x.description === d && x.spec!.key === key);
-      return u ? u.next ?? null : (d[column] as string | null);
+      const u = dateRows.get(`${text(d.id)}|${key}`);
+      return u?.status === "update" ? u.next ?? null : (d[column] as string | null);
     };
     const start = bound("dateStart", "date_start");
     const end = bound("dateEnd", "date_end");
@@ -882,6 +905,8 @@ export function planDescriptions(input: { file: string; rows: DescriptionChangeR
     }
   }
 
+  planRecodes(plans, state, REFERENCE_CODE_PATTERN, refuse);
+
   // The parents' fields a create takes as read: an update of one in the same file is refused below.
   const inherited = new Map<string, { field: string; line: number }>();
   for (const p of plans) {
@@ -896,7 +921,7 @@ export function planDescriptions(input: { file: string; rows: DescriptionChangeR
   for (const p of createRows) if (p.row.cells.reference_code && !createByCode.has(p.row.cells.reference_code)) createByCode.set(p.row.cells.reference_code, p);
   const ops: OpsPlan = state.ops
     ? planOps(plans, createByCode, state, refuse)
-    : { uploads: [], images: [], deletes: [], formerCodes: new Map(), lostChildren: new Map() };
+    : { uploads: [], images: [], replacements: [], deletes: [], formerCodes: new Map(), lostChildren: new Map() };
   // Links between related descriptions, once the creates and deletes are known.
   const lineOf = (op: string) => {
     const out = new Map<string, number>();
@@ -1069,7 +1094,7 @@ function planCreates(
     for (const f of FIELDS) if (f.key !== "repositoryId" && f.key !== "localIdentifier" && c[f.field] !== "") fields[f.key] = c[f.field];
     // A set-images row gives the record its own address; the create's own iiif_manifest_url refuses that row.
     const withImages = imagesFor.has(code) && state.ops?.place != null && !fields.iiifManifestUrl;
-    if (withImages) fields.iiifManifestUrl = manifestUrl(state.ops!.place!.baseUrl, code);
+    if (withImages) fields.iiifManifestUrl = state.ops!.addresses.get(code)!.url;
     const plan: CreatePlan = {
       row: p.row, code, id: ids.id, journalId: ids.journalId, parent, parentId: pv.id, depth: structure.depth,
       rootDescriptionId: structure.rootDescriptionId, pathCache: structure.pathCache, position: 0, childCount: 0,

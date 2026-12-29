@@ -541,6 +541,7 @@ export default {
     skippedForeignChildren: "Conservados · con descripciones subordinadas nuevas",
     skippedOpenThread: "Conservados · con un hilo de comentarios abierto",
     skippedOpenQuery: "Conservados · con una consulta abierta",
+    skippedPreservationObject: "Conservados · con imágenes maestras en Preservación",
     skippedConflict: "Conservados · código en uso",
     skippedGone: "Conservados · el registro ya no existe o se fusionó",
     skippedShared: "Conservados · compartidos por la federación",

@@ -110,7 +110,8 @@ import { mapEntryToDescription } from "./field-mapping";
 import { nextVersionSql } from "../record-version.server";
 import { formerCodeHoldersFollow } from "../export/former-codes.server";
 import { entryEndsSql, readEntryEnds } from "../pages/entry-ends.server";
-import { buildDocumentManifest, manifestObjectPath } from "./manifest-builder";
+import { ownSuffixed } from "../manifest-address";
+import { buildDocumentManifest, manifestObjectPath, ownManifestSegment } from "./manifest-builder";
 import { parseManifest } from "../iiif.server";
 import { descriptionValidatorFor } from "../standards/validator-factory";
 import { composeBatchGuard, isBatchGuardError } from "../batch-guard.server";
@@ -1120,6 +1121,9 @@ const MOST_CALLS_PER_MANIFEST = 8;
  */
 const MOST_STATEMENTS_PER_MANIFEST = 14;
 
+/** The reads that say whether a suffixed address is the description's own (`ownSuffixed`), made only for one that has a suffix. */
+const SUFFIX_CALLS = 3;
+
 /** The D1 calls a run makes before its first manifest: the expired leases cleared, the rows read, their descriptions read. */
 const OPENING_CALLS = 3;
 
@@ -1242,7 +1246,8 @@ export function countD1Calls(binding: D1Database, statements = false): { binding
  * that cannot cover its opening calls and one manifest at its most makes
  * no call and reports nothing (`notStarted`): every row stays as it was,
  * pending. Otherwise a manifest is started only while the most it can
- * take (`MOST_CALLS_PER_MANIFEST`) and one more call still fit. That
+ * take (`MOST_CALLS_PER_MANIFEST`, and `SUFFIX_CALLS` for a suffixed
+ * address) and one more call still fit. That
  * call ends every run that started: it marks the rows never tried as
  * `deferred` and counts the rows still pending (`pending`), and those
  * among them built for another destination (`movedPending`). A caller
@@ -1385,13 +1390,15 @@ export async function writePendingManifests(
 
     for (let i = 0; i < rows.length; i += 1) {
       const r = rows[i];
+      const now = described.get(r.descriptionId);
+      const segment = now ? ownManifestSegment(r.objectKey, now.code) : null;
+      const isSuffixed = segment !== null && segment !== now!.code;
       // Past the budget, the rest wait for a retry.
-      if (calls() + perManifest + ending > budget) {
+      if (calls() + perManifest + (isSuffixed ? SUFFIX_CALLS : 0) + ending > budget) {
         for (const x of rows.slice(i)) out.failed.push(x.descriptionId);
         stopped = true;
         break;
       }
-      const now = described.get(r.descriptionId);
       if (!now || now.pending !== true) {
         await drop(r.descriptionId);
         continue;
@@ -1400,7 +1407,11 @@ export async function writePendingManifests(
       // The stored body is read under the lease; a rebuilt one is set here.
       let body: string | null = null;
       let movedUrl: string | null = null;
-      if (key !== manifestObjectPath(now.code)) {
+      const suffixIsOwn = isSuffixed
+        && (await ownSuffixed((q) => db.all(q), [{ descriptionId: r.descriptionId, address: `${destination.manifestBaseUrl}/${key}`, segment: segment! }])).size > 0;
+      /** Whether the key is that of a description with this code: the one made from it, or the suffixed one found to be its own. */
+      const isKeyOf = (code: string) => key === manifestObjectPath(code) || (suffixIsOwn && key === r.objectKey && code === now.code);
+      if (!isKeyOf(now.code)) {
         // The description's code changed: its manifest is rebuilt for the code it holds now, by a person.
         if (!args.userId) {
           await fail(r, "code_changed");
@@ -1475,7 +1486,7 @@ export async function writePendingManifests(
           await drop(r.descriptionId);
           continue;
         }
-        if (key !== manifestObjectPath(held.code)) {
+        if (!isKeyOf(held.code)) {
           await fail(r, "code_changed");
           continue;
         }
@@ -1560,7 +1571,7 @@ export async function writePendingManifests(
             .get();
           if (!after || !after.stored) out.dropped.push(r.descriptionId);
           else if (after.pending !== true) await drop(r.descriptionId);
-          else if (!sameDestination(after as Destination)) await stamp(r); else await fail(r, key !== manifestObjectPath(after.code) ? "code_changed" : "busy");
+          else if (!sameDestination(after as Destination)) await stamp(r); else await fail(r, isKeyOf(after.code) ? "busy" : "code_changed");
         }
       } finally {
         if (mayHold && !recorded && !keepLease) await db.delete(manifestWriteLeases).where(leaseIs(tenantId, key, token));

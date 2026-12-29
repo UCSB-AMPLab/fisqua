@@ -85,7 +85,8 @@
  *
  * A delete refused because an open record proposal cites the description
  * answers `delete_has_open_proposals`, and one with an open query
- * `delete_has_open_query`, which the preview shows.
+ * `delete_has_open_query`, and one with a linked preservation object
+ * `delete_has_preservation_object`, which the preview shows.
  *
  * @version v0.12.0
  */
@@ -593,6 +594,7 @@ export async function action({ request, context }: Route.ActionArgs) {
         if (outcome.reason === "has_open_proposals") return Response.json({ ok: false, error: "delete_has_open_proposals" });
         if (outcome.reason === "has_open_thread") return Response.json({ ok: false, error: "delete_has_open_thread" });
         if (outcome.reason === "has_open_query") return Response.json({ ok: false, error: "delete_has_open_query" });
+        if (outcome.reason === "has_preservation_object") return Response.json({ ok: false, error: "delete_has_preservation_object" });
         return Response.json({ ok: false, error: "generic" });
       }
 

@@ -79,6 +79,7 @@ CREATE TABLE tasks (id TEXT PRIMARY KEY, tenant_id TEXT, state TEXT, volume_desc
 CREATE TABLE task_records (task_id TEXT, record_type TEXT, record_id TEXT, access TEXT, description_id TEXT);
 CREATE TABLE query_tasks (task_id TEXT PRIMARY KEY);
 CREATE TABLE volumes (id TEXT PRIMARY KEY, description_id TEXT);
+CREATE TABLE preservation_objects (id TEXT PRIMARY KEY, description_id TEXT);
 CREATE TABLE entries (id TEXT PRIMARY KEY, promoted_description_id TEXT);
 `;
 

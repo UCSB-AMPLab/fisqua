@@ -1019,6 +1019,7 @@ export async function action({ params, request, context }: Route.ActionArgs) {
         if (outcome.reason === "has_open_proposals") return { ok: false as const, error: "delete_has_open_proposals" };
         if (outcome.reason === "has_open_thread") return { ok: false as const, error: "delete_has_open_thread" };
         if (outcome.reason === "has_open_query") return { ok: false as const, error: "delete_has_open_query" };
+        if (outcome.reason === "has_preservation_object") return { ok: false as const, error: "delete_has_preservation_object" };
         return { ok: false as const, error: "generic" };
       }
 
@@ -1672,6 +1673,8 @@ export default function DescriptionDetailPage({
               ? t("error_delete_has_open_thread")
               : globalError === "delete_has_open_query"
               ? t("error_delete_has_open_query")
+              : globalError === "delete_has_preservation_object"
+              ? t("error_delete_has_preservation_object")
               : t("error_generic")}
         </div>
       )}

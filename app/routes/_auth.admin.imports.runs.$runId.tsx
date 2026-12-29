@@ -80,6 +80,7 @@ interface RevertCounts {
   skippedForeignChildren: number;
   skippedOpenThread?: number;
   skippedOpenQuery?: number;
+  skippedPreservationObject?: number;
   skippedConflict: number;
 }
 
@@ -349,6 +350,7 @@ export default function ImportRunDetailPage({ loaderData }: Route.ComponentProps
       (revertCounts.skippedForeignChildren ?? 0) +
       (revertCounts.skippedOpenThread ?? 0) +
       (revertCounts.skippedOpenQuery ?? 0) +
+      (revertCounts.skippedPreservationObject ?? 0) +
       (revertCounts.skippedConflict ?? 0) +
       (revertCounts.skippedGone ?? 0) +
       (revertCounts.skippedShared ?? 0) +
@@ -575,6 +577,7 @@ export default function ImportRunDetailPage({ loaderData }: Route.ComponentProps
                 <Stat value={revertCounts.skippedForeignChildren ?? 0} label={t("revert.skippedForeignChildren")} />
                 <Stat value={revertCounts.skippedOpenThread ?? 0} label={t("revert.skippedOpenThread")} />
                 <Stat value={revertCounts.skippedOpenQuery ?? 0} label={t("revert.skippedOpenQuery")} />
+                <Stat value={revertCounts.skippedPreservationObject ?? 0} label={t("revert.skippedPreservationObject")} />
                 <Stat value={revertCounts.skippedConflict ?? 0} label={t("revert.skippedConflict")} />
               </>
             )}

@@ -14,7 +14,8 @@
  * open review queue or a missing gate pass; a run still open or whose
  * spec URL is still live; a volume flagged restricted (the access
  * conditions text is not read for this); the spec object missing,
- * altered or naming another tile root; the default locator; held keys
+ * altered or naming another tile root; the default locator; a suffixed
+ * address that a cataloguing volume of another record names; held keys
  * outside the run's working prefix; a held manifest that is missing,
  * malformed, names a key twice in one object (the parse keeps the last
  * value, the published text would keep both), or differs in any way
@@ -46,6 +47,7 @@ import {
   TEST_TILES_TARGET,
   TEST_TILES_BUCKET,
 } from "../helpers/media-pipeline";
+import { recordingD1 } from "../helpers/recording-d1";
 import { DACS_TEST_TENANT_ID } from "../../app/lib/tenant";
 import { getMediaObjectReader, type MediaObjectReader } from "../../app/lib/pipeline/store.server";
 import {
@@ -313,6 +315,28 @@ describe("publish checks", () => {
     await refusedUnchanged(seed, () => load(seed), "spec_mismatch", 400);
   });
 
+  it("refuses a suffixed address that a volume in cataloguing of another record names, and asks only about a suffixed one", async () => {
+    const seed = await ready();
+    const recorded = recordingD1();
+    const d = () => deps({ db: drizzle(recorded.db, { schema }) });
+    await load(seed, d());
+    const volumesRead = () => recorded.statements.filter((s) => /FROM volumes n\b/.test(s.sql)).length;
+    expect(volumesRead()).toBe(0);
+
+    const spec = structuredClone(seed.spec);
+    const url = seed.canonicalUrl.replace("/manifest.json", "--2/manifest.json");
+    spec.volumes[0].manifest.id = url;
+    await rewriteSpec(seed, spec);
+    // Past the address: the held manifest is still the one of the first spec.
+    await refusedUnchanged(seed, () => load(seed, d()), "held_manifest_mismatch", 400);
+    expect(volumesRead()).toBe(1);
+    await insertRow("projects", { id: "p-suffix", tenant_id: seed.tenantId, name: "Test", created_by: seed.userId, created_at: 1, updated_at: 1 });
+    await insertRow("volumes", {
+      id: "v-suffix", tenant_id: seed.tenantId, project_id: "p-suffix", name: "Test", reference_code: `${seed.referenceCode}--2`, manifest_url: url, page_count: 1, created_at: 1, updated_at: 1,
+    });
+    await refusedUnchanged(seed, () => load(seed), "manifest_inputs_unavailable", 400);
+  });
+
   it("refuses held keys outside the run's working prefix without reading them", async () => {
     const seed = await ready();
     const other = await ready();
@@ -510,8 +534,8 @@ describe("publish checks", () => {
     expect(a.detail).toEqual({});
     await env.DB.prepare("DELETE FROM pipeline_publications").run();
 
-    // (b) another tenant's description names the canonical URL, with a fragment or without.
-    for (const url of [theirs.canonicalUrl, `${theirs.canonicalUrl}#page=1`]) {
+    // (b) another tenant's description names the canonical URL, however it is written.
+    for (const url of [theirs.canonicalUrl, `${theirs.canonicalUrl}#page=1`, `${theirs.canonicalUrl}?v=1`]) {
       await env.DB.prepare("UPDATE descriptions SET iiif_manifest_url = ? WHERE id = ?").bind(url, theirs.descriptionId).run();
       const b = await refusedUnchanged(mine, () => load(mine), "canonical_not_owned", 409);
       expect(b.detail).toEqual({});
@@ -524,6 +548,14 @@ describe("publish checks", () => {
     const c = await refusedUnchanged(mine, () => load(mine), "canonical_not_owned", 409);
     expect(c.detail).toEqual({});
     expect((await E.MANIFESTS_BUCKET.head(mine.canonicalKey)).etag).toBe(etag);
+
+    // (d) the volume's description names that object, and so does another of the same workspace.
+    await env.DB.prepare("UPDATE descriptions SET iiif_manifest_url = ? WHERE id = ?").bind(`${mine.canonicalUrl}?v=1`, mine.descriptionId).run();
+    await load(mine);
+    const other = await ready();
+    await env.DB.prepare("UPDATE descriptions SET iiif_manifest_url = ? WHERE id = ?").bind(mine.canonicalUrl, other.descriptionId).run();
+    await refusedUnchanged(mine, () => load(mine), "canonical_not_owned", 409);
+    await env.DB.prepare("UPDATE descriptions SET iiif_manifest_url = NULL WHERE id IN (?, ?)").bind(mine.descriptionId, other.descriptionId).run();
     await E.MANIFESTS_BUCKET.delete(mine.canonicalKey);
   });
 

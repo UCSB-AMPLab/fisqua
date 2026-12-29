@@ -322,6 +322,7 @@ export default {
 
     // Sustituto digital
     iiifManifestUrl: "URL del manifiesto IIIF",
+    manifestSha256: "SHA-256 del manifiesto IIIF",
     hasDigital: "Tiene sustituto digital",
   },
 
@@ -460,6 +461,8 @@ export default {
     "Esta descripción tiene un hilo de comentarios abierto. Podrás eliminarla cuando el hilo esté resuelto.",
   error_delete_has_open_query:
     "Esta descripción tiene una consulta abierta. Podrás eliminarla cuando se cierre la consulta.",
+  error_delete_has_preservation_object:
+    "No puedes eliminar esta descripción porque sus imágenes maestras están guardadas en Preservación.",
   error_delete_has_volume:
     "Esta descripción tiene un volumen en el área de catalogación. Retira el volumen de los proyectos en que está antes de eliminar la descripción.",
   error_delete_cascade:

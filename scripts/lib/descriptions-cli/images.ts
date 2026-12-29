@@ -1,14 +1,16 @@
 /**
  * Scripts — images, former codes and deletes in the command line's descriptions
  *
- * This module deals with three operations of the descriptions change
- * file (`./change-file.ts`): `set-images`, `add-former-code` and
- * `delete-description`. `readOpsState` reads what they need beyond the
- * descriptions `./plan.ts` reads; `planOps` plans their rows against it,
- * called from `planDescriptions` once the field updates and the creates
- * are planned; `uploadManifests` puts the manifests the plan builds in
- * the federation's bucket, during an apply, before the SQL file is
- * applied, once the tenant's federation, its `manifest_base_url` and its
+ * This module deals with three operations of the descriptions change file
+ * (`./change-file.ts`): `set-images`, `add-former-code` and
+ * `delete-description`; a fourth, `update-manifest`, is planned in
+ * `./replace-manifests.ts` and read, checked and uploaded with them.
+ * `readOpsState` reads what they need beyond the descriptions `./plan.ts`
+ * reads; `planOps` plans their rows against it, called from
+ * `planDescriptions` once the field updates and the creates are planned;
+ * `uploadManifests` puts the manifests the plan builds in the
+ * federation's bucket, during an apply, before the SQL file is applied,
+ * once the tenant's federation, its `manifest_base_url` and its
  * `manifest_bucket` read again as the plan read them (`placeCheck`, which
  * the SQL file also holds them to). `./statements.ts` writes the rest.
  * Every row is refused in the order of the file's lines, and any refusal
@@ -22,7 +24,9 @@
  * `./manifests.ts` builds it, from the record's fields as the file leaves
  * them (an `update-field` row's new value, or the create's values), at
  * the federation's address `{manifest_base_url}/iiif/{reference_code}/
- * manifest.json`. The row is refused when:
+ * manifest.json`, or at one with a suffix when that address stays with a
+ * record that had the code before (`./given-addresses.ts`). The row is
+ * refused when:
  *   - `n_images`, `first_image` or `last_image` disagrees with `images`,
  *     a file is named twice or is not `<volume>-img_NNNN.<ext>`, or no
  *     source is given;
@@ -31,14 +35,16 @@
  *     by two canvases of a source or by different images in two sources;
  *     two file names name one canvas;
  *   - the repository has no manifest rights, or is not found;
- *   - the record already points at another manifest;
+ *   - the record already points at a manifest that is not its own;
+ *   - another record names the address, and did not have the code before,
+ *     or it did and no suffixed address is free;
  *   - the record points at its own address and the address does not
  *     hold the manifest built (an upload there would change a manifest a
  *     record names, before the SQL file is applied);
  *   - the address holds any manifest other than the one built, whoever
- *     names it: the address follows from the reference code, so no
- *     manifest is ever overwritten;
+ *     names it, so no manifest is ever overwritten;
  *   - the address answers anything but 404 or a 200 with JSON;
+ *   - an `update-manifest` row names the record as well;
  *   - an `update-field` row of the file changes `iiif_manifest_url` or
  *     `repository_id` on the record (the manifest's statements come from
  *     the repository as read), or the create gives an address, or the
@@ -53,7 +59,8 @@
  * for the record (its update row, or the create row of a record it
  * created) records the address or the flag, and "same" otherwise; a
  * changelog row of this file that records another address or flag
- * refuses the row.
+ * refuses the row. After a run of the file that uploaded, every source is
+ * read from the copy that run kept (`./kept-manifests.ts`).
  *
  * ## add-former-code
  *
@@ -95,6 +102,8 @@
  *   - someone has an open comment thread on it (its resolved threads are
  *     deleted with it);
  *   - it, or one of its links to people, has an open query;
+ *   - a preservation object is linked to it: the schema would clear the
+ *     link, and leave the object to whichever record has its code later;
  *   - `merged_into` is blank, is the record itself, is not a description
  *     of the tenant, or is deleted by the file;
  *   - the survivor does not record the code as a former one, already or
@@ -109,16 +118,22 @@
  * ## Reads
  *
  * `readOpsState` reads: the federation's manifest address and bucket
- * (`readPlace`; a file with a `set-images` row stops when they are
- * missing); the repositories of the records given images, with the
- * columns a manifest's statements are made from; every source manifest
- * the file names and every address it would give, each fetched once
- * (an address with a query that differs at every run, so no cache
- * answers for it); the descriptions of the federation holding a former
- * code as their reference code; for every description to delete, every
- * column, the pipeline records that name it, its entity and place links
- * and its links to related descriptions (on either side of the pair),
- * and this file's delete changelog rows.
+ * (`readPlace`; a file with a `set-images` or `update-manifest` row stops
+ * when they are missing); the repositories of the records given images or
+ * a new manifest, with the columns a manifest's statements are made from;
+ * every source manifest the file names and every address it would give,
+ * each fetched once (an address, and a source of an `update-manifest`
+ * row, with a query that differs at every run, so no cache answers for
+ * it; a source that is also an address is that fetch), six at a time;
+ * the copies an earlier run of the file kept of its sources, which are
+ * then not fetched;
+ * who else names or publishes the manifests `update-manifest` rows
+ * replace (`./manifest-owners.ts`); the
+ * descriptions of the federation holding a former code as their reference
+ * code; for every description to delete, every column, the pipeline
+ * records that name it, its entity and place links and its links to
+ * related descriptions (on either side of the pair), and this file's
+ * delete changelog rows.
  *
  * @version v0.12.0
  */
@@ -126,8 +141,7 @@
 import { getTableColumns } from "drizzle-orm";
 import { descriptions } from "../../../app/db/schema";
 import { FORMER_REFERENCE_PROVIDER, legacyIdsOf } from "../../../app/lib/export/former-codes.server";
-import { manifestUrl, type ManifestDescription } from "../../../app/lib/pipeline/manifest-inputs";
-import { manifestObjectPath } from "../../../app/lib/promote/manifest-builder";
+import type { ManifestDescription } from "../../../app/lib/pipeline/manifest-inputs";
 import { deleteSnapshotDiff } from "../../../app/lib/stewardship.server";
 import { newRecordId, type RowReader } from "../authority-links";
 import { chunks, idList, storedValue, typed } from "../authority-merges";
@@ -148,6 +162,11 @@ import {
   type Json,
   type Place,
 } from "./manifests";
+import { isReplacement, planReplacements, replacedAddresses, replacedManifestFile, type ReplacementPlan } from "./replace-manifests";
+import { manifestObject } from "../../../app/lib/manifest-address";
+import { readGivenAddresses, type GivenAddress } from "./given-addresses";
+import { keepAll, keptKey, loadGiven, loadKept, recordPut, recordUploading, type Kept, type KeptSet } from "./kept-manifests";
+import type { Owners, WrittenManifest } from "./manifest-owners";
 import type { CreatePlan, DescriptionsState, Journaled, RowPlan, StoredDescription } from "./plan";
 import { openQueryOn } from "../../../app/lib/tasks/open-query";
 import { appendAll } from "../arrays";
@@ -166,7 +185,7 @@ const COLUMN_KEYS: Record<string, string> = Object.fromEntries(
   Object.entries(getTableColumns(descriptions) as Record<string, { name: string }>).map(([key, c]) => [c.name, key]),
 );
 
-export const IMAGE_OPS: readonly Op[] = ["set-images", "add-former-code", "delete-description"];
+export const IMAGE_OPS: readonly Op[] = ["set-images", "update-manifest", "add-former-code", "delete-description"];
 
 const text = (v: unknown) => (v === null || v === undefined ? "" : String(v));
 const blank = (v: unknown) => v === null || v === undefined || v === "";
@@ -179,7 +198,7 @@ export type FetchManifest = (url: string) => Promise<Fetched>;
 export const OPEN_THREAD = "parent_id IS NULL AND resolved_at IS NULL AND deleted_at IS NULL";
 
 export interface OpsState {
-  /** The federation's manifest address and bucket; null when the file has no set-images row. */
+  /** The federation's manifest address and bucket; null when the file has no set-images or update-manifest row. */
   place: Place | null;
   federationId: string;
   /** The repositories of the records given images, by id. */
@@ -188,6 +207,12 @@ export interface OpsState {
   sources: Map<string, Fetched>;
   /** Every address the file gives, by the address. */
   destinations: Map<string, Fetched>;
+  /** The copies an earlier run of the file kept of its sources and of the manifests it replaces; null when none did. */
+  kept: KeptSet | null;
+  /** The address each `set-images` row gives, by code (`./given-addresses.ts`). */
+  addresses: Map<string, GivenAddress>;
+  /** Who else names or publishes the manifests the file replaces and the suffixed addresses it could give; null when there are none. */
+  owners: Owners | null;
   /** Descriptions of the federation holding a former code the file adds, as their reference code, by that code. */
   formerHolders: Map<string, Array<{ id: string; code: string; tenantId: string }>>;
   /** For each description to delete: every column, as read. */
@@ -200,6 +225,8 @@ export interface OpsState {
   openThreads: Map<string, number>;
   /** The descriptions to delete that have an open query. */
   openQueries: Map<string, number>;
+  /** The preservation objects linked to each description to delete. */
+  linkedObjects: Map<string, number>;
   /** The descriptions whose parent is each description to delete, counted, whatever its child count says. */
   children: Map<string, number>;
   links: Map<string, { entities: number; places: number; descriptions: number }>;
@@ -229,21 +256,22 @@ async function fetchAll(urls: string[], fetchManifest: FetchManifest, bust: stri
   return out;
 }
 
-/** The codes of the rows of these operations whose descriptions `./plan.ts` reads: the rows' own and the survivors. */
+/** The codes of the rows of these operations whose descriptions `./plan.ts` reads: the rows' own and the survivors. An update-manifest row is read by its id. */
 export function opCodes(rows: DescriptionChangeRow[]): string[] {
-  return rows.filter((r) => IMAGE_OPS.includes(opOf(r.cells) as Op)).flatMap((r) => [r.cells.reference_code, r.cells.merged_into]);
+  return rows.filter((r) => IMAGE_OPS.includes(opOf(r.cells) as Op) && !isReplacement(r)).flatMap((r) => [r.cells.reference_code, r.cells.merged_into]);
 }
 
 /** What the operations of this module need, besides the descriptions `./plan.ts` reads. */
 export async function readOpsState(
   rows: RowReader,
   input: { file: string; rows: DescriptionChangeRow[] },
-  state: Pick<DescriptionsState, "tenantId" | "byCode" | "byId" | "createIds">,
-  options: { fetchManifest?: FetchManifest; bust: string | null },
+  state: Pick<DescriptionsState, "tenantId" | "tenantSlug" | "byCode" | "byId" | "createIds">,
+  options: { fetchManifest?: FetchManifest; bust: string | null; kept?: Kept | null },
   stop: (message: string) => Error,
 ): Promise<OpsState> {
   const T = escapeSql(state.tenantId);
   const images = input.rows.filter(isOp("set-images"));
+  const updates = input.rows.filter(isReplacement);
   const formers = input.rows.filter(isOp("add-former-code"));
   const deletes = input.rows.filter(isOp("delete-description"));
   const [t] = await rows(`SELECT federation_id FROM tenants WHERE id = ${T}`);
@@ -253,10 +281,13 @@ export async function readOpsState(
   const repositories = new Map<string, Record<string, unknown>>();
   let sources = new Map<string, Fetched>();
   let destinations = new Map<string, Fetched>();
-  if (images.length > 0) {
+  let kept: KeptSet | null = null;
+  let owners: Owners | null = null;
+  let addresses = new Map<string, GivenAddress>();
+  if (images.length > 0 || updates.length > 0) {
     place = await readPlace(rows, state.tenantId);
     if (!place) throw stop("The tenant's federation has no manifest_base_url or manifest_bucket");
-    if (!options.fetchManifest) throw stop("A file with set-images rows needs a way to fetch manifests");
+    if (!options.fetchManifest) throw stop("A file with set-images or update-manifest rows needs a way to fetch manifests");
     // The repository of each record given images: its own, or the parent's for a record the file creates.
     const parentOf = new Map(input.rows.filter(isOp("create-description")).map((r) => [r.cells.reference_code, r.cells.parent_code]));
     const repositoryOf = (code: string, seen = new Set<string>()): string => {
@@ -267,17 +298,40 @@ export async function readOpsState(
       seen.add(code);
       return repositoryOf(parent, seen);
     };
-    const repoIds = images.map((r) => repositoryOf(r.cells.reference_code));
+    const repoIds = [...images.map((r) => repositoryOf(r.cells.reference_code)), ...updates.map((r) => text(state.byId.get(r.cells.fisqua_id)?.repository_id))];
     for (const r of await readIn(rows, repoIds, (p) => `SELECT ${typed(REPOSITORY_READ)} FROM repositories WHERE tenant_id = ${T} AND id IN (${p})`)) {
       const repo = Object.fromEntries(REPOSITORY_READ.map((c) => [c, storedValue(r, c)]));
       repositories.set(text(repo.id), repo);
     }
-    sources = await fetchAll(images.flatMap((r) => imagesOf(r.cells).sources), options.fetchManifest, null);
-    destinations = await fetchAll(
-      images.filter((r) => r.cells.reference_code).map((r) => manifestUrl(place!.baseUrl, r.cells.reference_code)),
-      options.fetchManifest,
-      options.bust,
-    );
+    const replaced = replacedAddresses(updates, state.byId, place, state.tenantSlug);
+    kept = options.kept ? loadKept(options.kept, stop) : null;
+    const read = await readGivenAddresses(rows, images.map((r) => r.cells.reference_code).filter(Boolean), {
+      place, tenantId: state.tenantId, replaced, kept: kept ? loadGiven(options.kept!) : new Map(),
+      recordOf: (code) => {
+        const d = state.byCode.get(code);
+        return d ? { id: text(d.id), url: d.iiif_manifest_url as string | null } : null;
+      },
+      givenByFile: input.rows.flatMap((r) => [r.cells.field === "iiif_manifest_url" ? r.cells.new_value : "", opOf(r.cells) === "create-description" ? r.cells.iiif_manifest_url : ""]).filter(Boolean),
+      codesByFile: input.rows.flatMap((r) => [r.cells.new_code, opOf(r.cells) === "create-description" ? r.cells.reference_code : ""]).filter(Boolean),
+      fetch: (urls) => fetchAll(urls, options.fetchManifest!, options.bust),
+    });
+    addresses = read.addresses;
+    owners = read.owners;
+    const urls = [...[...addresses.values()].map((a) => a.url), ...replaced.map((x) => x.url)];
+    destinations = await fetchAll(urls.filter((u) => !read.fetched.has(u)), options.fetchManifest, options.bust);
+    for (const u of urls) if (read.fetched.has(u)) destinations.set(u, read.fetched.get(u)!);
+    // A source the file also has as an address is the same fetch: one manifest, read once.
+    const copyOf = (s: string) => kept?.get(keptKey(s));
+    const isFetchable = (s: string) => !destinations.has(s) && !copyOf(s) && manifestObject(s) !== null;
+    const sourcesOf = (of: DescriptionChangeRow[]) => of.flatMap((r) => imagesOf(r.cells).sources);
+    const fresh = await fetchAll(sourcesOf(updates).filter(isFetchable), options.fetchManifest, options.bust);
+    const plain = await fetchAll(sourcesOf(images).filter((s) => !destinations.has(s) && !copyOf(s) && !fresh.has(s)), options.fetchManifest, null);
+    sources = new Map([...destinations, ...fresh, ...plain]);
+    // What an earlier run of the file read is what this one reads.
+    for (const s of sourcesOf([...images, ...updates])) {
+      const copy = copyOf(s);
+      if (copy) sources.set(s, { status: 200, text: copy.text });
+    }
   }
 
   const formerHolders = new Map<string, Array<{ id: string; code: string; tenantId: string }>>();
@@ -321,6 +375,7 @@ export async function readOpsState(
   const volumeAnchors = await counted((p) => `SELECT description_id AS id, COUNT(*) AS n FROM volumes WHERE description_id IN (${p}) GROUP BY description_id`);
   const openThreads = await counted((p) => `SELECT description_id AS id, COUNT(*) AS n FROM comments WHERE description_id IN (${p}) AND ${OPEN_THREAD} GROUP BY description_id`);
   const openQueries = await counted((p) => `SELECT id, 1 AS n FROM descriptions WHERE id IN (${p}) AND ${openQueryOn("descriptions.id")}`);
+  const linkedObjects = await counted((p) => `SELECT description_id AS id, COUNT(*) AS n FROM preservation_objects WHERE description_id IN (${p}) GROUP BY description_id`);
   const entityLinks = await counted((p) => `SELECT description_id AS id, COUNT(*) AS n FROM description_entities WHERE description_id IN (${p}) GROUP BY description_id`);
   const placeLinks = await counted((p) => `SELECT description_id AS id, COUNT(*) AS n FROM description_places WHERE description_id IN (${p}) GROUP BY description_id`);
   const descriptionLinks = await counted(
@@ -338,7 +393,7 @@ export async function readOpsState(
   for (const code of new Set(deletes.map((r) => r.cells.reference_code).filter(Boolean))) {
     deleteJournalIds.set(code, await descriptionDeleteJournalId(state.tenantId, input.file, code));
   }
-  return { place, federationId, repositories, sources, destinations, formerHolders, full, pipelineNames, volumeAnchors, openThreads, openQueries, children, links, deleteJournalIds };
+  return { place, federationId, repositories, sources, destinations, kept, addresses, owners, formerHolders, full, pipelineNames, volumeAnchors, openThreads, openQueries, linkedObjects, children, links, deleteJournalIds };
 }
 
 // ---------------------------------------------------------------------------
@@ -352,6 +407,8 @@ export interface ImagesPlan {
   manifest: Json;
   body: string;
   canvases: number;
+  /** The record that keeps the address made from the code, when this one has a suffix for that reason. */
+  holder: GivenAddress["holder"];
   /** What the address holds: nothing, the manifest built, or another manifest. */
   held: "absent" | "same";
   /** For an address holding the manifest built: whether its bytes are the bytes built. */
@@ -366,8 +423,6 @@ export interface ImagesPlan {
   recordId: string;
   readUrl: string | null;
   readVersion: number | null;
-  /** The sources' identities. */
-  sources: string[];
 }
 
 /** A record a delete-description row deletes. */
@@ -388,12 +443,20 @@ export interface DeletePlan {
 export interface OpsPlan {
   uploads: ImagesPlan[];
   images: ImagesPlan[];
+  /** The manifests update-manifest rows replace, in the file's order (`./replace-manifests.ts`). */
+  replacements: ReplacementPlan[];
   deletes: DeletePlan[];
   /** For each record former codes are added to: the codes, in the file's order, and the `legacy_ids` they make. */
   formerCodes: Map<string, { codes: string[]; next: string }>;
   /** For each parent read that loses children: how many. */
   lostChildren: Map<string, number>;
 }
+
+/** The manifests whose addresses the guards hold to the plan: those replaced, and the suffixed ones given. */
+export const writtenManifests = (ops: OpsPlan): WrittenManifest[] => [
+  ...ops.replacements,
+  ...ops.images.filter((m) => m.holder && m.set.iiifManifestUrl).map((m) => ({ recordId: m.recordId, url: m.url, key: m.key, given: true as const })),
+];
 
 /** The evidence of this file's changelog rows for a row that writes nothing. */
 function evidence(
@@ -405,8 +468,8 @@ function evidence(
 }
 
 /**
- * Plans the rows of `set-images`, `add-former-code` and
- * `delete-description` (module header), with the field updates and the
+ * Plans the rows of `set-images`, `update-manifest`, `add-former-code`
+ * and `delete-description` (module headers), with the field updates and the
  * creates already planned in `plans`.
  */
 export function planOps(
@@ -416,7 +479,7 @@ export function planOps(
   refuse: (r: DescriptionChangeRow, reason: string) => void,
 ): OpsPlan {
   const ops = state.ops!;
-  const out: OpsPlan = { uploads: [], images: [], deletes: [], formerCodes: new Map(), lostChildren: new Map() };
+  const out: OpsPlan = { uploads: [], images: [], replacements: [], deletes: [], formerCodes: new Map(), lostChildren: new Map() };
   const no = (p: RowPlan, reason: string) => {
     refuse(p.row, reason);
     p.status = "refused";
@@ -440,6 +503,7 @@ export function planOps(
     const given = foreignColumns(op).filter((col) => c[col] !== "");
     if (given.length > 0) { no(p, `a ${op} row fills only its own columns; this one gives ${given.join(", ")}`); continue; }
     if (!c.reference_code) { no(p, "reference_code is blank"); continue; }
+    if (op === "update-manifest" && !c.fisqua_id) { no(p, "fisqua_id is blank"); continue; }
     if (state.unsettledCodes.has(c.reference_code)) { no(p, `the description of reference code ${c.reference_code} changed while the plan read it; plan again`); continue; }
     live.push(p);
   }
@@ -519,6 +583,32 @@ export function planOps(
   const repositoryUpdates = new Map(
     plans.filter((x) => x.description && x.spec?.key === "repositoryId" && x.status === "update").map((x) => [text(x.description!.id), x.row]),
   );
+  const updateOf = new Map(
+    plans.filter((x) => x.status === "update" && x.description && x.spec).map((x) => [`${text(x.description!.id)}|${x.spec!.key}`, x]),
+  );
+  /** The fields a record's manifest is made from, as the file leaves them. */
+  const fieldsOf = (d: StoredDescription): ManifestDescription => {
+    const next = (key: string, column: string) => {
+      const u = updateOf.get(`${text(d.id)}|${key}`);
+      return (u ? u.next ?? null : d[column] ?? null) as string | null;
+    };
+    return {
+      referenceCode: text(d.reference_code), title: next("title", "title") ?? "", dateExpression: next("dateExpression", "date_expression"),
+      extent: next("extent", "extent"), language: next("language", "language"), accessConditions: next("accessConditions", "access_conditions"),
+      scopeContent: next("scopeContent", "scope_content"),
+    };
+  };
+  /** Refuses a manifest row on a record the file deletes, or whose repository or address it changes. */
+  const barred = (p: RowPlan, d: StoredDescription): boolean => {
+    const code = p.row.cells.reference_code;
+    const del = deleted.get(text(d.id));
+    if (del) { no(p, `${code} is deleted by line ${del.line}`); return true; }
+    const r = repositoryUpdates.get(text(d.id));
+    if (r) { no(p, `${code} has an update-field row on repository_id in this file (line ${r.line}); give its images in another file`); return true; }
+    const u = iiifUpdates.get(text(d.id));
+    if (u) { no(p, `${code} has an update-field row on iiif_manifest_url in this file (line ${u.line})`); return true; }
+    return false;
+  };
   for (const p of live.filter((x) => opOf(x.row.cells) === "set-images")) {
     const c = p.row.cells;
     const code = c.reference_code;
@@ -532,12 +622,7 @@ export function planOps(
     const created = "created" in t ? t.created : null;
     if (d) {
       p.description = d;
-      const del = deleted.get(text(d.id));
-      if (del) { no(p, `${code} is deleted by line ${del.line}`); continue; }
-      const r = repositoryUpdates.get(text(d.id));
-      if (r) { no(p, `${code} has an update-field row on repository_id in this file (line ${r.line}); give its images in another file`); continue; }
-      const u = iiifUpdates.get(text(d.id));
-      if (u) { no(p, `${code} has an update-field row on iiif_manifest_url in this file (line ${u.line})`); continue; }
+      if (barred(p, d)) continue;
     }
     if (created && created.row.cells.iiif_manifest_url !== "") {
       no(p, `${code} is created by line ${created.row.line} with an iiif_manifest_url of its own`);
@@ -546,23 +631,16 @@ export function planOps(
     const given = imagesOf(c);
     const problem = imagesProblem(given);
     if (problem) { no(p, problem); continue; }
-    const url = manifestUrl(place.baseUrl, code);
+    const { url, key, holder, problem: noAddress } = ops.addresses.get(code)!;
     const current = d ? (d.iiif_manifest_url as string | null) : null;
     if (!blank(current) && current !== url) { no(p, `the record already has a manifest, ${current}`); continue; }
+    if (noAddress) { no(p, noAddress); continue; }
 
     // The fields the manifest is made from, as the file leaves them.
     let fields: ManifestDescription;
     let repositoryId: string;
     if (d) {
-      const next = (key: string, column: string) => {
-        const u = plans.find((x) => x.status === "update" && x.description === d && x.spec?.key === key);
-        return (u ? u.next ?? null : d[column] ?? null) as string | null;
-      };
-      fields = {
-        referenceCode: code, title: next("title", "title") ?? "", dateExpression: next("dateExpression", "date_expression"),
-        extent: next("extent", "extent"), language: next("language", "language"), accessConditions: next("accessConditions", "access_conditions"),
-        scopeContent: next("scopeContent", "scope_content"),
-      };
+      fields = fieldsOf(d);
       repositoryId = text(d.repository_id);
     } else {
       const f = created!.fields;
@@ -591,7 +669,7 @@ export function planOps(
       no(p, `it would replace an established manifest at ${url}, which differs from the one built`);
       continue;
     }
-    // No manifest is ever overwritten: the address follows from the code, so another manifest there is refused, whoever names it.
+    // No manifest is ever overwritten: another one at the address is refused, whoever names it.
     if (heldJson !== null && !same) {
       no(p, `its address ${url} already holds a manifest other than the one built`);
       continue;
@@ -601,10 +679,10 @@ export function planOps(
     if (current !== url) set.iiifManifestUrl = url;
     if (created || !truthy(d!.has_digital)) set.hasDigital = true;
     const plan: ImagesPlan = {
-      url, key: manifestObjectPath(code), manifest: built.manifest, body, canvases: built.canvases, held,
+      url, key, holder, manifest: built.manifest, body, canvases: built.canvases, held,
       bytes: held === "same" ? (got.text === body ? "same" : "differ") : null,
       upload: held !== "same", set, created, code, recordId: d ? text(d.id) : created!.id, readUrl: current,
-      readVersion: d ? Number(d.updated_at) : null, sources: built.identities,
+      readVersion: d ? Number(d.updated_at) : null,
     };
     p.images = plan;
     if (created) {
@@ -627,6 +705,35 @@ export function planOps(
     }
     out.images.push(plan);
     if (plan.upload) out.uploads.push(plan);
+  }
+
+  // update-manifest (`./replace-manifests.ts`).
+  if (ops.place) {
+    // The manifests the file gives by other rows: a new address in a field, a create or a set-images row.
+    const givenByFile = new Map<string, number>();
+    const gives = (address: string, line: number) => {
+      const object = manifestObject(address);
+      if (object !== null) givenByFile.set(object, line);
+    };
+    for (const x of plans) {
+      if (x.status !== "refused" && x.spec?.key === "iiifManifestUrl") gives(x.row.cells.new_value, x.row.line);
+      if (opOf(x.row.cells) === "create-description") gives(x.row.cells.iiif_manifest_url, x.row.line);
+      if (x.images) gives(x.images.url, x.row.line);
+    }
+    out.replacements = planReplacements(live, {
+      place: ops.place, tenantSlug: state.tenantSlug, owners: ops.owners!, givenByFile, kept: ops.kept, repositories: ops.repositories, sources: ops.sources, destinations: ops.destinations, fieldsOf, journalOf, refuse: no,
+      recordOf: (p) => {
+        const { fisqua_id: id, reference_code: code } = p.row.cells;
+        const d = state.byId.get(id);
+        if (!d) { no(p, `no description of ${state.tenantSlug} has the id ${id}`); return null; }
+        p.description = d;
+        if (text(d.reference_code) !== code) { no(p, `fisqua_id ${id} is ${text(d.reference_code)}, not ${code}`); return null; }
+        const twice = imagesOfRecord.get(code);
+        if (twice) { no(p, `${code} is given a manifest by another row (line ${twice.row.line})`); return null; }
+        imagesOfRecord.set(code, p);
+        return barred(p, d) ? null : d;
+      },
+    });
   }
 
   // delete-description.
@@ -682,6 +789,7 @@ export function planOps(
     }
     if ((ops.openThreads.get(id) ?? 0) > 0) { no(p, `${code} has an open comment thread: resolve it before deleting the description`); continue; }
     if ((ops.openQueries.get(id) ?? 0) > 0) { no(p, `${code} has an open query: close it before deleting the description`); continue; }
+    if ((ops.linkedObjects.get(id) ?? 0) > 0) { no(p, `${code} has a linked preservation object, which would lose its link: it is not deleted`); continue; }
     const read = ops.full.get(id);
     if (!read || read.updated_at !== d.updated_at) { no(p, `${code} changed while the plan read it; plan again`); continue; }
     p.status = "delete";
@@ -709,7 +817,9 @@ export function planOps(
     }
   }
   const refusedRows = new Set(plans.filter((p) => p.status === "refused").map((p) => p.row));
-  out.uploads = out.uploads.filter((u) => !refusedRows.has(plans.find((p) => p.images === u)!.row));
+  const refusedImages = new Set(plans.filter((p) => p.status === "refused" && p.images).map((p) => p.images));
+  out.uploads = out.uploads.filter((u) => !refusedImages.has(u));
+  out.replacements = out.replacements.filter((x) => !refusedRows.has(x.row));
   return out;
 }
 
@@ -727,7 +837,7 @@ export function placeCheck(place: Place, tenantId: string): string {
 /** Puts an object in the bucket: `body` is also the content of `file`. */
 export type PutObject = (bucket: string, key: string, body: string, file: string) => Promise<void> | void;
 
-/** Where a run keeps a manifest it uploads, and one an upload replaces. */
+/** Where a run keeps a manifest it uploads. */
 export const manifestFile = (name: string, key: string) => `${name}/manifests/${key}`;
 
 /**
@@ -740,23 +850,36 @@ export const manifestFile = (name: string, key: string) => `${name}/manifests/${
  * back from its public address and must read as uploaded. Anything else
  * stops the run before D1 is written; manifests uploaded before it stay
  * at addresses no record names.
+ *
+ * The replacements follow, in the file's order. For each, the copy kept
+ * of the present manifest must hold the text read, the address must still
+ * hold that text just before the put, and the address must hold exactly
+ * the bytes put after it.
+ *
+ * `check` runs after these reads and before the first put: the acting
+ * user's access, the ownership of the manifests replaced, and whether
+ * something else is writing manifests. Then every source of the file and
+ * the manifest at every address it replaces is kept for a later run of the same file.
  */
 export async function uploadManifests(
   uploads: ImagesPlan[],
+  replacements: ReplacementPlan[],
   place: Place,
   tenantId: string,
-  providers: { rows: RowReader; readFile: (p: string) => string; writeFile: (p: string, t: string) => void; putObject?: PutObject; fetchManifest?: FetchManifest },
+  providers: { rows: RowReader; readFile: (p: string) => string; putObject?: PutObject; fetchManifest?: FetchManifest },
+  keep: { at: Kept; set: KeptSet | null; manifests: Array<{ address: string; text: string }>; given: Map<string, string> } | null,
+  check: () => Promise<void>,
   name: string,
   bust: string,
   log: (line: string) => void,
   stop: (message: string) => Error,
 ): Promise<void> {
-  if (uploads.length === 0) return;
+  if (uploads.length === 0 && replacements.length === 0) return;
   if (!providers.putObject || !providers.fetchManifest) throw stop("A file with manifests to upload needs a bucket to put them in");
   const T = escapeSql(tenantId);
   const [now0] = await providers.rows(placeCheck(place, tenantId));
   if (!now0 || Number(now0.n) !== 1) throw stop("The tenant's federation's manifest address or bucket changed after the plan read it; nothing was uploaded or written");
-  const existing = uploads.filter((u) => !u.created);
+  const existing = [...uploads.filter((u) => !u.created), ...replacements];
   const now = new Map<string, Record<string, unknown>>();
   for (const r of await readIn(providers.rows, existing.map((u) => u.recordId), (p) =>
     `SELECT ${typed(["id", "iiif_manifest_url", "updated_at"])} FROM descriptions WHERE tenant_id = ${T} AND id IN (${p})`,
@@ -771,15 +894,27 @@ export async function uploadManifests(
     `SELECT reference_code FROM descriptions WHERE tenant_id = ${T} AND reference_code IN (${p})`,
   );
   if (taken.length > 0) throw stop(`${text(taken[0].reference_code)} is already a description; nothing was uploaded or written`);
-  for (const u of uploads) {
+  for (const u of [...uploads, ...replacements]) {
     const file = manifestFile(name, u.key);
     if (providers.readFile(file) !== u.body) throw stop(`${file} does not hold the manifest this run built; nothing more was uploaded, and nothing was written`);
   }
+  for (const u of replacements) {
+    const file = replacedManifestFile(name, u.key);
+    if (providers.readFile(file) !== u.present) throw stop(`${file} does not hold the manifest at ${u.url} as the plan read it; nothing was uploaded or written`);
+  }
+  await check();
+  let copies: KeptSet = new Map();
+  if (keep) {
+    copies = keepAll(keep.at, keep.set ?? new Map(), keep.manifests, keep.given);
+    recordUploading(keep.at);
+  }
+  const read = (url: string, version: string) =>
+    providers.fetchManifest!(`${url}?v=${encodeURIComponent(version)}`).catch((err: Error): Fetched => ({ status: 0, error: err.message }));
   let done = 0;
   for (const u of uploads) {
     const file = manifestFile(name, u.key);
     // The address must still hold nothing: a manifest that landed since the plan is never overwritten.
-    const now = await providers.fetchManifest(`${u.url}?v=${encodeURIComponent(`${bust}-check`)}`).catch((err: Error) => ({ status: 0, error: err.message }));
+    const now = await read(u.url, `${bust}-check`);
     if (now.status !== 404) {
       throw stop(
         `its address ${u.url} holds a manifest it did not hold when the plan read it (HTTP ${now.status}); nothing more was uploaded, ` +
@@ -787,7 +922,7 @@ export async function uploadManifests(
       );
     }
     await providers.putObject(place.bucket, u.key, u.body, file);
-    const back = parseManifest(await providers.fetchManifest(`${u.url}?v=${encodeURIComponent(bust)}`).catch((err: Error) => ({ status: 0, error: err.message })));
+    const back = parseManifest(await read(u.url, bust));
     if ("error" in back || !sameJson(back.json, u.manifest)) {
       throw stop(
         `${u.url} does not read back as uploaded${"error" in back ? ` (${back.error})` : ""}; nothing has been written to D1, ` +
@@ -796,6 +931,56 @@ export async function uploadManifests(
     }
     done += 1;
     log(`  uploaded and read back: ${u.url}`);
+  }
+  let replaced = 0;
+  const soFar = () =>
+    `nothing has been written to D1; ${replaced} manifests replaced before it, and ${uploads.length} new ones, are at their addresses, ` +
+    "and running the same file again completes them";
+  for (const u of replacements) {
+    const now = await read(u.url, `${bust}-check`);
+    if (now.status !== 200 || now.text !== u.present) {
+      throw stop(`${u.url} no longer holds the manifest the plan read (HTTP ${now.status}${now.error ? `, ${now.error}` : ""}), and was not replaced; ${soFar()}`);
+    }
+    if (keep) recordPut(keep.at, copies, u.url, u.body);
+    await providers.putObject(place.bucket, u.key, u.body, manifestFile(name, u.key));
+    const back = await read(u.url, bust);
+    if (back.status !== 200 || back.text !== u.body) {
+      throw stop(
+        `${u.url} does not read back as uploaded (HTTP ${back.status}${back.error ? `, ${back.error}` : ""}); the manifest it held is in ` +
+          `${replacedManifestFile(name, u.key)}; ${soFar()}`,
+      );
+    }
+    replaced += 1;
+    log(`  replaced and read back: ${u.url}`);
+  }
+}
+
+/**
+ * Reads every manifest of the file once more, after the uploads and just
+ * before the SQL file is applied, also those that needed no upload: each
+ * replaced address must hold the bytes whose SHA-256 the changelog row
+ * records, and each address a `set-images` row gives, the manifest built.
+ */
+export async function checkManifests(
+  images: ImagesPlan[],
+  replacements: ReplacementPlan[],
+  fetchManifest: FetchManifest,
+  bust: string,
+  stop: (message: string) => Error,
+): Promise<void> {
+  const now = await fetchAll([...images, ...replacements].map((u) => u.url), fetchManifest, bust);
+  const wrong = [
+    ...images.filter((u) => {
+      const held = parseManifest(now.get(u.url)!);
+      return "error" in held || !sameJson(held.json, u.manifest);
+    }),
+    ...replacements.filter((u) => {
+      const got = now.get(u.url)!;
+      return got.status !== 200 || got.text !== (u.upload ? u.body : u.present);
+    }),
+  ];
+  if (wrong.length > 0) {
+    throw stop(`${wrong.map((u) => u.url).join(", ")} changed after this run read ${wrong.length > 1 ? "them" : "it"}; nothing has been written to D1. Run the same file again`);
   }
 }
 

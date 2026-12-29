@@ -10,7 +10,8 @@
  * go back to be sent again; and an open query follows its page to its new address,
  * except on a replaced page. A query filed while the pages change is moved
  * with the others or refused. It then pins the manifests rebuilt after
- * the batch: every description's, from its cursor, within a budget.
+ * the batch: every description's, from its cursor, within a budget, at
+ * the address it has.
  *
  * Every value here is a test value.
  *
@@ -20,11 +21,14 @@ import { beforeAll, describe, expect, it } from "vitest";
 import { env } from "cloudflare:test";
 import { drizzle } from "drizzle-orm/d1";
 import { applyMigrations } from "../helpers/db";
+import { createTestDescription } from "../helpers/descriptions";
 import { insertRow } from "../helpers/media-pipeline";
 import { envCtx } from "../helpers/task-envelope";
 import {
   all, askedAbout, DESCRIPTIONS, digestOf, entry, manifestStore, OLD_ROOT, pageText, promoted, publishDeps, query, QUERY_TARGET, readyAgain, request, T, VOLUME, type Again,
 } from "../helpers/republish";
+import { recordingD1 } from "../helpers/recording-d1";
+import { SUFFIX_CHECK } from "../helpers/suffixed-address";
 import { racingAfter } from "../helpers/racing-d1";
 import { countInvocationQueries } from "../../app/lib/invocation-queries.server";
 import { resumePageChanges } from "../../app/lib/pages/apply.server";
@@ -469,6 +473,47 @@ describe("the manifests after the batch", () => {
     expect(await all("SELECT description_id FROM pending_manifests")).toEqual([]);
     expect(await all("SELECT COUNT(*) AS n FROM descriptions WHERE manifest_pending = 1")).toEqual([{ n: 0 }]);
     expect(await resume(300)).toEqual({ done: 0, left: 0 });
+  });
+
+  it("stay at a suffixed address of the description's own code, with their ids under it", async () => {
+    store.objects.clear();
+    const seed = await readyAgain({ before: ["1"], after: ["1#2"] });
+    await entry("a", 0, [1, 0], [1, 1]);
+    const url = (await promoted(seed, "a")).replace("co-test-a", "co-test-a--2");
+    await env.DB.prepare("UPDATE descriptions SET iiif_manifest_url = ? WHERE id = 'd-a'").bind(url).run();
+    await publish(seed);
+    expect(await resume(300)).toEqual({ done: 1, left: 0 });
+    expect([...store.objects.keys()]).toEqual(["iiif/co-test-a--2/manifest.json"]);
+    const m = store.objects.get("iiif/co-test-a--2/manifest.json") as any;
+    expect(m.id).toBe(url);
+    expect(m.items[0].id).toBe(url.replace("manifest.json", "canvas/1"));
+    expect(await all("SELECT iiif_manifest_url AS url FROM descriptions WHERE id = 'd-a'")).toEqual([{ url }]);
+  });
+
+  it("leave the manifest of a description whose code is the suffixed one, and go to the address made from the code", async () => {
+    store.objects.clear();
+    const seed = await readyAgain({ before: ["1"], after: ["1#2"] });
+    await entry("a", 0, [1, 0], [1, 1]);
+    const url = await promoted(seed, "a");
+    const theirs = url.replace("co-test-a", "co-test-a--2");
+    await createTestDescription({ id: "d-other", tenantId: T, repositoryId: seed.repositoryId, descriptionLevel: "item", referenceCode: "co-test-a--2", title: "Other" });
+    await env.DB.prepare("UPDATE descriptions SET iiif_manifest_url = ? WHERE id IN ('d-a', 'd-other')").bind(theirs).run();
+    await publish(seed);
+    expect(await resume(300)).toEqual({ done: 1, left: 0 });
+    expect([...store.objects.keys()]).toEqual(["iiif/co-test-a/manifest.json"]);
+    expect((store.objects.get("iiif/co-test-a/manifest.json") as any).id).toBe(url);
+    expect(await all("SELECT id, iiif_manifest_url AS url FROM descriptions WHERE id IN ('d-a', 'd-other') ORDER BY id")).toEqual([{ id: "d-a", url }, { id: "d-other", url: theirs }]);
+  });
+
+  it("take no read more for ordinary addresses", async () => {
+    store.objects.clear();
+    const seed = await readyAgain({ before: ["1"], after: ["1#2"] });
+    await entry("a", 0, [1, 0], [1, 1]);
+    await promoted(seed, "a");
+    await publish(seed);
+    const recorded = recordingD1();
+    expect(await resumePageChanges({ db: drizzle(recorded.db), destinationFor: async () => ({ ...DESCRIPTIONS, writer: store.writer }), now: () => Date.now() }, { budget: 300 })).toEqual({ done: 1, left: 0 });
+    expect(recorded.statements.filter((s) => SUFFIX_CHECK.test(s.sql))).toEqual([]);
   });
 
   it("are rebuilt again when a page is placed just before the last call marks the change done", async () => {

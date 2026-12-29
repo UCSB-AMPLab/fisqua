@@ -119,7 +119,9 @@ import { applyMigrations, cleanDatabase, DEFAULT_TEST_TENANT_ID } from "../helpe
 import { createTestUser } from "../helpers/auth";
 import { seedProject, seedRepository } from "../helpers/project-volumes";
 import { codesFor, createVia, openPromotionTask, seedPromotionVolume, TEST_TARGET, type PromotionVolume } from "../helpers/promotion";
+import { createTestDescription } from "../helpers/descriptions";
 import { recordingD1 } from "../helpers/recording-d1";
+import { SUFFIX_CHECK } from "../helpers/suffixed-address";
 import { racingDb } from "../helpers/racing-d1";
 import {
   composeDescriptionCreation,
@@ -670,6 +672,48 @@ describe("description creation: plan and batch", () => {
     const w = writer();
     expect((await writePendingManifests(db(), { tenantId: DEFAULT_TEST_TENANT_ID, writer: w, destination: DEST, userId })).written).toEqual([id]);
     expect(w.keys).toEqual(["iiif/co-test-moved/manifest.json"]);
+  });
+
+  it("writes a waiting manifest at a suffixed address of the description's own code where it is, and moves no address", async () => {
+    v = await seedPromotionVolume({ projectId, count: 1 });
+    const made = await createVia({ writer: writer(() => true), tenantId: DEFAULT_TEST_TENANT_ID, volumeId: v.volumeId, entries: codesFor(v.entryIds), standard: "isadg", userId });
+    const { descriptionId: id, referenceCode: code } = made.plan.rows[0];
+    await env.DB.prepare("UPDATE descriptions SET iiif_manifest_url = replace(iiif_manifest_url, ?1 || '/', ?1 || '--2/') WHERE id = ?2").bind(code, id).run();
+    await env.DB.prepare("UPDATE pending_manifests SET object_key = replace(object_key, ?1 || '/', ?1 || '--2/') WHERE description_id = ?2").bind(code, id).run();
+    const before = await one("SELECT iiif_manifest_url AS u FROM descriptions WHERE id = ?", id);
+    const w = writer();
+    expect((await writePendingManifests(db(), { tenantId: DEFAULT_TEST_TENANT_ID, writer: w, destination: DEST, userId })).written).toEqual([id]);
+    expect(w.keys).toEqual([`iiif/${code}--2/manifest.json`]);
+    expect(await one("SELECT iiif_manifest_url AS u FROM descriptions WHERE id = ?", id)).toEqual(before);
+  });
+
+  it("treats a waiting manifest at a suffixed address as one of another code when a description has that code", async () => {
+    v = await seedPromotionVolume({ projectId, count: 1 });
+    const made = await createVia({ writer: writer(() => true), tenantId: DEFAULT_TEST_TENANT_ID, volumeId: v.volumeId, entries: codesFor(v.entryIds), standard: "isadg", userId });
+    const { descriptionId: id, referenceCode: code } = made.plan.rows[0];
+    // The other has no manifest yet: the address made from its code is its own all the same.
+    await createTestDescription({ referenceCode: `${code}--2`, repositoryId: v.repositoryId });
+    await env.DB.prepare("UPDATE pending_manifests SET object_key = replace(object_key, ?1 || '/', ?1 || '--2/') WHERE description_id = ?2").bind(code, id).run();
+    const byNobody = writer();
+    expect((await writePendingManifests(db(), { tenantId: DEFAULT_TEST_TENANT_ID, writer: byNobody, destination: DEST })).failed).toEqual([id]);
+    expect(byNobody.keys).toEqual([]);
+    expect(await one("SELECT last_error AS e FROM pending_manifests WHERE description_id = ?", id)).toEqual({ e: "code_changed" });
+    const w = writer();
+    expect((await writePendingManifests(db(), { tenantId: DEFAULT_TEST_TENANT_ID, writer: w, destination: DEST, userId })).written).toEqual([id]);
+    expect(w.keys).toEqual([`iiif/${code}/manifest.json`]);
+  });
+
+  it("reads who else names an address only when it has a suffix", async () => {
+    v = await seedPromotionVolume({ projectId, count: 2 });
+    const made = await createVia({ writer: writer(() => true), tenantId: DEFAULT_TEST_TENANT_ID, volumeId: v.volumeId, entries: codesFor(v.entryIds), standard: "isadg", userId });
+    const { descriptionId: id, referenceCode: code } = made.plan.rows[0];
+    const recorded = recordingD1();
+    const run = () => writePendingManifests(drizzle(recorded.db), { tenantId: DEFAULT_TEST_TENANT_ID, writer: writer(() => true), destination: DEST, userId });
+    await run();
+    expect(recorded.statements.filter((s) => SUFFIX_CHECK.test(s.sql))).toEqual([]);
+    await env.DB.prepare("UPDATE pending_manifests SET object_key = replace(object_key, ?1 || '/', ?1 || '--2/') WHERE description_id = ?2").bind(code, id).run();
+    await run();
+    expect(recorded.statements.filter((s) => SUFFIX_CHECK.test(s.sql))).toHaveLength(3);
   });
 
   it("journals one address change when two retries overlap", async () => {

@@ -151,6 +151,7 @@ export default function ImportRunsPage({ loaderData }: Route.ComponentProps) {
                                 (counts.skippedForeignChildren ?? 0) +
                                 (counts.skippedOpenThread ?? 0) +
                                 (counts.skippedOpenQuery ?? 0) +
+                                (counts.skippedPreservationObject ?? 0) +
                                 (counts.skippedConflict ?? 0) +
                                 (counts.skippedGone ?? 0) +
                                 (counts.skippedShared ?? 0) +

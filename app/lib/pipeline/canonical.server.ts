@@ -75,7 +75,7 @@
  */
 
 import { AwsClient } from "aws4fetch";
-import { manifestObjectPath } from "../promote/manifest-builder";
+import { ownManifestSegment } from "../promote/manifest-builder";
 import { s3Region } from "./tenant-destination.server";
 
 export type CanonicalExpect = { absent: true } | { etag: string };
@@ -292,7 +292,7 @@ export function prefixLocator(baseUrl: string, keyPrefix = ""): CanonicalManifes
     if (/[%\\?#]/.test(key) || key.split("/").includes("..")) {
       throw new CanonicalLocatorError("The canonical URL names a key that is not allowed");
     }
-    if (key !== `${keyPrefix}${manifestObjectPath(referenceCode)}`) {
+    if (!key.startsWith(keyPrefix) || ownManifestSegment(key.slice(keyPrefix.length), referenceCode) === null) {
       throw new CanonicalLocatorError("The canonical URL does not name the volume's manifest key");
     }
     return key;

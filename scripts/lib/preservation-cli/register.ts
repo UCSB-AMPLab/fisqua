@@ -73,8 +73,12 @@
  *   - refused for review otherwise: an earlier version that changed, a
  *     head that went backwards, a root inventory that changed without a
  *     new version, another workspace than the one recorded, a linked
- *     description not of its workspace or whose reference code is not the
- *     object's, or no copy at this location.
+ *     description not of its workspace, or no copy at this location.
+ *
+ * The code an object is registered under stays when the reference code of
+ * its description changes, so the two may differ: a registered object
+ * belongs to the description it is linked to, whichever description has
+ * its code now, and is read back by that link.
  *
  * The copy is location type `b2`, its locator the bucket and the object's
  * path (`neogranadina-preservation/co-ahrb/co-ahrb-not-n1-001/`), role
@@ -197,7 +201,7 @@
  * `readSetGuard`, `registryId` and `parseOccurredAt` are shared with
  * `./check.ts`, whose writes are guarded the same way.
  *
- * @version v0.11.1
+ * @version v0.12.0
  */
 
 import { createHash } from "node:crypto";
@@ -944,15 +948,16 @@ function versionDifferences(row: Row, v: ReadVersion): string[] {
 /**
  * The object's workspace, or the reason it has none: the workspace the
  * collection prefix's archive segment names; else, for a code that carries
- * the prefix, the one description's workspace or the lead workspace.
+ * the prefix, the workspace of the description a registered object is
+ * linked to, the one description's workspace or the lead workspace.
  */
-function workspaceOf(prefix: string, code: string, state: RegisterState): { tenantId: string } | { reason: string } {
+function workspaceOf(prefix: string, code: string, state: RegisterState, linked?: Row): { tenantId: string } | { reason: string } {
   const segment = ARCHIVE_SEGMENT.exec(prefix)?.[1] ?? null;
   const named = segment !== null ? state.tenants.get(segment) : undefined;
   if (named !== undefined) return { tenantId: named };
   if (code.startsWith(`${prefix}-`)) {
     const matches = state.descriptions.get(code) ?? [];
-    const home = matches.length === 1 ? String(matches[0].tenant_id) : state.federation.leadTenantId;
+    const home = linked ? String(linked.tenant_id) : matches.length === 1 ? String(matches[0].tenant_id) : state.federation.leadTenantId;
     if (home === null) return { reason: `${state.federation.slug} has no lead workspace to register ${code} in` };
     return { tenantId: home };
   }
@@ -1036,14 +1041,16 @@ function planRegister(args: RegisterArgs, input: RegisterInput, state: RegisterS
     };
     const code = reading.referenceCode;
     const prefix = reading.collectionPrefix;
+    const existing = ocflId !== null ? state.objects.get(ocflId) : undefined;
+    const linkedTo = str(existing?.description_id);
+    const linked = linkedTo !== null ? state.descriptionsById.get(linkedTo) : undefined;
     if (plan.reasons.length === 0 && code !== null && prefix !== null) {
-      const home = workspaceOf(prefix, code, state);
+      const home = workspaceOf(prefix, code, state, linked);
       if ("reason" in home) plan.reasons.push(home.reason);
       else if (!fedTenants.has(home.tenantId)) {
         plan.reasons.push(`${code} would belong to workspace ${home.tenantId}, which is not a workspace of ${fed.slug}`);
       } else plan.tenantId = home.tenantId;
     }
-    const existing = ocflId !== null ? state.objects.get(ocflId) : undefined;
     if (plan.reasons.length === 0 && existing) {
       plan.headBefore = num(existing.head_version);
       const recorded = (state.versions.get(objectId) ?? []).sort((a, b) => Number(a.number) - Number(b.number));
@@ -1052,14 +1059,8 @@ function planRegister(args: RegisterArgs, input: RegisterInput, state: RegisterS
       if (str(existing.tenant_id) !== plan.tenantId) {
         plan.reasons.push(`${ocflId} is registered in workspace ${str(existing.tenant_id)}; its collection prefix now gives ${plan.tenantId}`);
       }
-      const linkedTo = str(existing.description_id);
-      const linked = linkedTo !== null ? state.descriptionsById.get(linkedTo) : undefined;
       if (linkedTo !== null && str(linked?.tenant_id) !== str(existing.tenant_id)) {
         plan.reasons.push(`${ocflId} is linked to description ${linkedTo}, which is not of its workspace`);
-      } else if (linkedTo !== null && str(linked?.reference_code) !== code) {
-        plan.reasons.push(
-          `${ocflId} is linked to description ${linkedTo}, whose reference code is ${str(linked?.reference_code)}, not ${code}; review the link`,
-        );
       }
       if (recorded.length !== plan.headBefore || recorded.some((r, i) => Number(r.number) !== i + 1)) {
         plan.reasons.push(`${ocflId} is registered at v${plan.headBefore} with versions ${recorded.map((r) => `v${r.number}`).join(", ") || "none"}`);
@@ -1724,7 +1725,7 @@ async function readBackProblems(
       problems.push(`the copy of ${o.ocflId} does not read back at b2:${o.locator}, canonical and present, having seen ${seen === null ? "no version" : `v${seen}`}`);
     }
     if (o.descriptionId !== null) {
-      const d = (again.descriptions.get(o.referenceCode!) ?? []).find((x) => String(x.id) === o.descriptionId);
+      const d = again.descriptionsById.get(o.descriptionId);
       if (!d || str(d.tenant_id) !== o.tenantId) problems.push(`the description ${o.descriptionId} of ${o.ocflId} is not of its workspace`);
     }
   }
@@ -1909,4 +1910,4 @@ export async function runPreservationRegister(
   return finish();
 }
 
-// @version v0.11.1
+// @version v0.12.0
