@@ -34,7 +34,9 @@
  * and the check cannot be sent back. An earlier check of the volume is
  * shown with its pages' flags and answers and without images, with a line
  * saying so. Until the check is finished, a line says when the runner did
- * not find the fold in the volume, which no flag on a page says.
+ * not find the fold in the volume, which no flag on a page says. Once it
+ * is finished, those who work in capture have a link to the volume's own
+ * page.
  *
  * The original is the preview the capture review was made on, read with
  * the review tiles' token and turned as that review turned it. Without
@@ -51,32 +53,18 @@ import { ArrowLeft, ChevronLeft, ChevronRight, Flag } from "lucide-react";
 import { blocksNavigation, type PageCheckAnswer, type PageCheckPage, type PageCheckView } from "../../../lib/capture/viewer";
 import { useReviewAccess } from "../../../lib/capture/use-review-access";
 import { answerKey, PageCheckRail, type PageDraft } from "./page-check-rail";
-import { ReviewImage } from "./review-image";
+import { volumeAddress } from "../../../lib/capture/volume-page";
+import { ImagePane } from "./image-pane";
 import { ChangeReviewer } from "../../work/change-reviewer";
 import { UnsavedChangesDialog } from "../../viewer/unsaved-changes-dialog";
 
 const REFUSALS = [
-  "not_yours", "finished", "superseded", "changed", "note_required", "reason_required", "unknown_page", "unanswered", "not_confirmed", "flags_pending", "run_open", "notes_too_long", "opening_notes_too_long",
+  "not_yours", "finished", "superseded", "changed", "note_required", "reason_required", "unknown_page", "unanswered", "not_confirmed", "flags_pending", "run_open", "under_review", "registered_from_file", "notes_too_long", "opening_notes_too_long",
 ];
+/** The text of a refusal. The volume's page says the same of a volume registered from a file. */
+const refusalKey = (reason: string) => (reason === "registered_from_file" ? "volume.refused.registered_from_file" : `check.refused.${reason}`);
 const PRIMARY = "h-9 rounded-md bg-indigo px-4 text-sm font-semibold text-parchment hover:bg-indigo-deep disabled:cursor-not-allowed disabled:opacity-50";
 const STEP = "inline-flex h-9 items-center gap-1 rounded-md border border-stone-200 bg-white px-3 text-[13px] font-semibold text-indigo hover:bg-stone-50 disabled:opacity-40";
-
-/** The size of the box an image is drawn in, once the page is on screen. */
-function usePaneSize() {
-  const ref = useRef<HTMLDivElement>(null);
-  const [size, setSize] = useState({ width: 400, height: 560 });
-  useEffect(() => {
-    const el = ref.current;
-    if (!el || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(([entry]) => {
-      const { width, height } = entry.contentRect;
-      if (width > 0 && height > 0) setSize({ width: Math.floor(width), height: Math.floor(height) });
-    });
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, []);
-  return { ref, size };
-}
 
 export function PageCheckViewer({ data }: { data: PageCheckView }) {
   const { t } = useTranslation(["capture", "viewer", "work", "workflow"]);
@@ -185,7 +173,7 @@ export function PageCheckViewer({ data }: { data: PageCheckView }) {
       return;
     }
     if (!out.ok) {
-      setRefused(`check.refused.${say(out.reason)}`);
+      setRefused(refusalKey(say(out.reason)));
       setConfirmed(false);
     }
     void revalidate();
@@ -263,7 +251,14 @@ export function PageCheckViewer({ data }: { data: PageCheckView }) {
         {finishButton}
         {approval}
       </header>
-      {status ? <p role="status" className="border-b border-stone-200 bg-stone-50 px-5 py-2.5 text-sm text-stone-700">{status}</p> : null}
+      {status ? (
+        <p role="status" className="flex flex-wrap gap-x-3 border-b border-stone-200 bg-stone-50 px-5 py-2.5 text-sm text-stone-700">
+          {status}
+          {check.finished && data.worker ? (
+            <Link to={volumeAddress(volume.id)} className="font-semibold text-indigo hover:underline">{t("volume.open")}</Link>
+          ) : null}
+        </p>
+      ) : null}
       {check.earlier ? <p className="border-b border-stone-200 px-5 py-2.5 text-sm text-stone-700">{t("check.earlier")}</p> : null}
       {check.foldNotFound && !check.finished ? <p role="status" className="border-b border-stone-200 bg-saffron-tint px-5 py-2.5 text-sm text-stone-700">{t("check.fold_not_found")}</p> : null}
       <ChangeReviewer change={data.reviewerChange} showReviewer className="border-b border-stone-200 px-5 py-2.5" />
@@ -317,7 +312,7 @@ export function PageCheckViewer({ data }: { data: PageCheckView }) {
             {withOriginal || check.earlier ? null : <p className="px-4 pt-3 text-[13px] text-stone-600">{t("check.no_preview")}</p>}
             <div className="flex min-h-0 flex-1">
               {withOriginal ? (
-                <Pane
+                <ImagePane
                   key={`o-${shown.pageKey}`}
                   title={t("check.original")}
                   page={shown}
@@ -326,7 +321,7 @@ export function PageCheckViewer({ data }: { data: PageCheckView }) {
                 />
               ) : null}
               {check.earlier ? null : (
-                <Pane
+                <ImagePane
                   key={`p-${shown.pageKey}`}
                   title={t("check.processed")}
                   page={shown}
@@ -339,8 +334,9 @@ export function PageCheckViewer({ data }: { data: PageCheckView }) {
           <PageCheckRail
             key={shown.pageKey}
             page={shown}
+            fromFile={data.fromFile === true}
             busy={busy}
-            refused={refusals[shown.pageKey] ? t(`check.refused.${refusals[shown.pageKey]}`) : null}
+            refused={refusals[shown.pageKey] ? t(refusalKey(refusals[shown.pageKey]!)) : null}
             draft={drafts[shown.pageKey] ?? null}
             onDraft={(draft) => setDrafts((was) => ({ ...was, [shown.pageKey]: draft }))}
             onDiscard={() => settle(shown.pageKey)}
@@ -417,37 +413,6 @@ export function PageCheckViewer({ data }: { data: PageCheckView }) {
         onLeave={() => blocker.proceed?.()}
       />
     </div>
-  );
-}
-
-function Pane({
-  title,
-  page,
-  turns,
-  access,
-}: {
-  title: string;
-  page: PageCheckPage;
-  turns: number;
-  access: { base: string; token: (() => string | null) | null } | null;
-}) {
-  const { ref, size } = usePaneSize();
-  const { t } = useTranslation("capture");
-  return (
-    <figure className="flex min-w-0 flex-1 flex-col p-4">
-      <figcaption className="mb-2.5 text-center text-[13px] font-semibold text-stone-700">{title}</figcaption>
-      <div ref={ref} className="flex min-h-0 flex-1 items-center justify-center overflow-hidden">
-        <ReviewImage
-          image={{ captureId: page.pageKey, role: page.role, pageKey: page.pageKey }}
-          n={page.position}
-          label={`${title}, ${t("check.page", { n: page.position })}`}
-          width={size.width}
-          height={size.height}
-          quarterTurns={turns}
-          access={access}
-        />
-      </div>
-    </figure>
   );
 }
 

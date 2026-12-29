@@ -144,12 +144,13 @@ const CANDIDATES: ReviewerCandidates = {
 };
 
 /** Queue rows are ready to review unless a test says otherwise. */
-const queue = (lang: "en" | "es", manager: boolean, rows: Array<ReturnType<typeof row>>) =>
+const queue = (lang: "en" | "es", manager: boolean, rows: Array<ReturnType<typeof row>>, worker = manager) =>
   render(lang, "/admin/capture/qc", "/admin/capture/qc", QueuePage, {
     volumes: rows.map((r): CaptureQueueRow => ({ ...r, readiness: r.readiness ?? "ready" })),
     candidates: manager ? CANDIDATES : null,
     federationName: "Test Federation",
     canAssign: manager,
+    worker,
     now: T0,
   });
 
@@ -176,15 +177,26 @@ describe("Volumes, rendered", () => {
     expect(html).toContain("A volume goes on to processing only when every opening is approved or excluded.");
   });
 
-  it("draws each state in its colour pair, Published in sage", async () => {
+  it("draws each state in its colour pair, Images published in sage", async () => {
     const html = await volumes("en", [
       row({ referenceCode: "co-a", linkState: "published", state: "published", nextStep: "open_volume" }),
       row({ referenceCode: "co-b", linkState: "approved", state: "approved", nextStep: null }),
       row({ referenceCode: "co-c", linkState: "running", state: "processing", nextStep: "running" }),
     ]);
-    expect(html).toMatch(/bg-sage-tint text-sage-deep">Published</);
+    expect(html).toMatch(/bg-sage-tint text-sage-deep">Images published</);
     expect(html).toMatch(/bg-verdigris-tint text-verdigris-deep">Approved</);
     expect(html).toMatch(/bg-indigo-tint text-indigo">Processing</);
+  });
+
+  it("links each volume's title to its own page, and a published volume's next step too", async () => {
+    const html = await volumes("en", [
+      row({ referenceCode: "co-a", linkState: "published", state: "published", nextStep: "open_volume" }),
+      row({ referenceCode: "co-b", volumeId: null, title: "Never registered", linkState: "refused", state: "refused", nextStep: null }),
+    ]);
+    expect(html).toMatch(/<a[^>]*href="\/admin\/capture\/volumes\/v-1"[^>]*>Test volume one<\/a>/);
+    expect(html).toMatch(/<a[^>]*href="\/admin\/capture\/volumes\/v-1"[^>]*>Open volume<\/a>/);
+    expect(html).not.toContain("/admin/descriptions/");
+    expect(html).toContain("Never registered</td>");
   });
 
   it("cuts a long pipeline error to 200 characters and keeps the whole text in its title", async () => {
@@ -198,7 +210,7 @@ describe("Volumes, rendered", () => {
 
   it("lists the drawn states as filters, and a left-out state only while a volume is in it", async () => {
     const html = await volumes("en", ROWS);
-    for (const label of ["All states", "Received", "Preparing review images", "Approved", "Processing", "Published", "Refused"]) {
+    for (const label of ["All states", "Received", "Preparing review images", "Approved", "Processing", "Images published", "Refused"]) {
       expect(html).toContain(`>${label}</option>`);
     }
     for (const label of ["Pages to check", "To process again", "Waiting for the sample", "Ready to publish"]) expect(html).toContain(`>${label}</option>`);
@@ -327,6 +339,12 @@ describe("the Capture QC queue, rendered", () => {
     expect(html).toContain("Rejected for retake");
     expect(html).toContain("Excluded");
     expect(html).toContain("Undecided");
+  });
+
+  it("links the title to the volume's page for those who work in capture, and not for a reviewer", async () => {
+    const link = /<a[^>]*href="\/admin\/capture\/volumes\/v-1"[^>]*>Test volume one<\/a>/;
+    expect(await queue("en", false, waiting, true)).toMatch(link);
+    expect(await queue("en", false, waiting)).not.toMatch(link);
   });
 
   it("draws a volume's excluded openings in the progress bar", async () => {

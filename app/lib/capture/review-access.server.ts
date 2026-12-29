@@ -336,7 +336,7 @@ async function checkedDeliveries(db: DrizzleD1Database<any>, tenant: Tenant, use
   const checks = await db.all<{ id: string; person: number; delivery_id: string | null }>(sql`SELECT c.id, ${pageCheckPersonSql(tenant.id, sql`c.id`, user.id)} AS person,
       (SELECT d.id FROM capture_deliveries d WHERE d.tenant_id = c.tenant_id AND d.pipeline_volume_id = c.pipeline_volume_id
         AND d.state IN ('registered','superseded') AND d.received_at <= c.created_at ORDER BY d.seq DESC LIMIT 1) AS delivery_id
-    FROM pipeline_page_checks c WHERE c.tenant_id = ${tenant.id} AND c.pipeline_volume_id = ${volumeId}`);
+    FROM pipeline_page_checks c WHERE c.tenant_id = ${tenant.id} AND c.pipeline_volume_id = ${volumeId} AND c.origin = 'run'`);
   const others = checks.filter((c) => Number(c.person) !== 1).map((c) => c.id);
   const reviews = others.length > 0 ? await checksToReview(db, tenant, user, others) : new Set<string>();
   return new Set(checks.flatMap((c) => (c.delivery_id !== null && (Number(c.person) === 1 || reviews.has(c.id)) ? [c.delivery_id] : [])));

@@ -61,7 +61,7 @@ async function readChecks(db: DrizzleD1Database<any>, tenantId: string, ids: rea
         FROM pipeline_page_checks c
         JOIN pipeline_volumes v ON v.tenant_id = c.tenant_id AND v.id = c.pipeline_volume_id
         LEFT JOIN descriptions ds ON ds.tenant_id = c.tenant_id AND ds.id = v.description_id
-        WHERE c.tenant_id = ${tenantId} AND c.id IN (SELECT value FROM json_each(${part}))`)),
+        WHERE c.tenant_id = ${tenantId} AND c.origin = 'run' AND c.id IN (SELECT value FROM json_each(${part}))`)),
     );
   }
   return out;
@@ -108,7 +108,7 @@ export const pageCheckKind: TaskKindContract<null> = {
 
   startableSql(tenantId, ref) {
     return sql`EXISTS (SELECT 1 FROM pipeline_page_checks c WHERE c.tenant_id = ${tenantId} AND c.id = ${ref.id}
-      AND c.finished_at IS NULL AND c.superseded_at IS NULL)`;
+      AND c.origin = 'run' AND c.finished_at IS NULL AND c.superseded_at IS NULL)`;
   },
 
   async isDone() {

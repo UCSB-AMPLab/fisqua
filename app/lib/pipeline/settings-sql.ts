@@ -25,7 +25,8 @@
  *   - `ifCapturedSql`: a condition that only a captured volume must meet.
  *   - `latestCheckIdSql`: the last page check of one run of a volume.
  *     A new capture asked for and withdrawn gives a run a second check,
- *     and the last one decides.
+ *     and the last one decides. Changes marked on a published volume
+ *     (origin `change`) are not a check of the run.
  *   - `gatePassedSql`: whether the settings a run applied have a pass for
  *     the runner version that ran it.
  *   - `nothingLeftSql`: whether a captured volume has all it needs to be
@@ -117,7 +118,7 @@ export function settingsCurrentSql(tenantId: string | SQL, volumeId: SQL, runId:
 
 /** The id of the last page check of run `runId` over volume `volumeId`, or NULL. */
 export function latestCheckIdSql(tenantId: string | SQL, volumeId: SQL, runId: SQL): SQL {
-  return sql`(SELECT sq_c.id FROM pipeline_page_checks sq_c WHERE sq_c.tenant_id = ${tenantId} AND sq_c.pipeline_volume_id = ${volumeId} AND sq_c.run_id = ${runId} ORDER BY sq_c.created_at DESC, sq_c.rowid DESC LIMIT 1)`;
+  return sql`(SELECT sq_c.id FROM pipeline_page_checks sq_c WHERE sq_c.tenant_id = ${tenantId} AND sq_c.pipeline_volume_id = ${volumeId} AND sq_c.run_id = ${runId} AND sq_c.origin = 'run' ORDER BY sq_c.created_at DESC, sq_c.rowid DESC LIMIT 1)`;
 }
 
 /** Whether that last check is finished with `outcome`. */

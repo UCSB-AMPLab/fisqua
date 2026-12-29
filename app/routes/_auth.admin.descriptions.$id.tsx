@@ -46,7 +46,8 @@
  * the deepest volume or file on each branch below it (the rule the add
  * route applies). The loader counts them with `countBelow`, which stops
  * past 50, and the button shows only for 1 to 50 picks below the
- * description.
+ * description. The same people have a link to the page of the
+ * description's volume when Fisqua processes one.
  *
  * OCR text is not a form field. The transcript lives in OCR page rows,
  * read-only in Fisqua; the loader reports its page count and length
@@ -166,6 +167,7 @@ import { useCorrectionSelection } from "~/components/authorities/correction-sele
 import { ProposalWindow } from "~/components/authorities/proposal-window";
 import type { Route } from "./+types/_auth.admin.descriptions.$id";
 import { pageMeta, heading } from "../lib/page-title";
+import { volumeAddress } from "../lib/capture/volume-page";
 
 // ---------------------------------------------------------------------------
 // Loader
@@ -383,6 +385,12 @@ export async function loader({ params, context }: Route.LoaderArgs) {
   // How many "add everything below this" would add: shown only from 1 to
   // the limit, and only when it picks something below the description.
   let queueBelow: number | null = null;
+  // The page of the description's volume, for those who may open it.
+  let volumeId: string | null = null;
+  if (canQueue) {
+    const { volumeOfDescription } = await import("~/lib/capture/volume-page.server");
+    volumeId = await volumeOfDescription(db, tenant.id, id);
+  }
   if (canQueue && (description.childCount ?? 0) > 0) {
     const { countBelow } = await import("~/lib/capture/queue.server");
     queueBelow = await countBelow(db, tenant.id, id);
@@ -415,6 +423,7 @@ export async function loader({ params, context }: Route.LoaderArgs) {
     holdingHandlists,
     canQueue,
     queueBelow,
+    volumeId,
     // Publishing and deleting are administration: offered to those who
     // administer the records area, not to a staff grant.
     canAdminister: canAdministerArea(user, "records"),
@@ -1401,6 +1410,7 @@ export default function DescriptionDetailPage({
     holdingHandlists,
     canQueue,
     queueBelow,
+    volumeId,
     canAdminister,
     transcript,
     descriptiveStandard,
@@ -1560,6 +1570,14 @@ export default function DescriptionDetailPage({
             ) : null}
             {canQueue && queueBelow !== null ? (
               <AddToQueueButton target={{ below: description.id }} label={tq("dqueue.add_below", { count: queueBelow })} />
+            ) : null}
+            {volumeId !== null ? (
+              <Link
+                to={volumeAddress(volumeId)}
+                className="inline-flex items-center gap-2 rounded-md border border-stone-200 px-4 py-2 text-sm font-semibold text-stone-700 hover:bg-stone-50"
+              >
+                {tq("volume.open")}
+              </Link>
             ) : null}
             <CommentsLink to={`/admin/descriptions/${description.id}/comments`} open={openThreads} />
             <HistoryLink to={`/admin/descriptions/${description.id}/history`} />

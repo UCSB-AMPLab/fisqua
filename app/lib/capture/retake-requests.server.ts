@@ -73,11 +73,22 @@
  *
  * `withdrawRetakeRequest` closes a request. One sent and not yet fetched
  * by the unit is also taken back: a missing-opening request is deleted,
- * a rejection becomes the approval it replaced (or a rejection for the
+ * a rejection becomes the decision it replaced (or a rejection for the
  * other request on that opening), and the volume is published again when
- * nothing else was sent. The opening is approved rather than left
- * undecided, since an undecided opening would put a published delivery
- * up for capture QC again. Once the unit has fetched the request only
+ * nothing else was sent. The first request on an opening keeps the
+ * decision it replaces (`capture_qc_prior_decisions`), and the last one
+ * withdrawn writes it back with its note, its person and its time. What
+ * is kept belongs to that one period: it is removed when it is written
+ * back, when another delivery replaces the one it is of, and when capture
+ * QC decides or clears the opening again, and a first request on an
+ * opening without a decision leaves none. A withdrawal is refused, with
+ * nothing written, when the note written back takes the delivery's notes
+ * over what a set may hold (`notes_too_long`), or the notes of the
+ * requests left on the opening are too long for one rejection
+ * (`opening_notes_too_long`). An
+ * opening that had none is approved rather than left undecided, since an
+ * undecided opening would put a published delivery up for capture QC
+ * again. Once the unit has fetched the request only
  * the request closes, and stays at stage `sent` on the delivery it was
  * sent on: the handover that answers it is reviewed as any other. Until
  * that handover comes the request still asks for its opening, so a
@@ -94,7 +105,11 @@
  * it, and the volume stays reopened for it. A send on an opening a
  * reviewer has rejected adds to that rejection: the sides are joined,
  * the reviewer's reason, problem and note stay first, and what the
- * request says follows. The decision keeps the reviewer's name and time,
+ * request says follows, with its reason when it is another one; the
+ * reason and the note are each left out when the rejection already has
+ * them. A
+ * rejection has one reason, so one written for requests with different
+ * reasons has the reason `other` and names them all in its note. The decision keeps the reviewer's name and time,
  * so it is still theirs when the request is withdrawn.
  *
  * Whether the unit has read a request is told by comparing the time it
@@ -133,13 +148,14 @@ import { extendOver } from "../pages/entry-moves";
 import { readPublishedPages, type PublishedPage } from "../pages/published-pages.server";
 import { rawBatchItem } from "../pipeline/callback.server";
 import { captureOutcomeOf, type QcProblem } from "../qc-problems";
-import type { CaptureQcReason, CaptureQcSide } from "../validation/enums";
+import { CAPTURE_QC_REASONS, type CaptureQcReason, type CaptureQcSide } from "../validation/enums";
 import { MAX_NOTE_CHARS, readStoredRecords } from "./link.server";
 import {
   buildDecisionStatements,
   databaseNowSql,
   MISSING_PAGES_MINOR,
   openingsOf,
+  payloadChunks,
   qcAuditDetails,
   readHoldingQcTask,
   refusedByNotesCap,
@@ -180,7 +196,7 @@ export const MAX_SENT = 40;
 const no = (reason: RetakeRefusal) => ({ ok: false as const, reason });
 
 /** The contract's reason for a replacement. */
-function reasonOf(problem: QcProblem): CaptureQcReason {
+export function reasonOf(problem: QcProblem): CaptureQcReason {
   const outcome = captureOutcomeOf(problem);
   return outcome.kind === "reject" ? outcome.reason : "other";
 }
@@ -295,7 +311,13 @@ interface Ask {
 /** Whether every decision's note is short enough to be sent (`MAX_NOTE_CHARS`); notes joined on one opening may not be. */
 export const notesFit = (decisions: PlannedDecision[]) => decisions.every((d) => Array.from(d.note ?? "").length <= MAX_NOTE_CHARS);
 
-/** One rejection for every request sent on an opening. Its note is every request's, uncut (`notesFit`). */
+/** The reasons a note has to name; `other` says nothing its own note does not. */
+const named = (reasons: Iterable<CaptureQcReason>) => [...new Set(reasons)].filter((r) => r !== "other").join(", ");
+
+/**
+ * One rejection for every request sent on an opening. Its note is every
+ * request's, uncut (`notesFit`), after their reasons when these differ.
+ */
 export function rejectionOf(recordId: number, asks: Ask[], rotations: PlannedDecision["rotations"]): PlannedDecision {
   const sides = new Set(asks.map((a) => a.side));
   const side: CaptureQcSide | null = sides.has(null) ? null : sides.size > 1 ? "both" : asks[0].side;
@@ -306,14 +328,15 @@ export function rejectionOf(recordId: number, asks: Ask[], rotations: PlannedDec
     decision: "rejected",
     reason: reasons.size > 1 ? "other" : asks[0].reason,
     side,
-    note: notes.length > 0 ? notes.join("\n") : reasons.size > 1 ? [...reasons].join(", ") : null,
+    note: [...(reasons.size > 1 ? [named(reasons)] : []), ...notes].join("\n") || null,
     rotations,
   };
 }
 
 /**
  * What the other requests sent on the opening ask, for the side of each
- * one's page. One withdrawn after the unit read it still asks: the unit
+ * one's page: those from page flags, and those a page check or the
+ * volume's page made (`capture-requests.server.ts`). One withdrawn after the unit read it still asks: the unit
  * is bringing its retake back.
  */
 async function otherAsks(
@@ -322,15 +345,26 @@ async function otherAsks(
   request: Pick<RequestRow, "id" | "volume_id">,
   deliveryId: string,
   recordId: number,
-  sideAt: (position: number) => Ask["side"],
+  pages: PublishedPage[],
 ): Promise<Ask[]> {
+  const sideAt = sideIn(pages);
   const rows = await deps.db.all<{ problem: QcProblem; note: string | null; position: number }>(
     sql`SELECT r.problem, r.note, p.position FROM retake_requests r JOIN volume_pages p ON p.id = r.page_id AND p.tenant_id = r.tenant_id
       WHERE r.tenant_id = ${tenantId} AND r.volume_id = ${request.volume_id} AND r.id <> ${request.id} AND r.state IN ('open', 'withdrawn')
         AND r.stage = 'sent' AND r.sent_delivery_id = ${deliveryId} AND r.sent_record_id = ${recordId} AND r.kind = 'replace'
       ORDER BY r.sent_at, r.id`,
   );
-  return rows.map((r) => ({ reason: reasonOf(r.problem), note: r.note, side: sideAt(Number(r.position)) }));
+  const captures = await deps.db.all<{ reason: CaptureQcReason; note: string | null; role: string }>(
+    sql`SELECT q.reason, q.note, q.role FROM pipeline_capture_requests q
+      WHERE q.tenant_id = ${tenantId} AND q.delivery_id = ${deliveryId} AND q.captua_record_id = ${recordId}
+        AND (q.state = 'open' OR (q.state = 'withdrawn' AND q.taken_back = 0))
+      ORDER BY q.page_key`,
+  );
+  const pair = pages.filter((p) => p.recordId === recordId).length === 2;
+  return [
+    ...captures.map((q): Ask => ({ reason: q.reason, note: q.note, side: pair && (q.role === "left" || q.role === "right") ? q.role : null })),
+    ...rows.map((r) => ({ reason: reasonOf(r.problem), note: r.note, side: sideAt(Number(r.position)) })),
+  ];
 }
 
 /** An opening's decision on a delivery, as it stands. */
@@ -356,27 +390,101 @@ async function readStanding(deps: CaptureQcDeps, tenantId: string, volumeId: str
           AND ((r.stage = 'sent' AND r.sent_delivery_id = x.delivery_id AND r.sent_record_id = x.captua_record_id
               AND r.sent_at = x.decided_at AND r.sent_by = x.decided_by)
             OR (r.stage = 'waiting' AND r.state = 'withdrawn' AND p.position IN (SELECT value FROM json_each(${positions}))
-              AND r.closed_at = x.decided_at AND r.closed_by = x.decided_by))) AS own
+              AND r.closed_at = x.decided_at AND r.closed_by = x.decided_by)))
+        OR EXISTS (SELECT 1 FROM pipeline_capture_requests q WHERE q.tenant_id = ${tenantId} AND q.delivery_id = x.delivery_id AND q.captua_record_id = x.captua_record_id
+          AND ((q.requested_at = x.decided_at AND q.requested_by = x.decided_by) OR (q.closed_at = x.decided_at AND q.closed_by = x.decided_by))) AS own
     FROM capture_qc_decisions x WHERE x.tenant_id = ${tenantId} AND x.delivery_id = ${deliveryId} AND x.captua_record_id = ${recordId}`);
 }
 
-/** A reviewer's rejection with one request more: its reason, problem and note come first. */
+/**
+ * Whether the decision of a `capture_qc_decisions` row aliased `x` was
+ * written by the last send or withdrawal of a request on its opening,
+ * from the pages of volume `volumeId` or from a page flag, and nobody has
+ * saved one since: a request's own write gives the decision its time and
+ * its person, and so does a withdrawal's. A page flag taken back keeps
+ * nothing of its sending but its page.
+ */
+export const ownDecisionSql = (volumeId: string): SQL => sql`(EXISTS (SELECT 1 FROM pipeline_capture_requests oq WHERE oq.tenant_id = x.tenant_id
+      AND oq.delivery_id = x.delivery_id AND oq.captua_record_id = x.captua_record_id
+      AND ((oq.requested_at = x.decided_at AND oq.requested_by = x.decided_by) OR (oq.closed_at = x.decided_at AND oq.closed_by = x.decided_by)))
+    OR EXISTS (SELECT 1 FROM retake_requests f WHERE f.tenant_id = x.tenant_id AND f.kind = 'replace' AND f.stage = 'sent' AND f.sent_delivery_id = x.delivery_id
+      AND f.sent_record_id = x.captua_record_id AND f.sent_at = x.decided_at AND f.sent_by = x.decided_by)
+    OR EXISTS (SELECT 1 FROM retake_requests f JOIN volume_pages p ON p.id = f.page_id AND p.tenant_id = f.tenant_id
+      JOIN pipeline_published_pages l ON l.tenant_id = f.tenant_id AND l.pipeline_volume_id = ${volumeId} AND l.seq = p.position
+      JOIN pipeline_publications b ON b.id = l.publication_id AND b.tenant_id = l.tenant_id AND b.status = 'published' AND b.superseded_at IS NULL
+      WHERE f.tenant_id = x.tenant_id AND f.kind = 'replace' AND f.stage = 'waiting' AND f.state = 'withdrawn'
+        AND f.closed_at = x.decided_at AND f.closed_by = x.decided_by AND l.captua_record_id = x.captua_record_id))`;
+
+/**
+ * Keeps the decisions the requests about to be written on these openings
+ * replace; before those decisions are written. An opening nothing is
+ * asked of yet first loses whatever was kept for it, so that one without
+ * a decision keeps none.
+ */
+export function keepPriorStatements(deps: CaptureQcDeps, a: { tenantId: string; volumeId: string; deliveryId: string; records: number[] }): BatchItem<"sqlite">[] {
+  return payloadChunks(a.records).flatMap((ids) => [
+    rawBatchItem(
+      deps.db,
+      sql`DELETE FROM capture_qc_prior_decisions WHERE tenant_id = ${a.tenantId} AND delivery_id = ${a.deliveryId}
+        AND captua_record_id IN (SELECT value FROM json_each(${ids}))
+        AND NOT EXISTS (SELECT 1 FROM capture_qc_decisions x WHERE x.tenant_id = ${a.tenantId} AND x.delivery_id = ${a.deliveryId}
+          AND x.captua_record_id = capture_qc_prior_decisions.captua_record_id AND ${ownDecisionSql(a.volumeId)})`,
+    ),
+    rawBatchItem(
+      deps.db,
+      sql`INSERT INTO capture_qc_prior_decisions (tenant_id, delivery_id, captua_record_id, decision, reason, side, note, problem, decided_by, decided_by_name, decided_at)
+        SELECT x.tenant_id, x.delivery_id, x.captua_record_id, x.decision, x.reason, x.side, x.note, x.problem, x.decided_by, x.decided_by_name, x.decided_at
+        FROM capture_qc_decisions x
+        WHERE x.tenant_id = ${a.tenantId} AND x.delivery_id = ${a.deliveryId} AND x.captua_record_id IN (SELECT value FROM json_each(${ids}))
+          AND NOT ${ownDecisionSql(a.volumeId)}`,
+    ),
+  ]);
+}
+
+/** The decision an opening goes back to once nothing is asked of it, and whose it is: null for an approval in place of one it never had. */
+export async function priorDecision(
+  deps: CaptureQcDeps,
+  a: { tenantId: string; deliveryId: string; recordId: number; rotations: PlannedDecision["rotations"] },
+): Promise<{ decision: PlannedDecision; reviewer: Omit<Standing, "own"> | null }> {
+  const prior = await deps.db.get<Omit<Standing, "own">>(sql`SELECT decision, reason, side, note, problem, decided_by, decided_by_name, decided_at
+    FROM capture_qc_prior_decisions WHERE tenant_id = ${a.tenantId} AND delivery_id = ${a.deliveryId} AND captua_record_id = ${a.recordId}`);
+  const of = { captuaRecordId: a.recordId, rotations: a.rotations };
+  return prior
+    ? { decision: { ...of, decision: prior.decision as PlannedDecision["decision"], reason: prior.reason, side: prior.side, note: prior.note, problem: prior.problem }, reviewer: prior }
+    : { decision: { ...of, decision: "approved", reason: null, side: null, note: null }, reviewer: null };
+}
+
+/** Whether a rejection already gives the reason, as its own or in a line of its note that names reasons (`named`). */
+function givesReason(standing: Standing, reason: CaptureQcReason): boolean {
+  if (reason === "other" || reason === standing.reason) return true;
+  return (standing.note ?? "").split("\n").some((line) => {
+    const parts = line.split(", ");
+    return parts.includes(reason) && parts.every((p) => (CAPTURE_QC_REASONS as readonly string[]).includes(p));
+  });
+}
+
+/**
+ * A reviewer's rejection with one request more: its reason, problem and
+ * note come first, and only what it does not say yet is added.
+ */
 function addedTo(standing: Standing, recordId: number, ask: Ask, rotations: PlannedDecision["rotations"]): PlannedDecision {
-  const said = ask.note ?? (ask.reason === standing.reason ? null : ask.reason);
-  const known = `\n${standing.note ?? ""}\n`.includes(`\n${said}\n`);
+  const added = [
+    givesReason(standing, ask.reason) ? null : named([ask.reason]),
+    `\n${standing.note ?? ""}\n`.includes(`\n${ask.note}\n`) ? null : ask.note,
+  ];
   return {
     captuaRecordId: recordId,
     decision: "rejected",
     reason: standing.reason,
     problem: standing.problem,
     side: standing.side === null || ask.side === null ? null : standing.side === ask.side ? ask.side : "both",
-    note: said === null || known ? standing.note : [standing.note, said].filter(Boolean).join("\n"),
+    note: [standing.note, ...added].filter(Boolean).join("\n") || null,
     rotations,
   };
 }
 
 /** Gives the decision just written the database's time, or, for one that stays a reviewer's, that reviewer's name and time. */
-export const stampSql = (tenantId: string, deliveryId: string, recordId: number, reviewer: Standing | null) =>
+export const stampSql = (tenantId: string, deliveryId: string, recordId: number, reviewer: Pick<Standing, "decided_by" | "decided_by_name" | "decided_at"> | null) =>
   sql`UPDATE capture_qc_decisions SET ${
     reviewer === null
       ? sql`decided_at = ${databaseNowSql}`
@@ -590,15 +698,14 @@ async function trySend(
   if (kind === "insert") {
     requests.push({ id: deps.newId(), afterRecordId: record, count: null, expected: null, note: note as string });
   } else {
-    const sideAt = sideIn(pages);
-    const ask: Ask = { reason: reason as CaptureQcReason, note, side: sideAt(request.position) };
+    const ask: Ask = { reason: reason as CaptureQcReason, note, side: sideIn(pages)(request.position) };
     const rotations = await rotationsOf(deps, t, deliveryId, record);
     const standing = await readStanding(deps, t, request.volume_id, deliveryId, record, pages);
     if (standing?.decision === "rejected" && Number(standing.own) !== 1) {
       reviewer = standing;
       decisions.push(addedTo(standing, record, ask, rotations));
     } else {
-      decisions.push(rejectionOf(record, [...(await otherAsks(deps, t, request, deliveryId, record, sideAt)), ask], rotations));
+      decisions.push(rejectionOf(record, [...(await otherAsks(deps, t, request, deliveryId, record, pages)), ask], rotations));
     }
   }
   if (!notesFit(decisions)) return no("opening_notes_too_long");
@@ -612,6 +719,7 @@ async function trySend(
     pagesGuard(deps, t, request, volume),
     composeBatchGuard(db, sql`${roomSql(t, request.volume_id, gapAfter)} AND ${setRevisionSql(t, deliveryId, Number(volume.set_revision))}`, READ_STALE),
     ...reopenStatements(db, { tenantId: t, volumeId: volume.id, now }),
+    ...(kind === "replace" && reviewer === null ? keepPriorStatements(deps, { tenantId: t, volumeId: volume.id, deliveryId, records: [record] }) : []),
     ...buildDecisionStatements(db, {
       tenantId: t,
       volumeId: volume.id,
@@ -619,6 +727,7 @@ async function trySend(
       openingCount: Number(volume.openings),
       decisions,
       requests,
+      keepsPrior: kind === "replace" && reviewer === null,
       userId: user.id,
       userName: nameOf(user),
       decisionsId: deps.newId(),
@@ -770,6 +879,7 @@ async function tryWithdraw(
   try {
     if (request.stage === "sent") {
       const taken = await takeBackStatements(deps, t, user, request, now);
+      if (taken === "opening_notes_too_long") return no(taken);
       if (taken) {
         try {
           await batchOf(deps, [...taken.statements, ...close(true, taken.at), ...undoReopenStatements(db, { tenantId: t, volumeId: taken.volumeId })]);
@@ -785,18 +895,24 @@ async function tryWithdraw(
   } catch (err) {
     if (isBatchGuardError(err, READ_STALE)) return { ok: false, reason: "changed", stale: true };
     if (isBatchGuardError(err, REQUEST_CHANGED)) return no("changed");
+    if (refusedByNotesCap(err)) return no("notes_too_long");
     throw err;
   }
 }
 
-/** The statements that take a sent request back; null when the unit may have it, or its delivery is no longer the current one. */
+/**
+ * The statements that take a sent request back; null when the unit may
+ * have it, or its delivery is no longer the current one, and
+ * `opening_notes_too_long` when the notes of the requests left on the
+ * opening do not fit in one rejection.
+ */
 async function takeBackStatements(
   deps: CaptureQcDeps,
   t: string,
   user: RetakeActor,
   request: RequestRow,
   now: number,
-): Promise<{ statements: BatchItem<"sqlite">[]; volumeId: string; at?: SQL } | null> {
+): Promise<{ statements: BatchItem<"sqlite">[]; volumeId: string; at?: SQL } | "opening_notes_too_long" | null> {
   const { db } = deps;
   const deliveryId = request.sent_delivery_id;
   const found = await readProcessed(deps, t, request.volume_id);
@@ -825,12 +941,11 @@ async function takeBackStatements(
   const standing = await readStanding(deps, t, request.volume_id, deliveryId, record, found.pages);
   // Closed at the time of this write, which no earlier decision has.
   if (Number(standing?.own) !== 1) return { statements, volumeId, at: databaseNowSql };
-  const asks = await otherAsks(deps, t, request, deliveryId, record, sideIn(found.pages));
+  const asks = await otherAsks(deps, t, request, deliveryId, record, found.pages);
   const rotations = await rotationsOf(deps, t, deliveryId, record);
-  const decision: PlannedDecision =
-    asks.length > 0
-      ? rejectionOf(record, asks, rotations)
-      : { captuaRecordId: record, decision: "approved", reason: null, side: null, note: null, rotations };
+  const { decision, reviewer } =
+    asks.length > 0 ? { decision: rejectionOf(record, asks, rotations), reviewer: null } : await priorDecision(deps, { tenantId: t, deliveryId, recordId: record, rotations });
+  if (!notesFit([decision])) return "opening_notes_too_long";
   const writeId = deps.newId();
   statements.push(
     ...buildDecisionStatements(db, {
@@ -839,6 +954,7 @@ async function takeBackStatements(
       deliveryId,
       openingCount: Number(found.volume.openings),
       decisions: [decision],
+      keepsPrior: asks.length > 0,
       userId: user.id,
       userName: nameOf(user),
       decisionsId: deps.newId(),
@@ -854,9 +970,10 @@ async function takeBackStatements(
       },
     }),
     composeBatchGuard(db, setWrittenSql(t, deliveryId, writeId), TAKE_BACK_CLOSED),
-    rawBatchItem(db, stampSql(t, deliveryId, record, null)),
+    rawBatchItem(db, stampSql(t, deliveryId, record, reviewer)),
   );
-  return { statements, volumeId, at: decidedAtSql(t, deliveryId, record) };
+  // A decision given back to its person is not the withdrawal's.
+  return { statements, volumeId, at: reviewer === null ? decidedAtSql(t, deliveryId, record) : databaseNowSql };
 }
 
 /** Gives the pages inserted for a request an entry (module header). */

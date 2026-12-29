@@ -6,6 +6,11 @@
  * no database are in `./page-check`; the task is in
  * `../tasks/kinds/page-check.server.ts`.
  *
+ * Every read here is of the checks of a run (`origin` `run`). The changes
+ * marked on a published volume are kept in the same tables with the
+ * origin `change` (`./volume-changes.server`): they are no check of a run,
+ * file no task, and are not superseded by a later one's.
+ *
  *   - `openPageCheck` writes the check of a run that has prepared a
  *     captured volume, once the run's flags are all stored, and files its
  *     task. Running it again changes nothing, except to file a task that
@@ -34,7 +39,9 @@
  *     as `changed`. Any page that was processed can be answered. A flag
  *     on a page that is not in the volume is closed with the answer
  *     `fine`, the only one it takes, so that it does not hold the check
- *     open for good. The answer
+ *     open for good. A volume registered from a file has no scanner to
+ *     go back to, so a new capture of its pages is refused as
+ *     `registered_from_file`. The answer
  *     of a person who is not a steward is kept only while the check's
  *     task is theirs.
  *   - `finishCheck` ends the check in one batch, guarded by the
@@ -47,7 +54,13 @@
  *     (`../capture/capture-requests.server`); that waits, as
  *     `run_open`, until the run has ended for every volume it holds, and
  *     is refused when the notes given are longer together than the unit
- *     can be sent (`notes_too_long`, `opening_notes_too_long`). A
+ *     can be sent (`notes_too_long`, `opening_notes_too_long`), and
+ *     while a capture QC task holds the delivery (`under_review`), since
+ *     the request is written as decisions of the capture review; the
+ *     batch looks for the task again. An answer that asks for a new
+ *     capture of a volume registered from a file holds the finish as
+ *     `registered_from_file` until it is changed. Refused, the check
+ *     stays open with its answers. A
  *     check made again after such a request was withdrawn never accepts a
  *     run that a kept or removed full image has made out of date: it
  *     ends in `process_again`. The task is submitted in the same batch,
@@ -85,7 +98,7 @@ import { PROGRAM_USER_ID } from "../program-user";
 import { ensureStandingProject, STANDING_CAPTURE } from "../projects.server";
 import { volumePagesSql } from "../pages/published-pages.server";
 import { recaptureStatements } from "../capture/capture-requests.server";
-import { refusedByNotesCap } from "../capture/qc.server";
+import { noHoldingReviewSql, readHoldingQcTask, refusedByNotesCap } from "../capture/qc.server";
 import { isFederationSteward } from "../federation.server";
 import { loadEffectiveStandings } from "../standings";
 import { TaskHookRefusal, type TaskKindContract, type TaskPerson } from "../tasks/contract";
@@ -132,6 +145,7 @@ const JSON_ROWS = 400;
 const CHANGED = "page_check_changed";
 const FLAGS_PENDING = "page_check_flags_pending";
 const UNANSWERED = "page_check_unanswered";
+const UNDER_REVIEW = "page_check_capture_under_review";
 const NOT_YOURS = "page_check_not_yours";
 
 // ---------------------------------------------------------------------------
@@ -174,7 +188,7 @@ interface ExistingCheck {
 
 const lastCheckOf = (db: Db, t: string, runId: string, volumeId: string) =>
   db.get<ExistingCheck>(sql`SELECT c.id, c.finished_at, c.superseded_at FROM pipeline_page_checks c
-    WHERE c.tenant_id = ${t} AND c.run_id = ${runId} AND c.pipeline_volume_id = ${volumeId} ORDER BY c.created_at DESC, c.rowid DESC LIMIT 1`);
+    WHERE c.tenant_id = ${t} AND c.run_id = ${runId} AND c.pipeline_volume_id = ${volumeId} AND c.origin = 'run' ORDER BY c.created_at DESC, c.rowid DESC LIMIT 1`);
 
 /** Opens the check of one run's volume (module header); null when there is nothing to check. */
 export async function openPageCheck(
@@ -199,7 +213,7 @@ export async function openPageCheck(
   const previous = await db.get<{ id: string; digests: string | null }>(sql`SELECT c.id, rv.page_digests AS digests
     FROM pipeline_page_checks c
     LEFT JOIN pipeline_run_volumes rv ON rv.tenant_id = c.tenant_id AND rv.run_id = c.run_id AND rv.pipeline_volume_id = c.pipeline_volume_id
-    WHERE c.tenant_id = ${t} AND c.pipeline_volume_id = ${volumeId} AND c.finished_at IS NOT NULL
+    WHERE c.tenant_id = ${t} AND c.pipeline_volume_id = ${volumeId} AND c.origin = 'run' AND c.finished_at IS NOT NULL
     ORDER BY c.finished_at DESC, c.rowid DESC LIMIT 1`);
   const answers = previous
     ? await db.all<{ page_key: string; answer: PageAnswer; note: string | null }>(sql`SELECT a.page_key, a.answer, a.note
@@ -220,7 +234,7 @@ export async function openPageCheck(
   const done = pages !== null && pages.length === 0;
   const opened = sql`EXISTS (SELECT 1 FROM pipeline_page_checks c WHERE c.tenant_id = ${t} AND c.id = ${checkId})`;
   const replaced = sql`SELECT c.id FROM pipeline_page_checks c WHERE c.tenant_id = ${t} AND c.pipeline_volume_id = ${volumeId}
-    AND c.id <> ${checkId} AND c.finished_at IS NULL AND ${opened}`;
+    AND c.id <> ${checkId} AND c.origin = 'run' AND c.finished_at IS NULL AND ${opened}`;
   const statements: BatchItem<"sqlite">[] = [
     rawBatchItem(
       db,
@@ -228,7 +242,7 @@ export async function openPageCheck(
         SELECT ${checkId}, ${t}, v.id, v.last_run_id, ${pages === null ? null : JSON.stringify(pages)}, 0,
           ${done ? "accepted" : null}, ${done ? now : null}, ${now}
         FROM pipeline_volumes v WHERE v.tenant_id = ${t} AND v.id = ${volumeId} AND v.last_run_id = ${runId} AND ${checkableSql(t)}
-          AND NOT EXISTS (SELECT 1 FROM pipeline_page_checks o WHERE o.tenant_id = ${t} AND o.run_id = ${runId} AND o.pipeline_volume_id = v.id)`,
+          AND NOT EXISTS (SELECT 1 FROM pipeline_page_checks o WHERE o.tenant_id = ${t} AND o.run_id = ${runId} AND o.pipeline_volume_id = v.id AND o.origin = 'run')`,
     ),
     rawBatchItem(db, sql`UPDATE pipeline_volumes SET state = 'prepared', updated_at = ${now} WHERE tenant_id = ${t} AND id = ${volumeId} AND state = 'ready' AND ${opened}`),
     ...composeProgramWithdrawWhere(db, {
@@ -287,7 +301,7 @@ async function fileCheckTask(deps: PageCheckDeps, tenantId: string, checkId: str
   if (!kindAvailable(full, pageCheckKind)) return;
   const last = await db.get<{ assignee_id: string; assigned_by: string | null }>(sql`SELECT k.assignee_id, k.assigned_by
     FROM pipeline_page_checks c
-    JOIN pipeline_page_checks o ON o.tenant_id = c.tenant_id AND o.pipeline_volume_id = c.pipeline_volume_id AND o.superseded_at = c.created_at
+    JOIN pipeline_page_checks o ON o.tenant_id = c.tenant_id AND o.pipeline_volume_id = c.pipeline_volume_id AND o.origin = 'run' AND o.superseded_at = c.created_at
     JOIN tasks k ON k.tenant_id = o.tenant_id AND k.kind = ${PAGE_CHECK_KIND} AND k.subject_type = ${PAGE_CHECK_SUBJECT} AND k.subject_id = o.id
     WHERE c.tenant_id = ${tenantId} AND c.id = ${checkId} AND k.assignee_id IS NOT NULL
     ORDER BY k.closed_at DESC LIMIT 1`);
@@ -343,9 +357,9 @@ async function openDueChecks(deps: PageCheckDeps, limit: number, left: () => num
       AND EXISTS (SELECT 1 FROM capture_deliveries d WHERE d.tenant_id = v.tenant_id AND d.pipeline_volume_id = v.id AND d.state = 'registered')
       AND EXISTS (SELECT 1 FROM pipeline_run_volumes rv WHERE rv.tenant_id = v.tenant_id AND rv.run_id = v.last_run_id AND rv.pipeline_volume_id = v.id
         AND rv.status IN ('prepared','review_pending') AND (rv.flags_truncated = 0 OR rv.flags_ingested_at IS NOT NULL))
-      AND (NOT EXISTS (SELECT 1 FROM pipeline_page_checks c WHERE c.tenant_id = v.tenant_id AND c.run_id = v.last_run_id AND c.pipeline_volume_id = v.id)
+      AND (NOT EXISTS (SELECT 1 FROM pipeline_page_checks c WHERE c.tenant_id = v.tenant_id AND c.run_id = v.last_run_id AND c.pipeline_volume_id = v.id AND c.origin = 'run')
         OR (w.digitization_enabled = 1 AND w.crowdsourcing_enabled = 1 AND EXISTS (SELECT 1 FROM pipeline_page_checks c WHERE c.tenant_id = v.tenant_id
-          AND c.run_id = v.last_run_id AND c.pipeline_volume_id = v.id AND c.finished_at IS NULL AND c.superseded_at IS NULL
+          AND c.run_id = v.last_run_id AND c.pipeline_volume_id = v.id AND c.origin = 'run' AND c.finished_at IS NULL AND c.superseded_at IS NULL
           AND NOT EXISTS (SELECT 1 FROM tasks k WHERE k.tenant_id = v.tenant_id AND k.kind = ${PAGE_CHECK_KIND} AND k.subject_id = c.id))))
     ORDER BY v.updated_at, v.id LIMIT ${limit}`);
   let opened = 0;
@@ -377,7 +391,7 @@ export interface PageCheckRow {
   task: { id: string; state: string; assigneeId: string | null; writeId: string } | null;
 }
 
-/** One check of the tenant, with its open task; null when there is none. */
+/** One check of a run's pages, with its open task; null when the tenant has none of the id. */
 export async function readPageCheck(db: Db, tenantId: string, checkId: string): Promise<PageCheckRow | null> {
   const r = await db.get<Record<string, any>>(sql`SELECT c.id, c.pipeline_volume_id, c.run_id, c.pages, c.revision, c.finished_at,
       (c.superseded_at IS NOT NULL OR (c.finished_at IS NULL AND (v.state <> 'prepared' OR v.last_run_id IS NOT c.run_id))) AS superseded,
@@ -386,7 +400,7 @@ export async function readPageCheck(db: Db, tenantId: string, checkId: string): 
     JOIN pipeline_volumes v ON v.tenant_id = c.tenant_id AND v.id = c.pipeline_volume_id
     LEFT JOIN tasks k ON k.tenant_id = c.tenant_id AND k.kind = ${PAGE_CHECK_KIND} AND k.subject_type = ${PAGE_CHECK_SUBJECT} AND k.subject_id = c.id
       AND k.state NOT IN ('done','withdrawn')
-    WHERE c.tenant_id = ${tenantId} AND c.id = ${checkId}`);
+    WHERE c.tenant_id = ${tenantId} AND c.id = ${checkId} AND c.origin = 'run'`);
   if (!r) return null;
   return {
     id: r.id,
@@ -439,8 +453,13 @@ type StateRefusal = "finished" | "superseded" | "changed";
 const stateRefusal = (check: PageCheckRow, revision: number): StateRefusal | null =>
   check.finished ? "finished" : check.superseded ? "superseded" : check.revision !== revision ? "changed" : null;
 
-export type AnswerRefusal = "not_yours" | StateRefusal | "note_required" | "reason_required" | "unknown_page";
+export type AnswerRefusal = "not_yours" | StateRefusal | "note_required" | "reason_required" | "unknown_page" | "registered_from_file";
 export type AnswerResult = { ok: true; revision: number } | { ok: false; reason: AnswerRefusal };
+
+/** The volume's current delivery and how it was registered, if it has one. */
+const deliveryOf = (db: Db, tenantId: string, volumeId: string) =>
+  db.get<{ id: string; route: string }>(sql`SELECT d.id, d.route FROM capture_deliveries d
+    WHERE d.tenant_id = ${tenantId} AND d.pipeline_volume_id = ${volumeId} AND d.state = 'registered'`);
 
 /** Keeps the answer of one page, or clears it for null (module header). A check of another workspace is a 404. */
 export async function answerPage(
@@ -464,6 +483,7 @@ export async function answerPage(
   // There is nothing to process or capture again of a page that is not in the volume.
   const closes = Number(page?.flagged) === 1 && (input.answer === null || input.answer === "fine");
   if (Number(page?.listed) !== 1 && !closes) return { ok: false, reason: "unknown_page" };
+  if (input.answer === "recapture" && (await deliveryOf(db, t, check.volumeId))?.route === "file") return { ok: false, reason: "registered_from_file" };
   const note = input.note?.trim() ? input.note.trim() : null;
   const reason = input.answer === "recapture" ? (input.reason ?? null) : null;
   if (input.answer === "recapture" && reason === null) return { ok: false, reason: "reason_required" };
@@ -503,7 +523,7 @@ export async function answerPage(
 // Finishing
 // ---------------------------------------------------------------------------
 
-export type FinishRefusal = "not_yours" | StateRefusal | "unanswered" | "not_confirmed" | "flags_pending" | "run_open" | "notes_too_long" | "opening_notes_too_long";
+export type FinishRefusal = "not_yours" | StateRefusal | "unanswered" | "not_confirmed" | "flags_pending" | "run_open" | "registered_from_file" | "under_review" | "notes_too_long" | "opening_notes_too_long";
 export type FinishResult = { ok: true; outcome: PageCheckOutcome } | { ok: false; reason: FinishRefusal };
 
 /**
@@ -517,10 +537,13 @@ const unansweredSql = (tenantId: string, checkId: string) => sql`EXISTS (SELECT 
     AND NOT EXISTS (SELECT 1 FROM pipeline_page_answers a WHERE a.check_id = c.id AND a.page_key = i.page_key)
     AND (i.verdict IS NULL OR EXISTS (SELECT 1 FROM json_each(COALESCE(c.pages, '[]')) p WHERE p.value = i.page_key)))`;
 
+const finishedSql = (tenantId: string, checkId: string) =>
+  sql`EXISTS (SELECT 1 FROM pipeline_page_checks c WHERE c.tenant_id = ${tenantId} AND c.id = ${checkId} AND c.finished_at IS NOT NULL)`;
+
 /** What the answers change once the check is finished: the verdicts, the open count and the page settings. */
 function applyAnswers(db: Db, a: { tenantId: string; checkId: string; runId: string; volumeId: string; now: number }): BatchItem<"sqlite">[] {
   const { tenantId: t, checkId, runId, volumeId } = a;
-  const finished = sql`EXISTS (SELECT 1 FROM pipeline_page_checks c WHERE c.tenant_id = ${t} AND c.id = ${checkId} AND c.finished_at IS NOT NULL)`;
+  const finished = finishedSql(t, checkId);
   return [
     rawBatchItem(
       db,
@@ -536,6 +559,15 @@ function applyAnswers(db: Db, a: { tenantId: string; checkId: string; runId: str
           WHERE i.tenant_id = ${t} AND i.pipeline_volume_id = ${volumeId} AND i.run_id = ${runId} AND i.verdict IS NULL)
         WHERE tenant_id = ${t} AND id = ${volumeId} AND last_run_id = ${runId} AND ${finished}`,
     ),
+    ...pageSettingStatements(db, a),
+  ];
+}
+
+/** The page settings a finished check's answers give: a full image kept, or cropped again. */
+export function pageSettingStatements(db: Db, a: { tenantId: string; checkId: string; volumeId: string; now: number }): BatchItem<"sqlite">[] {
+  const { tenantId: t, checkId, volumeId } = a;
+  const finished = finishedSql(t, checkId);
+  return [
     rawBatchItem(
       db,
       sql`INSERT INTO pipeline_page_settings (tenant_id, pipeline_volume_id, page_key, image_sha256, setting, check_id, set_by, set_at)
@@ -588,6 +620,10 @@ export async function finishCheck(
   }
   let sentBack: BatchItem<"sqlite">[] = [];
   if (outcome === "recapture") {
+    const delivery = await deliveryOf(db, t, check.volumeId);
+    if (!delivery) return { ok: false, reason: "changed" };
+    if (delivery.route === "file") return { ok: false, reason: "registered_from_file" };
+    if (await readHoldingQcTask(db, t, delivery.id)) return { ok: false, reason: "under_review" };
     const held = await db.get<{ n: number }>(sql`SELECT EXISTS (SELECT 1 FROM pipeline_volumes v JOIN pipeline_runs r ON r.id = v.held_by_run_id AND r.tenant_id = v.tenant_id
       WHERE v.tenant_id = ${t} AND v.id = ${check.volumeId} AND (${runHoldsVolumesSql(now)})) AS n`);
     if (Number(held?.n) === 1) return { ok: false, reason: "run_open" };
@@ -599,7 +635,7 @@ export async function finishCheck(
       pages: asked.map((a) => ({ pageKey: a.page_key, reason: a.reason, note: a.note })),
     });
     if (typeof back === "string") return { ok: false, reason: back };
-    sentBack = back;
+    sentBack = [composeBatchGuard(db, noHoldingReviewSql(t, delivery.id), UNDER_REVIEW), ...back];
   }
   const statements: BatchItem<"sqlite">[] = [
     composeBatchGuard(db, openAtSql(t, check.id, input.revision), CHANGED),
@@ -627,6 +663,7 @@ export async function finishCheck(
   const refused = async (err: unknown): Promise<FinishResult | null> => {
     if (isBatchGuardError(err, FLAGS_PENDING)) return { ok: false, reason: "flags_pending" };
     if (isBatchGuardError(err, UNANSWERED)) return { ok: false, reason: "unanswered" };
+    if (isBatchGuardError(err, UNDER_REVIEW)) return { ok: false, reason: "under_review" };
     if (refusedByNotesCap(err)) return { ok: false, reason: "notes_too_long" };
     if (!isBatchGuardError(err, CHANGED)) return null;
     const after = await readPageCheck(db, t, check.id);
@@ -716,7 +753,7 @@ async function readBody<T extends { checkId: string }>(deps: PageCheckDeps, requ
   const parsed = schema.safeParse(read);
   if (!parsed.success) return Response.json({ ok: false, reason: "invalid_request" }, { status: 400, headers: JSON_HEADERS });
   const check = await deps.db.get<{ ok: number }>(sql`SELECT 1 AS ok FROM pipeline_page_checks
-    WHERE tenant_id = ${tenant.id} AND id = ${parsed.data.checkId} AND pipeline_volume_id = ${volumeId}`);
+    WHERE tenant_id = ${tenant.id} AND id = ${parsed.data.checkId} AND pipeline_volume_id = ${volumeId} AND origin = 'run'`);
   return check ? parsed.data : new Response(null, { status: 404 });
 }
 

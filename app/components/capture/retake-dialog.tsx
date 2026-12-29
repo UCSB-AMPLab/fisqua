@@ -51,12 +51,12 @@ type Answer = { ok: true } | { ok: false; reason: RetakeRefusal };
 const BUTTON = "inline-flex h-11 items-center rounded-lg px-4.5 text-15 font-semibold disabled:cursor-not-allowed disabled:opacity-30";
 const TITLE_ID = "retake-dialog-title";
 
-/** The refusals with a line of their own; the rest ask to reload the page. */
-export function refusalKey(reason: RetakeRefusal): string {
+/** The refusals with a line of their own; the rest ask to reload the page. The notes can be too long for a send or for a withdrawal. */
+export function refusalKey(reason: RetakeRefusal, mode: RetakeDialogMode = "send"): string {
   if (reason === "scanner_too_old") return "viewer.request_refused.contract_too_old";
   if (reason === "run_open") return "viewer.request_refused.run_started";
   if (reason === "cataloguing_volume_differs") return "retakes.manifest_differs";
-  if (reason === "notes_too_long" || reason === "opening_notes_too_long") return `retakes.${reason}`;
+  if (reason === "notes_too_long" || reason === "opening_notes_too_long") return `retakes.${mode === "withdraw" ? "withdraw_" : ""}${reason}`;
   return "viewer.request_refused.other";
 }
 
@@ -262,7 +262,7 @@ export function RetakeDialog({
 
         {answer && !answer.ok ? (
           <p role="alert" className="mt-4 rounded-md bg-saffron-tint px-3 py-2 text-sm text-saffron-deep">
-            {t(refusalKey(answer.reason))}
+            {t(refusalKey(answer.reason, mode))}
           </p>
         ) : null}
 

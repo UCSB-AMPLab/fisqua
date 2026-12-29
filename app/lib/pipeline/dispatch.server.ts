@@ -103,9 +103,9 @@
  *      From v1.1.0, a page capture QC rotated carries `quarter_turns`; with a
  *      review-tiles bucket as well, the spec names it in a `review` block
  *      on the federation's delivery endpoint. No volume lists a
- *      `review_purge`: the capture previews are kept while the processed
- *      pages are checked beside them, and a clean-up run deletes them
- *      after publication. Below v1.1.0 none of this is read or
+ *      `review_purge`: the capture previews are kept, and shown beside the
+ *      processed pages, until another delivery replaces theirs; a
+ *      clean-up run then deletes them once the volume is published. Below v1.1.0 none of this is read or
  *      written, and the spec is the one v1.0.0 reads. A spec with review
  *      fields is held to the strict bucket and endpoint rules; a working
  *      store they refuse is refused as `dispatch_unconfigured`, and a
@@ -1539,8 +1539,9 @@ export async function readPageSettings(
  * Per volume, the prefix of every review run of its deliveries whose
  * purge is not yet recorded (`purge_status` null), earlier deliveries
  * included, oldest first and each once. A volume with none is absent.
- * With `attempts`, a prefix whose deletion failed is given too, until
- * that many clean-up runs have tried it.
+ * With `attempts`, only the prefixes a clean-up run may delete are
+ * given: those of replaced deliveries, and one whose deletion failed
+ * too, until that many clean-up runs have tried it.
  *
  * The runner deletes what these prefixes name, so a row is used only
  * when its delivery is one of the tenant's deliveries of that same
@@ -1578,7 +1579,7 @@ export async function readReviewPurges(
           inArray(captureReviewRuns.pipelineVolumeId, chunk),
           attempts === undefined
             ? isNull(captureReviewRuns.purgeStatus)
-            : sql`${captureReviewRuns.purgeStatus} IS NOT 'purged' AND ${captureReviewRuns.purgeAttempts} < ${attempts}`,
+            : sql`${captureDeliveries.state} IS NOT 'registered' AND ${captureReviewRuns.purgeStatus} IS NOT 'purged' AND ${captureReviewRuns.purgeAttempts} < ${attempts}`,
         ),
       )
       .orderBy(asc(captureReviewRuns.createdAt), asc(captureReviewRuns.reviewPrefix))

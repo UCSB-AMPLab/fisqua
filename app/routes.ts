@@ -84,7 +84,9 @@
  * too: they record capture QC decisions on a volume's openings, record
  * a review's drafts, move the volume's capture QC review (send it to the
  * scanner, approve it, send it back), assign its reviewer and start its
- * review run, each gated in its action.
+ * review run, each gated in its action. `/changes`, under the same
+ * address, is action-only: it marks, discards and sends the changes asked
+ * of a published volume's pages.
  * `/admin/capture/volumes/:volumeId/review-access` is loader-only: it
  * hands the capture QC viewer download tokens for the volume's review
  * tiles, gated in its loader. `/admin/decisions/evidence` is
@@ -96,7 +98,9 @@
  * Digitization section's pages, gated in their loaders (and the
  * scanner's in its action), as is `/admin/capture/queue`, whose action
  * changes the queue; `/admin/capture/queue/add` is action-only, with `/admin/capture/qc/:volumeId`, the
- * capture QC viewer, gated in its loader. `/admin/preservation` and
+ * capture QC viewer, gated in its loader. `/admin/capture/volumes/:volumeId`
+ * is the page of one volume and `/pages/:pageKey` under it the page of one
+ * of its pages, gated in their loaders. `/admin/preservation` and
  * `/admin/preservation/objects/:objectId` are the read-only preservation
  * pages, gated in their loaders by the federation's preservation
  * capability and by stewardship. The viewers and the
@@ -390,6 +394,13 @@ export default [
     // capture QC queue and the retakes. Each gated in the loader by the
     // digitization capability and by role.
     route("admin/capture/volumes", "routes/_auth.admin.capture.volumes.tsx"),
+    // One volume, with its pages and its history, and one of its pages.
+    // Gated in their loaders as the list is.
+    route("admin/capture/volumes/:volumeId", "routes/_auth.admin.capture.volumes.$volumeId.tsx"),
+    route(
+      "admin/capture/volumes/:volumeId/pages/:pageKey",
+      "routes/_auth.admin.capture.volumes.$volumeId.pages.$pageKey.tsx",
+    ),
     route("admin/capture/collections", "routes/_auth.admin.capture.collections.tsx"),
     route("admin/capture/qc", "routes/_auth.admin.capture.qc.tsx"),
     // The capture QC viewer for one volume. Gated in the loader by the
@@ -455,6 +466,12 @@ export default [
     route(
       "admin/capture/volumes/:volumeId/page-check-person",
       "routes/_auth.admin.capture.volumes.$volumeId.page-check-person.tsx",
+    ),
+    // The changes asked for on a published volume's page: marked,
+    // discarded and sent. Action-only, for the federation's stewards.
+    route(
+      "admin/capture/volumes/:volumeId/changes",
+      "routes/_auth.admin.capture.volumes.$volumeId.changes.tsx",
     ),
     // Capture QC: download authorisation for a volume's review tiles.
     // Loader-only, gated in the loader.

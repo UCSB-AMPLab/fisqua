@@ -442,6 +442,15 @@ describe("token states", () => {
     expect(await call(body.token)).toBe(401);
     expect((await load(world.admin)).scanner).toMatchObject({ tokenState: "active" });
   });
+
+  it("keeps the scanner and its appliance id through a replaced token and one made after a revoke, neither asked with it", async () => {
+    await act(world.admin, "make");
+    const [first] = await scanners();
+    for (const intent of ["replace", "revoke", "make"] as const) {
+      expect((await act(world.admin, intent)).body.ok).toBe(true);
+      expect(await scanners()).toMatchObject([{ id: first.id, name: UNIT }]);
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------

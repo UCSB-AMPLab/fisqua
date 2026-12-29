@@ -254,6 +254,8 @@ export interface PageCheckView {
   worker: boolean;
   /** The delivery the original captures are in. */
   deliveryId: string | null;
+  /** Whether it was registered from a file, so no new capture can be asked for; absent reads as no. */
+  fromFile?: boolean;
   /** Whether its previews can be read. */
   previews: boolean;
   /** `{image address}/{tile root}/`, under which each processed page sits; null while the workspace has no image address. */
@@ -291,6 +293,10 @@ export interface ViewerReview {
 
 export interface CaptureQcVolume {
   volume: { id: string; referenceCode: string; title: string | null };
+  /** Whether the person works in capture, and so may open the volume's page; absent reads as no. */
+  worker?: boolean;
+  /** Whether the volume's images are published and it has not been reopened; absent reads as no. */
+  published?: boolean;
   reviewer: { id: string; name: string } | null;
   delivery: {
     /** The current delivery's id, posted as `manifestId`. */

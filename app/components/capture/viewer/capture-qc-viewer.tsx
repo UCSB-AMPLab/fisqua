@@ -96,6 +96,10 @@
  * load while the current ones are still being prepared; ready tiles of
  * the current delivery missing from the answer count as unavailable.
  *
+ * Those who work in capture have a link to the volume's own page. Once
+ * the images are published, a line says that nothing is left to do here,
+ * with that link; the openings and their decisions are still shown.
+ *
  * Banners say what limits the page: no review images yet, images being
  * prepared or failed, or ready images whose access could not be had,
  * all of which still allow decisions; images deleted after processing,
@@ -110,7 +114,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { decisionClass } from "../../../lib/qc-problems";
-import { useBlocker, useRevalidator, useSearchParams } from "react-router";
+import { Link, useBlocker, useRevalidator, useSearchParams } from "react-router";
 import { useTranslation } from "react-i18next";
 import {
   Check,
@@ -175,6 +179,7 @@ import {
   type TilesState,
   type ViewMode,
 } from "../../../lib/capture/viewer";
+import { volumeAddress } from "../../../lib/capture/volume-page";
 import { awaitingRetakes } from "../../../lib/capture/status";
 import { setDecisionRoute, useDecisionQueue, type DecisionQueueDeps, type SavedEntry } from "../../../lib/capture/use-decision-queue";
 import type { ProblemDecision, ProblemRequest } from "./problem-form";
@@ -962,6 +967,11 @@ export function CaptureQcViewer({ data, send }: CaptureQcViewerProps) {
             <Maximize size={14} aria-hidden="true" />
             {t("viewer:toolbar.fullscreen")}
           </button>
+          {data.worker && !data.published ? (
+            <Link to={volumeAddress(data.volume.id)} className="ml-2 inline-flex h-7 items-center rounded border border-stone-200 bg-white px-2 font-semibold text-indigo hover:bg-stone-50">
+              {t("volume.open")}
+            </Link>
+          ) : null}
         </div>
       </div>
 
@@ -970,7 +980,8 @@ export function CaptureQcViewer({ data, send }: CaptureQcViewerProps) {
         images={reviewAccess.state.status === "ready" && reviewBase === null ? "unavailable" : reviewAccess.state.status}
         locked={locked}
         deliveryChanged={deliveryChanged}
-        emptyFilter={visible.length === 0}
+        published={data.published ? { to: data.worker ? volumeAddress(data.volume.id) : null } : null}
+        emptyFilter={visible.length === 0 && !(data.published && show === "undecided")}
       />
 
       <div className="flex min-h-0 flex-1">
@@ -1152,10 +1163,12 @@ export interface CaptureQcBannersProps {
   locked: boolean;
   deliveryChanged: boolean;
   emptyFilter: boolean;
+  /** Set once the volume's images are published, with the address of its page for those who may open it. */
+  published?: { to: string | null } | null;
 }
 
 /** The banners under the toolbar: what limits the page (see the file header). */
-export function CaptureQcBanners({ tiles, images, locked, deliveryChanged, emptyFilter }: CaptureQcBannersProps) {
+export function CaptureQcBanners({ tiles, images, locked, deliveryChanged, emptyFilter, published = null }: CaptureQcBannersProps) {
   const { t } = useTranslation("capture");
   const banners: Array<{ key: string; tone: string; icon: ReactNode }> = [];
   const info = <Info className="h-4 w-4 shrink-0" strokeWidth={1.5} aria-hidden="true" />;
@@ -1165,6 +1178,8 @@ export function CaptureQcBanners({ tiles, images, locked, deliveryChanged, empty
       tone: "bg-saffron-tint text-saffron-deep",
       icon: <RefreshCw className="h-4 w-4 shrink-0" strokeWidth={1.5} aria-hidden="true" />,
     });
+  } else if (published) {
+    banners.push({ key: "volume.nothing_left", tone: "bg-stone-100 text-stone-600", icon: info });
   } else if (locked) {
     banners.push({
       key: "viewer.banner_locked",
@@ -1202,6 +1217,9 @@ export function CaptureQcBanners({ tiles, images, locked, deliveryChanged, empty
         >
           {b.icon}
           {t(b.key)}
+          {b.key === "volume.nothing_left" && published?.to ? (
+            <Link to={published.to} className="font-semibold text-indigo hover:underline">{t("volume.open")}</Link>
+          ) : null}
         </p>
       ))}
     </div>

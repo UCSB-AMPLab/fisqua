@@ -212,7 +212,7 @@ const READ_CHUNK = 50;
  * `failed` when none can and none reported its tiles ready, `ready`
  * once one did, and `purged` once a purge of its prefix was recorded.
  */
-async function tilesFor(db: DrizzleD1Database<any>, tenantId: string, deliveryId: string, now: number): Promise<TilesState> {
+export async function tilesFor(db: DrizzleD1Database<any>, tenantId: string, deliveryId: string, now: number): Promise<TilesState> {
   if (!(await federationHasReviewBucket(db, tenantId))) return { state: "none" };
   const latest = (await readLatestReviewRuns(db, tenantId, [deliveryId], now)).get(deliveryId);
   if (!latest) return { state: "none" };
@@ -252,6 +252,7 @@ export async function loadCaptureQcVolume(
     .select({
       id: pipelineVolumes.id,
       referenceCode: pipelineVolumes.referenceCode,
+      state: pipelineVolumes.state,
       title: descriptions.title,
     })
     .from(pipelineVolumes)
@@ -456,6 +457,8 @@ export async function loadCaptureQcVolume(
   const actor = holding?.state === "in_review" ? await loadTaskActor(db, tenant, user) : null;
   return {
     volume: { id: volume.id, referenceCode: volume.referenceCode, title: volume.title ?? null },
+    worker,
+    published: volume.state === "published",
     reviewer: reviewer ? { id: reviewer.id, name: personName(reviewer.name, reviewer.email) } : null,
     delivery: {
       manifestId: delivery.id,
@@ -641,7 +644,7 @@ async function readEarlier(
 
 /** The joins of a pipeline volume `v` to a check `c` and its current delivery `d`: the check asked for when it is finished, else the last one of the volume's last run. */
 const checkJoins = (t: string, asked: SQL) => sql`LEFT JOIN pipeline_page_checks c ON c.tenant_id = ${t} AND c.id = COALESCE(
-      (SELECT a.id FROM pipeline_page_checks a WHERE a.tenant_id = ${t} AND a.id = ${asked} AND a.pipeline_volume_id = v.id AND a.finished_at IS NOT NULL),
+      (SELECT a.id FROM pipeline_page_checks a WHERE a.tenant_id = ${t} AND a.id = ${asked} AND a.pipeline_volume_id = v.id AND a.origin = 'run' AND a.finished_at IS NOT NULL),
       ${latestCheckIdSql(t, sql`v.id`, sql`v.last_run_id`)})
     LEFT JOIN capture_deliveries d ON d.tenant_id = ${t} AND d.pipeline_volume_id = v.id AND d.state = 'registered'`;
 
@@ -660,7 +663,7 @@ export async function openPageChecks(db: DrizzleD1Database<any>, tenant: Tenant,
     FROM pipeline_page_checks q
     JOIN pipeline_volumes v ON v.tenant_id = q.tenant_id AND v.id = q.pipeline_volume_id
     ${checkJoins(t, sql`q.id`)}
-    WHERE q.tenant_id = ${t} AND q.id IN (SELECT value FROM json_each(${JSON.stringify(checkIds)}))`);
+    WHERE q.tenant_id = ${t} AND q.origin = 'run' AND q.id IN (SELECT value FROM json_each(${JSON.stringify(checkIds)}))`);
   const may = (v: Record<string, any>) => worker || Number(v.person) === 1;
   const others = rows.filter((v) => !may(v) && v.check_id !== null).map((v) => v.check_id as string);
   const reviews = others.length > 0 ? await checksToReview(db, tenant, user, others) : new Set<string>();
@@ -682,7 +685,7 @@ export async function loadPageCheck(db: DrizzleD1Database<any>, tenant: Tenant, 
   const volume = await db.get<Record<string, any>>(sql`SELECT v.id, v.reference_code, s.title, ${pageCheckPersonSql(t, sql`c.id`, user.id)} AS person,
       c.id AS check_id, (c.id IS ${latestCheckIdSql(t, sql`v.id`, sql`v.last_run_id`)}) AS is_last, c.outcome, c.created_at AS opened_at, rv.tile_root, (rv.flags_truncated = 1 AND rv.flags_ingested_at IS NULL) AS flags_pending,
       (json_extract(rv.stages, '$.preprocess.detail.fold_parity_learned') = 0) AS fold_not_found,
-      d.id AS delivery_id, d.received_at
+      d.id AS delivery_id, d.route, d.received_at
     FROM pipeline_volumes v
     ${checkJoins(t, sql`${checkId}`)}
     LEFT JOIN descriptions s ON s.tenant_id = ${t} AND s.id = v.description_id
@@ -749,6 +752,7 @@ export async function loadPageCheck(db: DrizzleD1Database<any>, tenant: Tenant, 
     volume: { id: volume.id, referenceCode: volume.reference_code, title: volume.title?.trim() || volume.reference_code },
     worker,
     deliveryId: volume.delivery_id,
+    fromFile: volume.route === "file",
     previews: !earlier && volume.delivery_id !== null && (await tilesFor(db, t, volume.delivery_id, now)).state === "ready",
     imageBase: !earlier && address && volume.tile_root ? `${address}/${tenant.slug}/${volume.tile_root}/` : null,
     check: {

@@ -6,7 +6,8 @@
  * each page carries: its place, flags, answer, the turn the capture
  * review gave the original, whether its full image was kept and whether
  * it must be looked at; the address of the processed pages; previews
- * present and absent; the check after a later run, which asks only for
+ * present and absent; whether the volume was registered from a file, so
+ * that no new capture is offered; the check after a later run, which asks only for
  * the pages that changed; who may read it and who may answer it; that
  * the person it is given to may read the capture previews; and that a
  * check a Cataloguer finished is opened, with its images, and approved by
@@ -120,6 +121,13 @@ describe("the check of a volume's pages", () => {
     expect(view.pages[1].flags).toEqual(["cuts_vetoed", "seam_lines_vetoed"]);
     expect(view.pages[1].answer).toEqual({ answer: "defect", reason: null, note: "Test note" });
     expect(view.pages[3].flags).toEqual(["a_new_code"]);
+  });
+
+  it("says whether the volume was registered from a file", async () => {
+    await run();
+    expect((await read())!.fromFile).toBe(false);
+    await env.DB.prepare("UPDATE capture_deliveries SET route = 'file', scanner_id = NULL WHERE pipeline_volume_id = ?").bind(one).run();
+    expect((await read())!.fromFile).toBe(true);
   });
 
   it("lets an admin change who reviews the check's task, once it waits for review", async () => {

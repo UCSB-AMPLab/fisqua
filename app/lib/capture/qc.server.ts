@@ -108,7 +108,8 @@
  * statement a no-op, and the run or the retake wins. The batch creates
  * the delivery's set with its opening count if it has none, deletes the
  * rotations of the openings being decided and the decisions of those
- * being cleared, writes the other decisions and their rotations,
+ * being cleared, removes the earlier decisions kept for either when a
+ * request for a new capture replaced them (`keepsPrior`), writes the other decisions and their rotations,
  * recounts the set (decided, approved, rejected, excluded, the bytes
  * of its notes) and gives it its state (`retakes_requested` with any
  * rejection, `approved` once every opening is approved or excluded,
@@ -586,6 +587,12 @@ export interface DecisionWrite {
   audit?: DecisionAudit;
   /** Missing-opening requests to write, sent with the set; absent, none. */
   requests?: PlannedRequest[];
+  /**
+   * The write is a request's, which leaves the openings asked for: the
+   * earlier decisions kept for them (`capture_qc_prior_decisions`) stay.
+   * Absent, they are removed.
+   */
+  keepsPrior?: boolean;
 }
 
 /** Who saved the decisions, beyond the user: the route reads both from the request's context. */
@@ -786,6 +793,21 @@ export function buildDecisionStatements(db: DrizzleD1Database<any>, w: DecisionW
           AND ${ok()}`,
       ),
     );
+  }
+
+  // b3. The earlier decisions kept for the openings decided or cleared
+  // now: nothing is asked of them any more, or a person has decided again.
+  if (!w.keepsPrior) {
+    for (const ids of payloadChunks(w.decisions.map((x) => x.captuaRecordId), budget)) {
+      out.push(
+        rawBatchItem(
+          db,
+          sql`DELETE FROM capture_qc_prior_decisions WHERE tenant_id = ${t} AND delivery_id = ${d}
+            AND captua_record_id IN (SELECT value FROM json_each(${ids}))
+            AND ${ok()}`,
+        ),
+      );
+    }
   }
 
   // c. The decisions, replacing any earlier one for the same opening, each
@@ -1259,7 +1281,7 @@ export async function checkDecisionBody(
 }
 
 /** No capture QC review holds the delivery (an SQL expression). */
-function noHoldingReviewSql(t: string, deliveryId: string): SQL {
+export function noHoldingReviewSql(t: string, deliveryId: string): SQL {
   return sql`NOT EXISTS (SELECT 1 FROM tasks hk WHERE hk.tenant_id = ${t} AND hk.kind = ${CAPTURE_QC_KIND}
       AND hk.subject_type = 'delivery' AND hk.subject_id = ${deliveryId}
       AND hk.state IN (${sql.join(QC_HOLDING_STATES.map((x) => sql`${x}`), sql`, `)}))`;

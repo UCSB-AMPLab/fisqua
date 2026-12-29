@@ -382,6 +382,9 @@ export type PipelineVerdict = (typeof PIPELINE_VERDICTS)[number];
 // page, and the settings a page is processed with.
 export const PAGE_CHECK_OUTCOMES = ["accepted", "process_again", "recapture"] as const;
 export type PageCheckOutcome = (typeof PAGE_CHECK_OUTCOMES)[number];
+// Who opened a page check (0180): a run, or a steward marking changes on a published volume.
+export const PAGE_CHECK_ORIGINS = ["run", "change"] as const;
+export type PageCheckOrigin = (typeof PAGE_CHECK_ORIGINS)[number];
 export const PAGE_ANSWERS = ["fine", "defect", "full_image", "crop_again", "recapture"] as const;
 export type PageAnswer = (typeof PAGE_ANSWERS)[number];
 export const PAGE_SETTINGS = ["full_image"] as const;
@@ -394,7 +397,7 @@ export type CaptureRequestState = (typeof CAPTURE_REQUEST_STATES)[number];
 export const PIPELINE_REOPENED_FROM = ["published", "prepared"] as const;
 export type PipelineReopenedFrom = (typeof PIPELINE_REOPENED_FROM)[number];
 
-// A run that deletes the capture previews of published volumes (0164).
+// A run that deletes the capture previews of a published volume's replaced deliveries (0164).
 export const PREVIEW_CLEANUP_STATUSES = ["pending", "dispatched", "completed", "error"] as const;
 export type PreviewCleanupStatus = (typeof PREVIEW_CLEANUP_STATUSES)[number];
 

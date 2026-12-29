@@ -37,8 +37,9 @@
  *   - `composeSendFromDrafts` gives the statements the task's submission
  *     carries (the kind's `onSubmit`): the drafts become the set's
  *     decisions, each with the person who made it and when, their
- *     rotations replace the openings' rotations, the set's counts, state
- *     and revision are written as a decisions write writes them, with a
+ *     rotations replace the openings' rotations, the earlier decisions
+ *     kept for those openings (`capture_qc_prior_decisions`) are
+ *     removed, the set's counts, state and revision are written as a decisions write writes them, with a
  *     new `decisions_id`, the audit row names the sender, and the drafts
  *     are deleted. With no draft, the set is left alone. Two guards come
  *     first: the delivery still registered with no run started
@@ -384,6 +385,12 @@ export function composeSendFromDrafts(db: DrizzleD1Database<any>, w: SendInput):
       db,
       sql`DELETE FROM capture_qc_rotations WHERE tenant_id = ${t} AND delivery_id = ${d}
         AND captua_record_id IN (SELECT rd.captua_record_id FROM capture_qc_drafts rd WHERE rd.tenant_id = ${t} AND rd.delivery_id = ${d})`,
+    ),
+    // The earlier decisions kept for the drafted openings, which a person has now decided again.
+    rawBatchItem(
+      db,
+      sql`DELETE FROM capture_qc_prior_decisions WHERE tenant_id = ${t} AND delivery_id = ${d}
+        AND captua_record_id IN (SELECT pd.captua_record_id FROM capture_qc_drafts pd WHERE pd.tenant_id = ${t} AND pd.delivery_id = ${d})`,
     ),
     // The decisions, each with who made it and when.
     rawBatchItem(

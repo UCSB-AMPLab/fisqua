@@ -1058,7 +1058,7 @@ export async function applyMigrations() {
     await db.prepare(statement).run();
   }
   // Page checks and what hangs from them (migration 0164), after the runs and deliveries they name.
-  for (const statement of PAGE_CHECKS_DDL) {
+  for (const statement of [...PAGE_CHECKS_DDL, PAGE_CHECK_CHANGE_INDEX, PRIOR_DECISIONS_DDL]) {
     await db.prepare(statement).run();
   }
 
@@ -1334,6 +1334,7 @@ export async function cleanDatabase() {
     "capture_review_runs",
     "capture_qc_fetches",
     "capture_qc_cleared_requests",
+    "capture_qc_prior_decisions",
     "capture_qc_draft_versions",
     "capture_qc_drafts",
     "capture_qc_requests",
@@ -2906,6 +2907,28 @@ export const CAPTURE_QC_DRAFTS_DDL: readonly string[] = [
 )`,
 ];
 
+/** Migration 0180's column of `pipeline_page_checks`, and its index. */
+export const PAGE_CHECK_ORIGIN_COLUMN = "origin TEXT NOT NULL DEFAULT 'run' CHECK (origin IN ('run','change'))";
+export const PAGE_CHECK_CHANGE_INDEX = `CREATE UNIQUE INDEX IF NOT EXISTS pipeline_page_checks_change_idx
+  ON pipeline_page_checks (tenant_id, pipeline_volume_id) WHERE origin = 'change' AND finished_at IS NULL AND superseded_at IS NULL`;
+
+/** Migration 0180's table of the decisions that requests for a new capture replaced. */
+export const PRIOR_DECISIONS_DDL = `CREATE TABLE IF NOT EXISTS capture_qc_prior_decisions (
+  tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT,
+  delivery_id TEXT NOT NULL,
+  captua_record_id INTEGER NOT NULL,
+  decision TEXT NOT NULL CHECK (decision IN ('approved','rejected','excluded','missing_page')),
+  reason TEXT CHECK (reason IS NULL OR reason IN ('blur','glare','shadow','focus','exposure','dirt','framing','obstruction','other')),
+  side TEXT CHECK (side IS NULL OR side IN ('left','right','both')),
+  note TEXT CHECK (note IS NULL OR length(note) BETWEEN 1 AND 2000),
+  problem TEXT CHECK (problem IS NULL OR problem IN ('blur','glare','shadow','focus','exposure','dirt','framing','obstruction','damaged','repeated','out_of_order','missing','blank','other')),
+  decided_by TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+  decided_by_name TEXT NOT NULL CHECK (length(decided_by_name) BETWEEN 1 AND 256),
+  decided_at INTEGER NOT NULL,
+  PRIMARY KEY (tenant_id, delivery_id, captua_record_id),
+  FOREIGN KEY (tenant_id, delivery_id) REFERENCES capture_deliveries(tenant_id, id) ON DELETE RESTRICT
+)`;
+
 /** Migration 0164: page checks, samples, requests for a new capture and clean-up runs. Its added columns are in their tables above. */
 export const PAGE_CHECKS_DDL: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS pipeline_page_checks (
@@ -2920,7 +2943,7 @@ export const PAGE_CHECKS_DDL: readonly string[] = [
   confirmed_at INTEGER,
   finished_at INTEGER,
   superseded_at INTEGER,
-  created_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL, ${PAGE_CHECK_ORIGIN_COLUMN},
   CHECK ((outcome IS NULL) = (finished_at IS NULL)),
   CHECK ((confirmed_by IS NULL) = (confirmed_at IS NULL)),
   CHECK (confirmed_at IS NULL OR finished_at IS NOT NULL),

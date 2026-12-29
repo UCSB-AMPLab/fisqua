@@ -23,7 +23,8 @@
  * sees only their own; anyone else gets a bare 403.
  *
  * "Open in viewer" opens a volume still under review in the capture QC
- * viewer.
+ * viewer. For those who work in capture, each volume and each request
+ * links to the volume's own page.
  *
  * Above the volumes, for those who work in capture, a card lists the
  * open retake requests filed when a page flag was resolved as a retake
@@ -33,9 +34,9 @@
  * dialog over the list (`retake-dialog.tsx`), which posts to this
  * route's action: sends a request to the scanner, withdraws it, or says
  * which entry an inserted page joins (`retake-requests.server.ts`).
- * The card also lists the new captures a page check asked for before a
- * volume was published (`loadCaptureRequests`), which can only be
- * withdrawn. Anyone else sees the list without actions, and the action answers them
+ * The card also lists the new captures asked for in a page check, or
+ * from the page of a published volume (`loadCaptureRequests`), which can
+ * only be withdrawn. Anyone else sees the list without actions, and the action answers them
  * 403. A refusal answers 409 with its reason.
  *
  * @version v0.12.0
@@ -47,6 +48,7 @@ import { useTranslation } from "react-i18next";
 import { ArrowRight, Repeat } from "lucide-react";
 import { grantContext, impersonationContext, tenantContext, userContext } from "../context";
 import { requireCapability } from "../lib/tenant";
+import { volumeAddress } from "../lib/capture/volume-page";
 import { RETAKE_FLOW, type RetakeState } from "../lib/capture/retakes";
 import type { RetakeRequestRow, RetakeRequestStatus, RetakeVolume } from "../lib/capture/retakes.server";
 import { RetakeDialog, type RetakeCommand, type RetakeDialogMode } from "../components/capture/retake-dialog";
@@ -80,6 +82,7 @@ export async function loader({ context }: Route.LoaderArgs) {
     volumes: await loadRetakes(db, tenant.id, user, access.worker, now),
     requests: [...(await loadRetakeRequests(db, tenant.id, access.worker, now)), ...(await loadCaptureRequests(db, tenant.id, access.worker, now))],
     canManage: access.manager,
+    worker: access.worker,
     command: { target: context.cloudflare.env.PIPELINE_ENVIRONMENT ?? "staging", tenant: tenant.slug, actorEmail: user.email },
   };
 }
@@ -150,7 +153,7 @@ const STATE_STYLES: Record<RetakeState, string> = {
 
 export default function RetakesPage({ loaderData }: Route.ComponentProps) {
   const { t } = useTranslation("capture");
-  const { volumes, requests, canManage, command } = loaderData;
+  const { volumes, requests, canManage, worker, command } = loaderData;
 
   return (
     <div className="mx-auto max-w-6xl px-2 py-6">
@@ -174,7 +177,7 @@ export default function RetakesPage({ loaderData }: Route.ComponentProps) {
             </li>
           </ol>
           {volumes.map((v) => (
-            <VolumeCard key={v.volumeId} volume={v} />
+            <VolumeCard key={v.volumeId} volume={v} worker={worker} />
           ))}
         </>
       )}
@@ -252,12 +255,12 @@ function RequestsCard({ requests, canManage, command }: { requests: RetakeReques
             <tr className="border-b border-stone-200 bg-stone-50 text-xs font-semibold text-stone-600">
               <th scope="col" className="px-4 py-3">{t("retakes.requests_volume")}</th>
               <th scope="col" className="px-4 py-3">{t("retakes.requests_page")}</th>
+              <th scope="col" className="px-4 py-3">{t("columns.state")}</th>
               <th scope="col" className="px-4 py-3">{t("retakes.requests_problem")}</th>
               <th scope="col" className="px-4 py-3">{t("columns.note")}</th>
               <th scope="col" className="px-4 py-3">{t("columns.asked_by")}</th>
               <th scope="col" className="px-4 py-3">{t("columns.asked")}</th>
               <th scope="col" className="px-4 py-3">{t("columns.outstanding")}</th>
-              <th scope="col" className="px-4 py-3">{t("columns.state")}</th>
               {canManage ? (
                 <th scope="col" className="sticky right-0 border-l border-stone-200 bg-stone-50 px-4 py-3">
                   <span className="sr-only">{t("columns.actions")}</span>
@@ -270,14 +273,13 @@ function RequestsCard({ requests, canManage, command }: { requests: RetakeReques
               <tr key={r.id} className="border-b border-stone-100 align-top last:border-b-0">
                 <th scope="row" className="px-4 py-3 text-left font-normal">
                   <span className="block font-mono text-xs text-indigo">{r.referenceCode}</span>
-                  <span className="block text-stone-700">{r.volumeName}</span>
+                  {r.pipelineVolumeId ? (
+                    <Link to={volumeAddress(r.pipelineVolumeId)} className="block text-stone-700 hover:text-indigo hover:underline">{r.volumeName}</Link>
+                  ) : (
+                    <span className="block text-stone-700">{r.volumeName}</span>
+                  )}
                 </th>
                 <td className="whitespace-nowrap px-4 py-3 text-stone-700">{r.pagePosition === null ? r.checkedPage : t("retakes.requests_page_n", { n: r.pagePosition })}</td>
-                <td className="px-4 py-3 font-semibold text-indigo">{t(problemLabelKey(r.problem))}</td>
-                <td className="max-w-[28ch] px-4 py-3 text-stone-600">{r.note}</td>
-                <td className="px-4 py-3 text-stone-700">{r.askedBy}</td>
-                <td className="whitespace-nowrap px-4 py-3 text-stone-700">{formatDate(r.askedAt)}</td>
-                <td className="whitespace-nowrap px-4 py-3 text-stone-700">{t("queue.waiting_days", { count: r.outstandingDays })}</td>
                 <td className="px-4 py-3">
                   <span className={`${BADGE_SHAPE} ${r.status === "needs_entry" ? "bg-saffron-tint text-saffron-deep" : "bg-stone-100 text-stone-600"}`}>
                     {t(REQUEST_STATE_KEYS[r.status])}
@@ -289,6 +291,11 @@ function RequestsCard({ requests, canManage, command }: { requests: RetakeReques
                     </p>
                   ) : null}
                 </td>
+                <td className="px-4 py-3 font-semibold text-indigo">{t(problemLabelKey(r.problem))}</td>
+                <td className="max-w-[28ch] px-4 py-3 text-stone-600">{r.note}</td>
+                <td className="px-4 py-3 text-stone-700">{r.askedBy}</td>
+                <td className="whitespace-nowrap px-4 py-3 text-stone-700">{formatDate(r.askedAt)}</td>
+                <td className="whitespace-nowrap px-4 py-3 text-stone-700">{t("queue.waiting_days", { count: r.outstandingDays })}</td>
                 {canManage ? (
                   <td className="sticky right-0 border-l border-stone-200 bg-white px-4 py-3">
                     <div className="flex flex-wrap justify-end gap-2">
@@ -320,7 +327,7 @@ function RetakeStateBadge({ state }: { state: RetakeState }) {
   return <span className={`${BADGE_SHAPE} ${STATE_STYLES[state]}`}>{t(`retakes.state_${state}`)}</span>;
 }
 
-function VolumeCard({ volume }: { volume: RetakeVolume }) {
+function VolumeCard({ volume, worker }: { volume: RetakeVolume; worker: boolean }) {
   const { t } = useTranslation("capture");
   const { formatDate, formatDateTime } = useFormatters();
   const headingId = `retakes-${volume.volumeId}`;
@@ -351,6 +358,9 @@ function VolumeCard({ volume }: { volume: RetakeVolume }) {
                 {t("retakes.open_in_viewer")}
               </Link>
             </>
+          ) : null}
+          {worker ? (
+            <Link to={volumeAddress(volume.volumeId)} className="font-semibold text-indigo hover:underline">{t("volume.open")}</Link>
           ) : null}
         </div>
       </header>

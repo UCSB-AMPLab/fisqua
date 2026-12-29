@@ -96,11 +96,11 @@ async function i18n(lang: "en" | "es") {
   return inst;
 }
 
-async function render(lang: "en" | "es", volumes: RetakeVolume[], requests: RetakeRequestRow[] = [], canManage = false) {
+async function render(lang: "en" | "es", volumes: RetakeVolume[], requests: RetakeRequestRow[] = [], canManage = false, worker = canManage) {
   const Stub = createRoutesStub([
     {
       path: "/admin/capture/retakes",
-      Component: () => React.createElement(RetakesPage, { loaderData: { volumes, requests, canManage, command: { target: "staging", tenant: "test", actorEmail: "a@example.org" } }, actionData: undefined, params: {}, matches: [] } as any),
+      Component: () => React.createElement(RetakesPage, { loaderData: { volumes, requests, canManage, worker, command: { target: "staging", tenant: "test", actorEmail: "a@example.org" } }, actionData: undefined, params: {}, matches: [] } as any),
     },
   ]);
   return renderToStaticMarkup(
@@ -209,6 +209,15 @@ describe("Retakes, rendered", () => {
       expect(html).toMatch(/<th scope="col" class="sticky right-0 [^"]*bg-stone-50[^"]*"><span class="sr-only">Actions<\/span><\/th>/);
       expect(html).toMatch(/<td class="sticky right-0 [^"]*border-l[^"]*bg-white[^"]*">/);
     }
+  });
+
+  it("links each volume to its own page for those who work in capture", async () => {
+    const asked = { id: "q", volumeId: "vol-cat-1", pipelineVolumeId: "v-9", volumeName: "QC Volume", referenceCode: "co-test-qc", pagePosition: 3, problem: "blur", note: null, askedBy: "Test Lead", askedAt: T0, outstandingDays: 1, status: "sent", choices: null } as any;
+    const html = await render("en", VOLUMES, [asked, { ...asked, id: "r", pipelineVolumeId: null, volumeName: "No scanner" }], false, true);
+    expect(html).toMatch(/<a[^>]*href="\/admin\/capture\/volumes\/v-9"[^>]*>QC Volume<\/a>/);
+    expect(html).toContain(">No scanner</span>");
+    expect(html).toMatch(/<a[^>]*href="\/admin\/capture\/volumes\/v-1"[^>]*>Open the volume<\/a>/);
+    expect(await render("en", VOLUMES)).not.toContain("/admin/capture/volumes/");
   });
 
   it("lists the open retake requests from page flags above the volumes, and not the empty state", async () => {

@@ -43,6 +43,7 @@
  * lists the ready volumes first. Only a ready volume has Open, which
  * leads to it in the capture QC viewer (`/admin/capture/qc/:volumeId`);
  * the others show that review opens when the images are ready.
+ * For those who work in capture, the title links to the volume's own page.
  * Preparing and retrying review images are steps on the Volumes page.
  * Assigning a reviewer does not wait for the images.
  *
@@ -54,6 +55,7 @@ import { useTranslation } from "react-i18next";
 import { ClipboardCheck } from "lucide-react";
 import { tenantContext, userContext } from "../context";
 import { requireCapability } from "../lib/tenant";
+import { volumeAddress } from "../lib/capture/volume-page";
 import { waitingDays } from "../lib/capture/screens";
 import type { CaptureQueueRow, ReviewerCandidates } from "../lib/capture/screens.server";
 import { BADGE_SHAPE } from "../components/workflow/status-badge";
@@ -91,12 +93,12 @@ export async function loader({ context }: Route.LoaderArgs) {
   const volumes = await loadCaptureQueue(db, tenant.id, user, access.worker || assigner, now);
   const candidates = assigner ? await loadReviewerCandidates(db, tenant) : null;
   const federationName = candidates ? candidates.federationName : await federationNameOf(db, tenant);
-  return { volumes, candidates, federationName: federationName ?? "", canAssign: assigner, now };
+  return { volumes, candidates, federationName: federationName ?? "", canAssign: assigner, worker: access.worker, now };
 }
 
 export default function CaptureQcQueuePage({ loaderData }: Route.ComponentProps) {
   const { t } = useTranslation("capture");
-  const { volumes, candidates, federationName, canAssign, now } = loaderData;
+  const { volumes, candidates, federationName, canAssign, worker, now } = loaderData;
 
   return (
     <div className="mx-auto max-w-6xl px-2 py-6">
@@ -123,7 +125,7 @@ export default function CaptureQcQueuePage({ loaderData }: Route.ComponentProps)
               </thead>
               <tbody>
                 {volumes.map((v) => (
-                  <QueueRow key={v.referenceCode} row={v} candidates={candidates} canAssign={canAssign} now={now} />
+                  <QueueRow key={v.referenceCode} row={v} candidates={candidates} canAssign={canAssign} worker={worker} now={now} />
                 ))}
               </tbody>
             </table>
@@ -154,11 +156,13 @@ function QueueRow({
   row,
   candidates,
   canAssign,
+  worker,
   now,
 }: {
   row: CaptureQueueRow;
   candidates: ReviewerCandidates | null;
   canAssign: boolean;
+  worker: boolean;
   now: number;
 }) {
   const { t } = useTranslation("capture");
@@ -167,7 +171,11 @@ function QueueRow({
     <tr className="border-b border-stone-100 last:border-b-0">
       <td className="px-4 py-3 font-mono text-[13px] text-indigo">{row.referenceCode}</td>
       <td className="px-4 py-3 font-serif text-[15px] text-stone-700">
-        {row.title}
+        {worker && row.volumeId ? (
+          <Link to={volumeAddress(row.volumeId)} className="hover:text-indigo hover:underline">{row.title ?? row.referenceCode}</Link>
+        ) : (
+          row.title
+        )}
         {row.adviceLine ? <p className="mt-1 font-sans text-xs leading-snug text-saffron-deep">{t("advice")}</p> : null}
       </td>
       <td className="whitespace-nowrap px-4 py-3">

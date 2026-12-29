@@ -6,7 +6,8 @@
  * for its gap and then for one of the entries there, and posts both;
  * that a gap with one entry takes it; that a refusal is shown and the
  * dialog stays open, and an answer closes it; that withdrawing is the
- * one confirmation in madder; and that a volume no scanner handed over
+ * one confirmation in madder, and has its own sentences when the notes
+ * would not fit; and that a volume no scanner handed over
  * shows the command, with the page or gap filled in, and posts nothing.
  *
  * Every value here is a test value.
@@ -19,6 +20,7 @@ import i18next from "i18next";
 import { I18nextProvider } from "react-i18next";
 import { createRoutesStub } from "react-router";
 import type { RetakeRequestRow } from "../../app/lib/capture/retakes.server";
+import en from "../../app/locales/en/capture";
 import { mount, mountDom, settle } from "./dom";
 
 let posted: Record<string, string>[] = [];
@@ -124,6 +126,19 @@ it("confirms a withdrawal in madder, and says what may still come of one sent", 
   await d.press("Withdraw");
   expect(posted).toEqual([{ _action: "withdraw", requestId: "q-1", problem: "missing" }]);
   await d.unmount();
+});
+
+it("says why a withdrawal was refused when the notes would not fit, and not that a request was not sent", async () => {
+  for (const [reason, line] of [["notes_too_long", "withdraw_notes_too_long"], ["opening_notes_too_long", "withdraw_opening_notes_too_long"]] as const) {
+    answer = { ok: false, reason };
+    const d = await open({ status: "sent", choices: null }, "withdraw");
+    await d.press("Withdraw");
+    const said = d.container.querySelector("[role=alert]")!.textContent;
+    expect(said).toBe((en.retakes as Record<string, string>)[line]);
+    expect(said).toContain("not withdrawn");
+    expect(closed).toBe(0);
+    await d.unmount();
+  }
 });
 
 describe("a volume no scanner handed over", () => {

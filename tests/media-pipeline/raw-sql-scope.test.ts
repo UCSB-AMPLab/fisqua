@@ -118,7 +118,9 @@ const ALLOWED_UNSCOPED: ReadonlyArray<Allowed> = [
  * reached by the check it belongs to. Either the statement joins that
  * check under its tenant, or it names the id of one read or written
  * under the tenant before: `check.id`, from `readPageCheck`, and
- * `checkId`, which only `openPageCheck` and `applyAnswers` name.
+ * `checkId`, which only `openPageCheck`, `applyAnswers` and the changes
+ * of a published volume name, the last in batches that first find the
+ * check to be the tenant's or write it.
  */
 const ANSWERS = /\bpipeline_page_answers\b/;
 const JOINS_CHECK = /\bcheck_id\s*=\s*c\.id\b|\bc\.id\s*=\s*a\.check_id\b/;

@@ -380,6 +380,34 @@ describe("banners", () => {
   });
 });
 
+describe("the way to the volume's page", () => {
+  const link = /<a[^>]*href="\/admin\/capture\/volumes\/v-1"[^>]*>Open the volume<\/a>/;
+
+  it("is offered to those who work in capture", async () => {
+    expect(await renderPage(volume(2, { worker: true }))).toMatch(link);
+    expect(await renderPage(volume(2))).not.toMatch(link);
+  });
+
+  it("comes with a line saying that nothing is left to do, once the images are published", async () => {
+    const left = "There is nothing left to do here. The images of this volume are published.";
+    const decided = volume(2, { published: true, worker: true, locked: true, canDecide: false });
+    const html = await renderPage(decided, "?show=undecided");
+    expect(html).toContain(left);
+    expect(html).toMatch(link);
+    expect(html).not.toContain("No openings match this filter.");
+    expect(html).not.toContain("Processing has started on this volume.");
+    const reviewer = await renderPage({ ...decided, worker: false }, "?show=undecided");
+    expect(reviewer).toContain(left);
+    expect(reviewer).not.toMatch(link);
+    expect(await renderPage(decided, "?show=undecided", "es")).toContain("Aquí no queda nada por hacer.");
+    // The decisions can still be looked at, under the same line.
+    const all = await renderPage(decided);
+    expect(all).toContain(left);
+    expect(mounted(all)).toEqual([1, 2]);
+    expect(await renderPage(decided, "?show=excluded")).toContain("No openings match this filter.");
+  });
+});
+
 describe("the problem form", () => {
   const form = (props: Record<string, unknown> = {}) =>
     renderNode(React.createElement(ProblemForm, { n: 7, onDecide: () => {}, onCancel: () => {}, ...props }));

@@ -43,7 +43,8 @@
  * at a time. These confirmations and the error messages are in
  * `scanner-parts.tsx`. With no scanner and no such keys, Make token first asks for the
  * unit's appliance id, the name in its key file, which the scanner then
- * keeps; the page checks it as the server does. Every action posts to
+ * keeps, through a replaced token and a revoked one too; the page fills in
+ * the one kept with erased keys, and checks it as the server does. Every action posts to
  * this route's action, the token and pairing actions with the scanner's
  * version as the page saw it and the pairing and erasing actions with the
  * stored keys' revision, and is carried out by `scannerTokenAction`
@@ -557,7 +558,7 @@ export default function CaptureScannerPage({ loaderData }: Route.ComponentProps)
                   </button>
                 </div>
               ) : storedKeys?.usable ? null : (
-                <FirstToken busy={busy} onMake={(name) => post("make", { name })} />
+                <FirstToken stored={storedKeys?.applianceId ?? ""} busy={busy} onMake={(name) => post("make", { name })} />
               )}
             </>
           )}
@@ -674,13 +675,13 @@ function PairForm({
   );
 }
 
-/** Make token for a tenant with no scanner yet: asks for the unit's appliance id first. */
-function FirstToken({ busy, onMake }: { busy: boolean; onMake: (name: string) => void }) {
+/** Make token for a tenant with no scanner yet: asks for the unit's appliance id first, filled in with the one stored with erased keys. */
+function FirstToken({ stored, busy, onMake }: { stored: string; busy: boolean; onMake: (name: string) => void }) {
   const { t } = useTranslation("capture");
   const fieldId = useId();
   const hintId = useId();
   const errorId = useId();
-  const [name, setName] = useState("");
+  const [name, setName] = useState(stored);
   const [tried, setTried] = useState(false);
   const valid = SCANNER_NAME_PATTERN.test(name);
   const showError = tried && !valid;

@@ -11,7 +11,8 @@
  * another person has answered or finished meanwhile; leaving, which asks
  * first while an answer is not saved; the sheet's names and the place it gives
  * back; Finish, disabled until every flagged page is answered and
- * the confirmation is ticked; a refusal in words; a volume without
+ * the confirmation is ticked; a refusal in words; a volume registered
+ * from a file, which is offered no new capture and says why; a volume without
  * previews; a finished check, read-only; and an earlier check, with its
  * answers and without images.
  *
@@ -252,6 +253,39 @@ describe("the answers", () => {
     await v.unmount();
   });
 
+  it("offer no new capture of a volume registered from a file, and say why", async () => {
+    for (const [lng, strings] of [["en", en], ["es", es]] as const) {
+      const v = await open(view({ fromFile: true }), "", lng);
+      expect(v.named(strings.check.recapture)).toBeUndefined();
+      expect(v.named(strings.check.defect)).toBeDefined();
+      expect(v.text()).toContain(strings.volume.refused.registered_from_file);
+      await v.unmount();
+    }
+    const v = await open(view());
+    expect(v.text()).not.toContain(en.volume.refused.registered_from_file);
+    await v.unmount();
+  });
+
+  it("keep a new capture asked for before in view, to be changed for another answer or removed", async () => {
+    const asked = { answer: "recapture" as const, reason: "blur" as const, note: null };
+    const v = await open(view({ fromFile: true, pages: [page(1, { flags: ["cuts_vetoed"], answer: asked })] }));
+    expect(v.pressed()).toEqual([en.check.recapture]);
+    expect(v.off(en.check.recapture)).toBe(true);
+    expect(v.named(en.check.clear)).toBeDefined();
+    await v.press(v.named(en.check.fine));
+    expect(sent[0].body).toMatchObject({ pageKey: "img_1", answer: "fine" });
+    expect(v.pressed()).toEqual([en.check.fine]);
+    expect(v.named(en.check.recapture)).toBeUndefined();
+    await v.unmount();
+  });
+
+  it("of a finished check of such a volume are shown without the sentence", async () => {
+    const v = await open(view({ fromFile: true }, { finished: true, outcome: "accepted", mayAnswer: false }));
+    expect(v.named(en.check.recapture)).toBeUndefined();
+    expect(v.text()).not.toContain(en.volume.refused.registered_from_file);
+    await v.unmount();
+  });
+
   it("say why one was refused", async () => {
     answers = [{ ok: false, reason: "changed" }];
     const v = await open(view());
@@ -484,6 +518,22 @@ describe("finishing", () => {
     await v.unmount();
   });
 
+  it("says why a new capture cannot be asked for yet, or at all", async () => {
+    const asked = { answer: "recapture" as const, reason: "blur" as const, note: null };
+    const told = (strings: typeof en | typeof es) => [["under_review", (strings.check.refused as Record<string, string>).under_review], ["registered_from_file", strings.volume.refused.registered_from_file]];
+    for (const [lng, strings] of [["en", en], ["es", es]] as const) {
+      for (const [reason, sentence] of told(strings)) {
+        answers = [{ ok: false, reason }];
+        const v = await open(view({ pages: [page(1, { flags: ["cuts_vetoed"], answer: asked })] }), "&show=all", lng);
+        await v.press(v.container.querySelector("input[type=checkbox]"));
+        await v.press(v.named(strings.check.finish));
+        expect(sentence).toBeTruthy();
+        expect(v.alerts()).toEqual([sentence]);
+        await v.unmount();
+      }
+    }
+  });
+
   it("can be asked for again after a failed connection, without reading the check again", async () => {
     answers = [OFFLINE];
     const v = await open(view({ pages: [page(1, { flags: ["cuts_vetoed"], answer: done }), page(2)] }), "&show=all");
@@ -507,6 +557,8 @@ describe("finishing", () => {
 
   it("leaves a check that is read-only, as does one that is another person's", async () => {
     const v = await open(view({}, { finished: true, outcome: "process_again" }));
+    const toVolume = (c: any) => (Array.from(c.querySelectorAll("a")) as any[]).filter((a) => a.getAttribute("href") === "/admin/capture/volumes/v-1").length;
+    expect(toVolume(v.container)).toBe(1);
     expect(v.text()).toContain("the volume has to be processed again");
     expect(v.named("Finish the check")).toBeUndefined();
     expect(v.off("Page is fine")).toBe(true);

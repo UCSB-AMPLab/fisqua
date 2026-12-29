@@ -5,7 +5,8 @@
  * runner's reports to the two callback handlers
  * (`app/lib/pipeline/preview-cleanup.server.ts`). It pins:
  *
- *   - whose previews a run names: a published volume's, not a ready
+ *   - which previews a run names: those of the deliveries another one
+ *     replaced, never the current one's; a published volume's, not a ready
  *     one's, nor one with an unfinished page check or a review run still
  *     open; not a volume of another open clean-up run;
  *   - the spec, which passes the validator of purge runs, and the sweep's
@@ -48,9 +49,20 @@ beforeEach(async () => {
   vi.spyOn(console, "warn").mockImplementation(() => undefined);
 });
 
-/** A finished review run of the volume's current delivery, and its prefix. */
+/** A delivery of the volume that its current one replaced; the same one each time. */
+async function replaced(volumeId: string): Promise<string> {
+  const id = `earlier-${volumeId}`;
+  const [current] = await rows("SELECT * FROM capture_deliveries WHERE pipeline_volume_id = ? AND state = 'registered'", volumeId);
+  if ((await rows("SELECT id FROM capture_deliveries WHERE id = ?", id)).length === 0) {
+    const [{ seq }] = await rows("SELECT MAX(seq) + 1 AS seq FROM capture_deliveries");
+    await insertRow("capture_deliveries", { ...current, id, seq, state: "superseded", superseded_by: current.id, superseded_at: 1, write_id: null });
+  }
+  return id;
+}
+
+/** A finished review run of a delivery of the volume that was replaced, or of the one given, and its prefix. */
 async function previews(volumeId: string, open = false, of: { tenant?: string; slug?: string; delivery?: string; status?: string } = {}): Promise<string> {
-  const deliveryId = of.delivery ?? (await currentDelivery(volumeId));
+  const deliveryId = of.delivery ?? (await replaced(volumeId));
   const runId = crypto.randomUUID();
   const now = world.clock.now;
   await insertRow("pipeline_runs", {
@@ -127,6 +139,19 @@ describe("starting", () => {
     expect(world.sent).toHaveLength(1);
     // The volume is in an open run, so it is not taken again.
     expect(await start()).toEqual({ started: 0 });
+  });
+
+  it("keeps the previews of the current delivery, and names those it replaced", async () => {
+    const kept = await previews(one, false, { delivery: await currentDelivery(one) });
+    await set(one, "published");
+    expect(await start()).toEqual({ started: 0 });
+    const prefix = await previews(one);
+    expect(await start()).toEqual({ started: 1 });
+    const [run] = await cleanups();
+    expect(JSON.parse(run.volumes as string)).toEqual([{ id: one, prefixes: [prefix] }]);
+    expect((await report(run.id, one)).status).toBe(200);
+    expect(await purges()).toMatchObject([{ review_prefix: kept, purge_status: null }, { review_prefix: prefix, purge_status: "purged" }]);
+    expect(await readableReviewDeliveries(production().db, T, one)).toEqual([{ id: await currentDelivery(one), current: true, allowed: true }]);
   });
 
   it("starts none outside production, nor on a runner that does not know purge runs", async () => {
@@ -228,7 +253,9 @@ describe("the sweep", () => {
     // Another workspace has previews to delete too; its turn comes in the next sweep.
     await env.DB.prepare("UPDATE tenants SET media_pipeline_enabled = 1, federation_id = ? WHERE id = ?").bind(world.tenant.federationId, T2).run();
     const theirs = (await seedReceivedVolumes({ tenantId: T2 })).volumes[0];
-    const delivery = await seedDelivery({ tenantId: T2, volumeId: theirs.id, referenceCode: theirs.referenceCode, pageKeys: ["p-1", "p-2"] });
+    const pages = { tenantId: T2, volumeId: theirs.id, referenceCode: theirs.referenceCode, pageKeys: ["p-1", "p-2"] };
+    const delivery = await seedDelivery(pages);
+    await seedDelivery(pages);
     const [{ slug }] = await rows("SELECT slug FROM tenants WHERE id = ?", T2);
     await previews(theirs.id, false, { tenant: T2, slug: slug as string, delivery });
     await set(theirs.id, "published");
@@ -268,15 +295,22 @@ describe("large volumes", () => {
   });
 });
 
-describe("a volume that comes back while its previews are being deleted", () => {
+// A clean-up run recorded before v0.12.0 named the previews of the current delivery too.
+describe("a volume whose current previews are being deleted", () => {
   const review = () => startReviewRun({ ...production(), reviewImageBaseUrl: async () => "https://images.example.test/review" } as any, world.tenant, delivery, world.steward.id);
   let delivery: string;
+  /** Starts a clean-up run of the current delivery's previews. */
+  async function startOnCurrent() {
+    await env.DB.prepare("UPDATE capture_deliveries SET state = 'superseded', superseded_by = id, superseded_at = 1 WHERE id = ?").bind(delivery).run();
+    expect(await start()).toEqual({ started: 1 });
+    await env.DB.prepare("UPDATE capture_deliveries SET state = 'registered', superseded_by = NULL, superseded_at = NULL WHERE id = ?").bind(delivery).run();
+  }
 
   it("has new previews only once the old ones are gone, and keeps them", async () => {
     delivery = await currentDelivery(one);
-    await previews(one, false, { status: "aborted" });
+    await previews(one, false, { status: "aborted", delivery });
     await set(one, "published");
-    expect(await start()).toEqual({ started: 1 });
+    await startOnCurrent();
     const [{ id }] = await cleanups();
     // A new capture of a page was asked for.
     world.clock.now += 1000;

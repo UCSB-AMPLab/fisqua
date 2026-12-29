@@ -9,7 +9,10 @@
  * fetched the decision and after; a request queued while the volume is
  * processed again, or while the unit has as many as it can take, and
  * sent once there is room; two admins acting on one opening at the same
- * moment; a send that a publication overtakes; and the entry given to
+ * moment; a send that a publication overtakes; the earlier decision of
+ * an opening, kept only while something is asked of it; a request added
+ * to a rejection that already says part of it; a withdrawal whose notes
+ * would not fit, refused with nothing written; and the entry given to
  * pages inserted outside any entry.
  *
  * Every value here is a test value.
@@ -450,10 +453,10 @@ describe("withdrawing a request whose opening capture QC has rejected again sinc
     await send({ requestId: await ask("a", 4, "blur") });
     expect(await reject(12, { ...other, side: "left" })).toBe(200);
     await send({ requestId: await ask("q1", 2, "focus", "Out of focus at the gutter") });
-    expect(await decisionOn(12)).toEqual({ decision: "rejected", reason: "glare", side: "left", note: `${other.note}\nOut of focus at the gutter` });
+    expect(await decisionOn(12)).toEqual({ decision: "rejected", reason: "glare", side: "left", note: `${other.note}\nfocus\nOut of focus at the gutter` });
     await withdraw("q1");
     await send({ requestId: await ask("q2", 3, "focus", "Out of focus at the gutter") });
-    expect(await decisionOn(12)).toEqual({ decision: "rejected", reason: "glare", side: "both", note: `${other.note}\nOut of focus at the gutter` });
+    expect(await decisionOn(12)).toEqual({ decision: "rejected", reason: "glare", side: "both", note: `${other.note}\nfocus\nOut of focus at the gutter` });
   });
 });
 
@@ -523,9 +526,9 @@ describe("a request sent while a retake is on its way", () => {
     expect(await sendQueuedRequests(world.deps, T, vol)).toEqual({ sent: 0, returned: 1 });
     expect((await request("q2")).stage).toBe("waiting");
     // Two that fit together are both told whole.
-    await env.DB.prepare("UPDATE retake_requests SET note = ? WHERE id = 'q2'").bind("b".repeat(499)).run();
+    await env.DB.prepare("UPDATE retake_requests SET note = ? WHERE id = 'q2'").bind("b".repeat(487)).run();
     expect(await send({ requestId: "q2" })).toEqual({ ok: true });
-    expect((await decisionOn(12)).note).toBe(`${"a".repeat(1500)}\n${"b".repeat(499)}`);
+    expect((await decisionOn(12)).note).toBe(`blur, glare\n${"a".repeat(1500)}\n${"b".repeat(487)}`);
   });
 
   it("goes back to waiting when it can no longer be sent", async () => {
@@ -566,6 +569,137 @@ describe("what the unit has at a time", () => {
     await withdraw("q1");
     expect(await sendDueRequests(world.deps, { limit: 5, budget: 300 })).toEqual({ sent: 1, returned: 0 });
     expect(await request("q2")).toMatchObject({ stage: "sent", gap_after: 1 });
+  });
+});
+
+describe("the decision a request replaces", () => {
+  const prior = () => rows("SELECT captua_record_id, decision, note FROM capture_qc_prior_decisions ORDER BY captua_record_id");
+  /** Gives opening 11's approval a note and a reviewer's name and time. */
+  const noted = async () =>
+    void (await env.DB.prepare("UPDATE capture_qc_decisions SET note = 'Seen by a reviewer', decided_by_name = 'Test Reviewer', decided_at = 1234567 WHERE captua_record_id = 11").run());
+  const decide = async (decision: string | null, extra: Record<string, unknown> = {}) => {
+    world.clock.now += 1000;
+    const body = { manifestId: await currentDelivery(pv), records: [{ captuaRecordId: 11, decision, ...extra }] };
+    const res = await recordDecisionsAction(
+      world.deps as any,
+      new Request("https://fisqua.test/x", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),
+      pv, world.tenant, world.admin,
+    );
+    expect(res.status).toBe(200);
+  };
+
+  it("is used up when it is put back, and is not put back again once capture QC has cleared it", async () => {
+    await noted();
+    await send({ requestId: await ask("b", 4, "blur") });
+    await send({ requestId: await ask("a1", 1, "blur") });
+    expect(await prior()).toEqual([
+      { captua_record_id: 11, decision: "approved", note: "Seen by a reviewer" },
+      { captua_record_id: 14, decision: "approved", note: null },
+    ]);
+    await withdraw("a1");
+    expect(await decisionOn(11)).toMatchObject({ decision: "approved", note: "Seen by a reviewer" });
+    expect((await prior()).map((p) => p.captua_record_id)).toEqual([14]);
+    await decide(null);
+    expect(await decisionOn(11)).toBeUndefined();
+
+    // The opening has no decision, so the next request keeps none.
+    await send({ requestId: await ask("a2", 1, "glare") });
+    expect((await prior()).map((p) => p.captua_record_id)).toEqual([14]);
+    await withdraw("a2");
+    expect(await rows("SELECT decision, note, decided_by_name FROM capture_qc_decisions WHERE captua_record_id = 11")).toEqual([
+      { decision: "approved", note: null, decided_by_name: world.admin.name },
+    ]);
+  });
+
+  it("is removed when capture QC decides the opening again while it is asked for", async () => {
+    await noted();
+    await send({ requestId: await ask("a", 1, "blur") });
+    await decide("rejected", { reason: "glare", note: "The lamp shows" });
+    expect(await prior()).toEqual([]);
+    await withdraw("a");
+    expect(await decisionOn(11)).toMatchObject({ decision: "rejected", reason: "glare", note: "The lamp shows" });
+  });
+
+  it("leaves none behind when a stray one is there and the opening has no decision", async () => {
+    await send({ requestId: await ask("b", 4, "blur") });
+    await decide(null);
+    await insertRow("capture_qc_prior_decisions", {
+      tenant_id: T, delivery_id: await currentDelivery(pv), captua_record_id: 11, decision: "approved", note: "Of another time", decided_by: world.admin.id, decided_by_name: "Test Reviewer", decided_at: 1,
+    });
+    await send({ requestId: await ask("a", 1, "blur") });
+    expect((await prior()).map((p) => p.captua_record_id)).toEqual([14]);
+  });
+
+  it("stays while another request on the opening is open, and is used up when a new delivery arrives", async () => {
+    await send({ requestId: await ask("left", 2, "blur") });
+    await send({ requestId: await ask("right", 3, "glare") });
+    await withdraw("left");
+    expect((await prior()).map((p) => p.captua_record_id)).toEqual([12]);
+    await deliver(world, manifest([volume(REF, { noRejected: true, retaken: true })], "1.9"));
+    expect(await prior()).toEqual([]);
+  });
+});
+
+describe("a request added to a reviewer's rejection", () => {
+  const rejected = async (reason: "glare" | "other", note: string) => {
+    // A request on another opening reopens the volume, so that capture QC can decide on it.
+    await send({ requestId: await ask("b", 4, "blur") });
+    world.clock.now += 1000;
+    await writeSet(world, pv, [{ captuaRecordId: 12, decision: "rejected", reason, note }]);
+  };
+
+  it("does not repeat a note it already has, and names the reason that is new", async () => {
+    const note = "a".repeat(1000);
+    await rejected("glare", note);
+    expect(await send({ requestId: await ask("q", 2, "blur", note) })).toEqual({ ok: true });
+    expect(await decisionOn(12)).toMatchObject({ decision: "rejected", reason: "glare", note: `${note}\nblur` });
+  });
+
+  it("does not name a reason it already names, and adds the note that is new", async () => {
+    await rejected("other", "blur, glare\nThe upper corner");
+    expect(await send({ requestId: await ask("q", 2, "blur", "The lower corner") })).toEqual({ ok: true });
+    expect((await decisionOn(12)).note).toBe("blur, glare\nThe upper corner\nThe lower corner");
+  });
+});
+
+describe("a withdrawal whose notes would not fit", () => {
+  const state = async () => ({
+    decisions: await rows("SELECT * FROM capture_qc_decisions ORDER BY captua_record_id"),
+    prior: await rows("SELECT * FROM capture_qc_prior_decisions ORDER BY captua_record_id"),
+    requests: await rows("SELECT * FROM retake_requests ORDER BY id"),
+    sets: await rows("SELECT * FROM capture_qc_sets"),
+  });
+
+  it("is refused when the notes left on the opening are too long together, and another can be withdrawn first", async () => {
+    await send({ requestId: await ask("q1", 2, "blur", "a") });
+    await send({ requestId: await ask("q2", 3, "glare", "b") });
+    await send({ requestId: await ask("q3", 2, "shadow", "c") });
+    // Notes accepted when the reasons were not counted in their length.
+    await env.DB.prepare("UPDATE retake_requests SET note = CASE id WHEN 'q1' THEN ? WHEN 'q2' THEN ? ELSE note END").bind("a".repeat(999), "b".repeat(998)).run();
+    const before = await state();
+    expect(await withdraw("q3")).toEqual({ ok: false, reason: "opening_notes_too_long" });
+    expect(await state()).toEqual(before);
+    expect(await withdraw("q1")).toEqual({ ok: true });
+    expect(await withdraw("q3")).toEqual({ ok: true });
+    expect(await decisionOn(12)).toMatchObject({ reason: "glare", note: "b".repeat(998) });
+  });
+
+  it("is refused when the note put back takes the delivery's notes over the cap", async () => {
+    const note = "n".repeat(1000);
+    await env.DB.prepare("UPDATE capture_qc_decisions SET note = ? WHERE captua_record_id = 11").bind(note).run();
+    await send({ requestId: await ask("q", 1, "blur") });
+    // The delivery's requests take all the bytes its notes may.
+    const delivery = await currentDelivery(pv);
+    for (let i = 0; i < 125; i += 1) {
+      await env.DB.prepare(`INSERT INTO capture_qc_requests (tenant_id, id, delivery_id, kind, after_record_id, note, requested_by, requested_by_name, requested_at, sent_at)
+        VALUES (?, ?, ?, 'missing_opening', 14, ?, ?, 'Test Person', 1, 1)`).bind(T, `req-${i}`, delivery, "\u{10000}".repeat(2000), world.admin.id).run();
+    }
+    const before = await state();
+    expect(await withdraw("q")).toEqual({ ok: false, reason: "notes_too_long" });
+    expect(await state()).toEqual(before);
+    await env.DB.prepare("DELETE FROM capture_qc_requests").run();
+    expect(await withdraw("q")).toEqual({ ok: true });
+    expect(await decisionOn(11)).toMatchObject({ decision: "approved", note });
   });
 });
 

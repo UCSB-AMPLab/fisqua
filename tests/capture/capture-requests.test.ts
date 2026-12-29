@@ -8,12 +8,20 @@
  *   - the volume goes back to capture only when the check is finished:
  *     the status call then answers `retakes_requested`, and a newer
  *     manifest, refused until then, is accepted and meets the request;
+ *   - finishing is refused while a capture QC task holds the delivery,
+ *     also when the task is opened after it was looked for, and the
+ *     answers are kept;
+ *   - a volume registered from a file takes no such answer, and a check
+ *     that already has one is finished once the answer is changed;
  *   - the rejection written on the opening, one for the pages of a
  *     spread, with the side when only one of them is asked for;
  *   - a page setting given in the same check is kept for the next run;
  *   - a request withdrawn before the unit reads it gives the volume back
  *     to `prepared`, with the `reopened_at` it had and a new check over
  *     the page; one withdrawn after is only closed;
+ *   - the decision kept for an opening is used up when its last request is
+ *     withdrawn or met, and a withdrawal whose note put back would not
+ *     fit is refused with nothing written;
  *   - the volume stays with capture when its pages or their rotations are
  *     no longer the ones that were processed;
  *   - an opening whose new capture is still to come is neither approved
@@ -32,8 +40,9 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { env } from "cloudflare:test";
 import { drizzle } from "drizzle-orm/d1";
 import { applyMigrations, DEFAULT_TEST_TENANT_ID as T } from "../helpers/db";
-import { catalogue, currentDelivery, decisionsAnswer, deliver, manifest, publish, rows, status, volume, writeSet } from "../helpers/capture-world";
+import { catalogue, currentDelivery, decisionsAnswer, deliver, manifest, person, publish, rows, status, volume, writeSet } from "../helpers/capture-world";
 import { insertRow } from "../helpers/media-pipeline";
+import { giveQcReview } from "../helpers/qc-review";
 import { deps, finishRun, processingWorld, report, SECTION, specOf, stateOf, type ProcessingWorld } from "../helpers/processing-world";
 import { loadCaptureRequests, withdrawCaptureRequest } from "../../app/lib/capture/capture-requests.server";
 import { recordDecisionsAction } from "../../app/lib/capture/qc.server";
@@ -173,6 +182,80 @@ describe("asking", () => {
   });
 });
 
+describe("asking while the capture is under review", () => {
+  const asked = async () => {
+    await finishRun(world, await run());
+    await answer(keys[1], "recapture", { reason: "blur" });
+  };
+  const review = () => giveQcReview({ tenantId: T, volumeId: one, userId: world.admin.id, state: "in_review" });
+  const unfinished = async () => {
+    const check = await lastCheck();
+    expect(check.finished_at).toBeNull();
+    expect(await rows("SELECT page_key, answer, reason FROM pipeline_page_answers WHERE check_id = ?", check.id)).toEqual([{ page_key: keys[1], answer: "recapture", reason: "blur" }]);
+    expect(await decision(12)).toMatchObject({ decision: "approved" });
+    expect(await requests()).toEqual([]);
+    expect(await stateOf(one)).toBe("prepared");
+  };
+  /** Finishes the check as `user`, with the review opened just before the batch is sent. */
+  const finishAsReviewOpens = async (user: ProcessingWorld["steward"]) => {
+    const { id, revision } = await lastCheck();
+    const d = deps(world);
+    const { batch } = d.db as any;
+    const spy = vi.spyOn(d.db as any, "batch").mockImplementationOnce(async function (statements: unknown) {
+      await review();
+      return batch.call(d.db, statements);
+    } as any);
+    const out = await finishCheck(d, world.tenant, user, { checkId: id, revision, confirmed: true });
+    expect(spy).toHaveBeenCalled();
+    return out;
+  };
+
+  it("does not finish the check, keeps the answers, and finishes it after the review", async () => {
+    await asked();
+    const { taskId } = await review();
+    expect(await finish()).toEqual({ ok: false, reason: "under_review" });
+    await unfinished();
+    await env.DB.prepare("UPDATE tasks SET state = 'done', closed_at = 1, review_required = 0 WHERE id = ?").bind(taskId).run();
+    expect(await finish()).toEqual({ ok: true, outcome: "recapture" });
+  });
+
+  it("is refused by the batch when the review is opened after it was looked for", async () => {
+    await asked();
+    expect(await finishAsReviewOpens(world.steward)).toEqual({ ok: false, reason: "under_review" });
+    await unfinished();
+  });
+
+  it("is refused by the batch for the person who has the check's task too", async () => {
+    await asked();
+    const holder = await person({ standing: "cataloguer" });
+    await env.DB.prepare("UPDATE tasks SET state = 'in_progress', assignee_id = ?, assigned_by = ?, assigned_at = 1 WHERE subject_id = ?").bind(holder.id, world.steward.id, (await lastCheck()).id).run();
+    expect(await finishAsReviewOpens(holder)).toEqual({ ok: false, reason: "under_review" });
+    await unfinished();
+  });
+
+  it("does not hold a check that asks for no new capture", async () => {
+    await finishRun(world, await run());
+    await review();
+    await answer(keys[1], "fine");
+    expect(await finish()).toEqual({ ok: true, outcome: "accepted" });
+  });
+});
+
+describe("a volume registered from a file", () => {
+  it("takes no new capture, and its check is finished once an earlier answer is changed", async () => {
+    await finishRun(world, await run());
+    await answer(keys[1], "recapture", { reason: "blur" });
+    await env.DB.prepare("UPDATE capture_deliveries SET route = 'file', scanner_id = NULL WHERE id = ?").bind(await currentDelivery(one)).run();
+    await expect(answer(keys[0], "recapture", { reason: "blur" })).rejects.toThrow("registered_from_file");
+    expect(await finish()).toEqual({ ok: false, reason: "registered_from_file" });
+    expect((await lastCheck()).finished_at).toBeNull();
+    expect(await rows("SELECT page_key, answer FROM pipeline_page_answers")).toEqual([{ page_key: keys[1], answer: "recapture" }]);
+    expect(await stateOf(one)).toBe("prepared");
+    await answer(keys[1], "fine");
+    expect(await finish()).toEqual({ ok: true, outcome: "accepted" });
+  });
+});
+
 describe("withdrawing", () => {
   it("gives the volume back, with a new check, while the unit has not read the request", async () => {
     const runId = await run();
@@ -192,6 +275,51 @@ describe("withdrawing", () => {
     expect(await rows("SELECT state FROM tasks WHERE subject_id = ?", again.id)).toEqual([{ state: "backlog" }]);
     await answer(keys[1], "fine");
     expect(await finish()).toEqual({ ok: true, outcome: "accepted" });
+  });
+
+  it("puts back the opening's earlier decision, with its note, its person and its time, with the last request", async () => {
+    const delivery = await currentDelivery(one);
+    const whole = () => rows("SELECT decision, reason, side, note, problem, decided_by, decided_by_name, decided_at FROM capture_qc_decisions WHERE delivery_id = ? AND captua_record_id = 12", delivery);
+    await env.DB.prepare("UPDATE capture_qc_decisions SET note = 'The stain is on the leaf itself', problem = 'dirt', decided_by = ?, decided_by_name = 'Test Reviewer', decided_at = 1234567 WHERE delivery_id = ? AND captua_record_id = 12")
+      .bind(world.admin.id, delivery).run();
+    const before = await whole();
+    await sentBack([keys[1], keys[2]]);
+    await withdraw(0);
+    expect(await decision(12)).toMatchObject({ decision: "rejected" });
+    expect(await withdraw(1)).toEqual({ ok: true });
+    expect(await whole()).toEqual(before);
+    expect(await stateOf(one)).toBe("prepared");
+  });
+
+  it("uses up the decision kept, when it is put back and when the request is met", async () => {
+    const kept = () => rows("SELECT captua_record_id FROM capture_qc_prior_decisions");
+    await sentBack([keys[1]]);
+    expect(await kept()).toEqual([{ captua_record_id: 12 }]);
+    await withdraw();
+    expect(await kept()).toEqual([]);
+    await answer(keys[1], "recapture", { reason: "blur" });
+    expect(await finish()).toEqual({ ok: true, outcome: "recapture" });
+    expect(await kept()).toEqual([{ captua_record_id: 12 }]);
+    await retaken();
+    expect(await kept()).toEqual([]);
+  });
+
+  it("is refused, with nothing written, when the note put back takes the delivery's notes over the cap", async () => {
+    const delivery = await currentDelivery(one);
+    await env.DB.prepare("UPDATE capture_qc_decisions SET note = ? WHERE delivery_id = ? AND captua_record_id = 12").bind("n".repeat(1000), delivery).run();
+    await sentBack([keys[1]]);
+    for (let i = 0; i < 125; i += 1) {
+      await env.DB.prepare(`INSERT INTO capture_qc_requests (tenant_id, id, delivery_id, kind, after_record_id, note, requested_by, requested_by_name, requested_at, sent_at)
+        VALUES (?, ?, ?, 'missing_opening', 14, ?, ?, 'Test Person', 1, 1)`).bind(world.tenant.id, `req-${i}`, delivery, "\u{10000}".repeat(2000), world.steward.id).run();
+    }
+    expect(await withdraw()).toEqual({ ok: false, reason: "notes_too_long" });
+    expect(await requests()).toMatchObject([{ state: "open", closed_at: null }]);
+    expect(await decision(12)).toMatchObject({ decision: "rejected" });
+    expect(await rows("SELECT captua_record_id FROM capture_qc_prior_decisions")).toEqual([{ captua_record_id: 12 }]);
+    expect(await stateOf(one)).toBe("received");
+    await env.DB.prepare("DELETE FROM capture_qc_requests").run();
+    expect(await withdraw()).toEqual({ ok: true });
+    expect(await decision(12)).toMatchObject({ decision: "approved" });
   });
 
   it("waits for the last request, and keeps the rejection for the page still asked for", async () => {

@@ -224,6 +224,19 @@ describe("Scanner, rendered", () => {
     expect(html).not.toContain("Replace token");
   });
 
+  it("asks for the appliance id only when there is no scanner, and fills in the one stored with erased keys", async () => {
+    const field = /<input[^>]*name="name"[^>]*>/;
+    const erased = { applianceId: "rig-1", usable: false, erasedAt: T0, revision: 4 };
+    for (const storedKeys of [null, erased, KEYS]) {
+      for (const tokenState of ["active", "revoked"] as const) {
+        const html = await render("en", view({ tokenState, deviceState: tokenState === "revoked" ? "revoked" : "linked", revokedAt: tokenState === "revoked" ? T0 : null }), true, { storedKeys });
+        expect(html).not.toMatch(field);
+      }
+    }
+    expect((await render("en", null, true, { storedKeys: null })).match(field)![0]).toContain('value=""');
+    expect((await render("en", null, true, { storedKeys: erased })).match(field)![0]).toContain('value="rig-1"');
+  });
+
   it("in Spanish", async () => {
     const none = await render("es", null, true, { storedKeys: null });
     expect(none).toContain(">Escáner</h1>");

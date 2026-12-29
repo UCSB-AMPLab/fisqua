@@ -20,6 +20,8 @@
  *   - Send to the scanner needs every opening decided; it turns the
  *     drafts into the set in one batch, each decision keeping who made
  *     it, with the sender's audit row, and deletes the drafts;
+ *   - the send removes the earlier decision kept for an opening it
+ *     decides, and no other;
  *   - a run started since the drafts were written refuses the send
  *     (`run_started`) and leaves the drafts;
  *   - a draft cleared after the send read the drafts refuses it
@@ -156,6 +158,20 @@ describe("drafts during a review", () => {
     await env.DB.prepare("UPDATE tasks SET state = 'backlog', assignee_id = NULL, assigned_by = NULL, assigned_at = NULL WHERE subject_id = ?").bind(deliveryId).run();
     const again = await recordDecisionsAction(deps(), post(`/admin/capture/volumes/${volumeId}/decisions`, { manifestId: deliveryId, records: ALL }), volumeId, world.tenant, world.admin);
     expect(again.status).toBe(200);
+  });
+});
+
+describe("the earlier decision kept for an opening asked for again", () => {
+  it("is removed by the send for the openings it decides, and for no other", async () => {
+    await writeSet(world, volumeId, [{ captuaRecordId: 14, decision: "approved" }]);
+    for (const record of [11, 14]) {
+      await env.DB.prepare(`INSERT INTO capture_qc_prior_decisions (tenant_id, delivery_id, captua_record_id, decision, decided_by, decided_by_name, decided_at)
+        SELECT tenant_id, id, ?, 'approved', ?, 'Test Reviewer', 1 FROM capture_deliveries WHERE id = ?`).bind(record, world.admin.id, deliveryId).run();
+    }
+    expect((await drafts(doer, ALL.slice(0, 2))).status).toBe(200);
+    expect(await rows("SELECT captua_record_id FROM capture_qc_prior_decisions ORDER BY 1")).toEqual([{ captua_record_id: 11 }, { captua_record_id: 14 }]);
+    expect((await move(doer, "send")).status).toBe(200);
+    expect(await rows("SELECT captua_record_id FROM capture_qc_prior_decisions")).toEqual([{ captua_record_id: 14 }]);
   });
 });
 

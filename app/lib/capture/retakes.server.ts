@@ -251,6 +251,8 @@ export interface RetakeChoices {
 export interface RetakeRequestRow {
   id: string;
   volumeId: string;
+  /** The volume in the media pipeline, whose page the row links to; absent or null for one Fisqua does not process. */
+  pipelineVolumeId?: string | null;
   referenceCode: string;
   volumeName: string;
   /** The volume's `pages_revision`, read before the pages offered: a gap chosen in them is a page's number. */
@@ -276,6 +278,7 @@ export interface RetakeRequestRow {
 interface RequestListRow {
   id: string;
   volume_id: string;
+  pipeline_volume_id: string | null;
   reference_code: string;
   volume_name: string;
   pages_revision: number;
@@ -320,7 +323,7 @@ export async function loadRetakeRequests(
   now: number,
 ): Promise<RetakeRequestRow[]> {
   if (!worker) return [];
-  const rows = await db.all<RequestListRow>(sql`SELECT r.id, r.volume_id, v.reference_code, v.name AS volume_name, v.pages_revision, p.position, r.problem, r.note,
+  const rows = await db.all<RequestListRow>(sql`SELECT r.id, r.volume_id, pipeline_volumes.id AS pipeline_volume_id, v.reference_code, v.name AS volume_name, v.pages_revision, p.position, r.problem, r.note,
       COALESCE(u.name, u.email) AS asked_by, r.requested_at, r.stage, r.sent_at,
       (SELECT json_group_array(i.position) FROM volume_pages i WHERE i.tenant_id = ${tenantId} AND i.volume_id = r.volume_id
         AND i.id IN (SELECT value FROM json_each(COALESCE(r.inserted_page_ids, '[]')))) AS inserted_at,
@@ -342,6 +345,7 @@ export async function loadRetakeRequests(
   return listed.map(({ r, status }) => ({
     id: r.id,
     volumeId: r.volume_id,
+    pipelineVolumeId: r.pipeline_volume_id,
     referenceCode: r.reference_code,
     volumeName: r.volume_name,
     pagesRevision: Number(r.pages_revision),

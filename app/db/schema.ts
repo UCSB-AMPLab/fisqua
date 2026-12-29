@@ -165,6 +165,7 @@ import {
   PIPELINE_LEDGER_RUN_KINDS,
   CAPTURE_REVIEW_RUN_STATUSES,
   PAGE_ANSWERS,
+  PAGE_CHECK_ORIGINS,
   PAGE_CHECK_OUTCOMES,
   PAGE_SETTINGS,
   CAPTURE_REQUEST_STATES,
@@ -3976,6 +3977,33 @@ export const captureQcDecisions = sqliteTable(
 );
 
 /**
+ * The decision an opening had when a request for a new capture replaced
+ * it with a rejection (0180); the withdrawal of the last request the
+ * unit has not read writes it back.
+ */
+export const captureQcPriorDecisions = sqliteTable(
+  "capture_qc_prior_decisions",
+  {
+    tenantId: text("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "restrict" }),
+    deliveryId: text("delivery_id").notNull(),
+    captuaRecordId: integer("captua_record_id").notNull(),
+    decision: text("decision", { enum: [...CAPTURE_QC_DECISIONS] }).notNull(),
+    reason: text("reason", { enum: [...CAPTURE_QC_REASONS] }),
+    side: text("side", { enum: [...CAPTURE_QC_SIDES] }),
+    note: text("note"),
+    problem: text("problem", { enum: [...QC_PROBLEMS] }),
+    decidedBy: text("decided_by")
+      .notNull()
+      .references(() => users.id, { onDelete: "restrict" }),
+    decidedByName: text("decided_by_name").notNull(),
+    decidedAt: integer("decided_at").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.tenantId, table.deliveryId, table.captuaRecordId] })],
+);
+
+/**
  * Missing-opening requests of capture QC (0160, contract §10.4): one row
  * per request, on the delivery it was made on. `sentAt` is null while
  * the request is a draft of a review, and the time of the send once the
@@ -4185,14 +4213,17 @@ export const captureReviewRuns = sqliteTable(
 // Page checks (0164)
 // A processed volume that came with a capture delivery is checked page by
 // page before it is published. A `pipelinePageChecks` row is one check of
-// one run's pages of a volume, with at most one open per run and volume.
+// one run's pages of a volume, with at most one open per run and volume,
+// or, with origin `change` (0180), the changes a steward has marked on a
+// published volume and not yet sent, one open list per volume.
 // Its answers are drafts until the check is finished, when they are
 // written to `pipelineReviewItems` as verdicts. `pipelinePageSettings`
 // keeps the pages to be processed with their full image,
 // `pipelineSampleVolumes` the sample of each version of a collection's
 // settings and of the runner, and `pipelineCaptureRequests` the pages for
 // which a new capture was asked. `capturePreviewCleanups` is the ledger of
-// the runs that delete the capture previews of published volumes.
+// the runs that delete the capture previews of a published volume's
+// replaced deliveries.
 // ---------------------------------------------------------------------------
 const tenantRef = () => text("tenant_id").notNull().references(() => tenants.id, { onDelete: "restrict" });
 const pipelineVolumeRef = () => text("pipeline_volume_id").notNull().references(() => pipelineVolumes.id, { onDelete: "restrict" });
@@ -4216,11 +4247,16 @@ export const pipelinePageChecks = sqliteTable(
     /** Set on an unfinished check when a later run's check replaces it. */
     supersededAt: integer("superseded_at"),
     createdAt: integer("created_at").notNull(),
+    /** `change` for the changes marked on a published volume (0180). */
+    origin: text("origin", { enum: [...PAGE_CHECK_ORIGINS] }).notNull().default("run"),
   },
   (table) => [
     uniqueIndex("pipeline_page_checks_open_idx")
       .on(table.runId, table.pipelineVolumeId)
       .where(sql`finished_at IS NULL AND superseded_at IS NULL`),
+    uniqueIndex("pipeline_page_checks_change_idx")
+      .on(table.tenantId, table.pipelineVolumeId)
+      .where(sql`origin = 'change' AND finished_at IS NULL AND superseded_at IS NULL`),
     index("pipeline_page_checks_volume_idx").on(table.tenantId, table.pipelineVolumeId, table.createdAt),
   ],
 );

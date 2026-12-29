@@ -333,7 +333,7 @@ function stateSql(t: string, root: string, volumeId: string, now: number) {
     (SELECT COUNT(*) FROM volume_page_changes c JOIN pipeline_publications p ON p.id = c.publication_id
       WHERE c.tenant_id = ${t} AND p.pipeline_volume_id = ${volumeId} AND c.state <> 'done') AS rebuilding,
     (SELECT COUNT(*) FROM pipeline_page_checks k JOIN pipeline_run_volumes rv ON rv.run_id = k.run_id AND rv.pipeline_volume_id = k.pipeline_volume_id
-      WHERE k.tenant_id = ${t} AND rv.tile_root = ${root} AND k.finished_at IS NULL AND k.superseded_at IS NULL) AS checking,
+      WHERE k.tenant_id = ${t} AND rv.tile_root = ${root} AND k.origin = 'run' AND k.finished_at IS NULL AND k.superseded_at IS NULL) AS checking,
     (SELECT COUNT(*) FROM pipeline_run_volumes rv JOIN pipeline_runs r ON r.id = rv.run_id
       WHERE rv.tenant_id = ${t} AND rv.tile_root = ${root} AND r.token_revoked_at IS NULL AND r.token_expires_at > ${now}) AS running`;
 }

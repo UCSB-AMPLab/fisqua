@@ -1,11 +1,13 @@
 /**
- * Capture — Asking for a New Capture Before a Volume Is Published
+ * Capture — Asking for a New Capture from a Processed Volume's Pages
  *
  * This module deals with the new captures a reviewer asks for while
- * checking a processed volume's pages. A volume in cataloguing asks with
- * `retake_requests`, which name one of its pages; one that has not been
- * published has no cataloguing pages, so its requests have a table of
- * their own (`pipeline_capture_requests`).
+ * checking a processed volume's pages, and those a steward asks for on
+ * the page of a published volume (`../pipeline/volume-changes.server`).
+ * A volume in cataloguing asks with `retake_requests`, which name one of
+ * its pages; these name a page of the pipeline volume, which need not
+ * have cataloguing pages, and have a table of their own
+ * (`pipeline_capture_requests`).
  *
  * `recaptureStatements` gives the statements the end of a page check adds
  * to its batch: the volume is opened to capture again
@@ -21,16 +23,25 @@
  * the same opening and side is another one (`requestsMetSql` in
  * `reopen.server.ts`).
  *
+ * The page's image is found as a run finds it (`volumePagesSql`), since
+ * another image of the delivery, of an opening left out of the volume,
+ * can have the same page key.
+ *
  * `withdrawCaptureRequest` closes a request. Until the unit has read it,
- * the opening's decision goes back to `approved`, or to a rejection for
- * the other page still asked for, and, when nothing else is asked of the
- * volume, the volume goes back to `prepared` with a new page check over
- * the pages the requests were about; one whose pages or rotations capture
+ * the opening's decision goes back to the one the requests replaced, with
+ * its note, its person and its time (`priorDecision` in
+ * `retake-requests.server.ts`), or to a rejection for what is still asked
+ * of it, here or by a page flag, and, when nothing
+ * else is asked of the volume, the volume goes back to the state it was
+ * reopened from: to `published` as it was, or to `prepared` with a new
+ * page check over the pages the requests were about; one whose pages or rotations capture
  * QC has changed since stays with capture, to be processed again. The new check takes over the other
  * answers of the one that asked. Once the unit has read the request,
  * only the request is closed: the volume stays with capture, the opening
  * can be neither approved nor cleared on that delivery, and the retake is
- * reviewed as any other. A decision someone in capture QC has
+ * reviewed as any other. A withdrawal is refused, with nothing written,
+ * when the note that goes back does not fit (`notes_too_long`,
+ * `opening_notes_too_long`). A decision someone in capture QC has
  * saved since is theirs, and a withdrawal leaves it. Whose it is, and
  * whether the unit has read the request, are told by times the database
  * gives, as in `retake-requests.server.ts`.
@@ -47,19 +58,25 @@ import type { Tenant } from "../../context";
 import { composeBatchGuard, isBatchGuardError } from "../batch-guard.server";
 import { volumePagesSql } from "../pages/published-pages.server";
 import { rawBatchItem } from "../pipeline/callback.server";
+import type { QcProblem } from "../qc-problems";
 import type { CaptureQcReason } from "../validation/enums";
-import { buildDecisionStatements, databaseNowSql, payloadChunks, qcAuditDetails, type CaptureQcDeps, type PlannedDecision } from "./qc.server";
+import { buildDecisionStatements, databaseNowSql, payloadChunks, qcAuditDetails, refusedByNotesCap, type CaptureQcDeps, type PlannedDecision } from "./qc.server";
 import { ranSinceOpenSql, reopenStatements, undoReopenStatements } from "./reopen.server";
 import {
   decidedAtSql,
   fetchedSinceSql,
+  keepPriorStatements,
   nameOf,
   notesFit,
+  ownDecisionSql,
+  priorDecision,
+  reasonOf,
   rejectionOf,
   rotationsByRecord,
   rotationsOf,
   setRevisionSql,
   setWrittenSql,
+  stampSql,
   type RetakeActor,
   type RetakeOutcome,
 } from "./retake-requests.server";
@@ -87,7 +104,7 @@ const currentDelivery = (deps: CaptureQcDeps, tenantId: string, volumeId: string
 /** The decisions of one write, with the audit row a set of decisions always has. */
 function decisionStatements(
   deps: CaptureQcDeps,
-  a: { tenantId: string; volumeId: string; delivery: Delivery; decisions: PlannedDecision[]; user: RetakeActor; now: number; guard: string },
+  a: { tenantId: string; volumeId: string; delivery: Delivery; decisions: PlannedDecision[]; user: RetakeActor; now: number; guard: string; keepsPrior: boolean },
 ): BatchItem<"sqlite">[] {
   const { db } = deps;
   const { tenantId: t, delivery, user } = a;
@@ -99,6 +116,7 @@ function decisionStatements(
       deliveryId: delivery.id,
       openingCount: Number(delivery.openings),
       decisions: a.decisions,
+      keepsPrior: a.keepsPrior,
       userId: user.id,
       userName: nameOf(user),
       decisionsId: deps.newId(),
@@ -127,7 +145,8 @@ function decisionStatements(
 
 /**
  * The statements that ask for new captures of `pages` (module header);
- * `changed` when a page is not one of the volume's current delivery, and
+ * `changed` when a page is not one of the volume's, or its image cannot
+ * be told, and
  * `opening_notes_too_long` when the notes on the two pages of an opening
  * are longer together than its rejection's may be. A change
  * made since they were worked out stops the batch with the guard `guard`.
@@ -142,15 +161,18 @@ export async function recaptureStatements(
   const t = tenant.id;
   const delivery = await currentDelivery(deps, t, input.volumeId);
   if (!delivery) return "changed";
-  const images = await db.all<{ page_key: string; record: number; role: "left" | "right" | "single"; sha: string; images: number }>(sql`SELECT
-      i.page_key, i.captua_record_id AS record, i.role, i.capture_sha256 AS sha,
+  const images = await db.all<{ page_key: string; record: number; seq: number; role: "left" | "right" | "single"; sha: string; images: number }>(sql`SELECT
+      l.page_key, l.seq, i.captua_record_id AS record, i.role, i.capture_sha256 AS sha,
       (SELECT COUNT(*) FROM capture_images o WHERE o.tenant_id = i.tenant_id AND o.delivery_id = i.delivery_id AND o.captua_record_id = i.captua_record_id) AS images
-    FROM capture_images i
-    WHERE i.tenant_id = ${t} AND i.delivery_id = ${delivery.id}
-      AND i.page_key IN (SELECT value FROM json_each(${JSON.stringify(input.pages.map((p) => p.pageKey))}))`);
+    FROM (${volumePagesSql(t, input.volumeId)}) l
+    JOIN pipeline_volume_pages p ON p.tenant_id = ${t} AND p.pipeline_volume_id = ${input.volumeId} AND p.page_key = l.page_key
+    JOIN capture_images i ON i.tenant_id = ${t} AND i.delivery_id = ${delivery.id} AND i.page_key = l.page_key
+      AND i.captua_record_id = l.captua_record_id AND i.role = l.role AND p.master_key = COALESCE(i.preview_key, i.capture_key)
+      AND i.record_status IN ('in_review','approved','captured')
+    WHERE l.page_key IN (SELECT value FROM json_each(${JSON.stringify(input.pages.map((p) => p.pageKey))}))`);
   const imageOf = new Map(images.map((i) => [i.page_key, i]));
-  const numberOf = new Map((await db.all<{ page_key: string; seq: number }>(volumePagesSql(t, input.volumeId))).map((p) => [p.page_key, Number(p.seq)]));
-  if (input.pages.some((p) => !imageOf.has(p.pageKey))) return "changed";
+  // Two images for one page do not say which is to be captured again.
+  if (images.length !== imageOf.size || input.pages.some((p) => !imageOf.has(p.pageKey))) return "changed";
 
   const asked = input.pages.map((p) => ({ ...p, image: imageOf.get(p.pageKey)! }));
   const byRecord = new Map<number, typeof asked>();
@@ -161,7 +183,7 @@ export async function recaptureStatements(
     decisions.push(rejectionOf(record, pages.map((p) => ({ reason: p.reason, note: p.note, side: sideOf(p.image.role, p.image.images) })), rotations.get(record) ?? []));
   }
   if (!notesFit(decisions)) return "opening_notes_too_long";
-  const rows = asked.map((p) => ({ i: deps.newId(), k: p.pageKey, c: Number(p.image.record), r: p.image.role, s: p.image.sha, e: p.reason, n: p.note, p: numberOf.get(p.pageKey) ?? null }));
+  const rows = asked.map((p) => ({ i: deps.newId(), k: p.pageKey, c: Number(p.image.record), r: p.image.role, s: p.image.sha, e: p.reason, n: p.note, p: Number(p.image.seq) }));
   return [
     composeBatchGuard(
       db,
@@ -170,7 +192,8 @@ export async function recaptureStatements(
       input.guard,
     ),
     ...reopenStatements(db, { tenantId: t, volumeId: input.volumeId, now: input.now }),
-    ...decisionStatements(deps, { tenantId: t, volumeId: input.volumeId, delivery, decisions, user, now: input.now, guard: input.guard }),
+    ...keepPriorStatements(deps, { tenantId: t, volumeId: input.volumeId, deliveryId: delivery.id, records: [...byRecord.keys()] }),
+    ...decisionStatements(deps, { tenantId: t, volumeId: input.volumeId, delivery, decisions, user, now: input.now, guard: input.guard, keepsPrior: true }),
     // A request has the time of its opening's decision.
     ...payloadChunks(rows).map((chunk) => rawBatchItem(
       db,
@@ -234,6 +257,7 @@ export async function withdrawCaptureRequest(
     ];
     try {
       const taken = await takeBack(deps, t, user, r, now);
+      if (taken === "opening_notes_too_long") return { ok: false, reason: taken };
       if (taken) {
         try {
           await db.batch([...taken.statements, ...close(taken.at, true), ...undoReopenStatements(db, { tenantId: t, volumeId: r.volume_id }), ...checkAgain(deps, t, r, now)] as [
@@ -250,20 +274,26 @@ export async function withdrawCaptureRequest(
       await db.batch(close(now) as [BatchItem<"sqlite">, ...BatchItem<"sqlite">[]]);
       return { ok: true };
     } catch (err) {
+      if (refusedByNotesCap(err)) return { ok: false, reason: "notes_too_long" };
       if (!isBatchGuardError(err, CHANGED)) throw err;
       if (again) return { ok: false, reason: "changed" };
     }
   }
 }
 
-/** The statements that take a request back; null when the unit may have it, or its delivery has been replaced or processed. */
+/**
+ * The statements that take a request back; null when the unit may have
+ * it, or its delivery has been replaced or processed, and
+ * `opening_notes_too_long` when the notes of the requests left on the
+ * opening do not fit in one rejection.
+ */
 async function takeBack(
   deps: CaptureQcDeps,
   t: string,
   user: RetakeActor,
   r: RequestRow,
   now: number,
-): Promise<{ statements: BatchItem<"sqlite">[]; at: SQL } | null> {
+): Promise<{ statements: BatchItem<"sqlite">[]; at: SQL } | "opening_notes_too_long" | null> {
   const { db } = deps;
   const record = Number(r.record);
   const unread = sql`NOT ${fetchedSinceSql(t, r.delivery_id, Number(r.requested_at))} AND ${waitingSql(t, r.volume_id, r.delivery_id)}`;
@@ -274,23 +304,36 @@ async function takeBack(
     composeBatchGuard(db, unread, TAKE_BACK_CLOSED),
     composeBatchGuard(db, setRevisionSql(t, delivery.id, Number(delivery.revision)), CHANGED),
   ];
-  // A request's own write, or a withdrawal's, gives the decision its time and its person.
-  const own = await db.get<{ own: number }>(sql`SELECT EXISTS (SELECT 1 FROM pipeline_capture_requests q WHERE q.tenant_id = x.tenant_id
-      AND q.delivery_id = x.delivery_id AND q.captua_record_id = x.captua_record_id
-      AND ((q.requested_at = x.decided_at AND q.requested_by = x.decided_by) OR (q.closed_at = x.decided_at AND q.closed_by = x.decided_by))) AS own
+  const own = await db.get<{ own: number }>(sql`SELECT ${ownDecisionSql(r.volume_id)} AS own
     FROM capture_qc_decisions x WHERE x.tenant_id = ${t} AND x.delivery_id = ${delivery.id} AND x.captua_record_id = ${record}`);
   if (Number(own?.own) !== 1) return { statements, at: databaseNowSql };
   const others = await db.all<{ reason: CaptureQcReason; note: string | null; role: string }>(sql`SELECT q.reason, q.note, q.role FROM pipeline_capture_requests q
     WHERE q.tenant_id = ${t} AND q.delivery_id = ${delivery.id} AND q.captua_record_id = ${record} AND q.id <> ${r.id} AND q.state = 'open'
     ORDER BY q.page_key`);
+  // A page flag of the published volume can ask for the same opening.
+  const flagged = await db.all<{ problem: QcProblem; note: string | null; role: string; images: number }>(sql`SELECT f.problem, f.note, l.role,
+      (SELECT COUNT(*) FROM pipeline_published_pages o WHERE o.tenant_id = ${t} AND o.publication_id = l.publication_id AND o.captua_record_id = l.captua_record_id) AS images
+    FROM retake_requests f
+    JOIN volume_pages p ON p.id = f.page_id AND p.tenant_id = f.tenant_id
+    JOIN pipeline_published_pages l ON l.tenant_id = f.tenant_id AND l.pipeline_volume_id = ${r.volume_id} AND l.seq = p.position
+    JOIN pipeline_publications b ON b.id = l.publication_id AND b.tenant_id = l.tenant_id AND b.status = 'published' AND b.superseded_at IS NULL
+    WHERE f.tenant_id = ${t} AND f.state IN ('open', 'withdrawn') AND f.stage = 'sent' AND f.kind = 'replace'
+      AND f.sent_delivery_id = ${delivery.id} AND f.sent_record_id = ${record}
+    ORDER BY f.sent_at, f.id`);
+  const asks = [
+    // Another page is asked for only of an opening with two images.
+    ...others.map((o) => ({ reason: o.reason, note: o.note, side: sideOf(o.role, 2) })),
+    ...flagged.map((f) => ({ reason: reasonOf(f.problem), note: f.note, side: sideOf(f.role, f.images) })),
+  ];
   const rotations = await rotationsOf(deps, t, delivery.id, record);
-  // Another page is asked for only of an opening with two images.
-  const decision: PlannedDecision =
-    others.length > 0
-      ? rejectionOf(record, others.map((o) => ({ reason: o.reason, note: o.note, side: sideOf(o.role, 2) })), rotations)
-      : { captuaRecordId: record, decision: "approved", reason: null, side: null, note: null, rotations };
-  statements.push(...decisionStatements(deps, { tenantId: t, volumeId: r.volume_id, delivery, decisions: [decision], user, now, guard: TAKE_BACK_CLOSED }));
-  return { statements, at: decidedAtSql(t, delivery.id, record) };
+  const { decision, reviewer } =
+    asks.length > 0 ? { decision: rejectionOf(record, asks, rotations), reviewer: null } : await priorDecision(deps, { tenantId: t, deliveryId: delivery.id, recordId: record, rotations });
+  if (!notesFit([decision])) return "opening_notes_too_long";
+  statements.push(...decisionStatements(deps, { tenantId: t, volumeId: r.volume_id, delivery, decisions: [decision], user, now, guard: TAKE_BACK_CLOSED, keepsPrior: asks.length > 0 }));
+  if (reviewer === null) return { statements, at: decidedAtSql(t, delivery.id, record) };
+  // The decision is its person's again, so the withdrawal has a time of its own.
+  statements.push(rawBatchItem(db, stampSql(t, delivery.id, record, reviewer)));
+  return { statements, at: databaseNowSql };
 }
 
 /**
@@ -309,7 +352,7 @@ function checkAgain(deps: CaptureQcDeps, t: string, r: RequestRow, now: number):
           0, ${now}
         FROM pipeline_volumes v WHERE v.tenant_id = ${t} AND v.id = ${r.volume_id} AND v.state = 'prepared' AND v.last_run_id = ${r.run_id}
           AND NOT EXISTS (SELECT 1 FROM pipeline_page_checks o WHERE o.tenant_id = ${t} AND o.pipeline_volume_id = v.id AND o.run_id = ${r.run_id}
-            AND o.finished_at IS NULL AND o.superseded_at IS NULL)`,
+            AND o.origin = 'run' AND o.finished_at IS NULL AND o.superseded_at IS NULL)`,
     ),
     rawBatchItem(
       db,
@@ -351,6 +394,7 @@ export async function loadCaptureRequests(db: CaptureQcDeps["db"], tenantId: str
   return rows.map((r) => ({
     id: r.id,
     volumeId: r.volume_id,
+    pipelineVolumeId: r.volume_id,
     referenceCode: r.reference_code,
     volumeName: r.title ?? r.reference_code,
     pagesRevision: 0,

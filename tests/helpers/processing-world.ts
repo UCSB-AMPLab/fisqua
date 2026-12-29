@@ -18,7 +18,8 @@
  *     spec link expire.
  *   - `finishedCheck` writes a page check that ended with an outcome.
  *   - `publication` writes a publication of the volume's last run, at the
- *     status given, and `passGate` a pass of a version of settings.
+ *     status given; `publishProcessed` publishes that run, with the page
+ *     list it was made from; and `passGate` writes a pass of a version of settings.
  *
  * Every value here is a test value.
  *
@@ -29,13 +30,14 @@ import { drizzle } from "drizzle-orm/d1";
 import preparedFixture from "../fixtures/media-pipeline/callback-prepared.json";
 import { DEFAULT_TEST_TENANT_ID } from "./db";
 import { createTestDescription } from "./descriptions";
-import { captureWorld, deliver, manifest, rows, tenantRow, volume, writeSet, type CaptureWorld } from "./capture-world";
+import { captureWorld, currentDelivery, deliver, manifest, rows, tenantRow, volume, writeSet, type CaptureWorld } from "./capture-world";
 import { callbackHeaders, githubAppEnv, insertRow, withTokenExchange } from "./media-pipeline";
 import { handleChunkComplete, handleVolumeCallback } from "../../app/lib/pipeline/callback.server";
 import { chunkIdempotencyKey } from "../../app/lib/pipeline/callback-body";
 import { getPipelineSpecStore, pipelineKey } from "../../app/lib/pipeline/store.server";
 import { DEFAULT_RUN_CONFIG, type StartRunDeps } from "../../app/lib/pipeline/dispatch.server";
 import type { ManifestResolver } from "../../app/lib/pipeline/run-spec";
+import { publishedPagesStatement } from "../../app/lib/pages/published-pages.server";
 import type { Tenant, User } from "../../app/context";
 
 type Json = Record<string, any>;
@@ -232,6 +234,18 @@ export async function publication(world: ProcessingWorld, volumeId: string, stat
     manifest_sha256: "0".repeat(64), canonical_expect: "{}", claimed_at: now, copying_at: status === "claimed" ? null : now,
     published_at: status === "published" ? now : null, finished_at: status === "published" || status === "failed" ? now : null,
   });
+  return id;
+}
+
+/** Publishes the volume's last run with the page list it was made from; returns the publication's id. */
+export async function publishProcessed(world: ProcessingWorld, volumeId: string): Promise<string> {
+  world.clock.now += 1000;
+  await env.DB.prepare("UPDATE pipeline_publications SET superseded_at = ? WHERE pipeline_volume_id = ? AND status = 'published' AND superseded_at IS NULL").bind(world.clock.now, volumeId).run();
+  const id = await publication(world, volumeId, "published");
+  await env.DB.prepare("UPDATE pipeline_publications SET delivery_id = ? WHERE id = ?").bind(await currentDelivery(volumeId), id).run();
+  await drizzle(env.DB).batch([publishedPagesStatement(drizzle(env.DB), { tenantId: DEFAULT_TEST_TENANT_ID, pipelineVolumeId: volumeId, publicationId: id })]);
+  await env.DB.prepare("UPDATE pipeline_volumes SET state = 'published', held_by_run_id = NULL, reopened_at = NULL, reopened_from = NULL, reopened_before = NULL WHERE id = ?").bind(volumeId).run();
+  world.clock.now += 1000;
   return id;
 }
 

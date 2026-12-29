@@ -31,9 +31,9 @@
  * buttons (the review-run route checks the same people). A next step links
  * only to what exists. Assigning a reviewer goes to
  * the Capture QC queue, which assigns through the reviewer route.
- * Continuing a review opens the volume in the capture QC viewer. A
- * published volume
- * opens at its description. The steps after capture QC are in
+ * Continuing a review opens the volume in the capture QC viewer. The
+ * title of a registered volume links to the volume's own page, which is also
+ * the next step of a published one. The steps after capture QC are in
  * `components/capture/volume-actions.tsx`: processing a volume, checking
  * its pages, and publishing it. A steward of the federation, in a
  * workspace with the media pipeline, processes, restricts and publishes
@@ -53,6 +53,7 @@ import { tenantContext, userContext } from "../context";
 import { hasCapability, requireCapability } from "../lib/tenant";
 import { useFormatters } from "../lib/use-formatters";
 import { DRAWN_SCREEN_STATES, SCREEN_STATES, refusalKey, shortError, type ScreenState } from "../lib/capture/screens";
+import { volumeAddress } from "../lib/capture/volume-page";
 import type { CaptureVolumeReviewRow, CaptureVolumeRow } from "../lib/capture/screens.server";
 import { CaptureEmptyState, CapturePageHeader, CaptureStateBadge } from "../components/capture/capture-parts";
 import {
@@ -227,7 +228,13 @@ export default function CaptureVolumesPage({ loaderData }: Route.ComponentProps)
                           {/* A long code breaks here: a wider table would put the date under the held next step. */}
                           <span className="block min-w-28 wrap-anywhere">{v.referenceCode}</span>
                         </td>
-                        <td className="px-3 py-3 font-serif text-[15px] text-stone-700">{v.title}</td>
+                        <td className="px-3 py-3 font-serif text-[15px] text-stone-700">
+                          {v.volumeId ? (
+                            <Link to={volumeAddress(v.volumeId)} className="hover:text-indigo hover:underline">{v.title ?? v.referenceCode}</Link>
+                          ) : (
+                            v.title
+                          )}
+                        </td>
                         <td className="px-3 py-3">
                           <CaptureStateBadge state={v.state} rejected={v.rejected} />
                           <ProblemLine problem={v.problem} />
@@ -347,8 +354,8 @@ function NextStepCell({ row }: { row: CaptureVolumeRow }) {
         </Link>
       ) : null;
     case "open_volume":
-      return row.descriptionId ? (
-        <Link to={`/admin/descriptions/${row.descriptionId}`} className="font-semibold text-indigo hover:underline">
+      return row.volumeId ? (
+        <Link to={volumeAddress(row.volumeId)} className="font-semibold text-indigo hover:underline">
           {t("next.open_volume")}
         </Link>
       ) : null;

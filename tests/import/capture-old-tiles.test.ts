@@ -284,6 +284,8 @@ describe("the list", () => {
       w.db.exec(undo);
       expect(await reasons()).toBe("");
     }
+    w.db.exec("INSERT INTO pipeline_page_checks (id, tenant_id, pipeline_volume_id, run_id, origin, created_at) VALUES ('k', '" + T + "', 'pv', 'run-1', 'change', 1)");
+    expect(await reasons(), "changes marked on the published volume and not sent").toBe("");
     w.publication(4, "pv", null, null, { status: "claimed", run_volume_id: "rv-3" });
     expect(await reasons()).toBe("the volume is being published");
   });

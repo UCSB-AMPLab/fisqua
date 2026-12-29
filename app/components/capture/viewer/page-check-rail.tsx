@@ -14,6 +14,10 @@
  * which is shown above the form meanwhile, since another person may have
  * given it after this one began to write.
  *
+ * On a volume registered from a file (`fromFile`) a new capture is not
+ * offered, and a sentence says why. One asked for before stays in view,
+ * disabled, until another answer takes its place or it is removed.
+ *
  * Without `onAnswer` the answers are read-only, for a check that has
  * ended or belongs to another person. The answer given is then marked as
  * it was given, also where it has since changed whether the page's full
@@ -45,6 +49,7 @@ export interface PageDraft {
 
 export function PageCheckRail({
   page,
+  fromFile,
   busy,
   refused,
   draft,
@@ -53,6 +58,8 @@ export function PageCheckRail({
   onAnswer,
 }: {
   page: PageCheckPage;
+  /** The volume was registered from a file, so there is no scanner to ask for a new capture. */
+  fromFile: boolean;
   busy: boolean;
   /** The sentence of the last refusal. */
   refused: string | null;
@@ -68,7 +75,7 @@ export function PageCheckRail({
   const offered: PageAnswer = page.fullImage ? "crop_again" : "full_image";
   const other = given && (given.answer === "full_image" || given.answer === "crop_again") && given.answer !== offered ? given.answer : null;
   const edges = other === null ? [offered] : onAnswer ? [offered, other] : [other];
-  const answers: PageAnswer[] = ["fine", ...edges, "recapture", "defect"];
+  const answers: PageAnswer[] = ["fine", ...edges, ...(fromFile && given?.answer !== "recapture" ? [] : (["recapture"] as const)), "defect"];
   const flags = [...new Set(page.flags.map((c) => ((FLAG_CODES as readonly string[]).includes(c) ? c : "unknown")))];
   const needsNote = drafting === "defect" || reason === "other";
   const complete = (drafting === "defect" || reason !== "") && (!needsNote || note.trim() !== "");
@@ -89,13 +96,14 @@ export function PageCheckRail({
       ))}
       {answers.map((answer) => {
         const pressed = (onAnswer === null || drafting === null ? given?.answer : drafting) === answer;
-        const hint = HINTS[answer];
+        const withheld = fromFile && answer === "recapture";
+        const hint = withheld ? undefined : HINTS[answer];
         return (
           <button
             key={answer}
             type="button"
             aria-pressed={pressed}
-            disabled={busy || onAnswer === null}
+            disabled={busy || onAnswer === null || withheld}
             onClick={() => choose(answer)}
             className={`min-h-11 rounded-lg px-3.5 py-2.5 text-left font-semibold leading-snug text-indigo focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo disabled:cursor-not-allowed ${
               pressed ? "border-2 border-indigo bg-indigo-tint" : "border border-stone-300 bg-white hover:bg-stone-50 disabled:opacity-50"
@@ -106,6 +114,7 @@ export function PageCheckRail({
           </button>
         );
       })}
+      {fromFile && onAnswer ? <p className="leading-relaxed">{t("volume.refused.registered_from_file")}</p> : null}
       {drafting && given && onAnswer ? (
         <div data-saved="" className="rounded-lg bg-stone-50 p-3 text-[13px] leading-relaxed">
           <span className="block text-stone-600">{t("check.saved_answer")}</span>

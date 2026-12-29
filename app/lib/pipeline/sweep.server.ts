@@ -58,7 +58,7 @@
  *      included (`sweepPageChecks`), and 20 checked volumes at most made
  *      ready that lacked something when their check ended.
  *   7. Capture previews. One run at most is started to delete the
- *      previews of published volumes (`startPreviewCleanups`), where
+ *      previews that published volumes no longer need (`startPreviewCleanups`), where
  *      `previewCleanups` is given. A failure of 4, 5, 6 or 7 is logged
  *      only.
  *
@@ -186,7 +186,7 @@ export async function runPipelineSweep(deps: PipelineSweepDeps): Promise<Pipelin
     console.error(`pipeline sweep: page checks failed: ${err instanceof Error ? err.name : "error"}`);
   }
 
-  // 7. The previews of published volumes.
+  // 7. The previews that published volumes no longer need.
   let cleanupsStarted = 0;
   if (deps.previewCleanups) {
     try {

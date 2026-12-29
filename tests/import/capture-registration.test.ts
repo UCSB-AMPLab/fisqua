@@ -311,6 +311,10 @@ function database(): DatabaseSync {
     "CREATE TABLE pipeline_capture_requests (id TEXT PRIMARY KEY NOT NULL, tenant_id TEXT NOT NULL, pipeline_volume_id TEXT NOT NULL, " +
       "captua_record_id INTEGER NOT NULL, role TEXT NOT NULL, image_sha256 TEXT NOT NULL, state TEXT NOT NULL, closed_at INTEGER)",
   );
+  db.exec(
+    "CREATE TABLE capture_qc_prior_decisions (tenant_id TEXT NOT NULL, delivery_id TEXT NOT NULL, captua_record_id INTEGER NOT NULL, " +
+      "PRIMARY KEY (tenant_id, delivery_id, captua_record_id))",
+  );
   db.exec(migration("0092_pipeline_page_sha256.sql"));
   db.exec(migration("0093_capture_link.sql"));
   db.exec(migration("0094_capture_qc.sql"));
@@ -1134,9 +1138,10 @@ describe("the registration SQL", () => {
     // its images; the received one: update and delete in place of the row,
     // the six that carry a retake's unchanged approvals, the four that
     // withdraw the replaced delivery's capture QC review and delete its
-    // drafts and unsent requests, and the one that closes the new captures
-    // asked for before publication.
-    expect(statements.length).toBe(5 + 6 + 6 + 4 + 1);
+    // drafts and unsent requests, the one that closes the new captures
+    // asked for before publication, and the one that removes the decisions
+    // kept for the replaced delivery.
+    expect(statements.length).toBe(5 + 6 + 6 + 4 + 1 + 1);
     for (const sql of statements) {
       const refs = (sql.match(TABLE_REFS) ?? []).length;
       expect(tenantPredicates(sql, FAKE_TENANT_ID), sql).toBeGreaterThanOrEqual(refs);

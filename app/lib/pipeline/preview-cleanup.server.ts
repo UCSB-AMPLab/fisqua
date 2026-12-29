@@ -1,11 +1,13 @@
 /**
  * Media Pipeline — Deleting Capture Previews
  *
- * This module deals with the capture previews of a volume that has been
- * published. They are the tiles a review run made of each delivery's
- * images as captured, for capture QC and for the page check, and nothing
- * reads them once the volume is public. The runner deletes them in a run
- * of kind `review_purge`, recorded in `capture_preview_cleanups` and not
+ * This module deals with the capture previews that a published volume no
+ * longer needs. They are the tiles a review run made of each delivery's
+ * images as captured, for capture QC and for the page check. Those of the
+ * current delivery are kept while the volume is published, since its page
+ * shows each original beside the page made from it; those of the
+ * deliveries it replaced are read by nothing. The runner deletes them in a
+ * run of kind `review_purge`, recorded in `capture_preview_cleanups` and not
  * in the run ledger: it holds no volume and moves none.
  *
  *   - `startPreviewCleanups` is the sweep's step. It closes the clean-up
@@ -13,8 +15,8 @@
  *     each for up to `CLEANUP_VOLUMES` volumes of one workspace, oldest
  *     first, and no more than can be deleted while a signed address
  *     lasts. A run that was not started is not counted among them. A volume is taken when it is published, has no unfinished
- *     page check, is in no open clean-up run, and has previews that have
- *     not been deleted and that no review run can still be writing. A
+ *     page check, is in no open clean-up run, and has previews of a
+ *     replaced delivery that have not been deleted and that no review run can still be writing. A
  *     prefix is tried in `CLEANUP_ATTEMPTS` runs at most; a run GitHub
  *     refused to start is not counted. The volumes are checked again in
  *     the statement that records the run, so one reopened since it was
@@ -100,10 +102,11 @@ interface CleanupVolume {
  */
 const cleanableSql = (tenantId: SQL, now: number) => sql`v.state = 'published'
   AND NOT EXISTS (SELECT 1 FROM pipeline_page_checks c WHERE c.tenant_id = ${tenantId} AND c.pipeline_volume_id = v.id
-    AND c.finished_at IS NULL AND c.superseded_at IS NULL)
+    AND c.origin = 'run' AND c.finished_at IS NULL AND c.superseded_at IS NULL)
   AND NOT EXISTS (SELECT 1 FROM capture_preview_cleanups k JOIN json_each(k.volumes) kv ON json_extract(kv.value, '$.id') = v.id
     WHERE k.tenant_id = ${tenantId} AND k.token_revoked_at IS NULL AND k.token_expires_at > ${now})
-  AND EXISTS (SELECT 1 FROM capture_review_runs q WHERE q.tenant_id = ${tenantId} AND q.pipeline_volume_id = v.id
+  AND EXISTS (SELECT 1 FROM capture_review_runs q JOIN capture_deliveries d ON d.tenant_id = ${tenantId} AND d.id = q.delivery_id AND d.state = 'superseded'
+    WHERE q.tenant_id = ${tenantId} AND q.pipeline_volume_id = v.id
     AND q.purge_status IS NOT 'purged' AND q.purge_attempts < ${CLEANUP_ATTEMPTS})
   AND NOT EXISTS (SELECT 1 FROM capture_review_runs q JOIN pipeline_runs r ON r.id = q.run_id AND r.tenant_id = q.tenant_id
     WHERE q.tenant_id = ${tenantId} AND q.pipeline_volume_id = v.id AND r.token_revoked_at IS NULL AND r.token_expires_at > ${now})`;

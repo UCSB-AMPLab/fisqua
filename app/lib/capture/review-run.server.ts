@@ -285,6 +285,12 @@ export function scriptVersionAtLeast(version: string, from: readonly [number, nu
   return true;
 }
 
+/** Whether `version` is a later version than `than`; false when either has another form than `vX.Y.Z`. */
+export function scriptVersionAfter(version: string, than: string): boolean {
+  const m = /^v(\d+)\.(\d+)\.(\d+)$/.exec(than.trim());
+  return m !== null && scriptVersionAtLeast(version, [Number(m[1]), Number(m[2]), Number(m[3]) + 1]);
+}
+
 async function sha256Hex(text: string): Promise<string> {
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)));
   return Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("");

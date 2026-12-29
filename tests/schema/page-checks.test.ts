@@ -24,7 +24,7 @@
 import { describe, it, expect, afterEach, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
 import { migrationBatch, migrationNames } from "../helpers/migration-file";
-import { PAGE_CHECKS_DDL } from "../helpers/db";
+import { PAGE_CHECK_ORIGIN_COLUMN, PAGE_CHECKS_DDL } from "../helpers/db";
 import { seedPipelineRun } from "../helpers/media-pipeline";
 import {
   CAPTURE_QC_REASONS,
@@ -116,7 +116,7 @@ describe("migration 0164 under D1", () => {
   it("creates the tables and indexes as the test mirror has them", async () => {
     for (const ddl of PAGE_CHECKS_DDL) {
       const name = /^CREATE (?:TABLE|UNIQUE INDEX|INDEX) IF NOT EXISTS (\w+)/.exec(ddl)![1];
-      expect(norm((await objectSql(name))!), name).toBe(norm(ddl));
+      expect(norm((await objectSql(name))!), name).toBe(norm(ddl.replace(`, ${PAGE_CHECK_ORIGIN_COLUMN}`, "")));
     }
   });
 

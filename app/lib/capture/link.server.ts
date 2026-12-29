@@ -243,7 +243,7 @@ import {
 import { composeCloseReplacedReview } from "./qc-task-close";
 import { buildCarryForwardStatements } from "./carry.server";
 import { publishedOpeningProblems, replacedVolume } from "./published-openings";
-import { openingAskedSql, ranSinceOpenSql, requestsMetSql } from "./reopen.server";
+import { openingAskedSql, priorsUsedSql, ranSinceOpenSql, requestsMetSql } from "./reopen.server";
 import { readLatestReviewRuns } from "./review-run.server";
 import { MastersListError, mastersListTarget, scanMasters } from "./masters.server";
 import {
@@ -1193,6 +1193,7 @@ export function buildRegistrationStatements(
       }),
       // The new captures asked for before publication that this delivery brings.
       rawBatchItem(db, requestsMetSql({ tenantId: t, volumeId, deliveryId: w.manifestId, writeId, now })),
+      rawBatchItem(db, priorsUsedSql({ tenantId: t, volumeId, deliveryId: w.manifestId, writeId })),
     );
   }
   return out;

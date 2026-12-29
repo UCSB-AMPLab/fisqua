@@ -31,7 +31,8 @@
  *     came of it: only while no delivery has been registered and no run
  *     created since, no other request sent on the volume's delivery is
  *     still at stage `sent`, no new capture asked for before publication
- *     is still open, and capture QC has asked for nothing else on
+ *     is still open, no change sent on the published volume waits for a
+ *     new run (`toProcessAgainSql`), and capture QC has asked for nothing else on
  *     it, neither a missing opening nor a retake of an opening. A volume
  *     goes back to `published` only if it has a publication standing,
  *     with the pages and the rotations that one was made from, where
@@ -121,6 +122,18 @@ export function reopenStatements(
   return [rawBatchItem(db, reopenSql(args))];
 }
 
+/**
+ * Whether changes sent since `since` on the volume, while it was
+ * published, are met only by a new run: a page to be cropped again or
+ * kept whole, or the volume to be processed again. Either argument may
+ * be a column.
+ */
+export function toProcessAgainSql(tenantId: string | SQL, volumeId: string | SQL, since: SQL): SQL {
+  return sql`EXISTS (SELECT 1 FROM pipeline_page_checks c WHERE c.tenant_id = ${tenantId} AND c.pipeline_volume_id = ${volumeId}
+    AND c.origin = 'change' AND c.finished_at >= ${since}
+    AND (c.outcome = 'process_again' OR EXISTS (SELECT 1 FROM pipeline_page_answers a WHERE a.check_id = c.id AND a.answer IN ('full_image','crop_again'))))`;
+}
+
 /** A reopening has the Worker's time and a unit's read the database's; a read this close before it counts as after it. */
 const CLOCK_MARGIN_MS = 5 * 60_000;
 
@@ -156,6 +169,7 @@ export function undoReopenStatements(
             WHERE q.tenant_id = ${t} AND qd.pipeline_volume_id = ${v} AND qd.state = 'registered'
               AND q.stage = 'sent' AND q.state IN ('open', 'withdrawn'))
           AND NOT EXISTS (SELECT 1 FROM pipeline_capture_requests pr WHERE pr.tenant_id = ${t} AND pr.pipeline_volume_id = ${v} AND pr.state = 'open')
+          AND NOT ${toProcessAgainSql(t, sql.raw("pipeline_volumes.id"), sql.raw("pipeline_volumes.reopened_at"))}
           AND NOT EXISTS (SELECT 1 FROM capture_deliveries cd WHERE cd.tenant_id = ${t} AND cd.pipeline_volume_id = ${v} AND cd.state = 'registered'
             AND (EXISTS (SELECT 1 FROM capture_qc_requests cq WHERE cq.tenant_id = ${t} AND cq.delivery_id = cd.id AND cq.sent_at IS NOT NULL)
               OR EXISTS (SELECT 1 FROM capture_qc_sets cs WHERE cs.tenant_id = ${t} AND cs.delivery_id = cd.id AND cs.rejected_count > 0)))
@@ -177,6 +191,20 @@ export function requestsMetSql(a: { tenantId: string; volumeId: string; delivery
         WHERE mi.tenant_id = ${a.tenantId} AND mi.delivery_id = ${a.deliveryId} AND md.state = 'registered' AND md.write_id = ${a.writeId}
           AND mi.captua_record_id = pipeline_capture_requests.captua_record_id AND mi.role = pipeline_capture_requests.role
           AND mi.capture_sha256 <> pipeline_capture_requests.image_sha256)`;
+}
+
+/**
+ * The statement that removes the earlier decisions kept for the openings
+ * of the volume's former deliveries (`capture_qc_prior_decisions`), once
+ * the delivery just written has replaced them: no withdrawal puts a
+ * decision back on a delivery that is no longer the current one.
+ */
+export function priorsUsedSql(a: { tenantId: string; volumeId: string; deliveryId: string; writeId: string }): SQL {
+  return sql`DELETE FROM capture_qc_prior_decisions
+    WHERE tenant_id = ${a.tenantId} AND delivery_id IN (SELECT pd.id FROM capture_deliveries pd
+        WHERE pd.tenant_id = ${a.tenantId} AND pd.pipeline_volume_id = ${a.volumeId} AND pd.state = 'superseded')
+      AND EXISTS (SELECT 1 FROM capture_deliveries nd WHERE nd.tenant_id = ${a.tenantId} AND nd.id = ${a.deliveryId}
+        AND nd.state = 'registered' AND nd.write_id = ${a.writeId})`;
 }
 
 // @version v0.12.0
