@@ -1403,6 +1403,74 @@ describe("the tick's share of starts", () => {
   });
 });
 
+describe("records whose reference codes changed", () => {
+  const OTHER = "co-ahr-not-t010";
+  const recode = (id: string, code: string) => env.DB.prepare("UPDATE descriptions SET reference_code = ? WHERE id = ?").bind(code, id).run();
+  const describedBy = async (volume: string) =>
+    (await first<{ description_id: string }>("SELECT description_id FROM pipeline_volumes WHERE id = ?", volume)).description_id;
+
+  it("after an exchange of codes, each delivery adds a version to its own record's object", async () => {
+    const otherVolumeId = await otherVolume(OTHER);
+    const other = await describedBy(otherVolumeId);
+    await deliver([{ record: 1, name: "a1" }]);
+    await deliver([{ record: 1, name: "b1" }], { volume: otherVolumeId, code: OTHER });
+    expect((await runPreservationIntakeTick(deps())).started).toBe(2);
+    for (const run of await runs()) {
+      const spec = await specOf(run.id);
+      expect((await post(spec, reportFor(spec))).status).toBe(200);
+    }
+    const before = await all<{ description_id: string; ocfl_id: string }>("SELECT description_id, ocfl_id FROM preservation_objects ORDER BY ocfl_id");
+    expect(before).toEqual([{ description_id: descriptionId, ocfl_id: OCFL_ID }, { description_id: other, ocfl_id: `co-ahr/${OTHER}` }]);
+
+    await recode(descriptionId, "exchange");
+    await recode(other, CODE);
+    await recode(descriptionId, OTHER);
+    clock += 60_000;
+    await deliver([{ record: 1, name: "a2", take: "retake" }]);
+    expect((await runPreservationIntakeTick(deps())).started).toBe(1);
+    const v2 = await specOf((await runs()).at(-1)!.id);
+    expect(v2.volumes[0].object).toMatchObject({ id: OCFL_ID, reference_code: CODE, version: "v2" });
+    expect((await post(v2, reportFor(v2))).status).toBe(200);
+    expect(await all("SELECT description_id, ocfl_id, reference_code, head_version FROM preservation_objects ORDER BY ocfl_id")).toEqual([
+      { description_id: descriptionId, ocfl_id: OCFL_ID, reference_code: CODE, head_version: 2 },
+      { description_id: other, ocfl_id: `co-ahr/${OTHER}`, reference_code: OTHER, head_version: 1 },
+    ]);
+  });
+
+  it("refuses a record without an object whose code belongs to another record's object", async () => {
+    await deliver([{ record: 1, name: "a1" }]);
+    await runPreservationIntakeTick(deps());
+    const v1 = await specOf((await runs())[0].id);
+    await post(v1, reportFor(v1));
+    await recode(descriptionId, "co-ahr-not-t011");
+    await env.DB.prepare("UPDATE pipeline_volumes SET reference_code = 'co-ahr-not-t011' WHERE description_id = ?").bind(descriptionId).run();
+    clock += 60_000;
+    const later = await otherVolume(CODE);
+    await deliver([{ record: 1, name: "b1" }], { volume: later, code: CODE });
+    expect(await runPreservationIntakeTick(deps())).toMatchObject({ started: 0, declined: 1 });
+    expect(await first("SELECT preservation_considered_reason FROM capture_deliveries WHERE pipeline_volume_id = ?", later))
+      .toEqual({ preservation_considered_reason: "object_id_taken" });
+    expect(await all("SELECT head_version FROM preservation_objects")).toEqual([{ head_version: 1 }]);
+  });
+
+  it("links a new object to its record when the code changes while the runner works", async () => {
+    await deliver([{ record: 1, name: "a1" }]);
+    await runPreservationIntakeTick(deps());
+    const v1 = await specOf((await runs())[0].id);
+    await recode(descriptionId, "co-ahr-not-t011");
+    expect((await post(v1, reportFor(v1))).status).toBe(200);
+    expect(await all("SELECT description_id, reference_code FROM preservation_objects")).toEqual([{ description_id: descriptionId, reference_code: CODE }]);
+  });
+
+  it("claims nothing when the codes are exchanged between the read and the claim", async () => {
+    await registeredObject();
+    await deliver([{ record: 1, name: "a1" }]);
+    const DB = beforeClaimD1(async () => { await recode(descriptionId, OTHER); });
+    expect((await runPreservationIntakeTick({ ...deps(), db: drizzle(DB) as any })).started).toBe(0);
+    expect(await count("pipeline_runs")).toBe(0);
+  });
+});
+
 describe("two exact codes that strip to one object id", () => {
   it("refuses the second with object_id_taken, and never merges it into the first's object", async () => {
     const firstVolume = await otherVolume("Libro \u00d1");

@@ -323,6 +323,13 @@ describe("the preserve_volume spec", () => {
       .toEqual({ refused: "second_copy_root_namespace_invalid" });
   });
 
+  it("names the object by the code it is registered under when the description's has changed since", async () => {
+    const volume = entryOf(await specOf({ registeredCode: "co-ahr-not-t010", version: 2 }));
+    expect(volume.object).toMatchObject({ id: "co-ahr/co-ahr-not-t010", reference_code: "co-ahr-not-t010", version: "v2" });
+    expect(volume.unit.reference_code).toBe("co-ahr-not-t010");
+    expect(volume.second_copy!.path).toBe("Test Root/co-ahr/co-ahr-not-t010/");
+  });
+
   it("refuses a code that names no object, and a releaser it does not know", async () => {
     expect(await intakeSpecFor(specInput({ description: { referenceCode: "co-AHR-x", title: null, dateExpression: null } }))).toMatchObject({
       refused: "object_id_unavailable",
@@ -435,7 +442,9 @@ describe("registering a report", () => {
       { location_type: "b2", locator: "test-preservation/co-ahr/co-ahr-not-t009/", role: "canonical", head_version_seen: 1 },
       { location_type: "dropbox", locator: "Test Root/co-ahr/co-ahr-not-t009/", role: "offsite", head_version_seen: 1 },
     ]);
-    const head = await readObjectHead(db(), DEFAULT_TEST_FEDERATION_ID, DEFAULT_TEST_TENANT_ID, "co-ahr-not-t009");
+    const head = await readObjectHead(db(), DEFAULT_TEST_FEDERATION_ID, DEFAULT_TEST_TENANT_ID, {
+      id: "no-such-description", referenceCode: "co-ahr-not-t009",
+    });
     expect(head).toMatchObject({
       ocflId: "co-ahr/co-ahr-not-t009", head: 1, mastersSetSha256: await mastersSetSha256(entryOf(spec).masters.files),
       statesSetSha256: await statesSetSha256(entryOf(spec).masters.files),

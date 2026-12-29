@@ -55,8 +55,10 @@
  * object (`object_id_unavailable`, `preserveObjectId`, with the country
  * from the repository's country code, `COL` as `co` and `USA` as `us`,
  * any other refusing, and the archive from the workspace's slug). The
- * unit is the volume's description's reference code exactly as written,
- * of kind `volume`, with the description's title and date expression.
+ * unit is the volume's description's reference code exactly as written
+ * (or, once the description has an object, the code the object is
+ * registered under, which a later change of the description's code leaves
+ * as it is, like the OCFL id made from it), of kind `volume`, with the description's title and date expression.
  * The object's version is the one after the registry's head (`v1` for an
  * object the registry does not hold). The version's message is
  * `Captures of <code> from delivery <delivery>`, or, for a round whose
@@ -154,10 +156,16 @@
  * correction. Only a lost claim leaves a delivery to be taken again as
  * it is. A head registered from an inventory records no states set, so a
  * delivery after it always gets the next version. The registry decides
- * the object: one registered for the volume's code under another OCFL id
- * (`object_id_differs`), an OCFL id registered for another workspace or
- * code (`object_id_taken`) and a withdrawn object (`object_withdrawn`)
- * refuse the delivery, as refusals of its own. A refusal that holds for
+ * the object: the one linked to the volume's description, whatever code
+ * it is registered under, and only when none is linked the one registered
+ * for the description's code that is linked to no description. Codes can
+ * be exchanged between records, so an object of the same code that is
+ * linked to another description holds that record's photographs and is
+ * never written to. An object under another OCFL id than its code gives
+ * (`object_id_differs`), an OCFL id or a code registered for another
+ * workspace, code or description (`object_id_taken`) and a withdrawn
+ * object (`object_withdrawn`) refuse the delivery, as refusals of its
+ * own. A refusal that holds for
  * the federation (no destination, a spec the checks refuse elsewhere
  * than in the volume entry's masters or object) leaves the federation out
  * of the rest of the tick, and records nothing.
@@ -169,7 +177,8 @@
  * unconsidered at its revision, no intake run of the volume open, no full
  * run of the delivery having reported a version at that revision, its
  * attempts and retry gap allowing another run, and the registry's head
- * being still the one read (or still no object of that id or code), and
+ * being still the one read and still the description's (or still no
+ * object of that description, id or code), and
  * the delivery's capture QC set still at the revision its decisions were
  * read at (`readIntakeRows` reads the revision first), and the
  * federation's second copy type, root and namespace still the ones the
@@ -365,8 +374,8 @@
  * Registration. On `done` and `second_copy_failed` of a full run: for
  * v1, the object, with the registration command's id (`registryId` in
  * `scripts/lib/preservation-cli/register.ts`), the volume's description
- * when it has the object's code in its workspace and no other object is
- * linked to it, head 1 and the report's inventory SHA-256; for a later
+ * when it is in the object's workspace and no other object is linked to
+ * it (its code may have changed while the runner ran), head 1 and the report's inventory SHA-256; for a later
  * version, the object's head and inventory SHA-256 moved, only from the
  * version before it, and a description given to an object that has none
  * as for v1. Then the version (the inventory's `created`, message and
@@ -721,6 +730,8 @@ export interface IntakeSpecInput {
   tenant: { id: string; slug: string };
   volume: { mastersEndpoint: string; mastersBucket: string };
   description: { referenceCode: string; title: string | null; dateExpression: string | null };
+  /** The code the description's object is registered under, when it has one; otherwise the description's own names the object. */
+  registeredCode?: string | null;
   repositoryCountryCode: string | null;
   files: PreserveVolumeFile[];
   /** The version the run writes: one after the registry's head. */
@@ -773,7 +784,7 @@ export async function intakeSpecFor(i: IntakeSpecInput): Promise<PreserveVolumeS
   const second = secondCopySettingsOf(f);
   if (second !== null && "refused" in second) return second;
   if (i.releasedBy === null || i.releasedBy.trim() === "") return { refused: "released_by_unknown" };
-  const code = i.description.referenceCode;
+  const code = i.registeredCode ?? i.description.referenceCode;
   const country = i.repositoryCountryCode === null ? null : COUNTRY_SEGMENTS[i.repositoryCountryCode.toUpperCase()] ?? null;
   const named = await preserveObjectId(code, { country, archive: i.tenant.slug });
   if (named === null) return { refused: "object_id_unavailable", detail: { reference_code: code } };
@@ -1273,9 +1284,8 @@ export async function buildRegistrationStatements(
   const runDetail = { run_id: w.runId };
   const extra = w.guard === undefined ? sql`` : sql` AND ${w.guard}`;
   const statements: BatchItem<"sqlite">[] = [];
-  // The volume's description, when it has the object's code in its workspace and no other object is linked to it.
+  // The volume's description, when it is in the workspace and no other object is linked to it.
   const description = sql`(SELECT d.id FROM descriptions d WHERE d.id = ${e.description_id} AND d.tenant_id = ${tenant}
-    AND d.reference_code = ${e.reference_code}
     AND NOT EXISTS (SELECT 1 FROM preservation_objects x WHERE x.description_id = d.id AND x.tenant_id = ${tenant}))`;
   const linkDescription = (guard: SQL) =>
     rawBatchItem(
@@ -1592,8 +1602,10 @@ async function wrote(db: DrizzleD1Database<any>, ids: RegistrationIds, n: number
 }
 
 /**
- * The registry's object of the workspace's reference code: its id, OCFL
- * id, head and state, and the master and states sets the head version's
+ * The registry's object of a description: the one linked to it, or, when
+ * none is, the one registered in the workspace for its reference code
+ * that is linked to no description. Its id, OCFL id, registered code,
+ * head and state, and the master and states sets the head version's
  * `version-added` event records (null when no intake recorded them); null
  * when the registry holds none.
  */
@@ -1601,14 +1613,18 @@ export async function readObjectHead(
   db: DrizzleD1Database<any>,
   federationId: string,
   tenantId: string,
-  referenceCode: string,
-): Promise<{ id: string; ocflId: string; head: number; state: string; mastersSetSha256: string | null; statesSetSha256: string | null } | null> {
-  const row = await db.get<{ id: string; ocflId: string; head: number; state: string; detail: string | null }>(
-    sql`SELECT o.id AS id, o.ocfl_id AS ocflId, o.head_version AS head, o.state AS state,
+  description: { id: string; referenceCode: string },
+): Promise<{ id: string; ocflId: string; referenceCode: string; head: number; state: string; mastersSetSha256: string | null; statesSetSha256: string | null } | null> {
+  const row = await db.get<{ id: string; ocflId: string; referenceCode: string; head: number; state: string; detail: string | null }>(
+    sql`SELECT o.id AS id, o.ocfl_id AS ocflId, o.reference_code AS referenceCode, o.head_version AS head, o.state AS state,
         (SELECT e.detail FROM preservation_events e WHERE e.object_id = o.id AND e.kind = 'version-added'
           AND e.version = o.head_version ORDER BY e.recorded_at DESC LIMIT 1) AS detail
       FROM preservation_objects o
-      WHERE o.federation_id = ${federationId} AND o.tenant_id = ${tenantId} AND o.reference_code = ${referenceCode}`,
+      WHERE o.id = COALESCE(
+        (SELECT x.id FROM preservation_objects x WHERE x.description_id = ${description.id} AND x.tenant_id = ${tenantId}
+          AND x.federation_id = ${federationId}),
+        (SELECT x.id FROM preservation_objects x WHERE x.federation_id = ${federationId} AND x.tenant_id = ${tenantId}
+          AND x.reference_code = ${description.referenceCode} AND x.description_id IS NULL))`,
   );
   if (!row) return null;
   let detail: Record<string, unknown> = {};
@@ -1619,7 +1635,7 @@ export async function readObjectHead(
   }
   const text = (v: unknown) => (typeof v === "string" ? v : null);
   return {
-    id: row.id, ocflId: row.ocflId, head: Number(row.head), state: row.state,
+    id: row.id, ocflId: row.ocflId, referenceCode: row.referenceCode, head: Number(row.head), state: row.state,
     mastersSetSha256: text(detail.masters_set_sha256), statesSetSha256: text(detail.states_set_sha256),
   };
 }
@@ -2136,16 +2152,19 @@ async function readContext(db: DrizzleD1Database<any>, tenantId: string, volumeI
   };
 }
 
-/** The federation's object of an OCFL id, with its workspace and code, or null. */
-async function readObjectById(
+/** An object of the federation that already has an OCFL id, or a workspace's code, or null. */
+async function readObjectNamed(
   db: DrizzleD1Database<any>,
   federationId: string,
+  tenantId: string,
   ocflId: string,
+  referenceCode: string,
 ): Promise<{ id: string; tenantId: string; referenceCode: string } | null> {
   return (
     (await db.get<{ id: string; tenantId: string; referenceCode: string }>(
       sql`SELECT id, tenant_id AS tenantId, reference_code AS referenceCode FROM preservation_objects
-        WHERE federation_id = ${federationId} AND ocfl_id = ${ocflId}`,
+        WHERE federation_id = ${federationId} AND (ocfl_id = ${ocflId} OR (tenant_id = ${tenantId} AND reference_code = ${referenceCode}))
+        LIMIT 1`,
     )) ?? null
   );
 }
@@ -2183,9 +2202,10 @@ export async function startIntakeRun(deps: IntakeDeps, settings: DispatchSetting
   const set = await mastersSetSha256(masters.files);
   const states = await statesSetSha256(masters.files);
 
-  // The registry decides the version: one after the head of the code's object.
+  // The registry decides the version: one after the head of the description's object.
   const code = ctx.description.referenceCode;
-  const head = await readObjectHead(db, ctx.federation.id, c.tenantId, code);
+  const descriptionId = ctx.volume.descriptionId;
+  const head = await readObjectHead(db, ctx.federation.id, c.tenantId, { id: descriptionId, referenceCode: code });
   if (head?.state === "withdrawn") return decline("object_withdrawn", { object: head.ocflId });
   if (head && head.statesSetSha256 === states) return decline("unchanged", { object: head.ocflId, version: head.head });
   const correction = head !== null && head.mastersSetSha256 === set;
@@ -2211,6 +2231,7 @@ export async function startIntakeRun(deps: IntakeDeps, settings: DispatchSetting
     tenant: ctx.tenant,
     volume: ctx.volume,
     description: ctx.description,
+    registeredCode: head?.referenceCode ?? null,
     repositoryCountryCode: ctx.repositoryCountryCode,
     files: masters.files,
     version,
@@ -2230,16 +2251,19 @@ export async function startIntakeRun(deps: IntakeDeps, settings: DispatchSetting
   }
   const ocflId = spec.volumes[0].object.id;
   if (head && head.ocflId !== ocflId) return decline("object_id_differs", { registered: head.ocflId, computed: ocflId });
-  const byId = head ? null : await readObjectById(db, ctx.federation.id, ocflId);
+  const byId = head ? null : await readObjectNamed(db, ctx.federation.id, c.tenantId, ocflId, code);
   if (byId) return decline("object_id_taken", { object: ocflId });
   const expect = expectationOf(spec, { descriptionId: ctx.volume.descriptionId, mastersSet: set, statesSet: states, deliveryId: c.deliveryId });
   const specJson = JSON.stringify(spec);
   const specSha256 = await sha256Hex(specJson);
 
   // The claim.
+  const linked = sql`EXISTS (SELECT 1 FROM preservation_objects WHERE description_id = ${descriptionId} AND tenant_id = ${c.tenantId})`;
+  const codeStands = sql`EXISTS (SELECT 1 FROM descriptions WHERE id = ${descriptionId} AND tenant_id = ${c.tenantId} AND reference_code = ${code})`;
   const headGuard = head
-    ? sql`EXISTS (SELECT 1 FROM preservation_objects WHERE id = ${head.id} AND head_version = ${head.head} AND state = 'active')`
-    : sql`NOT EXISTS (SELECT 1 FROM preservation_objects WHERE federation_id = ${ctx.federation.id} AND ocfl_id = ${ocflId})
+    ? sql`EXISTS (SELECT 1 FROM preservation_objects WHERE id = ${head.id} AND head_version = ${head.head} AND state = 'active'
+        AND (description_id = ${descriptionId} OR (description_id IS NULL AND NOT ${linked} AND ${codeStands})))`
+    : sql`NOT ${linked} AND ${codeStands} AND NOT EXISTS (SELECT 1 FROM preservation_objects WHERE federation_id = ${ctx.federation.id} AND ocfl_id = ${ocflId})
         AND NOT EXISTS (SELECT 1 FROM preservation_objects WHERE federation_id = ${ctx.federation.id} AND tenant_id = ${c.tenantId}
           AND reference_code = ${code})`;
   const guard = sql`EXISTS (SELECT 1 FROM pipeline_volumes WHERE tenant_id = ${c.tenantId} AND id = ${c.volumeId} AND NOT ${captureQcPendingSql()})
