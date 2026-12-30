@@ -8,14 +8,14 @@
  * `project_volumes` row; the same manifest in a second project shares
  * the volume and writes no page; a code with no description, another
  * manifest for a described volume, and a second add to one project are
- * refused; and two adds of one description at once end with one volume
+ * refused; a fragment on the address is neither stored nor compared; and two adds of one description at once end with one volume
  * held by both projects. There is no separate switch: wherever the
  * route is reachable (the work system on), it shares and
  * refuses; where it is off, the route is not found.
  *
  * Every value here is a test value.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from "vitest";
 import { env } from "cloudflare:test";
@@ -106,6 +106,18 @@ describe("addVolumeToProject", () => {
     await addVolumeToProject(db, args());
     expect(await addVolumeToProject(db, { ...args(), projectId: pB, manifest: { ...manifest, manifestUrl: OTHER_URL } })).toEqual({ ok: false, reason: "other_manifest" });
     expect(await count("project_volumes")).toBe(1);
+  });
+
+  it("stores the address without its fragment, and shares the volume with an address that has one", async () => {
+    const stored = async () => (await env.DB.prepare("SELECT manifest_url FROM volumes").all()).results.map((r) => r.manifest_url);
+    const withFragment = { ...manifest, manifestUrl: `${URL_A}#page=1` };
+    expect(await addVolumeToProject(db, { ...args(), manifest: withFragment })).toMatchObject({ ok: true, shared: false });
+    expect(await stored()).toEqual([URL_A]);
+    expect(await addVolumeToProject(db, { ...args(), projectId: pB, manifest: withFragment })).toMatchObject({ ok: true, shared: true });
+    // One stored with its fragment before.
+    await env.DB.prepare("UPDATE volumes SET manifest_url = manifest_url || '#page=1'").run();
+    const pC = await seedProject(u);
+    expect(await addVolumeToProject(db, { ...args(), projectId: pC })).toMatchObject({ ok: true, shared: true });
   });
 
   it("adding a volume to a project that holds it is refused", async () => {
@@ -211,4 +223,4 @@ describe("the add-volumes action", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.12.0

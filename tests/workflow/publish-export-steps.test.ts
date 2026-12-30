@@ -14,7 +14,8 @@
  *
  * A run over a fonds of digitised descriptions, with every step run
  * for real, takes the fonds' four steps (descriptions, children, EAD3,
- * Dublin Core) and the index, so `steps_completed` reaches the
+ * Dublin Core), the index and the description links file, so
+ * `steps_completed` reaches the
  * `total_steps` that `countPublishSteps` gives. It takes no METS step,
  * records no METS count and never reads a METS bucket from the
  * environment: the site's engine writes the METS files.
@@ -36,7 +37,7 @@
  * overloaded, a later attempt marks the run failed, so the row does not
  * stay `running` and block the next publish.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll } from "vitest";
 import { env } from "cloudflare:test";
@@ -263,7 +264,7 @@ describe("publish workflow without METS", () => {
       authoritiesEnabled: false,
     };
     const totalSteps = countPublishSteps(config);
-    expect(totalSteps).toBe(5);
+    expect(totalSteps).toBe(6);
     const exportId = "33333333-3333-4333-8333-cccccccccccc";
     await db.insert(schema.exportRuns).values({
       id: exportId, triggeredBy: userId, tenantId: tenant.id, status: "running",
@@ -336,10 +337,10 @@ describe("publish workflow walks only the current plan", () => {
       });
     }
     const selectedTypes = ["descriptions", "entities"];
-    // Counted with the capability: eleven steps, the length the plan
-    // with METS steps had without it.
+    // Counted with the capability: twelve steps, the length the plan
+    // with METS steps has without it.
     const totalSteps = countPublishSteps({ selectedFonds: fonds, selectedTypes, authoritiesEnabled: true });
-    expect(totalSteps).toBe(11);
+    expect(totalSteps).toBe(12);
     const exportId = "33333333-3333-4333-8333-eeeeeeeeeeee";
     await db.insert(schema.exportRuns).values({
       id: exportId, triggeredBy: userId, tenantId, status: "pending",
@@ -387,4 +388,4 @@ describe("publish workflow walks only the current plan", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.12.0

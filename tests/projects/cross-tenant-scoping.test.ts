@@ -23,7 +23,7 @@
  *    that lives only in the loader protects nothing, since loaders and
  *    actions are separately reachable.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -39,6 +39,8 @@ import {
 } from "../helpers/db";
 import { createTestUser } from "../helpers/auth";
 import { backfillProjectVolumes } from "../helpers/project-volumes";
+import { seedTaskRow } from "../helpers/task-envelope";
+import { openTaskFor } from "../../app/lib/tasks/subject-task.server";
 import { makeTenantContext, makeUserContext } from "../helpers/context";
 import { tenantContext, userContext, type User } from "../../app/context";
 import { requireProjectRole } from "../../app/lib/permissions.server";
@@ -47,7 +49,7 @@ import { i18nextMiddleware } from "../../app/middleware/i18next";
 // Warm the route-module graph at file load so the in-test dynamic
 // imports resolve from cache rather than paying a cold module-runner
 // cost inside a timed test body.
-import "../../app/routes/_auth.projects.$id.overview";
+import "../../app/routes/_auth.projects.$id.pendientes";
 import "../../app/routes/_auth.projects.$id.members";
 import "../../app/routes/_auth.projects.$id.volumes";
 import "../../app/routes/api.workflow";
@@ -174,7 +176,7 @@ async function seedTwoTenants() {
       id: "pm-cat-a",
       projectId: PROJECT_A,
       userId: cataloguerA.id,
-      role: "cataloguer",
+      role: "member",
       createdAt: now,
     },
     {
@@ -188,7 +190,7 @@ async function seedTwoTenants() {
       id: "pm-grant-a",
       projectId: PROJECT_A,
       userId: grantHolder.id,
-      role: "cataloguer",
+      role: "member",
       createdAt: now,
     },
     {
@@ -232,7 +234,6 @@ async function seedTwoTenants() {
       manifestUrl: "https://iiif.example.test/a2.json",
       pageCount: 2,
       status: "in_progress",
-      assignedTo: grantHolder.id,
       createdAt: now,
       updatedAt: now,
     },
@@ -245,13 +246,23 @@ async function seedTwoTenants() {
       manifestUrl: "https://iiif.example.test/b2.json",
       pageCount: 2,
       status: "in_progress",
-      assignedTo: grantHolder.id,
       createdAt: now,
       updatedAt: now,
     },
   ]);
   // Hold each volume in its project, as migration 0139's backfill does.
   await backfillProjectVolumes();
+  // The grant-holder segments vol-a2 and vol-b2, each in its own
+  // workspace; cataloguerA holds the Cataloguer standing.
+  for (const [id, tenantId, projectId] of [
+    ["vol-a2", DEFAULT_TEST_TENANT_ID, PROJECT_A],
+    ["vol-b2", SECOND_TEST_TENANT_ID, PROJECT_B],
+  ] as const) {
+    await seedTaskRow({ tenantId, projectId, originUserId: grantHolder.id, kind: "cataloguing.segmentation", subjectType: "volume", subjectId: id, assigneeId: grantHolder.id, state: "in_progress" });
+  }
+  await env.DB.prepare("INSERT INTO workspace_standings (tenant_id, user_id, standing, set_by, set_at) VALUES (?, ?, 'cataloguer', NULL, 1)")
+    .bind(DEFAULT_TEST_TENANT_ID, cataloguerA.id)
+    .run();
 
   await db.insert(schema.entries).values([
     {
@@ -282,7 +293,6 @@ async function seedTwoTenants() {
       startPage: 1,
       title: "Entry A2",
       descriptionStatus: "in_progress",
-      assignedDescriber: grantHolder.id,
       createdAt: now,
       updatedAt: now,
     },
@@ -294,11 +304,16 @@ async function seedTwoTenants() {
       startPage: 1,
       title: "Entry B2",
       descriptionStatus: "in_progress",
-      assignedDescriber: grantHolder.id,
       createdAt: now,
       updatedAt: now,
     },
   ]);
+  for (const [id, tenantId, projectId] of [
+    ["entry-a2", DEFAULT_TEST_TENANT_ID, PROJECT_A],
+    ["entry-b2", SECOND_TEST_TENANT_ID, PROJECT_B],
+  ] as const) {
+    await seedTaskRow({ tenantId, projectId, originUserId: grantHolder.id, kind: "cataloguing.description", subjectType: "entry", subjectId: id, assigneeId: grantHolder.id, state: "in_progress" });
+  }
 
   await db.insert(schema.activityLog).values([
     {
@@ -452,14 +467,14 @@ describe("cross-tenant scoping — crowdsourcing surface", () => {
     });
   });
 
-  describe("/projects/:id/overview action", () => {
-    async function runOverview(
+  describe("/projects/:id/pendientes, giving an entry's description", () => {
+    async function runPendientes(
       user: User,
       projectId: string,
       fields: Record<string, string>,
     ) {
       const { action } = await import(
-        "../../app/routes/_auth.projects.$id.overview"
+        "../../app/routes/_auth.projects.$id.pendientes"
       );
       return (await action({
         request: formRequest(fields),
@@ -470,10 +485,12 @@ describe("cross-tenant scoping — crowdsourcing surface", () => {
 
     it("403s for an own-tenant user with no membership", async () => {
       const status = await statusOf(() =>
-        runOverview(makeUserContext({ id: fx.strangerA.id }), PROJECT_A, {
-          intent: "assignDescriber",
+        runPendientes(makeUserContext({ id: fx.strangerA.id }), PROJECT_A, {
+          _action: "create",
+          kind: "cataloguing.description",
+          volumeId: "vol-a",
           entryId: "entry-a",
-          describerId: fx.cataloguerA.id,
+          assigneeId: fx.cataloguerA.id,
         }),
       );
       expect(status).toBe(403);
@@ -481,10 +498,12 @@ describe("cross-tenant scoping — crowdsourcing surface", () => {
 
     it("404s on a foreign-tenant project id", async () => {
       const status = await statusOf(() =>
-        runOverview(makeUserContext({ id: fx.leadA.id }), PROJECT_B, {
-          intent: "assignDescriber",
+        runPendientes(makeUserContext({ id: fx.leadA.id }), PROJECT_B, {
+          _action: "create",
+          kind: "cataloguing.description",
+          volumeId: "vol-a",
           entryId: "entry-b",
-          describerId: fx.userB.id,
+          assigneeId: fx.userB.id,
         }),
       );
       expect(status).toBe(404);
@@ -492,10 +511,12 @@ describe("cross-tenant scoping — crowdsourcing surface", () => {
 
     it("404s when the entry belongs to another project", async () => {
       const status = await statusOf(() =>
-        runOverview(makeUserContext({ id: fx.leadA.id }), PROJECT_A, {
-          intent: "assignDescriber",
+        runPendientes(makeUserContext({ id: fx.leadA.id }), PROJECT_A, {
+          _action: "create",
+          kind: "cataloguing.description",
+          volumeId: "vol-a",
           entryId: "entry-b",
-          describerId: fx.cataloguerA.id,
+          assigneeId: fx.cataloguerA.id,
         }),
       );
       expect(status).toBe(404);
@@ -505,18 +526,20 @@ describe("cross-tenant scoping — crowdsourcing surface", () => {
         .from(schema.entries)
         .where(eq(schema.entries.id, "entry-b"))
         .get();
-      expect(entryB!.assignedDescriber).toBeNull();
+      expect((await openTaskFor(fx.db, SECOND_TEST_TENANT_ID, "cataloguing.description", { type: "entry", id: "entry-b" }))?.assigneeId ?? null).toBeNull();
       expect(entryB!.descriptionStatus).toBe("unassigned");
     });
 
     it("400s when the describer is not a member of the project", async () => {
-      const result = await runOverview(
+      const result = await runPendientes(
         makeUserContext({ id: fx.leadA.id }),
         PROJECT_A,
         {
-          intent: "assignDescriber",
+          _action: "create",
+          kind: "cataloguing.description",
+          volumeId: "vol-a",
           entryId: "entry-a",
-          describerId: fx.strangerA.id,
+          assigneeId: fx.strangerA.id,
         },
       );
       expect(result).toBeInstanceOf(Response);
@@ -527,27 +550,29 @@ describe("cross-tenant scoping — crowdsourcing surface", () => {
         .from(schema.entries)
         .where(eq(schema.entries.id, "entry-a"))
         .get();
-      expect(entryA!.assignedDescriber).toBeNull();
+      expect((await openTaskFor(fx.db, DEFAULT_TEST_TENANT_ID, "cataloguing.description", { type: "entry", id: "entry-a" }))?.assigneeId ?? null).toBeNull();
     });
 
     it("still assigns a project member to an in-scope entry", async () => {
-      const result = await runOverview(
+      const result = await runPendientes(
         makeUserContext({ id: fx.leadA.id }),
         PROJECT_A,
         {
-          intent: "assignDescriber",
+          _action: "create",
+          kind: "cataloguing.description",
+          volumeId: "vol-a",
           entryId: "entry-a",
-          describerId: fx.cataloguerA.id,
+          assigneeId: fx.cataloguerA.id,
         },
       );
-      expect(result.success).toBe(true);
+      expect((result as Response).status).toBe(200);
 
       const entryA = await fx.db
         .select()
         .from(schema.entries)
         .where(eq(schema.entries.id, "entry-a"))
         .get();
-      expect(entryA!.assignedDescriber).toBe(fx.cataloguerA.id);
+      expect((await openTaskFor(fx.db, DEFAULT_TEST_TENANT_ID, "cataloguing.description", { type: "entry", id: "entry-a" }))?.assigneeId ?? null).toBe(fx.cataloguerA.id);
     });
   });
 
@@ -578,23 +603,28 @@ describe("cross-tenant scoping — crowdsourcing surface", () => {
       } as any)) as any;
     }
 
-    it("the add-member picker lists only this tenant's users", async () => {
+    it("the add-member picker lists only this tenant's people with a standing", async () => {
+      // A standing for the stranger here, and for user B in both
+      // workspaces: B is still not this workspace's to add.
+      for (const [tenantId, userId] of [[DEFAULT_TEST_TENANT_ID, fx.strangerA.id], [DEFAULT_TEST_TENANT_ID, fx.userB.id], [SECOND_TEST_TENANT_ID, fx.userB.id]]) {
+        await env.DB.prepare("INSERT INTO workspace_standings (tenant_id, user_id, standing, set_at) VALUES (?, ?, 'cataloguer', 1)").bind(tenantId, userId).run();
+      }
       const data = await runMembersLoader(
         makeUserContext({ id: fx.leadA.id }),
         PROJECT_A,
       );
-      const ids = data.allUsers.map((u: { id: string }) => u.id);
-      expect(ids).toContain(fx.leadA.id);
-      expect(ids).toContain(fx.cataloguerA.id);
+      const ids = data.availableUsers.map((u: { id: string }) => u.id);
       expect(ids).toContain(fx.strangerA.id);
       expect(ids).not.toContain(fx.userB.id);
+      // Members are not offered again.
+      expect(ids).not.toContain(fx.leadA.id);
     });
 
     it("addMember rejects a foreign-tenant user", async () => {
       const result = await runMembersAction(
         makeUserContext({ id: fx.leadA.id }),
         PROJECT_A,
-        { _action: "addMember", userId: fx.userB.id, role: "cataloguer" },
+        { _action: "addMember", userId: fx.userB.id, role: "member" },
       );
       expect(result.ok).toBe(false);
 
@@ -608,11 +638,12 @@ describe("cross-tenant scoping — crowdsourcing surface", () => {
       expect(rows.map((r) => r.projectId)).toEqual([PROJECT_B]);
     });
 
-    it("changeMemberRole is a no-op on a membership from another project", async () => {
+    it("setLead is a no-op on a membership from another project", async () => {
       await runMembersAction(makeUserContext({ id: fx.leadA.id }), PROJECT_A, {
-        _action: "changeMemberRole",
+        _action: "setLead",
         membershipId: "pm-lead-b",
-        role: "cataloguer",
+        lead: "0",
+        shown_role: "lead",
       });
 
       const row = await fx.db
@@ -637,11 +668,12 @@ describe("cross-tenant scoping — crowdsourcing surface", () => {
       expect(row).toBeTruthy();
     });
 
-    it("still changes a role on a membership of this project", async () => {
+    it("still makes a member of this project lead", async () => {
       await runMembersAction(makeUserContext({ id: fx.leadA.id }), PROJECT_A, {
-        _action: "changeMemberRole",
+        _action: "setLead",
         membershipId: "pm-cat-a",
-        role: "reviewer",
+        lead: "1",
+        shown_role: "member",
       });
 
       const row = await fx.db
@@ -649,7 +681,7 @@ describe("cross-tenant scoping — crowdsourcing surface", () => {
         .from(schema.projectMembers)
         .where(eq(schema.projectMembers.id, "pm-cat-a"))
         .get();
-      expect(row!.role).toBe("reviewer");
+      expect(row!.role).toBe("lead");
     });
   });
 
@@ -667,7 +699,7 @@ describe("cross-tenant scoping — crowdsourcing surface", () => {
       const response = await runWorkflow(makeUserContext({ id: fx.leadA.id }), {
         volumeId: "vol-b",
         projectId: PROJECT_A,
-        targetStatus: "in_progress",
+        intent: "submit",
       });
       expect(response.status).toBe(404);
 
@@ -684,7 +716,7 @@ describe("cross-tenant scoping — crowdsourcing surface", () => {
         runWorkflow(makeUserContext({ id: fx.leadA.id }), {
           volumeId: "vol-b",
           projectId: PROJECT_B,
-          targetStatus: "in_progress",
+          intent: "submit",
         }),
       );
       expect(status).toBe(404);
@@ -755,6 +787,17 @@ describe("cross-tenant scoping — crowdsourcing surface", () => {
       } as any)) as any;
     }
 
+    /** The subjects of My work's open tasks on the request tenant. */
+    async function myWork(user: User, requestTenantId: string): Promise<string[]> {
+      const { loader } = await import("../../app/routes/_auth.mi-trabajo");
+      const data = (await loader({
+        request: new Request("http://neogranadina.fisqua.test/mi-trabajo"),
+        context: await buildContext(user, requestTenantId),
+        params: {},
+      } as any)) as any;
+      return [...data.toDo, ...data.inProgress, ...data.waiting].map((c: { task: { subjectId: string } }) => c.task.subjectId).sort();
+    }
+
     it("shows a grant-holder only the request tenant's projects, work and feed", async () => {
       const data = await runProyectos(
         makeUserContext({
@@ -767,12 +810,8 @@ describe("cross-tenant scoping — crowdsourcing surface", () => {
       expect(data.userProjects.map((p: { id: string }) => p.id)).toEqual([
         PROJECT_A,
       ]);
-      expect(data.segMyWork.map((v: { id: string }) => v.id)).toEqual([
-        "vol-a2",
-      ]);
-      expect(data.descMyWork.map((e: { id: string }) => e.id)).toEqual([
-        "entry-a2",
-      ]);
+      const user = makeUserContext({ id: fx.grantHolder.id, tenantId: SECOND_TEST_TENANT_ID });
+      expect(await myWork(user, DEFAULT_TEST_TENANT_ID)).toEqual(["entry-a2", "vol-a2"]);
       expect(data.messages.map((m: { id: string }) => m.id)).toEqual(["al-a"]);
     });
 
@@ -788,9 +827,8 @@ describe("cross-tenant scoping — crowdsourcing surface", () => {
       expect(data.userProjects.map((p: { id: string }) => p.id)).toEqual([
         PROJECT_B,
       ]);
-      expect(data.segMyWork.map((v: { id: string }) => v.id)).toEqual([
-        "vol-b2",
-      ]);
+      const user = makeUserContext({ id: fx.grantHolder.id, tenantId: SECOND_TEST_TENANT_ID });
+      expect(await myWork(user, SECOND_TEST_TENANT_ID)).toEqual(["entry-b2", "vol-b2"]);
       expect(data.messages.map((m: { id: string }) => m.id)).toEqual(["al-b"]);
     });
 
@@ -849,9 +887,9 @@ describe("cross-tenant scoping — crowdsourcing surface", () => {
 
       expect(data.activity.map((a: { id: string }) => a.id)).toEqual(["al-a"]);
       expect(data.volumes.map((v: { id: string }) => v.id)).toEqual(["vol-a2"]);
-      // Lead of project B at home, cataloguer of project A here — only
-      // the role held on this tenant's project may render.
-      expect(data.targetUser.roles).toEqual(["cataloguer"]);
+      // Lead of project B at home, member of project A here — only the
+      // role held on this tenant's project may render.
+      expect(data.targetUser.roles).toEqual(["member"]);
     });
 
     it("403s a non-admin whose only lead role is on another tenant's project", async () => {
@@ -932,7 +970,7 @@ describe("cross-tenant scoping — crowdsourcing surface", () => {
           request: formRequest({
             volumeId: "vol-a",
             projectId: PROJECT_A,
-            targetStatus: "in_progress",
+            intent: "submit",
           }),
           context: await buildContext(
             makeUserContext({ id: fx.leadA.id }),
@@ -1017,4 +1055,4 @@ describe("cross-tenant scoping — crowdsourcing surface", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.12.0

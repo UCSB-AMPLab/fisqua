@@ -7,7 +7,7 @@
  * assignments, workflow, metadata, danger zone) and the empty-state
  * copy for the entries table.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 export default {
   breadcrumb_volumes: "Volumes",
@@ -44,6 +44,12 @@ export default {
   error_invalid_request: "Invalid request",
   error_unknown_action: "Unknown action",
   error_transition_failed: "Transition failed",
+  error_volume_has_open_task: "This volume, or one of its entries, has an open task, so the volume's status can't be changed here.",
+  error_assign: {
+    no_task: "Assign a cataloguer before naming a reviewer.",
+    not_member: "This person is not a member of the project.",
+    refused: "This assignment could not be made.",
+  },
   delete_eligible: "This volume is unstarted and unassigned. It can be deleted.",
   delete_ineligible:
     "This volume cannot be deleted. Only unstarted volumes with no assignee can be removed. Change the status to “unstarted” and unassign it first.",
@@ -59,3 +65,5 @@ export default {
     "Typed name does not match. Please type “{{name}}” exactly.",
   force_delete_button: "Force delete volume",
 } as const;
+
+// @version v0.12.0

@@ -27,12 +27,27 @@
  * (notably `svix`, which dangles workerd isolates trying to resolve a
  * missing `mockttp` import).
  *
- * @version v0.11.1
+ * @version v0.12.0
  */
 
 import { defineWorkersConfig } from "@cloudflare/vitest-pool-workers/config";
 import { configDefaults } from "vitest/config";
+import http from "node:http";
 import { fileURLToPath } from "node:url";
+
+// After every test the Workers pool asks a local HTTP server, started by
+// Miniflare in this process, to restore the test's storage. Node closes a
+// connection to that server after about five idle seconds. A test that keeps
+// the Workers runtime busy past that point then sends its request over the
+// closed connection and fails with "Network connection lost", and the tables
+// it leaves behind fail the migration tests that run later. The idle limit
+// is turned off for the servers this process creates.
+const createServer = http.createServer;
+http.createServer = ((...args: Parameters<typeof createServer>) => {
+  const server = createServer(...args);
+  server.keepAliveTimeout = 0;
+  return server;
+}) as typeof createServer;
 
 export default defineWorkersConfig({
   // Mirrors the `~/*` -> `./app/*` mapping in tsconfig.cloudflare.json.
@@ -67,6 +82,8 @@ export default defineWorkersConfig({
       "tests/media-pipeline-node/**",
       // The task envelope's pure rules run under `vitest.node.config.ts`.
       "tests/lib/task-policy.test.ts",
+      // Pages mounted in a LinkeDOM document run under `vitest.node.config.ts`.
+      "tests/mounted/**",
     ],
     testTimeout: 60000,
     hookTimeout: 60000,

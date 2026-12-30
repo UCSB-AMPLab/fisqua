@@ -19,7 +19,7 @@
  * validator (the `test_images` autosave hang). `tests/db/enum-drift.test.ts`
  * pins each schema column's enum against the constant it must equal.
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 
 // Description levels
@@ -195,28 +195,47 @@ export const RESOURCE_TYPES_ES = [
 ] as const;
 export type ResourceTypeEs = (typeof RESOURCE_TYPES_ES)[number];
 
-// Project membership roles. Used both as a closed validation set ("is
-// this a real role") and as the allow-list for member-only mutation
-// endpoints. Adding a role here grants it access to every endpoint that
-// guards on the full set — intended, but worth knowing.
-export const PROJECT_ROLES = ["lead", "cataloguer", "reviewer"] as const;
+// Project membership roles. Lead is the only role a project gives; every
+// other member is `member`, and what a member may do comes from their
+// standing in the workspace. Used both as a closed validation set ("is
+// this a real role") and as the allow-list for member-only endpoints:
+// `requireProjectRole(..., [...PROJECT_ROLES])` admits any member.
+export const PROJECT_ROLES = ["lead", "member"] as const;
 export type ProjectRole = (typeof PROJECT_ROLES)[number];
 
-// The roles a comment can snapshot at post time: project roles on volume
-// surfaces, plus "admin" on decision threads (the tenant role the
-// decisions surface runs under). A snapshot vocabulary, not a grant —
-// widening PROJECT_ROLES widens this automatically.
-export const COMMENT_AUTHOR_ROLES = [...PROJECT_ROLES, "admin"] as const;
+// Every role a `project_members` row or a `set_project_membership` audit
+// row has ever held. Rows written before standings replaced project
+// roles name `cataloguer` and `reviewer`; the access history still reads
+// them.
+export const HISTORICAL_PROJECT_ROLES = ["lead", "cataloguer", "reviewer", "member"] as const;
+export type HistoricalProjectRole = (typeof HISTORICAL_PROJECT_ROLES)[number];
+
+// A person's standing in one workspace (`workspace_standings.standing`):
+// what they may do in cataloguing. Set by the workspace's Cataloguing
+// admin.
+export const STANDINGS = ["volunteer", "cataloguer", "reviewer"] as const;
+export type Standing = (typeof STANDINGS)[number];
+
+// The roles a comment can snapshot at post time: on a volume or entry
+// comment, the highest workflow role the author held in the project
+// (`lead`, `reviewer`, `cataloguer`) or `volunteer`; on a decision
+// thread, the author's standing. `admin` stays readable for decision
+// comments written before standings; nothing writes it now. A snapshot
+// vocabulary, not a grant.
+export const COMMENT_AUTHOR_ROLES = ["lead", "reviewer", "cataloguer", "volunteer", "admin"] as const;
 export type CommentAuthorRole = (typeof COMMENT_AUTHOR_ROLES)[number];
 
-// Volume segmentation-lifecycle statuses. The allowed transitions
-// between them live in `app/lib/workflow.ts` (a state machine, not a
-// flat set); this is just the closed set of valid status values shared
-// by the schema column and the `VolumeStatus` type.
-export const VOLUME_STATUSES = [
-  "unstarted", "in_progress", "segmented", "sent_back", "reviewed", "approved",
-] as const;
+// Volume segmentation-lifecycle statuses: the work's own progress.
+// Review is a phase of the volume's segmentation task, not a status of
+// the volume. A lead's direct override between them lives in
+// `app/lib/workflow.ts`; this is the closed set shared by the schema
+// column and the `VolumeStatus` type.
+export const VOLUME_STATUSES = ["unstarted", "in_progress", "segmented", "approved"] as const;
 export type VolumeStatus = (typeof VOLUME_STATUSES)[number];
+
+// Entry description statuses, in the same way: `unassigned` is not
+// started (labelled so), NULL is an entry not yet in description.
+export const DESCRIPTION_STATUSES = ["unassigned", "in_progress", "described", "approved", "promoted"] as const;
 
 // Tenant descriptive standards.
 export const DESCRIPTIVE_STANDARDS = ["isadg", "dacs", "rad"] as const;
@@ -226,6 +245,25 @@ export const DESCRIPTIVE_STANDARDS = ["isadg", "dacs", "rad"] as const;
 export const QC_PROBLEM_TYPES = [
   "damaged", "repeated", "out_of_order", "missing", "blank", "other",
 ] as const;
+// The shared QC problem vocabulary of capture QC and the page flags
+// (`app/lib/qc-problems.ts`): the nine image-quality codes of a capture
+// QC rejection, then the sequence-or-content codes, with `other` once.
+export const QC_PROBLEMS = [
+  "blur", "glare", "shadow", "focus", "exposure", "dirt", "framing", "obstruction",
+  "damaged", "repeated", "out_of_order", "missing", "blank", "other",
+] as const;
+export type QcProblem = (typeof QC_PROBLEMS)[number];
+// The states of a retake request filed from a page flag (0160).
+export const RETAKE_REQUEST_STATES = ["open", "met", "withdrawn"] as const;
+// What meets a retake request: a new image in a page's place, or a
+// missing page inserted (0163).
+export const RETAKE_REQUEST_KINDS = ["replace", "insert"] as const;
+// How far an open request has gone (0163): not acted on, sent while a
+// run was open, sent to the unit, or waiting for a new choice of entry.
+export const RETAKE_REQUEST_STAGES = ["waiting", "queued", "sent", "needs_entry"] as const;
+export type RetakeRequestStage = (typeof RETAKE_REQUEST_STAGES)[number];
+// Whether the manifests of a page change are still being rebuilt (0163).
+export const PAGE_CHANGE_STATES = ["manifests", "done"] as const;
 export const QC_RESOLUTION_ACTIONS = [
   "retake_requested", "reordered", "marked_duplicate", "ignored", "other",
 ] as const;
@@ -340,6 +378,29 @@ export type PipelineStage = (typeof PIPELINE_STAGES)[number];
 export const PIPELINE_VERDICTS = ["accept", "amend", "accept_with_record"] as const;
 export type PipelineVerdict = (typeof PIPELINE_VERDICTS)[number];
 
+// A page check (0164): how it ended, the answers a reviewer gives a
+// page, and the settings a page is processed with.
+export const PAGE_CHECK_OUTCOMES = ["accepted", "process_again", "recapture"] as const;
+export type PageCheckOutcome = (typeof PAGE_CHECK_OUTCOMES)[number];
+// Who opened a page check (0180): a run, or a steward marking changes on a published volume.
+export const PAGE_CHECK_ORIGINS = ["run", "change"] as const;
+export type PageCheckOrigin = (typeof PAGE_CHECK_ORIGINS)[number];
+export const PAGE_ANSWERS = ["fine", "defect", "full_image", "crop_again", "recapture"] as const;
+export type PageAnswer = (typeof PAGE_ANSWERS)[number];
+export const PAGE_SETTINGS = ["full_image"] as const;
+
+// A new capture asked for in a page check (0164).
+export const CAPTURE_REQUEST_STATES = ["open", "met", "withdrawn"] as const;
+export type CaptureRequestState = (typeof CAPTURE_REQUEST_STATES)[number];
+
+// The states a volume can be reopened from (0164).
+export const PIPELINE_REOPENED_FROM = ["published", "prepared"] as const;
+export type PipelineReopenedFrom = (typeof PIPELINE_REOPENED_FROM)[number];
+
+// A run that deletes the capture previews of a published volume's replaced deliveries (0164).
+export const PREVIEW_CLEANUP_STATUSES = ["pending", "dispatched", "completed", "error"] as const;
+export type PreviewCleanupStatus = (typeof PREVIEW_CLEANUP_STATUSES)[number];
+
 // Error classes the runner reports. The systemic subset halts the run
 // and pairs with a `halted` callback; every other runner class pairs
 // with `aborted`. `fixity` is a pulled master whose SHA-256 differs from
@@ -421,10 +482,12 @@ export const CAPTURE_FINAL_STATES = ["published", "refused", "superseded"] as co
 
 // Capture QC decisions. Each opening of a delivery, one Captua
 // record, is approved, rejected for retake with one reason (`other`
-// needs a note), or excluded as not a page (a test shot, a duplicate),
-// which asks for no retake and leaves its images out of processing.
-// The values are the contract's, shared with Captua.
-export const CAPTURE_QC_DECISIONS = ["approved", "rejected", "excluded"] as const;
+// needs a note), excluded as not a page (a test shot, a duplicate),
+// which asks for no retake and leaves its images out of processing, or
+// (contract 1.9 and later) marked as missing one page, `missing_page`
+// with the side that is missing. The values are the contract's, shared
+// with Captua.
+export const CAPTURE_QC_DECISIONS = ["approved", "rejected", "excluded", "missing_page"] as const;
 export type CaptureQcDecision = (typeof CAPTURE_QC_DECISIONS)[number];
 export const CAPTURE_QC_REASONS = [
   "blur", "glare", "shadow", "focus", "exposure", "dirt", "framing", "obstruction", "other",
@@ -457,4 +520,4 @@ export type CapturePairingState = (typeof CAPTURE_PAIRING_STATES)[number];
 export const CAPTURE_OPERATOR_ROLES = ["admin", "operator"] as const;
 export type CaptureOperatorRole = (typeof CAPTURE_OPERATOR_ROLES)[number];
 
-// @version v0.11.0
+// @version v0.12.0

@@ -13,8 +13,8 @@
  *
  * Provisioning (`--federation <slug> --domain <domain>`) creates, in
  * Neogranadina's Backblaze B2 and Cloudflare accounts: a public B2 bucket
- * `{slug}-iiif-tiles` served at `iiif.{domain}` (a proxied CNAME to the
- * B2 download host with a Transform Rule adding the bucket's path), a
+ * `{slug}-iiif-tiles` served at `iiif.{domain}` by a small Worker of the
+ * federation's own, `fisqua-iiif-{slug}` (`workers/iiif/worker.js`), a
  * private B2 bucket `{slug}-masters`, a private B2 bucket
  * `{slug}-review-tiles` with no lifecycle rule, an R2 bucket
  * `{slug}-manifests` served at `manifests.{domain}`, CORS rules on the
@@ -26,10 +26,22 @@
  * bucket, and a B2 key that can list, read and share the review-tiles
  * bucket) as eight Worker secrets named from
  * the prefix `FEDERATION_{SLUG}`, and the federation's destination
- * record. On staging the buckets and keys carry `-staging` after the slug
+ * record. On staging the buckets, keys and Worker carry `-staging` after the slug
  * and the hosts become `iiif-staging.{domain}` and
  * `manifests-staging.{domain}`. The domain's zone must already be in the
  * Cloudflare account. A B2 bucket name that is taken stops the command.
+ *
+ * The image address was first a proxied CNAME to B2 with a Transform
+ * Rule, and B2 refuses the plain commas every IIIF viewer writes. A run
+ * for a federation set up that way uploads the Worker, routes the host to
+ * it and deletes the rule; the CNAME stays, since a route needs one. If
+ * the host's record, route, custom domain or rule, or a Worker of the
+ * expected name, is not one the command recognizes
+ * (`scripts/lib/image-worker.ts`), it stops with the reason. A Worker of
+ * that name the command did not make, such as one set up by hand, is
+ * replaced only with `--replace-image-worker`. The last step requests an
+ * address with commas and prints the answer: a 404 from the image Worker
+ * for the tile, which does not exist, is a pass.
  *
  * Provisioning with `--masters-bucket <name>` takes an existing private
  * B2 bucket as the masters bucket instead of creating `{slug}-masters`,
@@ -122,7 +134,9 @@
  *
  * Credentials, read from the operator's environment:
  *   B2_APPLICATION_KEY_ID, B2_APPLICATION_KEY   a B2 key with bucket and key rights
- *   CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID  R2, DNS, rules and API-token rights
+ *   CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID  account: R2, API tokens and Workers Scripts, edit;
+ *                                                the domain's zone: read, and DNS, Transform Rules
+ *                                                and Workers Routes, edit
  *   wrangler's own login                         Worker secrets and D1
  * A dry run without some of them prints those steps as unchecked. The
  * operator keeps these in the password manager and exports them into the
@@ -144,7 +158,7 @@
  * `--target` picks the database and Worker: `local` (adopting only),
  * `staging` (`--env staging`) or `production`.
  *
- * @version v0.8.0
+ * @version v0.12.0
  */
 
 import { pathToFileURL } from "node:url";
@@ -152,6 +166,7 @@ import {
   b2FromEnv,
   cloudflareClient,
   execCommand,
+  hostProbe,
   runHolder,
   ProvisionStop,
   secretPrefixFor,
@@ -175,6 +190,7 @@ export interface FederationCliOptions {
   confirmProduction: boolean;
   adopt: boolean;
   domain: string | null;
+  replaceImageWorker: boolean;
   adoptValues: Partial<Record<keyof DestinationValues, string>>;
 }
 
@@ -197,6 +213,7 @@ export function parseArgs(argv: string[]): FederationCliOptions {
     confirmProduction: false,
     adopt: false,
     domain: null,
+    replaceImageWorker: false,
     adoptValues: {},
   };
   let target: string | null = null;
@@ -210,6 +227,7 @@ export function parseArgs(argv: string[]): FederationCliOptions {
     if (a === "--apply") out.apply = true;
     else if (a === "--confirm-production") out.confirmProduction = true;
     else if (a === "--adopt") out.adopt = true;
+    else if (a === "--replace-image-worker") out.replaceImageWorker = true;
     else if (a === "--federation") out.federation = value();
     else if (a === "--target") target = value();
     else if (a === "--domain") out.domain = value();
@@ -223,6 +241,7 @@ export function parseArgs(argv: string[]): FederationCliOptions {
   out.target = target;
   if (out.adopt) {
     if (out.domain !== null) throw new Error("--adopt takes the names and addresses as flags, not --domain");
+    if (out.replaceImageWorker) throw new Error("--adopt sets up no image Worker, so it takes no --replace-image-worker");
     const missing = Object.entries(ADOPT_FLAGS)
       .filter(([flag, column]) => flag !== "--secret-prefix" && !out.adoptValues[column])
       .map(([flag]) => flag);
@@ -270,6 +289,7 @@ function providersFor(options: FederationCliOptions, env: NodeJS.ProcessEnv): Pr
     d1: wranglerD1(options.target, runCommand),
     now: () => Date.now(),
     holder: runHolder(),
+    probe: hostProbe(fetchImpl),
   };
 }
 
@@ -300,6 +320,7 @@ export async function runFederationCommand(
         target: options.target,
         apply: options.apply,
         mastersBucket: options.adoptValues.pipeline_masters_bucket ?? null,
+        replaceImageWorker: options.replaceImageWorker,
       },
       providers,
       log,
@@ -320,4 +341,4 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   });
 }
 
-// @version v0.8.0
+// @version v0.12.0

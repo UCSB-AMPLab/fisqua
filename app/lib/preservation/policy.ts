@@ -33,7 +33,7 @@
  * `readPreservationPolicy` parses the stored column and refuses a value
  * that does not parse, rather than replacing it with the defaults.
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 
 import { z } from "zod";
@@ -103,4 +103,14 @@ export function readPreservationPolicy(stored: string | null): PreservationPolic
   return PreservationPolicySchema.parse(JSON.parse(stored));
 }
 
-// @version v0.11.0
+/** The federation's policy, or null when the stored value cannot be read, which is written to the log. */
+export function tryPreservationPolicy(federationId: string, stored: string | null): PreservationPolicy | null {
+  try {
+    return readPreservationPolicy(stored);
+  } catch (err) {
+    console.error(`preservation policy of federation ${federationId} does not parse (${err instanceof Error ? err.name : "error"})`);
+    return null;
+  }
+}
+
+// @version v0.12.0

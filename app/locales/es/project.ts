@@ -6,7 +6,7 @@
  * the general-settings form (name, manifest URL, contact email, role,
  * description, conventions) and the surrounding section labels.
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 export default {
   settings: {
@@ -24,6 +24,9 @@ export default {
     save: "Guardar configuración",
     saved: "Configuración guardada.",
     restored: "Proyecto restaurado.",
+    standing_note: "Este es el proyecto permanente del espacio de trabajo para las tareas de autoridades: aquí quedan las de posibles duplicados y las de división de registros. Por eso no se puede renombrar, archivar ni eliminar.",
+    standing_note_capture: "Este es el proyecto permanente del espacio de trabajo para la revisión de capturas: aquí quedan todas las tareas de revisión. Por eso no se puede renombrar, archivar ni eliminar.",
+    standing_note_headings: "Este es el proyecto permanente del espacio de trabajo para los encabezados del índice de materias: aquí quedan todas las tareas de encabezados. Por eso no se puede renombrar, archivar ni eliminar.",
     danger_zone: "Zona de peligro",
     archive_title: "Archivar este proyecto",
     archive_description: "Los proyectos archivados se ocultan del equipo pero se pueden restaurar.",
@@ -36,13 +39,13 @@ export default {
     delete_confirm: "Escribe “{{name}}” para confirmar la eliminación.",
     delete_permanently: "Eliminar permanentemente",
     subtypes_heading: "Subtipos de documento",
-    subtypes_help: "Personaliza la lista de subtipos documentales que los catalogadores pueden elegir. Las etiquetas se muestran siempre en español colombiano, independientemente del idioma de la interfaz, según las convenciones archivísticas. Eliminar un subtipo no modifica los documentos que ya lo tengan asignado.",
+    subtypes_help: "Personaliza la lista de subtipos documentales que se pueden elegir al catalogar. Las etiquetas se muestran siempre en español colombiano, independientemente del idioma de la interfaz, según las convenciones archivísticas. Eliminar un subtipo no modifica los documentos que ya lo tengan asignado.",
     subtypes_add: "Agregar",
     subtypes_add_placeholder: "Nuevo subtipo (p. ej. Escritura)",
     subtypes_move_up: "Subir",
     subtypes_move_down: "Bajar",
     subtypes_remove: "Eliminar",
-    subtypes_empty_hint: "Aún no hay subtipos. Los catalogadores verán la lista sugerida hasta que guardes cambios.",
+    subtypes_empty_hint: "Aún no hay subtipos. Hasta que guardes cambios, quienes catalogan verán la lista sugerida.",
     subtypes_save: "Guardar subtipos",
     subtypes_reset: "Descartar cambios",
     subtypes_saved: "Subtipos guardados.",
@@ -61,7 +64,7 @@ export default {
     members: "Miembros",
     users: "Usuarios",
     volumes: "Volúmenes",
-    assignments: "Asignaciones",
+    backlog: "Pendientes",
     open_project: "Abrir proyecto",
   },
   nav: {
@@ -70,8 +73,6 @@ export default {
   table: {
     volume: "Volumen",
     images: "Imágenes",
-    cataloguer: "Catalogador",
-    reviewer: "Revisor",
     status: "Estado",
     last_updated: "Última actualización",
     entries: "Documentos",
@@ -81,19 +82,13 @@ export default {
     project: "Proyecto",
     last_worked: "Último trabajo",
   },
-  team: {
-    heading: "Progreso del equipo",
-    empty: "Aún no hay miembros asignados.",
-    completed_of: "{{completed}} / {{total}} completados",
-    entries: "documentos",
-  },
   empty: {
     no_volumes: "Aún no hay volúmenes en este proyecto.",
     no_members: "Aún no hay miembros.",
     no_volumes_add: "Aún no hay volúmenes. Haz clic en “Agregar” para importar volúmenes desde manifiestos IIIF.",
     no_volumes_assigned: "Aún no hay volúmenes asignados.",
     no_projects_title: "Aún no hay proyectos",
-    no_projects_body: "Todavía no eres miembro de ningún proyecto. Pídele a un coordinador que te agregue, o crea uno nuevo si tienes permisos.",
+    no_projects_body: "Todavía no eres miembro de ningún proyecto. Pídele a quien coordine un proyecto que te agregue, o crea uno nuevo si tienes permisos.",
     no_projects_cta: "Crear tu primer proyecto",
   },
   action_new: "Nuevo proyecto",
@@ -105,7 +100,6 @@ export default {
     create_project: "Crear proyecto",
     back_to_dashboard: "Volver al inicio",
     volumes: "Volúmenes",
-    assignments: "Asignaciones",
     members: "Miembros",
     pending_invitations: "Invitaciones pendientes",
     results: "Resultados",
@@ -146,19 +140,37 @@ export default {
     member_added: "{{email}} agregado al proyecto.",
     roles_updated: "Roles actualizados.",
     role_required: "Se requiere al menos un rol.",
-    cannot_remove_lead: "No se puede eliminar a un coordinador del proyecto.",
     member_removed: "Miembro eliminado.",
     unknown_action: "Acción desconocida.",
     at_least_one_url: "Ingresa al menos una URL de manifiesto.",
     volume_id_required: "Se requiere el ID del volumen.",
     process_manifest_failed: "No se pudo procesar el manifiesto.",
     delete_failed: "No se pudo eliminar el volumen.",
+    entry_cited:
+      "Una entrada de este volumen está citada en una propuesta de registro ({{names}}), así que el volumen no se puede eliminar hasta que la administración de la federación resuelva la propuesta.",
+    entry_cited_project:
+      "Una entrada de uno de los volúmenes de este proyecto está citada en una propuesta de registro, así que el proyecto no se puede eliminar hasta que la administración de la federación resuelva la propuesta.",
+    volume_has_open_tasks: "Este volumen, o alguna de sus entradas, tiene una tarea abierta, así que no se puede quitar.",
     delete_requires_unstarted:
       "Solo se pueden eliminar los volúmenes que sigan en estado “Sin comenzar”.",
   },
   invite: {
     placeholder: "colega@ejemplo.com",
   },
+  members: {
+    lead_col: "Coordinación",
+    make_lead: "Nombrar coordinador/a",
+    make_lead_she: "Nombrar coordinadora",
+    make_lead_he: "Nombrar coordinador",
+    make_lead_they: "Nombrar coordinadore",
+    remove_lead: "Quitar como coordinador/a",
+    remove_lead_she: "Quitar como coordinadora",
+    remove_lead_he: "Quitar como coordinador",
+    remove_lead_they: "Quitar como coordinadore",
+    add_as_lead: "Agregar como coordinador/a",
+    standing_note: "El rol de cada persona lo define quien administra la catalogación, en la página Equipo o en la página de la persona.",
+    picker_note: "Solo se pueden agregar personas que tengan un rol. Los roles se definen en la <1>página Equipo</1>.",
+  },
 } as const;
 
-// @version v0.11.0
+// @version v0.12.0

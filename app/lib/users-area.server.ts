@@ -31,10 +31,12 @@
  *     (`isArchiveUser`) works.
  *   - Authorities: authorities admin administers.
  *   - Cataloguing: cataloguing admin (`isCollabAdmin`) administers; a
- *     cataloguer, or anyone with a project membership in the tenant's
- *     projects, works.
- *   - Digitization: digitization admin administers; the assigned capture
- *     QC reviewer of one of the tenant's volumes works. The state of
+ *     person with a standing in the workspace (`workspace_standings`),
+ *     or anyone with a project membership in the tenant's projects,
+ *     works.
+ *   - Digitization: digitization admin administers; the doer or named
+ *     reviewer of one of the tenant's volumes' capture QC reviews works
+ *     (`qc-people.server.ts`). The state of
  *     each volume a person reviews comes from `loadVolumeScreenStates`,
  *     which reads those volumes only.
  *   - Imports and exports: imports admin administers.
@@ -64,14 +66,19 @@
  * the viewer sees is `visibleDetailSections`: Platform to super admins
  * and user managers, Federation to stewards of the tenant's federation
  * and super admins, the workspace areas to workspace admins and super
- * admins — and Cataloguing also to user managers, whose job the project
- * assignment there is. A section the viewer may not see is not read,
+ * admins — and Cataloguing also to user managers and to Cataloguing
+ * admins, who set a person's standing there. A section the viewer may not see is not read,
  * so its data never reaches the page. `detailRoles` lists each visible
- * section's roles with the person's current state; each of the ten role
+ * section's roles with the person's current state; each of the nine role
  * flags carries its form field, and the two federation roles carry
  * none, as the page posts them together as one value.
  *
  * The access history comes from `audit_log` only (`loadAccessHistory`):
+ * besides the rows below, `set_standing` rows read as a standing set,
+ * removed, or given by the migration that replaced project roles, with
+ * the Cataloguing section; old `set_user_role` rows on `isCataloguer`
+ * and old membership rows naming `cataloguer` or `reviewer` read as they
+ * always did;
  * the `create_tenant` row that set the person up as the workspace's
  * first admin (matched on the bootstrap email it records), read as its
  * two grants, workspace admin and super admin, by the operator who
@@ -85,14 +92,17 @@
  * Federation, a project change with Cataloguing. An invitation with no
  * role names none, and every viewer sees it.
  *
- * @version v0.10.0
+ * The program's own user (`./program-user.ts`) is never listed.
+ *
+ * @version v0.12.0
  */
 
-import { and, asc, eq, inArray, sql } from "drizzle-orm";
+import { countQcVolumesInTenant, readQcVolumesOf } from "./capture/qc-people.server";
+import { and, asc, eq, inArray, ne, sql } from "drizzle-orm";
+import { PROGRAM_USER_ID } from "./program-user";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import {
   auditLog,
-  captureQcReviewers,
   federationMemberships,
   pipelineVolumes,
   projectMembers,
@@ -105,7 +115,13 @@ import { isFederationSteward, type FederationRole } from "./federation.server";
 import { federationNameOf, loadVolumeScreenStates, personName } from "./capture/screens.server";
 import type { ScreenState } from "./capture/screens";
 import type { RoleFlag } from "./permissions.server";
-import { PROJECT_ROLES, type ProjectRole } from "./validation/enums";
+import {
+  HISTORICAL_PROJECT_ROLES,
+  STANDINGS,
+  type HistoricalProjectRole,
+  type Standing,
+} from "./validation/enums";
+import { loadEffectiveStandings } from "./standings.server";
 
 /** The areas of the users area, in the order the pages show them. */
 export const USERS_AREAS = [
@@ -134,7 +150,8 @@ export interface BadgeFacts {
   isSuperAdmin: boolean;
   isUserManager: boolean;
   isCollabAdmin: boolean;
-  isCataloguer: boolean;
+  /** The stored standing in the workspace; null for none. */
+  standing: Standing | null;
   isArchiveUser: boolean;
   isRecordsAdmin: boolean;
   isAuthoritiesAdmin: boolean;
@@ -190,7 +207,7 @@ function badgeKind(area: UsersArea, f: BadgeFacts): BadgeKind | null {
       return everyArea || f.isAuthoritiesAdmin ? "administers" : null;
     case "cataloguing":
       if (everyArea || f.isCollabAdmin) return "administers";
-      return f.isCataloguer || f.projectCount > 0 ? "works" : null;
+      return f.standing !== null || f.projectCount > 0 ? "works" : null;
     case "digitization":
       if (everyArea || f.isDigitizationAdmin) return "administers";
       return f.reviewedVolumeCount > 0 ? "works" : null;
@@ -220,7 +237,6 @@ const NO_FLAGS = {
   isSuperAdmin: false,
   isUserManager: false,
   isCollabAdmin: false,
-  isCataloguer: false,
   isArchiveUser: false,
   isRecordsAdmin: false,
   isAuthoritiesAdmin: false,
@@ -301,13 +317,7 @@ async function projectCountsIn(db: DrizzleD1Database<any>, tenantId: string): Pr
 }
 
 async function reviewCountsIn(db: DrizzleD1Database<any>, tenantId: string): Promise<Map<string, number>> {
-  const rows = await db
-    .select({ userId: captureQcReviewers.reviewerId, n: sql<number>`count(*)` })
-    .from(captureQcReviewers)
-    .where(eq(captureQcReviewers.tenantId, tenantId))
-    .groupBy(captureQcReviewers.reviewerId)
-    .all();
-  return new Map(rows.map((r) => [r.userId, Number(r.n)]));
+  return countQcVolumesInTenant(db, tenantId);
 }
 
 export async function loadUsersList(
@@ -326,7 +336,6 @@ export async function loadUsersList(
       isSuperAdmin: users.isSuperAdmin,
       isUserManager: users.isUserManager,
       isCollabAdmin: users.isCollabAdmin,
-      isCataloguer: users.isCataloguer,
       isArchiveUser: users.isArchiveUser,
       isRecordsAdmin: users.isRecordsAdmin,
       isAuthoritiesAdmin: users.isAuthoritiesAdmin,
@@ -335,7 +344,7 @@ export async function loadUsersList(
       lastActiveAt: users.lastActiveAt,
     })
     .from(users)
-    .where(and(eq(users.tenantId, tenant.id), eq(users.isPlatformAdmin, false)))
+    .where(and(eq(users.tenantId, tenant.id), eq(users.isPlatformAdmin, false), ne(users.id, PROGRAM_USER_ID)))
     .orderBy(asc(users.name), asc(users.email))
     .all();
 
@@ -381,6 +390,10 @@ export async function loadUsersList(
   const reviewCounts = areas.includes("digitization")
     ? await reviewCountsIn(db, tenant.id)
     : new Map<string, number>();
+  // Standings, read only with the Cataloguing area, as memberships are.
+  const standings = areas.includes("cataloguing")
+    ? await loadEffectiveStandings(db, tenant, [...home.map((u) => u.id), ...memberships.map((m) => m.userId)])
+    : new Map<string, Standing | null>();
   const homeRole = new Map(
     memberships
       .filter((m) => m.userTenantId === tenant.id)
@@ -396,6 +409,7 @@ export async function loadUsersList(
     badges: accessBadges(
       {
         ...u,
+        standing: standings.get(u.id) ?? null,
         federationRole: homeRole.get(u.id) ?? null,
         projectCount: projectCounts.get(u.id) ?? 0,
         reviewedVolumeCount: reviewCounts.get(u.id) ?? 0,
@@ -421,6 +435,7 @@ export async function loadUsersList(
         badges: accessBadges(
           {
             ...NO_FLAGS,
+            standing: standings.get(m.userId) ?? null,
             federationRole: m.role as FederationRole,
             projectCount: projectCounts.get(m.userId) ?? 0,
             reviewedVolumeCount,
@@ -478,7 +493,8 @@ export async function visibleDetailSections(
     platform: !!viewer.isSuperAdmin || !!viewer.isUserManager,
     federation: !!viewer.isSuperAdmin || (await isFederationSteward(db, viewer, tenant)),
     areas,
-    cataloguing: areas || !!viewer.isUserManager,
+    // The Cataloguing admin sets standings there; a user manager assigns.
+    cataloguing: areas || !!viewer.isUserManager || !!viewer.isCollabAdmin,
   };
 }
 
@@ -521,7 +537,7 @@ export interface RoleView {
   checked: boolean;
 }
 
-type TargetFlags = Omit<BadgeFacts, "federationRole" | "projectCount" | "reviewedVolumeCount">;
+type TargetFlags = Omit<BadgeFacts, "federationRole" | "projectCount" | "reviewedVolumeCount" | "standing">;
 
 /** The roles of each section in `sections`, with the person's current state. */
 export function detailRoles(
@@ -548,7 +564,6 @@ export function detailRoles(
     ],
     cataloguing: [
       { key: "cataloguing_admin", field: "isCollabAdmin", checked: !!target.isCollabAdmin },
-      { key: "cataloguer", field: "isCataloguer", checked: !!target.isCataloguer },
     ],
     digitization: [
       { key: "digitization_admin", field: "isDigitizationAdmin", checked: !!target.isDigitizationAdmin },
@@ -578,7 +593,15 @@ export const ROLE_KEY_OF_FLAG: Record<RoleFlag, RoleView["key"]> = {
   isImportsAdmin: "imports_admin",
   isDigitizationAdmin: "digitization_admin",
   isCollabAdmin: "cataloguing_admin",
-  isCataloguer: "cataloguer",
+};
+
+/**
+ * Flags no longer on `users`, as old `set_user_role` rows name them:
+ * the history still reads them, with the role key that labels them and
+ * the section that shows them.
+ */
+const HISTORICAL_FLAG_KEYS: Record<string, { key: RoleView["key"]; area: UsersArea }> = {
+  isCataloguer: { key: "cataloguer", area: "cataloguing" },
 };
 
 /** The section of the detail page that shows each role flag. */
@@ -592,7 +615,6 @@ const AREA_OF_FLAG: Record<RoleFlag, UsersArea> = {
   isImportsAdmin: "imports",
   isDigitizationAdmin: "digitization",
   isCollabAdmin: "cataloguing",
-  isCataloguer: "cataloguing",
 };
 
 /** The roles an invitation can open with, by the value the invite form posts. */
@@ -622,8 +644,11 @@ const AREA_OF_INVITE_ROLE: Record<InviteRoleKey, UsersArea> = {
 export type AccessHistoryEntry =
   | { kind: "role_granted" | "role_revoked"; at: number; role: RoleView["key"]; actor: string }
   | { kind: "federation_granted" | "federation_revoked"; at: number; role: FederationRole; actor: string }
-  | { kind: "project_added" | "project_changed"; at: number; role: ProjectRole; project: string; actor: string }
-  | { kind: "project_removed"; at: number; project: string; actor: string }
+  | { kind: "project_added" | "project_changed"; at: number; role: HistoricalProjectRole; project: string; actor: string }
+  | { kind: "project_added_member" | "lead_given" | "lead_removed" | "project_removed"; at: number; project: string; actor: string }
+  | { kind: "standing_set"; at: number; standing: Standing; actor: string }
+  | { kind: "standing_removed"; at: number; actor: string }
+  | { kind: "standing_migrated"; at: number; standing: Standing }
   | { kind: "invited"; at: number; role: InviteRoleKey; actor: string }
   | { kind: "invited_no_role"; at: number; actor: string };
 
@@ -664,19 +689,7 @@ export async function loadUserDetailAccess(
 
   let reviewedVolumes: ReviewedVolume[] | null = null;
   if (sections.includes("digitization")) {
-    const assigned = await db
-      .select({ volumeId: captureQcReviewers.pipelineVolumeId, referenceCode: pipelineVolumes.referenceCode })
-      .from(captureQcReviewers)
-      .innerJoin(
-        pipelineVolumes,
-        and(
-          eq(pipelineVolumes.id, captureQcReviewers.pipelineVolumeId),
-          eq(pipelineVolumes.tenantId, captureQcReviewers.tenantId),
-        ),
-      )
-      .where(and(eq(captureQcReviewers.tenantId, tenant.id), eq(captureQcReviewers.reviewerId, target.id)))
-      .orderBy(asc(pipelineVolumes.referenceCode))
-      .all();
+    const assigned = await readQcVolumesOf(db, tenant.id, target.id);
     // The states of these volumes only: a profile never reads the
     // workspace's whole capture history.
     const stateOf = await loadVolumeScreenStates(
@@ -712,10 +725,12 @@ function detailsOf(raw: string | null): Record<string, unknown> | null {
   }
 }
 
-const ACCESS_ACTIONS = ["set_user_role", "set_federation_role", "set_project_membership", "invite_user"] as const;
+const ACCESS_ACTIONS = ["set_user_role", "set_federation_role", "set_project_membership", "invite_user", "set_standing"] as const;
 
 const isFederationRole = (v: unknown): v is FederationRole => v === "steward" || v === "staff";
-const isProjectRole = (v: unknown): v is ProjectRole => (PROJECT_ROLES as readonly unknown[]).includes(v);
+const isHistoricalProjectRole = (v: unknown): v is HistoricalProjectRole =>
+  (HISTORICAL_PROJECT_ROLES as readonly unknown[]).includes(v);
+const isStanding = (v: unknown): v is Standing => (STANDINGS as readonly unknown[]).includes(v);
 
 /**
  * The person's access history from `audit_log`, newest first, as far
@@ -800,10 +815,24 @@ export async function loadAccessHistory(
     const actor = row.actorEmail ? personName(row.actorName, row.actorEmail) : row.actorText;
     switch (row.action) {
       case "set_user_role": {
-        const flag = d.flag as RoleFlag;
-        if (!(flag in ROLE_KEY_OF_FLAG) || !sections.includes(AREA_OF_FLAG[flag])) break;
+        if (typeof d.flag !== "string") break;
+        const known = Object.hasOwn(ROLE_KEY_OF_FLAG, d.flag)
+          ? { key: ROLE_KEY_OF_FLAG[d.flag as RoleFlag], area: AREA_OF_FLAG[d.flag as RoleFlag] }
+          : HISTORICAL_FLAG_KEYS[d.flag];
+        if (!known || !sections.includes(known.area)) break;
         if (d.step !== "granted" && d.step !== "revoked") break;
-        out.push({ kind: d.step === "granted" ? "role_granted" : "role_revoked", at, role: ROLE_KEY_OF_FLAG[flag], actor });
+        out.push({ kind: d.step === "granted" ? "role_granted" : "role_revoked", at, role: known.key, actor });
+        break;
+      }
+      case "set_standing": {
+        if (!sections.includes("cataloguing")) break;
+        if (d.migrated === true) {
+          if (isStanding(d.to)) out.push({ kind: "standing_migrated", at, standing: d.to });
+        } else if (isStanding(d.to)) {
+          out.push({ kind: "standing_set", at, standing: d.to, actor });
+        } else if (d.to === null) {
+          out.push({ kind: "standing_removed", at, actor });
+        }
         break;
       }
       case "set_federation_role": {
@@ -816,7 +845,12 @@ export async function loadAccessHistory(
         if (!sections.includes("cataloguing") || typeof d.project_id !== "string") break;
         const project = projectNames.get(d.project_id) ?? d.project_id;
         if (d.step === "removed") out.push({ kind: "project_removed", at, project, actor });
-        else if ((d.step === "added" || d.step === "changed") && isProjectRole(d.role)) {
+        else if (d.step === "added" && d.role === "member") out.push({ kind: "project_added_member", at, project, actor });
+        else if (d.step === "added" && d.role === "lead") out.push({ kind: "lead_given", at, project, actor });
+        else if (d.step === "changed" && d.role === "lead") out.push({ kind: "lead_given", at, project, actor });
+        else if (d.step === "changed" && d.role === "member") out.push({ kind: "lead_removed", at, project, actor });
+        else if ((d.step === "added" || d.step === "changed") && isHistoricalProjectRole(d.role)) {
+          // Rows written before standings replaced project roles.
           out.push({ kind: d.step === "added" ? "project_added" : "project_changed", at, role: d.role, project, actor });
         }
         break;
@@ -835,4 +869,4 @@ export async function loadAccessHistory(
   return out.sort((a, b) => b.at - a.at);
 }
 
-/* @version v0.10.0 */
+/* @version v0.12.0 */

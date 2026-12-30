@@ -2,62 +2,20 @@
  * Flag QC Dialog
  *
  * This dialog deals with letting a cataloguer or reviewer raise a QC flag
- * against a page. Uses the six-item QC taxonomy shared with the
- * volume-manage page so problem types stay consistent across the app, and
- * submits through a React Router fetcher so the viewer keeps state while
- * the request lands.
+ * (a page flag) against a page. Its problems and note are the shared
+ * problem card capture QC uses too (`QcProblemCard`, compact), with every
+ * problem of the shared vocabulary; the note is required for Other and
+ * for a problem the flag stores as Other (`flagNoteRequired`). It submits through a React Router fetcher so the viewer
+ * keeps state while the request lands.
  *
- * @version v0.3.0
+ * @version v0.12.0
  */
 import { useState, useEffect } from "react";
 import { useFetcher } from "react-router";
 import { useTranslation } from "react-i18next";
 import { Flag, X } from "lucide-react";
-
-type QcProblemType =
-  | "damaged"
-  | "repeated"
-  | "out_of_order"
-  | "missing"
-  | "blank"
-  | "other";
-
-const PROBLEM_TYPES: {
-  value: QcProblemType;
-  labelKey: string;
-  descKey: string;
-}[] = [
-  {
- value: "damaged",
- labelKey: "qc_flags:dialog.problem_type.damaged",
- descKey: "qc_flags:dialog.problem_type.damaged_desc",
-  },
-  {
- value: "repeated",
- labelKey: "qc_flags:dialog.problem_type.repeated",
- descKey: "qc_flags:dialog.problem_type.repeated_desc",
-  },
-  {
- value: "out_of_order",
- labelKey: "qc_flags:dialog.problem_type.out_of_order",
- descKey: "qc_flags:dialog.problem_type.out_of_order_desc",
-  },
-  {
- value: "missing",
- labelKey: "qc_flags:dialog.problem_type.missing",
- descKey: "qc_flags:dialog.problem_type.missing_desc",
-  },
-  {
- value: "blank",
- labelKey: "qc_flags:dialog.problem_type.blank",
- descKey: "qc_flags:dialog.problem_type.blank_desc",
-  },
-  {
- value: "other",
- labelKey: "qc_flags:dialog.problem_type.other",
- descKey: "qc_flags:dialog.problem_type.other_desc",
-  },
-];
+import { QcProblemCard, canRecordProblem } from "../qc/qc-problem-card";
+import { flagNoteRequired, type QcProblem } from "../../lib/qc-problems";
 
 export type FlagQcDialogProps = {
   open: boolean;
@@ -109,13 +67,13 @@ function isErr(data: unknown): data is CreateErr {
 export function buildFlagSubmitPayload(args: {
   volumeId: string;
   pageId: string;
-  problemType: QcProblemType;
+  problem: QcProblem;
   description: string;
 }): Record<string, unknown> {
   return {
  volumeId: args.volumeId,
  pageId: args.pageId,
- problemType: args.problemType,
+ problem: args.problem,
  description: args.description.trim(),
   };
 }
@@ -133,7 +91,7 @@ export function FlagQcDialog({
   const { t } = useTranslation(["qc_flags"]);
   const fetcher = useFetcher<CreateResponse>();
 
-  const [problemType, setProblemType] = useState<QcProblemType | null>(null);
+  const [problem, setProblem] = useState<QcProblem | null>(null);
   const [description, setDescription] = useState("");
 
   // The active page id: prefer `initialPageId` (when the caller pre-
@@ -141,7 +99,8 @@ export function FlagQcDialog({
   // authoritative `pageId` prop.
   const activePageId = initialPageId ?? pageId;
 
-  const isValid = problemType !== null && description.trim().length > 0;
+  // A note is required for Other, and for a problem a flag stores as Other.
+  const isValid = canRecordProblem(problem, description, flagNoteRequired);
   const submitting = fetcher.state !== "idle";
 
   // Fire onCreated / onError exactly once when a fetcher response resolves.
@@ -149,7 +108,7 @@ export function FlagQcDialog({
  if (fetcher.state !== "idle" || !fetcher.data) return;
  if (isOk(fetcher.data)) {
  onCreated?.(fetcher.data.flagId);
- setProblemType(null);
+ setProblem(null);
  setDescription("");
  onClose();
  } else if (isErr(fetcher.data)) {
@@ -163,7 +122,7 @@ export function FlagQcDialog({
  const payload = buildFlagSubmitPayload({
  volumeId,
  pageId: activePageId,
- problemType: problemType!,
+ problem: problem!,
  description,
  });
  fetcher.submit(payload as Record<string, string>, {
@@ -175,7 +134,7 @@ export function FlagQcDialog({
 
   function handleClose() {
  if (submitting) return;
- setProblemType(null);
+ setProblem(null);
  setDescription("");
  onClose();
   }
@@ -191,6 +150,9 @@ export function FlagQcDialog({
  <Flag className="h-5 w-5 text-rose-600" />
  </div>
  <div className="flex-1">
+ <p className="font-sans text-xs font-semibold uppercase tracking-wide text-stone-500">
+ {t("qc_flags:pageFlag")}
+ </p>
  <h2 className="font-display text-2xl font-semibold text-stone-800">
  {t("qc_flags:dialog.title")}
  </h2>
@@ -212,53 +174,14 @@ export function FlagQcDialog({
  </div>
 
  <div className="space-y-5 p-6 pt-4">
- {/* Problem type radio group */}
- <div>
- <h3 className="mb-2 text-sm font-medium text-stone-700">
- {t("qc_flags:dialog.problem_type_label")}
- </h3>
- <div className="space-y-2">
- {PROBLEM_TYPES.map((pt) => (
- <label
- key={pt.value}
- className="font-medium flex cursor-pointer items-start gap-3 rounded-lg border border-stone-200 p-3 hover:bg-stone-50"
- >
- <input
- type="radio"
- name="problemType"
- value={pt.value}
- checked={problemType === pt.value}
- onChange={() => setProblemType(pt.value)}
- className="mt-0.5 accent-madder-deep"
+ <QcProblemCard
+ compact
+ noteRequiredFor={flagNoteRequired}
+ value={problem}
+ onChange={setProblem}
+ note={description}
+ onNoteChange={setDescription}
  />
- <div>
- <span className="text-sm font-medium text-stone-700">
- {t(pt.labelKey)}
- </span>
- <p className="text-xs text-zinc-500">{t(pt.descKey)}</p>
- </div>
- </label>
- ))}
- </div>
- </div>
-
- {/* Description textarea */}
- <div>
- <label
- htmlFor="qc-flag-description"
- className="mb-1 block text-sm font-medium text-indigo"
- >
- {t("qc_flags:dialog.description_label")}
- </label>
- <textarea
- id="qc-flag-description"
- value={description}
- onChange={(e) => setDescription(e.target.value)}
- placeholder={t("qc_flags:dialog.description_placeholder")}
- className="min-h-[100px] w-full rounded-lg border border-stone-200 p-3 text-sm text-stone-700 placeholder:text-stone-400 focus:border-stone-400 focus:outline-none focus:ring-1 focus:ring-stone-400"
- required
- />
- </div>
 
  {/* Actions */}
  <div className="flex gap-3">
@@ -283,3 +206,4 @@ export function FlagQcDialog({
   );
 }
 
+// @version v0.12.0

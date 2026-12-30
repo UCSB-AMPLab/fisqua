@@ -23,7 +23,7 @@
  *
  * Harness mirrors tests/admin/vocab-merge-split-action.test.ts.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -315,6 +315,18 @@ describe("descriptions admin update action", () => {
     expect((await readRow(db, descId)).genre).toBe("[]");
   });
 
+  it("leaves a stored empty genre as it is when the form is saved untouched", async () => {
+    const { admin, db, descId, repoId } = await seedAdminAndDescription();
+    await populateAll(db, descId, repoId);
+    for (const genre of ["[]", "[ ]", "", null]) {
+      await db.update(schema.descriptions).set({ genre }).where(eq(schema.descriptions.id, descId));
+      const res = await runUpdate(admin, descId, { ...fullUpdateFields(repoId), genre: "" });
+      expect(res).toMatchObject({ ok: true });
+      expect((await readRow(db, descId)).genre).toBe(genre);
+    }
+    expect(await changelogDiffs(db, descId)).toEqual([]);
+  });
+
   it("ignores an ocrText field in a posted form and leaves the page rows alone", async () => {
     const { admin, db, descId, repoId } = await seedAdminAndDescription();
     await seedPage({ descriptionId: descId, tenantId: admin.tenantId, pageSeq: 1, text: "texto intacto" });
@@ -450,7 +462,6 @@ describe("descriptions admin update action: only submitted fields are written", 
     "uniformTitle",
     "resourceType",
     "genre",
-    "dateCertainty",
     "dimensions",
     "medium",
     "imprint",
@@ -617,4 +628,4 @@ describe("descriptions admin update action: only submitted fields are written", 
   });
 });
 
-// @version v0.9.0
+// @version v0.12.0

@@ -34,7 +34,7 @@
  * Where a test needs a run whose chunks have all reported, it posts each
  * chunk's completion report through the chunk-complete route.
  *
- * @version v0.8.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach, vi } from "vitest";
 import { env } from "cloudflare:test";
@@ -155,6 +155,7 @@ async function post(
       },
     } as any) as Promise<Response>,
   );
+  await Promise.allSettled(waits);
   return record(res, waits);
 }
 
@@ -1083,4 +1084,4 @@ describe("media pipeline per-volume callback", () => {
   });
 });
 
-// @version v0.8.0
+// @version v0.12.0

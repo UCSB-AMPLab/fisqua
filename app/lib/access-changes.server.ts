@@ -45,17 +45,20 @@
  * (another admin may have granted it while the email was sending), and
  * the grant only with that row.
  *
+ * `actorFromContext` builds the actor of a change from the request
+ * context.
+ *
  * `setProjectMembership` adds, re-roles or removes one project
  * membership the same way: the audit row first, guarded by the state
  * the change starts from, then the write, guarded by the audit row.
  * `project_members` has no tenant column; the caller has already
  * resolved the project inside the request tenant.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
 import { users } from "../db/schema";
-import type { User } from "../context";
+import { grantContext, impersonationContext, type User } from "../context";
 import type { FederationRole } from "./federation.server";
 import type { RoleFlag } from "./permissions.server";
 import type { AuditAction } from "./audit-actions";
@@ -70,6 +73,29 @@ export interface AccessActor {
   /** The actor's home workspace: `grant.homeTenantId` under a grant. */
   homeTenantId: string;
   impersonationSessionId: string | null;
+}
+
+/**
+ * The actor of a change made in this request: the signed-in user, their
+ * home workspace (the grant's home under a federation grant), and the
+ * impersonation session if any. A request context without the grant or
+ * impersonation slot set counts as neither.
+ */
+export function actorFromContext(context: { get: (slot: never) => unknown }, user: Pick<User, "id" | "email" | "tenantId">): AccessActor {
+  const read = <T>(slot: unknown): T | null => {
+    try {
+      return (context.get(slot as never) as T) ?? null;
+    } catch {
+      return null;
+    }
+  };
+  const grant = read<{ homeTenantId: string }>(grantContext);
+  const impersonation = read<{ sessionId: string }>(impersonationContext);
+  return {
+    user,
+    homeTenantId: grant?.homeTenantId ?? user.tenantId,
+    impersonationSessionId: impersonation?.sessionId ?? null,
+  };
 }
 
 /** One SQL statement and its parameters. */
@@ -450,4 +476,4 @@ export async function setProjectMembership(args: {
   return !!(await d1.prepare(`SELECT 1 AS landed WHERE ${marker.sql}`).bind(...marker.params).first());
 }
 
-// @version v0.9.0
+// @version v0.12.0

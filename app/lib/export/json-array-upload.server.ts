@@ -74,7 +74,7 @@
  * array brackets, no pause and its own content type. The JSON array's
  * bytes and calls are what they were before the split.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
 import type { ExportStorage } from "./r2-client.server";
@@ -99,9 +99,16 @@ const encoder = new TextEncoder();
 /** Custom-metadata field holding the upload token on the finished object. */
 export const UPLOAD_TOKEN_FIELD = "export-upload";
 
+const carrySuffix = (token: string, segment: number | string) => `.carry-${token}-${segment}`;
+
 export function carryKey(key: string, token: string, segment: number): string {
-  return `${key}.carry-${token}-${segment}`;
+  return `${key}${carrySuffix(token, segment)}`;
 }
+
+const CARRY_KEY = new RegExp(`.\\${carrySuffix("[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", "[1-9][0-9]*")}$`);
+
+/** Whether a key is one `carryKey` gives, of a staging object and not of an exported file. */
+export const isCarryKey = (key: string): boolean => CARRY_KEY.test(key);
 
 /**
  * Remove what an unfinished upload left in R2: the staging objects of
@@ -380,4 +387,4 @@ export class JsonArrayUpload extends MultipartByteUpload {
   }
 }
 
-// @version v0.9.0
+// @version v0.12.0

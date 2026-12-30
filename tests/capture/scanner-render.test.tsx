@@ -3,7 +3,8 @@
  *
  * This suite renders the Scanner page from fixed loader data, in English
  * and Spanish, and pins what a person sees in each state the loader can
- * give: no scanner yet (Not linked, the unit name field, Make token), a
+ * give: no scanner yet (Not linked, and Make token with the unit name
+ * field only when no stored keys can be delivered by pairing), a
  * token waiting for the
  * unit's first call, a linked scanner (Replace token and Revoke, the
  * dates), and a revoked token (when, and Make token). The device badge
@@ -41,7 +42,7 @@
  *
  * Every value here is a test value.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 import { describe, it, expect } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -155,8 +156,18 @@ describe("Scanner, rendered", () => {
     expect(await render("es", view({ mode: "offline", modeReportedAt: T0 }))).toContain("Solo en el escáner");
   });
 
-  it("with no scanner: Not linked, Never, no name yet, and Make token", async () => {
+  it("with no scanner and keys that can be delivered: no Make token, and when the token is made", async () => {
     const html = await render("en", null);
+    expect(html).toContain("Fisqua makes the token when you pair the unit.");
+    expect(html).not.toContain("Make token");
+    expect(html).not.toContain("This scanner has no token.");
+    expect(html).toContain(">Look up</button>");
+    // Once a scanner exists and its token is revoked, one can be made by hand.
+    expect(await render("en", view({ tokenState: "revoked", deviceState: "revoked", revokedAt: T0 }))).toContain(">Make token</button>");
+  });
+
+  it("with no scanner and no stored keys: Not linked, Never, no name yet, and Make token", async () => {
+    const html = await render("en", null, true, { storedKeys: null });
     expect(html).toContain("Digitization");
     expect(html).toContain(">Scanner</h1>");
     expect(html).toContain("The Captua unit that hands volumes over to this workspace. A workspace has one scanner.");
@@ -213,8 +224,21 @@ describe("Scanner, rendered", () => {
     expect(html).not.toContain("Replace token");
   });
 
+  it("asks for the appliance id only when there is no scanner, and fills in the one stored with erased keys", async () => {
+    const field = /<input[^>]*name="name"[^>]*>/;
+    const erased = { applianceId: "rig-1", usable: false, erasedAt: T0, revision: 4 };
+    for (const storedKeys of [null, erased, KEYS]) {
+      for (const tokenState of ["active", "revoked"] as const) {
+        const html = await render("en", view({ tokenState, deviceState: tokenState === "revoked" ? "revoked" : "linked", revokedAt: tokenState === "revoked" ? T0 : null }), true, { storedKeys });
+        expect(html).not.toMatch(field);
+      }
+    }
+    expect((await render("en", null, true, { storedKeys: null })).match(field)![0]).toContain('value=""');
+    expect((await render("en", null, true, { storedKeys: erased })).match(field)![0]).toContain('value="rig-1"');
+  });
+
   it("in Spanish", async () => {
-    const none = await render("es", null);
+    const none = await render("es", null, true, { storedKeys: null });
     expect(none).toContain(">Escáner</h1>");
     expect(none).toContain("Sin vincular");
     expect(none).toContain(">Crear token</button>");
@@ -522,4 +546,4 @@ describe("Scanner, revoke and erase", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.12.0

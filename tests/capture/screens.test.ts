@@ -13,7 +13,12 @@
  *     sees only their own volumes and gets no reviewer candidates; a bare
  *     403 for anyone else; and `captureAccess`, which the sidebar reads;
  *   - a federation `staff` grant: a worker but not a manager, who opens
- *     Volumes and the whole queue, assigns, and decides on any volume;
+ *     Volumes and the whole queue and decides on any volume, but does not
+ *     assign reviews (`mayAssign`), which a Lead of the standing capture
+ *     project does, though not a worker;
+ *   - a takeover: an assigner gives a review in progress to another
+ *     person or to themself, keeping its drafts, with the release and
+ *     assignment events;
  *   - tenant scoping: nothing of the second tenant's handovers, volumes,
  *     decisions or reviewers reaches the default tenant's screens;
  *   - the state mapping, for every link state, and the next step, and
@@ -37,8 +42,9 @@
  *
  * Every value here is a test value: no real tenant, volume or person.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
+import { giveQcReview } from "../helpers/qc-review";
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
 import { drizzle } from "drizzle-orm/d1";
@@ -166,17 +172,13 @@ async function decisionSet(
 }
 
 async function assignRow(tenantId: string, volumeId: string, reviewerId: string, by: string) {
-  await insertRow("capture_qc_reviewers", {
-    tenant_id: tenantId,
-    pipeline_volume_id: volumeId,
-    reviewer_id: reviewerId,
-    assigned_by: by,
-    assigned_at: T0,
-  });
+  await giveQcReview({ tenantId, volumeId, userId: reviewerId, assignedBy: by });
 }
 
 async function person(opts: { tenantId?: string; isAdmin?: boolean; name?: string } = {}): Promise<User> {
   const row = await createTestUser({ tenantId: opts.tenantId, isAdmin: opts.isAdmin, name: opts.name });
+  // A standing in their workspace, which a review given to them needs.
+  await env.DB.prepare("INSERT INTO workspace_standings (tenant_id, user_id, standing, set_at) VALUES (?, ?, 'cataloguer', ?)").bind(row.tenantId, row.id, T0).run();
   return makeUserContext({ id: row.id, tenantId: row.tenantId, email: row.email, name: row.name, isAdmin: row.isAdmin });
 }
 
@@ -188,7 +190,7 @@ function context(user: User, tenant: Tenant): any {
   return ctx;
 }
 
-const on = (overrides: Partial<Tenant> = {}) => makeTenantContext({ digitizationEnabled: true, ...overrides });
+const on = (overrides: Partial<Tenant> = {}) => makeTenantContext({ digitizationEnabled: true, workSystemEnabled: true, ...overrides });
 
 async function status(p: Promise<unknown>): Promise<number> {
   try {
@@ -316,14 +318,14 @@ describe("access", () => {
     expect(await captureAccess(db, on(), world.staff)).toEqual({ manager: false, worker: true, reviewer: false });
   });
 
-  it("opens Volumes and the whole queue to a staff grant, with candidates to assign", async () => {
+  it("opens Volumes and the whole queue to a staff grant, with no assign control", async () => {
     expect(await status(loadVolumes(world.staff, on()))).toBe(200);
     const data = await loadQueue(world.staff, on());
     expect(data.volumes.map((v) => v.referenceCode).sort()).toEqual(
       [world.mine.referenceCode, world.open.referenceCode].sort(),
     );
-    expect(data.canAssign).toBe(true);
-    expect(data.candidates).not.toBeNull();
+    expect(data.canAssign).toBe(false);
+    expect(data.candidates).toBeNull();
   });
 
   it("names the digitization admin a manager, and no other area admin", async () => {
@@ -429,7 +431,7 @@ describe("state mapping", () => {
     approved: "approved",
     queued: "processing",
     running: "processing",
-    review_pending: "processing",
+    review_pending: "pages_to_check",
     published: "published",
     refused: "refused",
     superseded: "superseded",
@@ -651,10 +653,42 @@ describe("assignment", () => {
     expect(await status(post(world.reviewer, world.open.id, world.reviewer.id))).toBe(403);
   });
 
-  it("lets a staff grant assign a reviewer", async () => {
-    const res = (await post(world.staff, world.open.id, world.outsider.id)) as Response;
+  it("refuses a staff grant, which may work in capture but not assign its reviews", async () => {
+    expect(await status(post(world.staff, world.open.id, world.outsider.id))).toBe(403);
+  });
+
+  it("lets a Lead of the standing capture project assign, though not a capture worker", async () => {
+    const lead = await person({ name: "Test Lead" });
+    const [project] = (await env.DB.prepare("SELECT id FROM projects WHERE tenant_id = ? AND settings = '{\"standing\":\"capture\"}'").bind(DEFAULT_TEST_TENANT_ID).all<{ id: string }>()).results;
+    await env.DB.prepare("INSERT INTO project_members (id, project_id, user_id, role, created_at) VALUES (?, ?, ?, 'lead', 1)").bind(crypto.randomUUID(), project.id, lead.id).run();
+    expect(await captureAccess(drizzle(env.DB), on(), lead)).toMatchObject({ worker: false });
+    const data = await loadQueue(lead, on());
+    expect(data.canAssign).toBe(true);
+    const res = (await post(lead, world.open.id, world.outsider.id)) as Response;
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ reviewerId: world.outsider.id });
+  });
+
+  it("takes over a review in progress for another person, keeping its drafts", async () => {
+    await env.DB.prepare("UPDATE tasks SET state = 'in_progress' WHERE tenant_id = ? AND subject_id = ?").bind(DEFAULT_TEST_TENANT_ID, world.mineDelivery).run();
+    await env.DB.prepare(
+      "INSERT INTO capture_qc_drafts (tenant_id, delivery_id, captua_record_id, decision, decided_by, decided_by_name, decided_at) VALUES (?, ?, 1, 'approved', ?, 'Test Reviewer', 1)",
+    )
+      .bind(DEFAULT_TEST_TENANT_ID, world.mineDelivery, world.reviewer.id)
+      .run();
+    const res = (await post(world.admin, world.mine.id, world.outsider.id)) as Response;
+    expect(res.status).toBe(200);
+    const [task] = (await env.DB.prepare("SELECT id, state, assignee_id FROM tasks WHERE subject_id = ?").bind(world.mineDelivery).all<any>()).results;
+    expect(task).toMatchObject({ state: "assigned", assignee_id: world.outsider.id });
+    const events = (await env.DB.prepare("SELECT event, note FROM task_events WHERE task_id = ? ORDER BY event").bind(task.id).all<any>()).results;
+    expect(events).toEqual(expect.arrayContaining([{ event: "released", note: "Taken over from the capture QC queue" }, expect.objectContaining({ event: "assigned" })]));
+    expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM capture_qc_drafts WHERE delivery_id = ?").bind(world.mineDelivery).first<{ n: number }>())!.n).toBe(1);
+    // An assigner takes it for themself too.
+    await env.DB.prepare("UPDATE tasks SET state = 'in_progress' WHERE id = ?").bind(task.id).run();
+    expect(((await post(world.admin, world.mine.id, world.admin.id)) as Response).status).toBe(200);
+    // The doer alone takes nothing from anyone.
+    await env.DB.prepare("UPDATE tasks SET state = 'in_progress' WHERE id = ?").bind(task.id).run();
+    expect(await status(post(world.outsider, world.mine.id, world.outsider.id))).toBe(403);
   });
 
   it("refuses a volume of another tenant", async () => {
@@ -692,7 +726,9 @@ describe("the capture QC actions with the capability off", () => {
     });
     const res = reviewerAction({ request, context: context(world.admin, off()), params: { volumeId: world.open.id } } as any);
     expect(await status(res)).toBe(404);
-    const rows = await env.DB.prepare("SELECT reviewer_id FROM capture_qc_reviewers WHERE pipeline_volume_id = ?")
+    const rows = await env.DB.prepare(
+      "SELECT k.assignee_id FROM tasks k JOIN capture_deliveries d ON d.id = k.subject_id WHERE k.kind = 'capture.qc' AND d.pipeline_volume_id = ?",
+    )
       .bind(world.open.id)
       .all();
     expect(rows.results).toEqual([]);
@@ -840,4 +876,4 @@ describe("a failed run's error", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.12.0

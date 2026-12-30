@@ -14,7 +14,7 @@
  * Fixtures use the verbatim SBMAL DACS headers and REAL SBMAL rows (the
  * consecutive run CMD 1 .. CMD 6, including 3a and 5a).
  *
- * @version v0.6.0
+ * @version v0.12.0
  */
 import { describe, it, expect } from "vitest";
 import { parseCsv } from "../../app/lib/import/csv";
@@ -236,9 +236,8 @@ describe("validate - dateCertainty as a bound supplementary target (spec: bindab
   // The SBMAL master carries its own pre-parsed Date_Certainty column
   // alongside the free-text Date_Expressed; a profile can bind it directly
   // via a vocabulary transform instead of re-deriving certainty from the
-  // date parser. DACS is the motivating standard - no DACS section field
-  // declares dateCertainty, so this also proves the target validates
-  // against the DACS Zod validator (target-fields.ts SUPPLEMENTARY_TARGETS).
+  // date parser. DACS is the motivating standard, so this also proves the
+  // target validates against the DACS Zod validator.
   function certaintyBindings() {
     return bindings([
       {

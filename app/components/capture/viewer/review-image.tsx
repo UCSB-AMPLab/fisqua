@@ -11,6 +11,10 @@
  * and no literal comma. A page's `info.json` is fetched once per base
  * address for the life of the page.
  *
+ * A page that is public, as a processed one is, is given with a null
+ * `token`: its `info.json` and its tiles are read from their own
+ * addresses.
+ *
  * Without access, while the `info.json` is on its way, or when it, the
  * OpenSeadragon script or the image fails, it draws a placeholder: a
  * parchment page at the fixed ratio the layout uses (`PAGE_RATIO`),
@@ -33,7 +37,7 @@
  * only their images hold a viewer; each viewer is destroyed when its
  * image is unmounted.
  *
- * @version v0.8.0
+ * @version v0.12.0
  */
 
 import { useEffect, useRef, useState } from "react";
@@ -67,8 +71,8 @@ function loadScript(src: string): Promise<void> {
 interface ReviewImageAccess {
   /** `{downloadUrl}/file/{bucket}/{prefix}` of the current delivery. */
   base: string;
-  /** The newest download authorisation token. */
-  token: () => string | null;
+  /** The newest download authorisation token; null for public images. */
+  token: (() => string | null) | null;
 }
 
 export interface ReviewImageProps {
@@ -81,10 +85,13 @@ export interface ReviewImageProps {
   /** Access to the review tiles; without it the placeholder is drawn. */
   access?: ReviewImageAccess | null;
   onSelect?: () => void;
+  /** The name of the image for a screen reader, in place of its opening and side. */
+  label?: string;
 }
 
-export function ReviewImage({ image, n, width, height, quarterTurns, access, onSelect }: ReviewImageProps) {
+export function ReviewImage({ image, n, width, height, quarterTurns, access, onSelect, label }: ReviewImageProps) {
   const { t } = useTranslation("capture");
+  const open = access?.token === null;
   const pageBase = access ? `${access.base}${encodeURIComponent(image.pageKey)}` : null;
   const [loaded, setLoaded] = useState<{ page: string; info: object } | null>(null);
   const [failedPage, setFailedPage] = useState<string | null>(null);
@@ -108,10 +115,10 @@ export function ReviewImage({ image, n, width, height, quarterTurns, access, onS
       setLoaded({ page: pageBase, info: cached });
       return;
     }
-    const token = tokenRef.current();
-    if (!token) return;
+    const token = open ? null : tokenRef.current();
+    if (!open && !token) return;
     let live = true;
-    fetch(`${pageBase}/info.json?Authorization=${encodeURIComponent(token)}`)
+    fetch(open ? `${pageBase}/info.json` : `${pageBase}/info.json?Authorization=${encodeURIComponent(token!)}`)
       .then((res) => (res.ok ? res.json() : Promise.reject(new Error(String(res.status)))))
       .then((body: unknown) => {
         if (typeof body !== "object" || body === null) throw new Error("info.json");
@@ -124,7 +131,7 @@ export function ReviewImage({ image, n, width, height, quarterTurns, access, onS
     return () => {
       live = false;
     };
-  }, [pageBase]);
+  }, [pageBase, open]);
 
   // The viewer, made once the info.json is in hand and destroyed with the image.
   useEffect(() => {
@@ -138,7 +145,7 @@ export function ReviewImage({ image, n, width, height, quarterTurns, access, onS
         if (!live || !OSD) return;
         viewer = OSD({
           element,
-          tileSources: reviewTileSource(OSD, info, `${pageBase}/info.json`, () => tokenRef.current() ?? ""),
+          tileSources: open ? info : reviewTileSource(OSD, info, `${pageBase}/info.json`, () => tokenRef.current() ?? ""),
           degrees: turnsRef.current * 90,
           showNavigationControl: false,
           animationTime: 0.3,
@@ -179,7 +186,7 @@ export function ReviewImage({ image, n, width, height, quarterTurns, access, onS
       viewerRef.current = null;
       viewer?.destroy();
     };
-  }, [info, pageBase]);
+  }, [info, pageBase, open]);
 
   // A new turn rotates the viewport and fits the page to the box again.
   useEffect(() => {
@@ -198,7 +205,7 @@ export function ReviewImage({ image, n, width, height, quarterTurns, access, onS
   return (
     <div
       role="img"
-      aria-label={t(`viewer.image_${image.role}`, { n })}
+      aria-label={label ?? t(`viewer.image_${image.role}`, { n })}
       onClick={onSelect}
       className="relative flex shrink-0 items-center justify-center"
       style={{ width, height }}
@@ -224,4 +231,4 @@ export function ReviewImage({ image, n, width, height, quarterTurns, access, onS
   );
 }
 
-// @version v0.8.0
+// @version v0.12.0

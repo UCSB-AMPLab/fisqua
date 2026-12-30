@@ -3,7 +3,8 @@
  *
  * This module deals with the object store that holds an import's staged
  * artefacts: the uploaded CSV, its rejects file, and its dry-run report
- * (spec §7.4). One `StagingStore` interface has two backings:
+ * (spec §7.4). It holds the plan and report of a run that applies a
+ * ruling too. One `StagingStore` interface has two backings:
  *
  *   - R2 over the existing `env.BUCKET` binding, every key under an
  *     `imports-staging/` prefix. This is the dev and test backing —
@@ -22,14 +23,14 @@
  * could drop. The R2 backing prepends `imports-staging/`; the B2 backing
  * uses a dedicated bucket and needs no shared-namespace prefix.
  *
- * @version v0.6.0
+ * @version v0.12.0
  */
 
 import { AwsClient } from "aws4fetch";
 
 export type StagingBody = ArrayBuffer | Uint8Array | string;
 
-/** The three artefact families a run stores, tenant-scoped by key. */
+/** The artefact families a run stores, tenant-scoped by key. */
 export const stagingKey = {
   upload: (tenantId: string, uploadId: string): string =>
     `${tenantId}/uploads/${uploadId}.csv`,
@@ -44,6 +45,11 @@ export const stagingKey = {
    */
   revertReport: (tenantId: string, runId: string): string =>
     `${tenantId}/reports/revert-${runId}.json`,
+  /** What a run that applies a ruling was asked to change (`queries/apply.server.ts`), and its report. */
+  bulkPlan: (tenantId: string, runId: string): string =>
+    `${tenantId}/bulk/${runId}.json`,
+  bulkReport: (tenantId: string, runId: string): string =>
+    `${tenantId}/reports/bulk-${runId}.json`,
 };
 
 export interface StagingStore {
@@ -294,3 +300,5 @@ export function getStagingStore(env: Env, fetchImpl?: typeof fetch): StagingStor
   }
   return new R2StagingStore(env.BUCKET);
 }
+
+// @version v0.12.0

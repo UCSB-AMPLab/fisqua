@@ -33,14 +33,15 @@
  * `composeAttribution` and `repositoryAttribution` are re-exported here
  * for the callers that already import them from this module.
  *
- * Every text field is exported as null when its stored value is null or
- * holds only whitespace; any other text is exported unchanged. This holds
- * for names, flat fields, contact fields, prose pairs, URLs, object keys
- * and licence URIs alike. Identifiers (ids, codes, slugs, keys) and the
- * members of a JSON list are exported as stored. A credit or a funder is
- * named by its name and the contract requires one, so a credit or funder
- * whose name is blank is left out of the file rather than exported with
- * a null name.
+ * Every text field of the institution's own record is exported as null
+ * when its stored value is null or holds only whitespace; any other text
+ * is exported unchanged. This holds for names, flat fields, contact
+ * fields, prose pairs, URLs, object keys and licence URIs alike.
+ * Identifiers (ids, codes, slugs, keys) and the members of a JSON list
+ * are exported as stored, and `root_descriptions` as `formatDescription`
+ * gives them. A credit or a funder is named by its name and the contract
+ * requires one, so a credit or funder whose name is blank is left out of
+ * the file rather than exported with a null name.
  *
  * Timestamps are stored as integers in two units: most rows hold
  * milliseconds, some older rows hold seconds. `isoTimestamp` reads a value
@@ -74,7 +75,7 @@
  * stored `rights_text`, or an empty string when it is null. The site
  * keeps reading it while it moves to `attribution`.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
 import type { ExportDescription } from "./types";
@@ -625,4 +626,4 @@ export function buildVocabularyJson(
   };
 }
 
-// @version v0.9.0
+// @version v0.12.0

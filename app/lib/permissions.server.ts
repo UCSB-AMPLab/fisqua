@@ -39,17 +39,23 @@
  * / lead membership check to `requireProjectRole` so the same role
  * semantics apply whichever resource kind is targeted.
  *
- * Three helpers -- `requireVolumeAccess`, `canDescribe`,
- * `canReviewDescription` -- are pure. They take pre-fetched rows and
- * return the computed access level or boolean. Callers use them both
- * to paint UI (disable a button when the user cannot write) and on the
- * server to gate writes before they hit D1.
+ * `requireVolumeAccess` is pure: it takes the person as a task actor
+ * and the open task on a volume or an entry, and returns the access
+ * the task gives (edit for its doer while they hold it, review for whoever
+ * may review it once submitted), with edit for an admin or a lead.
+ * `loadSubjectAccess` reads the actor and the open task and answers it.
+ * `readableEntryIds` answers `requireEntryAccess`'s question for many
+ * entries at once, in grouped reads, for pages and refusals that list
+ * entries and name only those the person may open.
+ * Callers use the level both to paint UI (disable a button when the
+ * user cannot write) and on the server to gate writes before they hit
+ * D1.
  *
  * Role-assignment scope -- `canManageTenantUsers`, `canReachUsersArea`,
  * `assignableRoleFlags`, `canAssignTenantRoles`,
  * `unassignableSubmittedRoleFlags`, `INVITE_ROLE_CHOICES` -- answers a
  * different question from the guards above: not "may this user reach
- * the resource" but "may this user hand out this ROLE". The ten role
+ * the resource" but "may this user hand out this ROLE". The nine role
  * flags split into tenant-scoped (assignable by a workspace admin, on
  * users of the request tenant) and super-admin-only. Both the form
  * rendering and the actions read the same helper, so the UI can never
@@ -60,12 +66,12 @@
  * home on the federation's lead workspace, and staff by a federation
  * steward or that same super admin.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 
 // --- TEMPLATE INFRASTRUCTURE --- do not modify when extending
 
-import { eq, and } from "drizzle-orm";
+import { eq, and, sql } from "drizzle-orm";
 import { PROJECT_ROLES } from "./validation/enums";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import {
@@ -76,7 +82,13 @@ import {
   volumes,
   volumePages,
 } from "../db/schema";
-import type { DescriptionStatus } from "./description-workflow";
+import type { TaskRow } from "../db/schema";
+import type { TaskActor } from "./tasks/contract";
+import { loadTaskActor } from "./tasks/actor.server";
+import { mayReview, volunteerSwitchedOff } from "./tasks/policy";
+import { lastSendBackNote, openTaskFor } from "./tasks/subject-task.server";
+import { HELD_TASK_STATES } from "./tasks/types";
+import { DESCRIPTION_KIND } from "./tasks/kinds/description.server";
 import type { Tenant, User } from "../context";
 import { isFederationSteward } from "./federation.server";
 import { requireVolumeRole, type VolumeMembership } from "./project-volumes.server";
@@ -110,6 +122,14 @@ export function requireCollabAdmin(user: User): void {
     throw new Response("Forbidden", { status: 403 });
   }
 }
+
+/** Whether a person's memberships of a project give one of the roles; an admin of the workspace needs none. */
+export function holdsProjectRole(memberships: readonly { role: string }[], requiredRoles: readonly string[], isAdmin: boolean): boolean {
+  return isAdmin || memberships.some((m) => requiredRoles.includes(m.role));
+}
+
+/** The roles that open a project's Volumes page, where its volumes are added and removed. */
+export const PROJECT_VOLUMES_ROLES = ["lead"];
 
 /**
  * Checks that the project belongs to the request tenant AND that the
@@ -164,18 +184,10 @@ export async function requireProjectRole(
     )
     .all();
 
-  if (isAdmin) {
-    // Tenant admins may manage any project of the request tenant, so
-    // the role check is skipped — but the memberships still come back
-    // (they may be empty) because callers derive workflow roles here.
-    return memberships;
-  }
-
-  const hasRequiredRole = memberships.some((m) =>
-    requiredRoles.includes(m.role)
-  );
-
-  if (!hasRequiredRole) {
+  // Tenant admins may manage any project of the request tenant, so
+  // the role check is skipped — but the memberships still come back
+  // (they may be empty) because callers derive workflow roles here.
+  if (!holdsProjectRole(memberships, requiredRoles, isAdmin)) {
     throw new Response("Forbidden", { status: 403 });
   }
 
@@ -191,11 +203,11 @@ export { WORKFLOW_ROLE_PRECEDENCE, highestProjectRole } from "./workflow";
 
 // --- Role-assignment scope ---------------------------------------------
 //
-// Who may hand out which role flag. The ten flags on `users` are not
-// one tier: two of them describe standing across the whole platform,
-// and the other eight describe standing INSIDE one workspace -- the
+// Who may hand out which role flag. The nine flags on `users` are not
+// one tier: two of them describe access across the whole platform,
+// and the other seven describe access INSIDE one workspace -- the
 // workspace admin, the Reader, the four area admins and the
-// cataloguing pair. A workspace admin hands out the eight; only a super
+// Cataloguing admin. A workspace admin hands out the seven; only a super
 // admin hands out the platform two. A federation steward's effective
 // member-tenant flags include `isAdmin` but deliberately NOT
 // `isSuperAdmin` (see `grantEffectiveRoleFlags`), so a steward
@@ -203,10 +215,12 @@ export { WORKFLOW_ROLE_PRECEDENCE, highestProjectRole } from "./workflow";
 // and nothing beyond them.
 
 /**
- * The cataloguing pair. Granted by a workspace admin or a super admin,
- * and written only while the workspace has the work system on.
+ * The Cataloguing admin flag. Granted by a workspace admin or a super
+ * admin, and written only while the workspace has the work system on.
+ * A person's standing is not a flag: the Cataloguing admin sets it
+ * (`app/lib/standings.server.ts`).
  */
-export const CATALOGUING_ROLE_FLAGS = ["isCollabAdmin", "isCataloguer"] as const;
+export const CATALOGUING_ROLE_FLAGS = ["isCollabAdmin"] as const;
 
 /**
  * Roles a workspace admin may assign, on users of their own tenant.
@@ -425,42 +439,83 @@ export const INVITE_ROLE_AREAS: Readonly<
   imports_admin: "importsEnabled",
 };
 
+/** The task fields the access checks read. */
+export type AccessTask = Pick<TaskRow, "id" | "projectId" | "state" | "assigneeId" | "reviewerId" | "reviewerPool" | "stewardRequired" | "writeId">;
+
 /**
- * Determine the access level for a user on a specific volume.
- * Pure function — no DB query, takes pre-fetched volume data.
+ * The access a person has to a subject (a volume, or an entry's
+ * description) through its open task. Pure: it takes the actor and the
+ * open task already read.
  *
- * Returns:
- * - "edit": user can modify boundaries and metadata
- * - "review": user can review and edit (reviewer role)
- * - "readonly": user can view but not modify
+ * - "review": the task is in review and the person may review it
+ *   (`mayReview`; a task that needs a steward needs one);
+ * - "edit": a workspace admin or a lead of a project holding the
+ *   subject, or the task's doer while the task is assigned, in progress
+ *   or sent back;
+ * - "readonly": anyone else, and a volunteer whose workspace has the
+ *   volunteers switch off, whatever their task.
  */
 export function requireVolumeAccess(
-  userId: string,
-  volume: {
-    assignedTo: string | null;
-    assignedReviewer: string | null;
-    status: string;
-  },
-  userRole: string,
-  isAdmin: boolean
+  actor: TaskActor,
+  task: AccessTask | null,
+  opts: { isAdmin: boolean; isLead: boolean; volunteersOff: boolean },
 ): "edit" | "review" | "readonly" {
-  if (isAdmin || userRole === "lead") return "edit";
-
-  if (userRole === "cataloguer") {
-    if (volume.assignedTo !== userId) return "readonly";
-    if (["unstarted", "in_progress", "sent_back"].includes(volume.status)) {
-      return "edit";
-    }
-    return "readonly";
+  const working = !opts.volunteersOff;
+  if (
+    task &&
+    working &&
+    task.state === "in_review" &&
+    mayReview(actor, task) &&
+    (!task.stewardRequired || actor.isSteward)
+  ) {
+    return "review";
   }
-
-  if (userRole === "reviewer") {
-    if (volume.assignedReviewer !== userId) return "readonly";
-    if (["segmented", "reviewed"].includes(volume.status)) return "review";
-    return "readonly";
+  if (opts.isAdmin || opts.isLead) return "edit";
+  if (
+    task &&
+    working &&
+    task.assigneeId === actor.userId &&
+    (HELD_TASK_STATES as readonly string[]).includes(task.state)
+  ) {
+    return "edit";
   }
-
   return "readonly";
+}
+
+/** `requireVolumeAccess` for a person of the request workspace: one with no standing reads only, whatever task they hold. */
+export function subjectAccess(tenant: Tenant, user: User, actor: TaskActor, task: AccessTask | null, isLead: boolean): "edit" | "review" | "readonly" {
+  return requireVolumeAccess(actor, task, {
+    isAdmin: user.isAdmin,
+    isLead,
+    volunteersOff: volunteerSwitchedOff(tenant, actor) || user.standing === null,
+  });
+}
+
+/**
+ * Reads what `requireVolumeAccess` needs for one subject and answers
+ * it: the person as a task actor, the open task of `kind` on the
+ * subject, and, when that task was sent back, the note of the send-back
+ * for the doer to read. `isLead` is whether the person leads a project
+ * holding the subject.
+ */
+export async function loadSubjectAccess(
+  db: DrizzleD1Database<any>,
+  tenant: Tenant,
+  user: User,
+  kind: string,
+  subject: { type: string; id: string },
+  isLead: boolean,
+): Promise<{
+  accessLevel: "edit" | "review" | "readonly";
+  actor: TaskActor;
+  task: TaskRow | null;
+  sendBackNote: string | null;
+}> {
+  const actor = await loadTaskActor(db, tenant, user);
+  const task = await openTaskFor(db, tenant.id, kind, subject);
+  const accessLevel = subjectAccess(tenant, user, actor, task, isLead);
+  const sendBackNote = task?.state === "sent_back" ? await lastSendBackNote(db, task.id) : null;
+  return { accessLevel, actor, task, sendBackNote };
 }
 
 // --- Description-specific access control ---
@@ -468,9 +523,9 @@ export function requireVolumeAccess(
 /**
  * Load an entry, find its volume and project, check tenant and
  * membership. Returns { entry, volume, memberships } or throws
- * 403/404. All membership rows come back (a user can hold several
- * roles on one project); use highestProjectRole to derive an effective
- * role — never a single row, whose position carries no meaning.
+ * 403/404. The person's membership rows across the volume's holding
+ * projects come back; callers derive workflow roles from them and the
+ * person's standing with `heldWorkflowRoles`.
  *
  * `entryId` is attacker-chosen, so the project it resolves to is the
  * only project that may be authorised against. Callers that also
@@ -526,95 +581,70 @@ export async function requireEntryAccess(
 }
 
 /**
- * Like requireEntryAccess but also checks that the user is the assigned
- * describer, assigned reviewer, or a lead. Tenant scope is enforced by
- * the delegated requireEntryAccess call.
+ * The entries of `entryIds` the person may open, by the rule of
+ * `requireEntryAccess`, in grouped reads however many are asked: the
+ * entry's volume is the workspace's and some project of the workspace
+ * holds it, and the person is an admin or a member of a holding project
+ * (no membership counts while the work system is off). One read of the
+ * person's memberships, then one read per 500 entries.
+ */
+export async function readableEntryIds(
+  db: DrizzleD1Database<any>,
+  tenant: { id: string; workSystemEnabled: boolean },
+  userId: string,
+  isAdmin: boolean,
+  entryIds: readonly string[],
+): Promise<Set<string>> {
+  const out = new Set<string>();
+  const ids = [...new Set(entryIds)];
+  if (ids.length === 0) return out;
+  const { activeProjectMemberships } = await import("./projects.server");
+  const memberOf = isAdmin ? null : [...new Set((await activeProjectMemberships(db, tenant, userId)).map((m) => m.projectId))];
+  if (memberOf && memberOf.length === 0) return out;
+  const holder = memberOf ? sql`AND pv.project_id IN (SELECT value FROM json_each(${JSON.stringify(memberOf)}))` : sql``;
+  // The holding projects, read from project_volumes, never volumes.project_id.
+  const held = sql`EXISTS (SELECT 1 FROM project_volumes pv JOIN projects p ON p.id = pv.project_id AND p.tenant_id = ${tenant.id}
+    WHERE pv.volume_id = e.volume_id AND pv.tenant_id = ${tenant.id} ${holder})`;
+  for (let i = 0; i < ids.length; i += 500) {
+    const rows = await db.all<{ id: string }>(sql`
+      SELECT e.id FROM entries e JOIN volumes v ON v.id = e.volume_id AND v.tenant_id = ${tenant.id}
+      WHERE e.id IN (SELECT value FROM json_each(${JSON.stringify(ids.slice(i, i + 500))})) AND ${held}`);
+    for (const r of rows) out.add(r.id);
+  }
+  return out;
+}
+
+/**
+ * Like requireEntryAccess, and also reads the access the entry's open
+ * description task gives (`loadSubjectAccess`). A workspace admin, a
+ * lead of a project holding the volume, the task's doer, and whoever
+ * may review it pass; anyone else gets a 403. Tenant scope is enforced
+ * by the delegated requireEntryAccess call.
  */
 export async function requireDescriptionAccess(
   db: DrizzleD1Database<any>,
-  tenant: { id: string; workSystemEnabled: boolean },
+  tenant: Tenant,
   entryId: string,
-  userId: string,
-  isAdmin = false
+  user: User,
 ): Promise<{
   entry: typeof entries.$inferSelect;
   volume: typeof volumes.$inferSelect;
   memberships: VolumeMembership[];
+  accessLevel: "edit" | "review" | "readonly";
+  actor: TaskActor;
+  task: TaskRow | null;
 }> {
-  const { entry, volume, memberships } = await requireEntryAccess(
-    db,
-    tenant,
-    entryId,
-    userId,
-    isAdmin
-  );
-
-  if (isAdmin) return { entry, volume, memberships };
-
-  // Any lead membership counts — a lead holding a second role must not
-  // lose lead access to whichever row the DB returns first.
+  const { entry, volume, memberships } = await requireEntryAccess(db, tenant, entryId, user.id, user.isAdmin);
+  // Any lead membership counts, in whichever holding project.
   const isLead = memberships.some((m) => m.role === "lead");
-  const isAssignedDescriber = entry.assignedDescriber === userId;
-  const isAssignedReviewer = entry.assignedDescriptionReviewer === userId;
-
-  if (!isLead && !isAssignedDescriber && !isAssignedReviewer) {
-    throw new Response(
-      "You must be the assigned describer, reviewer, or a lead",
-      { status: 403 }
-    );
+  const { accessLevel, actor, task } = await loadSubjectAccess(
+    db, tenant, user, DESCRIPTION_KIND, { type: "entry", id: entry.id }, isLead,
+  );
+  const isDoer = task !== null && task.assigneeId === user.id;
+  if (!user.isAdmin && !isLead && !isDoer && accessLevel === "readonly") {
+    throw new Response("You must hold this entry's task, review it, or lead the project", { status: 403 });
   }
-
-  return { entry, volume, memberships };
-}
-
-/**
- * Check if a user can edit description fields for an entry.
- * Must be assigned describer or lead, and entry must be in an editable status.
- */
-export function canDescribe(
-  member: { role: string; userId: string },
-  entry: {
-    assignedDescriber: string | null;
-    descriptionStatus: string | null;
-  }
-): boolean {
-  const role = member.role;
-  const editableStatuses = ["assigned", "in_progress", "sent_back"];
-  const statusOk = editableStatuses.includes(entry.descriptionStatus ?? "");
-
-  if (role === "lead") return statusOk;
-  if (
-    role === "cataloguer" &&
-    entry.assignedDescriber === member.userId &&
-    statusOk
-  ) {
-    return true;
-  }
-  return false;
-}
-
-/**
- * Check if a user can review a description.
- * Must be assigned reviewer or lead, and entry must be in "described" status.
- */
-export function canReviewDescription(
-  member: { role: string; userId: string },
-  entry: {
-    assignedDescriptionReviewer: string | null;
-    descriptionStatus: string | null;
-  }
-): boolean {
-  if (entry.descriptionStatus !== "described") return false;
-
-  const role = member.role;
-  if (role === "lead") return true;
-  if (
-    role === "reviewer" &&
-    entry.assignedDescriptionReviewer === member.userId
-  ) {
-    return true;
-  }
-  return false;
+  return { entry, volume, memberships, accessLevel, actor, task };
 }
 
 /**
@@ -673,4 +703,4 @@ export async function requirePageAccess(
   return { volume: { id: page.volumeId, projectId }, page };
 }
 
-// @version v0.10.0
+// @version v0.12.0

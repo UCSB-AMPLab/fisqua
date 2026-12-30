@@ -7,7 +7,11 @@
  * partitioning logic in one testable place means the server and
  * client agree on how each comment is surfaced.
  *
- * @version v0.3.0
+ * A reply goes where its thread's first comment goes, whatever the reply
+ * is stored on: a reply to a pin carries no region of its own, and one
+ * written before 0.12.0 is stored on the entry the pin was in then.
+ *
+ * @version v0.12.0
  */
 import type { Entry } from "./boundary-types";
 import { findCurrentEntry } from "./entry-ownership";
@@ -32,6 +36,8 @@ export interface PartitionInputComment {
  *  NULL for label-authored comments (author user-XOR-label): they
  *  match no user, so gated affordances simply never light up. */
   authorId: string | null;
+  /** The thread's first comment, on a reply. */
+  parentId?: string | null;
   // Other fields pass through unchanged; the helper is generic over extras.
   [key: string]: unknown;
 }
@@ -91,30 +97,34 @@ export function partitionComments<C extends PartitionInputComment>(
   for (const p of pages) pageIdToPosition[p.id] = p.position;
   const totalPages = pages.length;
 
-  for (const c of rawComments) {
- const hasRegion = c.regionX !== null && c.regionY !== null;
+  const byId = new Map(rawComments.map((c) => [c.id, c]));
 
- if (c.entryId) {
- (commentsByEntry[c.entryId] ??= []).push(c);
+  for (const c of rawComments) {
+ // What places the comment: the first comment of its thread, or itself.
+ const at = (c.parentId && byId.get(c.parentId)) || c;
+ const hasRegion = at.regionX !== null && at.regionY !== null;
+
+ if (at.entryId) {
+ (commentsByEntry[at.entryId] ??= []).push(c);
  const bucket = hasRegion
  ? commentCountByEntry_anchored
  : commentCountByEntry_attached;
- bucket[c.entryId] = (bucket[c.entryId] ?? 0) + 1;
- } else if (c.qcFlagId) {
- (commentsByQcFlag[c.qcFlagId] ??= []).push(c);
- } else if (c.pageId) {
- (commentsByPage[c.pageId] ??= []).push(c);
+ bucket[at.entryId] = (bucket[at.entryId] ?? 0) + 1;
+ } else if (at.qcFlagId) {
+ (commentsByQcFlag[at.qcFlagId] ??= []).push(c);
+ } else if (at.pageId) {
+ (commentsByPage[at.pageId] ??= []).push(c);
  // Page-anchored comments with a region re-resolve to
  // their owning entry so the outline renders them under the
  // correct entry. Skip silently when no entry covers the point
  // (volume-edge case) — the legacy page bucket still holds the row.
  if (hasRegion) {
- const pagePosition = pageIdToPosition[c.pageId];
+ const pagePosition = pageIdToPosition[at.pageId];
  if (pagePosition !== undefined) {
  const owningEntryId = findCurrentEntry(
  entries,
  pagePosition + 1,
- c.regionY!,
+ at.regionY!,
  totalPages,
  );
  if (owningEntryId) {
@@ -131,11 +141,11 @@ export function partitionComments<C extends PartitionInputComment>(
  // (the three-way XOR CHECK rejects entry_id + page_id together, and
  // createComment only sets region on the page arm) but the predicate
  // is defensive in case a future `entry-region` arm lands.
- if (c.pageId && hasRegion) {
+ if (c.pageId && c.regionX !== null && c.regionY !== null) {
  (regionsByPage[c.pageId] ??= []).push({
  commentId: c.id,
- x: c.regionX!,
- y: c.regionY!,
+ x: c.regionX,
+ y: c.regionY,
  w: c.regionW ?? 0,
  h: c.regionH ?? 0,
  authorId: c.authorId,
@@ -153,3 +163,4 @@ export function partitionComments<C extends PartitionInputComment>(
   };
 }
 
+// @version v0.12.0

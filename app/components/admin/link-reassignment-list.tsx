@@ -6,10 +6,68 @@
  * the source, the proposed new target, and an undo button so the batch can
  * be tweaked before commit.
  *
- * @version v0.3.0
+ * The list shows the links the page loaded, which may be fewer than the
+ * record has. `useLinkSelection` holds what a dialog chose: either every
+ * link of the record ("select all", however many were loaded) less the
+ * rows unticked since, submitted as `selectAll=1` with the count the
+ * dialog showed (`expectedCount`) and the unticked ids (`excludedIds`),
+ * or the links ticked one by one, submitted as `linkIds`
+ * (`SelectionFields`). Unticking or ticking a row after "select all"
+ * changes only the exclusions, so the links not loaded stay chosen.
+ *
+ * @version v0.12.0
  */
 
-import { useState, useCallback } from "react";
+import { useState, useCallback, useMemo } from "react";
+
+/** What a merge or split dialog chose (module header). */
+export interface LinkSelection {
+  /** Every link of the record, loaded or not, less `ids`. */
+  all: boolean;
+  /** With `all`, the links unticked since; otherwise the links ticked one by one. */
+  ids: Set<string>;
+}
+
+/**
+ * The selection a dialog holds over `links`, the loaded page of a record
+ * with `total` links (module header).
+ */
+export function useLinkSelection(links: DescriptionLink[], total: number, initiallyAll: boolean) {
+  const [selection, setSelection] = useState<LinkSelection>(() => ({ all: initiallyAll, ids: new Set() }));
+  const reset = useCallback(() => setSelection({ all: initiallyAll, ids: new Set() }), [initiallyAll]);
+  const toggle = useCallback(
+    (id: string) =>
+      setSelection((prev) => {
+        const next = new Set(prev.ids);
+        if (next.has(id)) next.delete(id);
+        else next.add(id);
+        return { all: prev.all, ids: next };
+      }),
+    [],
+  );
+  const selectAll = useCallback(() => setSelection({ all: true, ids: new Set() }), []);
+  const deselectAll = useCallback(() => setSelection({ all: false, ids: new Set() }), []);
+  const selectedIds = useMemo(
+    () => (selection.all ? new Set(links.map((l) => l.id).filter((id) => !selection.ids.has(id))) : selection.ids),
+    [selection, links],
+  );
+  const count = selection.all ? total - selection.ids.size : selection.ids.size;
+  return { selection, selectedIds, count, total, reset, toggle, selectAll, deselectAll };
+}
+
+/** The hidden inputs that submit `selection` (module header). */
+export function SelectionFields({ selection, total }: { selection: LinkSelection; total: number }) {
+  return selection.all ? (
+    <>
+      <input type="hidden" name="selectAll" value="1" />
+      <input type="hidden" name="expectedCount" value={String(total)} />
+      <input type="hidden" name="excludedIds" value={JSON.stringify(Array.from(selection.ids))} />
+      <input type="hidden" name="linkIds" value="[]" />
+    </>
+  ) : (
+    <input type="hidden" name="linkIds" value={JSON.stringify(Array.from(selection.ids))} />
+  );
+}
 
 export interface DescriptionLink {
   id: string;
@@ -108,3 +166,5 @@ export function LinkReassignmentList({
     </div>
   );
 }
+
+// @version v0.12.0

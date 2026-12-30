@@ -9,11 +9,12 @@
  * Copia bloqueada: la etiqueta del botón
  * "Continuar con GitHub" sigue siendo válida; sólo cambió el destino
  * del enlace (ahora apunta al apex `/auth/github?return_to=<slug>` en
- * lugar del subdominio del cliente). Las cadenas literales, el
- * divisor y los mensajes de error se mantienen sin cambios. Español
+ * lugar del subdominio del cliente). En el sitio de pruebas no
+ * aparecen el botón ni el divisor, y `footer_note_staging` reemplaza
+ * a `footer_note`. Español
  * colombiano: tuteo, sin voseo.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 export default {
   email_label: "Correo electrónico",
@@ -31,7 +32,7 @@ export default {
     no_email:
       "No se encontró un correo verificado en tu cuenta de GitHub.",
     no_account:
-      "No existe una cuenta con el correo de tu GitHub. Pide una invitación al administrador del proyecto.",
+      "No existe una cuenta con el correo de tu GitHub. Pide una invitación a quien administra el proyecto.",
   },
   placeholder: "tu@ejemplo.com",
   // Tokens del enlace mágico por correo (`login.*`), distintos de
@@ -42,6 +43,8 @@ export default {
   page_title: "Iniciar sesión",
   footer_note:
     "Inicia sesión con GitHub o con el correo de tu cuenta.",
+  footer_note_staging:
+    "Este es el sitio de pruebas. Inicia sesión con el correo de tu cuenta.",
   wrong_workspace: {
     page_title: "Espacio de trabajo equivocado",
     eyebrow: "Espacio incorrecto",

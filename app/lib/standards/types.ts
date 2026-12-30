@@ -21,7 +21,7 @@
  * standard-neutral). If `DESCRIPTION_LEVELS` ever grows, this union
  * grows with it.
  *
- * @version v0.4.0
+ * @version v0.12.0
  */
 
 /**
@@ -74,6 +74,7 @@ export type Primitive =
   | "iiif-url"
   | "entity-linker"
   | "place-linker"
+  | "description-linker"
   | "legacy-ids";
 
 /**
@@ -165,4 +166,4 @@ export type StandardConfig = {
   requiredFieldsForLevel: (level: DescriptionLevel) => ReadonlyArray<string>;
 };
 
-/* @version v0.4.0 */
+/* @version v0.12.0 */

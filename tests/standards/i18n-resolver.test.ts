@@ -10,17 +10,23 @@
  * key — variables must flow to both calls).
  *
  * Mocks the TFunction directly — no real i18next setup is needed
- * because the resolver is a pure shim over the t() contract. The
+ * because the resolver is a pure shim over the t() contract. One case
+ * loads the real descriptions bundles into an i18next instance, to
+ * check that the ISAD(G) overrides of the originals and copies labels
+ * resolve and that DACS and RAD keep the bare labels. The
  * mocks mirror i18next's own resolution + defaultValue semantics so
  * the test exercises the actual behavior we depend on.
  *
  * Per-file vitest cadence only (memory `feedback_no_full_test_suite`).
  *
- * @version v0.4.0
+ * @version v0.12.0
  */
 
 import { describe, it, expect, vi } from "vitest";
+import i18next from "i18next";
 import { tStd } from "../../app/lib/i18n/standard-aware";
+import enDescriptions from "../../app/locales/en/descriptions";
+import esDescriptions from "../../app/locales/es/descriptions";
 
 /**
  * Mirrors i18next's resolution semantics: if the key exists in the
@@ -119,4 +125,35 @@ describe("tStd resolver", () => {
   });
 });
 
-/* @version v0.4.0 */
+describe("tStd against the real descriptions bundles", () => {
+  it("gives ISAD(G) the edition's wording for originals and copies, and DACS and RAD the bare labels", async () => {
+    const inst = i18next.createInstance();
+    await inst.init({
+      lng: "en",
+      fallbackLng: "en",
+      defaultNS: "descriptions",
+      resources: { en: { descriptions: enDescriptions }, es: { descriptions: esDescriptions } },
+      interpolation: { escapeValue: false },
+    });
+    const expected = {
+      en: {
+        isadg: ["Existence and location of originals", "Existence and location of copies"],
+        other: ["Location of originals", "Location of copies"],
+      },
+      es: {
+        isadg: ["Existencia y localización de los originales", "Existencia y localización de copias"],
+        other: ["Localización de originales", "Localización de copias"],
+      },
+    } as const;
+    for (const lng of ["en", "es"] as const) {
+      const t = inst.getFixedT(lng, "descriptions");
+      const labels = (standard: "isadg" | "dacs" | "rad") =>
+        ["fields.locationOfOriginals", "fields.locationOfCopies"].map((k) => tStd(t, k, standard));
+      expect(labels("isadg")).toEqual(expected[lng].isadg);
+      expect(labels("dacs")).toEqual(expected[lng].other);
+      expect(labels("rad")).toEqual(expected[lng].other);
+    }
+  });
+});
+
+/* @version v0.12.0 */

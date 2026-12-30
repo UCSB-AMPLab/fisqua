@@ -46,7 +46,7 @@
  * string check against the existing `LEGACY_HOST_MAP` and
  * `SUBDOMAIN_HOST_SUFFIXES` constants in `app/lib/tenant.ts`.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
 import { redirect } from "react-router";
@@ -272,7 +272,7 @@ export default function LandingRoute({
 
       <section
         aria-labelledby="hero-tagline"
-        className="mx-auto grid max-w-[1200px] items-center gap-10 px-5 py-14 md:gap-16 md:px-16 md:py-24 md:[grid-template-columns:minmax(0,1fr)_minmax(0,0.85fr)]"
+        className="mx-auto grid max-w-[1200px] grid-cols-1 items-center gap-10 px-5 py-14 md:gap-16 md:px-16 md:py-24 md:[grid-template-columns:minmax(0,1fr)_minmax(0,0.85fr)]"
       >
         <div className="flex max-w-[560px] flex-col gap-6 md:gap-9">
           <p style={eyebrowStyle}>{t("hero.eyebrow", { version })}</p>
@@ -289,7 +289,7 @@ export default function LandingRoute({
         aria-labelledby="context-eyebrow"
         className="border-y border-parchment-deep bg-parchment"
       >
-        <div className="mx-auto grid max-w-[1200px] items-start gap-6 px-5 py-12 md:gap-16 md:px-16 md:py-14 md:[grid-template-columns:200px_minmax(0,1fr)]">
+        <div className="mx-auto grid max-w-[1200px] grid-cols-1 items-start gap-6 px-5 py-12 md:gap-16 md:px-16 md:py-14 md:[grid-template-columns:200px_minmax(0,1fr)]">
           <p
             id="context-eyebrow"
             style={{ ...eyebrowStyle, paddingTop: "8px" }}
@@ -311,4 +311,4 @@ export default function LandingRoute({
   );
 }
 
-// @version v0.9.0
+// @version v0.12.0

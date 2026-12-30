@@ -1,17 +1,16 @@
 # Preview
 #
-# This workflow gates every PR to `main`: it runs the full test suite (`npm
-# test` — all three vitest configs: Workers pool, node, import), the
+# This workflow gates every PR to `main`: it runs the full test suite (all
+# three vitest configs: Workers pool, node, import), the
 # TypeScript type-check and the production build. The build is what refuses
 # a route whose client code reaches a server-only module, which neither the
 # tests nor the type-check see. tests.yml runs the same suites on `main`
 # once a day, for what reaches `main` without a PR.
 #
-# The job's limit is 60 minutes, as in tests.yml: on a slow runner every
-# test file can take three to four times as long as usual, which a
-# 25-minute limit cut off before the suites ended.
+# The Workers suite is split into three jobs that run at the same time, as
+# in tests.yml: on a slow runner the whole suite passed the 60-minute limit.
 #
-# @version v0.11.0
+# @version v0.12.0
 
 name: Preview
 
@@ -24,6 +23,23 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  workers:
+    name: workers (${{ matrix.shard }}/3)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run test:workers -- --shard=${{ matrix.shard }}/3
+
   preview:
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -37,7 +53,8 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      - run: npm test
+      - run: npm run test:node
+      - run: npm run test:import
       - run: npm run typecheck
         env:
           # The type check peaks above Node's default heap on the runner.

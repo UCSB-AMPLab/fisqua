@@ -17,7 +17,7 @@
  * a `steward` grant into a member tenant; a member's home admin, a
  * `staff` grant and anyone in a suspended federation are refused.
  *
- * @version v0.8.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -145,7 +145,7 @@ describe("requireMediaPipelineAccess", () => {
     const user = makeUserContext({
       id: LEAD_CATALOGUER_ID,
       tenantId: NEOGRANADINA_TENANT_ID,
-      isCataloguer: true,
+      standing: "cataloguer",
     });
     const lead = await loadTenant(NEOGRANADINA_TENANT_ID, true);
     await expectStatus(requireMediaPipelineAccess(db, lead, user), 403);
@@ -160,7 +160,7 @@ describe("requireMediaPipelineAccess", () => {
       makeUserContext({
         id: STAFF_GRANT_ID,
         tenantId: NEOGRANADINA_TENANT_ID,
-        isCataloguer: true,
+        standing: "cataloguer",
       }),
       member,
     );
@@ -186,7 +186,7 @@ describe("requireMediaPipelineAccess", () => {
       makeUserContext({
         id: STEWARD_ID,
         tenantId: NEOGRANADINA_TENANT_ID,
-        isCataloguer: true,
+        standing: "cataloguer",
       }),
       member,
     );
@@ -201,7 +201,7 @@ describe("requireMediaPipelineAccess", () => {
       makeUserContext({
         id: STEWARD_ID,
         tenantId: NEOGRANADINA_TENANT_ID,
-        isCataloguer: true,
+        standing: "cataloguer",
       }),
       member,
     );
@@ -248,3 +248,5 @@ describe("requireMediaPipelineAccess", () => {
 
   it.todo("a superadmin compared with a plain admin on the lead tenant");
 });
+
+// @version v0.12.0

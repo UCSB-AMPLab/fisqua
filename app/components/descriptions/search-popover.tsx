@@ -4,7 +4,16 @@
  * This popover is the keyboard-driven search dropdown that queries the
  * descriptions FTS5 index as the user types and surfaces matching records.
  *
- * @version v0.3.0
+ * When no record matches and the page offers it (`onPropose`), the
+ * no-match line is followed by "Propose a new record…", which hands the
+ * typed name to the page's proposal window.
+ *
+ * On the project description editor the search names the entry being
+ * described (`entryId`), so Fisqua answers whoever may edit that entry's
+ * links, a volunteer included, without the records area. On the page of a
+ * heading it names the task (`taskId`), for whoever is answering it.
+ *
+ * @version v0.12.0
  */
 
 import { useState, useEffect, useRef, useCallback } from "react";
@@ -23,6 +32,12 @@ interface SearchPopoverProps {
   onSelect: (item: { id: string; name: string; code: string }) => void;
   onClose: () => void;
   excludeIds?: string[];
+  /** Offered when no record matches: the typed name, for a record proposal. */
+  onPropose?: (query: string) => void;
+  /** The entry whose links the search is for, on the project description editor. */
+  entryId?: string;
+  /** The heading's task the search is for, on its page. */
+  taskId?: string;
 }
 
 export function SearchPopover({
@@ -30,6 +45,9 @@ export function SearchPopover({
   onSelect,
   onClose,
   excludeIds = [],
+  onPropose,
+  entryId,
+  taskId,
 }: SearchPopoverProps) {
   const { t } = useTranslation("descriptions_admin");
   const fetcher = useFetcher<SearchResult[]>();
@@ -59,13 +77,14 @@ export function SearchPopover({
 
   const doSearch = useCallback(
     (q: string) => {
+      const scope = entryId ? `&entryId=${encodeURIComponent(entryId)}` : taskId ? `&taskId=${encodeURIComponent(taskId)}` : "";
       const endpoint =
         type === "entity"
-          ? `/admin/entities?_search=true&q=${encodeURIComponent(q)}`
-          : `/admin/places?_search=true&q=${encodeURIComponent(q)}`;
+          ? `/admin/entities?_search=true&q=${encodeURIComponent(q)}${scope}`
+          : `/admin/places?_search=true&q=${encodeURIComponent(q)}${scope}`;
       fetcher.load(endpoint);
     },
-    [type, fetcher]
+    [type, fetcher, entryId, taskId]
   );
 
   function handleChange(value: string) {
@@ -108,9 +127,18 @@ export function SearchPopover({
         )}
 
         {!isLoading && query.trim().length >= 2 && results.length === 0 && (
-          <p className="py-4 text-center text-sm text-stone-500">
-            {t("no_results")}
-          </p>
+          <div className="py-4 text-center">
+            <p className="text-sm text-stone-500">{onPropose ? t("proposals:noMatch") : t("no_results")}</p>
+            {onPropose && (
+              <button
+                type="button"
+                onClick={() => onPropose(query.trim())}
+                className="mt-2 font-sans text-sm font-semibold text-indigo hover:underline"
+              >
+                {t("proposals:proposeNew")}
+              </button>
+            )}
+          </div>
         )}
 
         {!isLoading &&
@@ -139,3 +167,5 @@ export function SearchPopover({
     </div>
   );
 }
+
+// @version v0.12.0

@@ -147,16 +147,16 @@
  * the loser is in a description whose `tenant_id` is the acting
  * tenant's.
  *
- * The changelog rows of a row that cites a decision carry it in
- * `decision_id` (`opts.decisionOf`, `./decisions.ts`); the merges'
- * changelog rows, and their ledger rows' `detail`, carry the decision
- * every merge-place row cites (`opts.mergeDecision`).
+ * The changelog rows of a row that cites a query task carry it in
+ * `cited_task_id` (`opts.decisionOf`, `./decisions.ts`); the merges'
+ * changelog rows, and their ledger rows' `detail`, carry the task every
+ * merge-place row cites (`opts.mergeDecision`).
  *
  * A place the file creates takes the actor as `created_by` and
  * `updated_by` (migration 0137); a place it updates or merges takes the
  * actor as `updated_by`, which no diff carries.
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 
 import { and, eq } from "drizzle-orm";
@@ -180,7 +180,7 @@ import { newRecordId, readerDb, type RowReader } from "../authority-links";
 import { chunks, composer, guard, idList, inTenantDescriptions, matchingGuards, render, storedValue, typed } from "../authority-merges";
 import { blank, sameName, sameNfc, text } from "../entity-splits";
 import { escapeSql } from "../sql";
-import { citing, citingComposer } from "../cli/decision-citations";
+import { citing, citingComposer } from "../cli/task-citations";
 import {
   AuthoritiesStop,
   LINK_MOVE_OPS,
@@ -1075,7 +1075,7 @@ export function buildPlaceStatements(
   state: PlacesState,
   opts: {
     userId: string; now: number; tenantId: string; federationId: string; owner: string | null; file: string; actedAs?: ChangelogActedAs | null;
-    /** The decision a row cites, which the changelog rows it writes carry (`./decisions.ts`). */
+    /** The task a row cites, which the changelog rows it writes carry (`./decisions.ts`). */
     decisionOf?: (row: ChangeRow) => string | null;
     /** The decision every merge-place row cites, which the merges' changelog and ledger rows carry. */
     mergeDecision?: string | null;
@@ -1222,7 +1222,7 @@ export function buildPlaceStatements(
         excludeVariants: g.exclude,
         detailExtra: {
           file: opts.file, line: row.line,
-          ...(opts.mergeDecision ? { decision: opts.mergeDecision } : {}),
+          ...(opts.mergeDecision ? { task: opts.mergeDecision } : {}),
           ...(carried.length > 0 ? { carried: Object.fromEntries(carried.map((c) => [c.field, c.value])) } : {}),
         },
       });
@@ -1335,4 +1335,4 @@ export function tenantLinkGuards(table: "description_places" | "description_enti
 /** Whether a row is a place operation. */
 export const isPlaceOp = (op: string) => (PLACE_OPS as readonly string[]).includes(op);
 
-// @version v0.11.0
+// @version v0.12.0

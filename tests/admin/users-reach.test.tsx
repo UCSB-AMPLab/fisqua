@@ -9,9 +9,8 @@
  *      `canManageTenantUsers`: a tenant admin and a user manager see
  *      it, a plain member does not.
  *
- *   2. The dashboard. The loader computes `canManageUsers` from the
- *      same rule; the Admin button and the empty state's manage-users
- *      link both go to /admin/users and show only under it.
+ *   2. Home. The loader computes `canManageUsers` from the same rule;
+ *      the Admin button goes to /admin/users and shows only under it.
  *
  *   3. A tenant admin (`isAdmin`) opens All projects and Team, whose
  *      loaders and actions sit behind `requireCollabAdmin`. The same
@@ -40,7 +39,7 @@
  * middleware for the actions that read `getInstance`, as
  * `tests/admin/users-role-scope.test.ts` does.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -157,7 +156,7 @@ async function seedUser(
     isCollabAdmin: false,
     isArchiveUser: false,
     isUserManager: false,
-    isCataloguer: false,
+    pronouns: null,
     isRecordsAdmin: false,
     isAuthoritiesAdmin: false,
     isImportsAdmin: false,
@@ -206,7 +205,7 @@ function sidebarUser(overrides: Partial<SidebarUser> = {}): SidebarUser {
     isCollabAdmin: false,
     isArchiveUser: false,
     isUserManager: false,
-    isCataloguer: false,
+    standing: null,
     isRecordsAdmin: false,
     isAuthoritiesAdmin: false,
     isImportsAdmin: false,
@@ -318,9 +317,8 @@ function renderDashboard(args: {
   const loaderData = {
     user: makeUserContext(args.user),
     caps: { workSystem: args.workSystem, imports: false },
-    primaryRole: "none",
-    data: null,
-    pendingDecisions: null,
+    work: null,
+    people: { standing: null, pronouns: null, leadCount: 0 },
     canManageUsers: args.canManageUsers,
     lang: "en",
   };
@@ -334,13 +332,13 @@ function renderDashboard(args: {
 }
 
 describe("dashboard links to /admin/users", () => {
-  it("a tenant admin's Admin button and empty-state link both go to /admin/users", async () => {
+  it("a tenant admin's Admin button goes to /admin/users", async () => {
     const html = await renderDashboard({
       user: { isAdmin: true },
       canManageUsers: true,
       workSystem: true,
     });
-    expect(html.match(/href="\/admin\/users"/g)).toHaveLength(2);
+    expect(html.match(/href="\/admin\/users"/g)).toHaveLength(1);
     expect(html).not.toContain("/admin/cataloguing/users");
     expect(html).toContain('href="/projects/new"');
   });
@@ -443,7 +441,6 @@ describe("tenant admin on the cataloguing admin surface", () => {
       .from(schema.users)
       .where(eq(schema.users.id, memberId))
       .get();
-    expect(row!.isCataloguer).toBeFalsy();
     expect(row!.isCollabAdmin).toBeFalsy();
   });
 
@@ -457,7 +454,7 @@ describe("tenant admin on the cataloguing admin surface", () => {
       id: membershipId,
       projectId: foreignProjectId,
       userId: foreignUserId,
-      role: "cataloguer",
+      role: "member",
       createdAt: Math.floor(Date.now() / 1000),
     });
 
@@ -481,7 +478,6 @@ describe("tenant admin on the cataloguing admin surface", () => {
     const admin = tenantAdmin();
     expect([...assignableRoleFlags(admin)]).toEqual([...TENANT_SCOPED_ROLE_FLAGS]);
     expect(assignableRoleFlags(admin)).toContain("isCollabAdmin");
-    expect(assignableRoleFlags(admin)).toContain("isCataloguer");
     for (const flag of ["isSuperAdmin", "isUserManager"] as const) {
       expect(assignableRoleFlags(admin)).not.toContain(flag);
     }
@@ -594,7 +590,7 @@ describe("cataloguing admin actions on a crowdsourcing-off tenant", () => {
           _action: "assignToProject",
           userId: memberId,
           projectId,
-          role: "cataloguer",
+          role: "member",
         }),
         context: ctx,
         params: {},
@@ -616,7 +612,7 @@ describe("cataloguing admin actions on a crowdsourcing-off tenant", () => {
       id: membershipId,
       projectId,
       userId: memberId,
-      role: "cataloguer",
+      role: "member",
       createdAt: Math.floor(Date.now() / 1000),
     });
     const ctx = await offContext(tenantAdmin());
@@ -680,9 +676,7 @@ describe("project actions on a crowdsourcing-off tenant", () => {
     ["members", () => import("../../app/routes/_auth.projects.$id.members"), { _action: "addMember", role: "cataloguer" }],
     ["volumes", () => import("../../app/routes/_auth.projects.$id.volumes"), { _action: "add-volumes", manifestUrls: "https://example.org/m.json" }],
     ["volume manage", () => import("../../app/routes/_auth.projects.$id.volumes.$volumeId.manage"), { _action: "delete" }],
-    ["assignments", () => import("../../app/routes/_auth.projects.$id.assignments"), { _action: "assign", volumeId: "VOLUME", cataloguerId: "MEMBER" }],
-    ["assignment descriptions", () => import("../../app/routes/_auth.projects.$id.assignments.description.$volumeId"), { _action: "assignDescriber" }],
-    ["overview", () => import("../../app/routes/_auth.projects.$id.overview"), { intent: "assign" }],
+    ["backlog", () => import("../../app/routes/_auth.projects.$id.pendientes"), { _action: "create", kind: "cataloguing.segmentation", volumeId: "VOLUME", assigneeId: "MEMBER" }],
   ];
 
   for (const [label, load, fields] of cases) {
@@ -697,7 +691,7 @@ describe("project actions on a crowdsourcing-off tenant", () => {
         id: membershipId,
         projectId,
         userId: memberId,
-        role: "cataloguer",
+        role: "member",
         createdAt: Math.floor(Date.now() / 1000),
       });
       const volumeId = crypto.randomUUID();
@@ -770,59 +764,53 @@ describe("user detail memberships", () => {
     const foreignMembership = crypto.randomUUID();
     const createdAt = Math.floor(Date.now() / 1000);
     await db.insert(schema.projectMembers).values([
-      { id: localMembership, projectId: localProject, userId: targetId, role: "cataloguer", createdAt },
-      { id: foreignMembership, projectId: foreignProject, userId: targetId, role: "cataloguer", createdAt },
+      { id: localMembership, projectId: localProject, userId: targetId, role: "lead", createdAt },
+      { id: foreignMembership, projectId: foreignProject, userId: targetId, role: "lead", createdAt },
     ]);
-    return { targetId, localMembership, foreignMembership };
+    return { targetId, localProject, foreignProject, foreignMembership };
   }
 
-  it("lists the memberships in this tenant's projects and not another tenant's", async () => {
+  it("lists the projects led in this tenant and not another tenant's", async () => {
     const { loader } = await import("../../app/routes/_auth.admin.users.$id");
     const db = drizzle(env.DB);
-    const { targetId, localMembership, foreignMembership } = await seedMemberships(db);
+    const { targetId, localProject, foreignProject } = await seedMemberships(db);
     const ctx = await buildContext({ user: tenantAdmin() });
     const data = (await loader({
       request: new Request(`http://localhost/admin/users/${targetId}`),
       context: ctx,
       params: { id: targetId },
-    } as any)) as { memberships: Array<{ id: string }> };
-    const ids = data.memberships.map((m) => m.id);
-    expect(ids).toContain(localMembership);
-    expect(ids).not.toContain(foreignMembership);
+    } as any)) as unknown as { ledProjects: Array<{ id: string }> };
+    const ids = data.ledProjects.map((p) => p.id);
+    expect(ids).toContain(localProject);
+    expect(ids).not.toContain(foreignProject);
   });
 
-  for (const intent of ["changeRole", "removeFromProject"]) {
-    it(`${intent} on another tenant's membership 404s and leaves it alone`, async () => {
+  for (const intent of ["changeRole", "removeFromProject", "assignToProject"]) {
+    it(`${intent} is no longer an intent of the user page and changes nothing`, async () => {
       const { action } = await import("../../app/routes/_auth.admin.users.$id");
       const db = drizzle(env.DB);
-      const { targetId, foreignMembership } = await seedMemberships(db);
+      const { targetId, foreignMembership, foreignProject } = await seedMemberships(db);
       const ctx = await buildContext({
         user: tenantAdmin(),
         request: new Request("http://localhost/"),
       });
-      let thrown: unknown;
-      try {
-        await action({
-          request: post(`/admin/users/${targetId}`, {
-            _action: intent,
-            membershipId: foreignMembership,
-            role: "lead",
-          }),
-          context: ctx,
-          params: { id: targetId },
-        } as any);
-      } catch (e) {
-        thrown = e;
-      }
-      expect(thrown).toBeInstanceOf(Response);
-      expect((thrown as Response).status).toBe(404);
+      const result = await action({
+        request: post(`/admin/users/${targetId}`, {
+          _action: intent,
+          membershipId: foreignMembership,
+          projectId: foreignProject,
+          role: "member",
+        }),
+        context: ctx,
+        params: { id: targetId },
+      } as any);
+      expect(result).toMatchObject({ ok: false });
       const row = await db
         .select()
         .from(schema.projectMembers)
         .where(eq(schema.projectMembers.id, foreignMembership))
         .get();
-      expect(row).toBeTruthy();
-      expect(row!.role).toBe("cataloguer");
+      expect(row!.role).toBe("lead");
     });
   }
 });
@@ -911,4 +899,4 @@ describe("/admin/cataloguing/users", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.12.0

@@ -1,7 +1,7 @@
 /**
  * Tests — checking a query's crops against their manifests and images
  *
- * This suite pins `scripts/lib/cli/crops.ts`, the crop check
+ * This suite pins `app/lib/iiif-crops.server.ts`, the crop check
  * for a query's crops, and the manifest and `info.json` reading in
  * `app/lib/iiif.server.ts` it rests on. Every manifest and `info.json`
  * comes from a fixture through the injected fetcher; nothing here
@@ -35,11 +35,11 @@
  * The image's size and grid are those of the AHT images on
  * `iiif.zasqua.org`; the identifiers are synthetic.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { describe, it, expect } from "vitest";
 import { canvasImageServices, parseImageInfo, presentationVersion } from "../../app/lib/iiif.server";
-import { cropCheck, scaleRegion, type FetchJson } from "../../scripts/lib/cli/crops";
+import { cropCheck, scaleRegion, type FetchJson } from "../../app/lib/iiif-crops.server";
 import type { QueryCrop } from "../../app/lib/decisions/queries/schemas";
 
 const MANIFEST = "https://manifests.example.org/iiif/zz-001-d007/manifest.json";
@@ -296,4 +296,4 @@ describe("a frame", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.12.0

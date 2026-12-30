@@ -27,7 +27,7 @@
  * `applyMigrations()` + `cleanDatabase()` (which also re-seeds the
  * three tenant rows). Pure-function tests skip the D1 setup.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -199,6 +199,15 @@ describe("getTenantFromRequest", () => {
     const tenant = await getTenantFromRequest(db, request);
     expect(tenant.slug).toBe("ahr");
     expect(tenant.id).toBe(AHR_TENANT_ID);
+  });
+
+  it("resolves platform.staging.fisqua.org to the platform workspace, which opens the operator pages only", async () => {
+    const db = drizzle(env.DB);
+    const tenant = await getTenantFromRequest(db, new Request("https://platform.staging.fisqua.org/operator/tenants"));
+    expect(tenant.id).toBe(PLATFORM_TENANT_ID);
+    expect(() => assertOperator(tenant)).not.toThrow();
+    expect(() => assertNonPlatformOrAllowlisted(tenant, "/operator/tenants")).not.toThrow();
+    expect(() => assertNonPlatformOrAllowlisted(tenant, "/dashboard")).toThrow();
   });
 
   it("keeps the staging apex (staging.fisqua.org) reserved: bare 404, no tenant", async () => {
@@ -537,4 +546,4 @@ describe("buildTenantOriginUrl", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.12.0

@@ -1,5 +1,5 @@
 /**
- * Tests — import run detail: step-label interpolation
+ * Tests — import run detail: step label, and a revert that stopped
  *
  * Pins the render of the in-flight step label at
  * `app/routes/_auth.admin.imports.runs.$runId.tsx` (`t("runDetail.step", {
@@ -14,13 +14,17 @@
  * is the correct setting for React consumers since JSX already escapes on
  * render.
  *
+ * It also pins what the page says of the revert of an import that
+ * stopped: the discard button while the revert has changed no record,
+ * and afterwards only what remains to be done.
+ *
  * Rendering strategy mirrors `tests/routes/landing.test.tsx`'s render
  * suite: `renderToStaticMarkup` with an isolated `i18next` instance loaded
  * with the real `imports` + `common` locale bundles, wrapped in
  * `createRoutesStub` for the `<Link>`/`<Form>`/`useNavigation`/
  * `useActionData`/`useRevalidator` router context the route needs.
  *
- * @version v0.6.0
+ * @version v0.12.0
  */
 import { describe, it, expect } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -81,9 +85,10 @@ async function makeI18n(lang: "en" | "es") {
 async function renderRunDetail(
   lang: "en" | "es",
   runOverrides: Record<string, unknown> = {},
+  loaded: Record<string, unknown> = {},
 ): Promise<string> {
   const inst = await makeI18n(lang);
-  const loaderData = { run: makeRun(runOverrides), counts: null, canRevert: false };
+  const loaderData = { run: makeRun(runOverrides), counts: null, canRevert: false, ...loaded };
   const Stub = createRoutesStub([
     {
       path: "/admin/imports/runs/:runId",
@@ -104,6 +109,18 @@ async function renderRunDetail(
     ),
   );
 }
+
+describe("run detail — a revert of an import that stopped", () => {
+  it.each(["en", "es"] as const)("has the discard button only while it has changed no record (%s)", async (lang) => {
+    const texts = (lang === "en" ? enImports : esImports).runDetail;
+    const untouched = await renderRunDetail(lang, {}, { discardable: "stalledRevert", stalledPartly: false });
+    expect(untouched).toContain(texts.stalledRevert);
+    expect(untouched).toContain('value="discard"');
+    const partly = await renderRunDetail(lang, {}, { discardable: null, stalledPartly: true });
+    expect(partly).toContain(texts.stalledPartly);
+    expect(partly).not.toContain('value="discard"');
+  });
+});
 
 describe("run detail — step label interpolation", () => {
   it("renders a step label containing '/' unescaped in English", async () => {
@@ -127,3 +144,5 @@ describe("run detail — step label interpolation", () => {
     expect(html).toContain("&lt;b&gt;create-batch&lt;/b&gt;:3/113");
   });
 });
+
+// @version v0.12.0

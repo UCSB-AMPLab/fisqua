@@ -83,7 +83,7 @@
  * `editor.unsaved_dialog_*` keys for its strings.
  *
  * `handlePrev`, `handleNext`, and `handleSubmitForReview`
- * `await flush()` BEFORE navigating or firing the submit fetch. On
+ * await a save BEFORE navigating or firing the submit fetch. On
  * a `{ ok: false }` non-aborted return the navigation is aborted
  * and the SaveStatus pill (already in `error` state) is the user's
  * exit ramp via the retry affordance.
@@ -95,10 +95,11 @@
  *
  * **Manual save escape hatch.** A window-level `keydown` handler
  * intercepts Cmd/Ctrl+S, calls `event.preventDefault()` to suppress
- * the browser's native save-page dialog, and routes to `flush()` —
- * the same bounded-retry call that the debounced autosave uses. A
+ * the browser's native save-page dialog, and routes to `saveNow()` —
+ * the same bounded-retry call that the debounced autosave uses, which
+ * also starts an entry that has not started when nothing changed. A
  * visible "Save now" button sits next to the SaveStatus pill in the
- * top bar; its onClick is the same `() => { void flush(); }`. Even
+ * top bar; its onClick is the same `() => { void saveNow(); }`. Even
  * if the autosave path regresses, the cataloguer has a manual
  * override that never relies on debounce timing or in-app
  * navigation lifecycle.
@@ -109,7 +110,13 @@
  * the wire only (the failure mode behind the title-field incident).
  * Pinned by tests in `tests/description/autosave.test.ts`.
  *
- * @version v0.10.0
+ * **Review.** Whoever may review the entry's task while it waits for
+ * review (its named reviewer; with none named, a Reviewer or a Lead of
+ * the project) sees Approve and Send back above the form. Both post to
+ * `/api/description/save`, which moves the task through the envelope;
+ * a send-back asks for a note first (`SendBackDialog`).
+ *
+ * @version v0.12.0
  */
 
 import {
@@ -120,9 +127,11 @@ import {
   useMemo,
 } from "react";
 import { Link, useNavigate, useRevalidator, useBlocker } from "react-router";
+import { ChangeReviewer } from "../components/work/change-reviewer";
 import { useTranslation } from "react-i18next";
 import { userContext, tenantContext } from "../context";
 import { requireCapability } from "../lib/tenant";
+import { accessRefusalKey } from "../lib/access-refusal";
 import { getSectionCompletion } from "../lib/description-types";
 import type { Standard } from "../lib/standards/types";
 import type { DescriptionEntry, CommentWithAuthor } from "../lib/description-types";
@@ -133,6 +142,8 @@ import {
   type DescriptionStatus,
 } from "../lib/description-workflow";
 import { DescriptionForm } from "../components/description/description-form";
+import { ProposalWindow } from "../components/authorities/proposal-window";
+import { useCorrectionSelection } from "../components/authorities/correction-selection";
 import { FisquaMark } from "../components/landing/landing-mark";
 import { DescriptionImageViewer } from "../components/description/description-image-viewer";
 import { EntryNav } from "../components/description/entry-nav";
@@ -155,7 +166,7 @@ import {
   buildDescriptionBeaconBody,
 } from "../lib/beacon-save";
 import type { Route } from "./+types/_auth.description.$projectId.$entryId";
-import { PROJECT_ROLES } from "../lib/validation/enums";
+import { SendBackDialog } from "../components/workflow/send-back-dialog";
 import { pageMeta } from "../lib/page-title";
 
 export function meta(args: Route.MetaArgs) {
@@ -167,14 +178,27 @@ export function meta(args: Route.MetaArgs) {
   );
 }
 
+/**
+ * The people and places section's moves (`entry-links-action.server.ts`):
+ * a link added, changed, reordered or removed, for whoever may edit the
+ * entry's links.
+ */
+export async function action({ params, context, request }: Route.ActionArgs) {
+  const form = await request.formData();
+  const intent = String(form.get("_action") ?? "");
+  const { entryLinkMove, ENTRY_LINK_INTENTS } = await import("../lib/entry-links-action.server");
+  if (ENTRY_LINK_INTENTS.has(intent)) return entryLinkMove(context as any, params.entryId, form);
+  if (intent === "propose_record" || intent === "resubmit_proposal") {
+    const { entryProposalMove } = await import("../lib/entry-proposal-action.server");
+    return entryProposalMove(context as any, params.entryId, intent, form);
+  }
+  return Response.json({ ok: false, error: "generic" }, { status: 400 });
+}
+
 export async function loader({ params, context }: Route.LoaderArgs) {
   const { drizzle } = await import("drizzle-orm/d1");
-  const { eq, and } = await import("drizzle-orm");
-  const { requireProjectRole, highestProjectRole } = await import("../lib/permissions.server");
-  const {
-    loadDescriptionEntry,
-    loadVolumeEntriesForDescription,
-  } = await import("../lib/description.server");
+  const { eq, and, sql } = await import("drizzle-orm");
+  const { loadVolumeEntriesForDescription } = await import("../lib/description.server");
   const { getCommentsForEntry } = await import("../lib/comments.server");
   const { hasOpenFlags } = await import("../lib/resegmentation.server");
   const { entries, volumes, projectMembers } = await import("../db/schema");
@@ -197,56 +221,15 @@ export async function loader({ params, context }: Route.LoaderArgs) {
   const descriptiveStandard: Standard = tenant.descriptiveStandard;
   const db = drizzle(context.cloudflare.env.DB);
 
-  // Verify project membership
-  const memberships = await requireProjectRole(
-    db,
-    tenant.id,
-    user.id,
-    params.projectId,
-    [...PROJECT_ROLES],
-    user.isAdmin
-  );
+  // Who may open the entry, and how (`requireEntryEditorAccess`, the
+  // rule the digest's links to the entry also follow).
+  const { requireEntryEditorAccess } = await import("../lib/entry-editor-access.server");
+  const { entry, volume, pages, lastPage, userRole, isLead, accessLevel, actor, task, isDoer, didIt } = await requireEntryEditorAccess(db, context, params);
 
-  // Load entry data
-  const { entry, volume, pages } = await loadDescriptionEntry(
-    db,
-    params.entryId
-  );
-
-  // Verify the entry's volume is held by this project (a volume can be
-  // in several projects).
-  const { holdingProjects, requireVolumeRole } = await import("../lib/project-volumes.server");
-  const holders = await holdingProjects(db, tenant.id, volume.id);
-  if (!holders.some((h) => h.projectId === params.projectId)) {
-    throw new Response("Entry does not belong to this project", {
-      status: 404,
-    });
-  }
-
-  // Check description access with the strongest role the user holds in
-  // any project that holds the volume. Admins can arrive
-  // with no membership rows (requireProjectRole bypass); cataloguer is
-  // the floor.
-  const { memberships: volumeMemberships } = await requireVolumeRole(
-    db,
-    tenant,
-    user.id,
-    volume.id,
-    [...PROJECT_ROLES],
-    user.isAdmin
-  );
-  const userRole = highestProjectRole(volumeMemberships) ?? "cataloguer";
-
-  const isLead = userRole === "lead";
-  const isAssignedDescriber = entry.assignedDescriber === user.id;
-  const isAssignedReviewer = entry.assignedDescriptionReviewer === user.id;
-
-  if (!user.isAdmin && !isLead && !isAssignedDescriber && !isAssignedReviewer) {
-    throw new Response("Forbidden", { status: 403 });
-  }
+  const { reviewerChange } = await import("../lib/tasks/reviewer-change.server");
 
   // Load all entries for navigation
-  const allEntries = await loadVolumeEntriesForDescription(db, entry.volumeId);
+  const allEntries = await loadVolumeEntriesForDescription(db, entry.volumeId, tenant.id);
 
   // Load comments
   const commentsData = await getCommentsForEntry(db, params.entryId);
@@ -254,18 +237,26 @@ export async function loader({ params, context }: Route.LoaderArgs) {
   // Check for open resegmentation flags
   const isPaused = await hasOpenFlags(db, entry.volumeId);
 
-  // Determine if read-only (reviewer viewing, or entry in non-editable status)
-  const editableStatuses = ["assigned", "in_progress", "sent_back"];
-  const statusAllowsEdit = editableStatuses.includes(entry.descriptionStatus ?? "");
-  const hasEditRole = isLead || isAssignedDescriber;
+  // Read-only unless the person edits (`api.description.save` applies
+  // the same rule to autosave) and the entry is being described: in
+  // progress, or not yet started with a task its doer holds.
+  const hasEditRole = accessLevel === "edit";
+  const heldTask = task !== null && ["assigned", "in_progress", "sent_back"].includes(task.state);
+  const statusAllowsEdit =
+    entry.descriptionStatus === "in_progress" ||
+    (entry.descriptionStatus === "unassigned" && heldTask);
   const canEdit = hasEditRole && statusAllowsEdit;
   const isReadOnly = !canEdit;
 
   // Determine why it's read-only so we can tell the user
   let readOnlyReason: string | null = null;
   if (isReadOnly) {
-    if (!entry.descriptionStatus || entry.descriptionStatus === "unassigned") {
+    if (!entry.descriptionStatus || (entry.descriptionStatus === "unassigned" && !heldTask)) {
       readOnlyReason = "unassigned";
+    } else if (isDoer && task?.state === "in_review") {
+      readOnlyReason = "in_review";
+    } else if (didIt) {
+      readOnlyReason = "status";
     } else if (!hasEditRole) {
       readOnlyReason = "not_assigned";
     } else if (!statusAllowsEdit) {
@@ -273,11 +264,77 @@ export async function loader({ params, context }: Route.LoaderArgs) {
     }
   }
 
+  // People and places named in the entry: read by whoever opens it,
+  // edited under the editor's own rule while no description has been
+  // created from the entry (`entry-links.server.ts`).
+  const { readEntryLinks } = await import("../lib/entry-links.server");
+  const { readRolePickers } = await import("../lib/vocabulary.server");
+  const { NO_ROLE_PICKERS } = await import("../lib/role-options");
+  const entryLinks = tenant.authoritiesEnabled ? await readEntryLinks(db, tenant, entry.id) : null;
+  const roles = tenant.authoritiesEnabled ? await readRolePickers(db, tenant.federationId, context) : NO_ROLE_PICKERS;
+  const canEditLinks = canEdit && entry.promotedDescriptionId === null && tenant.authoritiesEnabled;
+  // On an approved entry with no description, an admin or a lead may give
+  // another role to a link whose role the federation no longer approves,
+  // and remove a link to a record no longer available in the workspace, shown unnamed.
+  const roleFix =
+    entryLinks && entry.descriptionStatus === "approved" && entry.promotedDescriptionId === null
+      ? await (async () => {
+          const { entryLinkAccess } = await import("../lib/entry-links.server");
+          const access = await entryLinkAccess(db, context as any, entry.id);
+          return access.ok && access.mode === "role_fix";
+        })()
+      : false;
+  const hiddenLinks = roleFix
+    ? await (await import("../lib/entry-links.server")).readHiddenEntryLinks(db, tenant, entry.id)
+    : null;
+  // A link to a record merged away is listed once, unnamed, with its removal.
+  if (entryLinks && hiddenLinks) {
+    const unnamed = new Set([...hiddenLinks.entities, ...hiddenLinks.places].map((l) => l.id));
+    entryLinks.entities = entryLinks.entities.filter((l) => !unnamed.has(l.id));
+    entryLinks.places = entryLinks.places.filter((l) => !unnamed.has(l.id));
+  }
+  const roleFixIds =
+    entryLinks && roleFix
+      ? await (async () => {
+          const approved = new Set(
+            (
+              await db.all<{ list: string; code: string }>(
+                sql`SELECT list, code FROM vocabulary_values WHERE federation_id = ${tenant.federationId} AND list IN ('entity_role', 'place_role') AND status = 'approved'`,
+              )
+            ).map((v) => `${v.list}:${v.code}`),
+          );
+          return [
+            ...entryLinks.entities.filter((l) => !approved.has(`entity_role:${l.role}`)).map((l) => l.id),
+            ...entryLinks.places.filter((l) => !approved.has(`place_role:${l.role}`)).map((l) => l.id),
+          ];
+        })()
+      : [];
+  // The proposals citing the entry that wait on someone, listed in the
+  // section with «Por aprobar», also once the entry has a description;
+  // a sent-back one is corrected and resent here by its proposer.
+  const proposals = tenant.authoritiesEnabled
+    ? await (async () => {
+        const { pendingProposalsForEntry } = await import("../lib/proposal-form.server");
+        const rows = await pendingProposalsForEntry(db, tenant.id, entry.id);
+        return { mayPropose: canEditLinks, list: rows.map((r) => ({ ...r, mine: r.proposerId === user.id })) };
+      })()
+    : null;
+
   return {
     entry,
     volume,
     pages,
+    lastPage,
     allEntries,
+    entryLinks,
+    hiddenLinks,
+    roles,
+    roleFixIds,
+    canEditLinks,
+    proposals,
+    // The entry as the proposal window cites it: its volume's reference code and its title.
+    citedLabel: [volume.referenceCode, entry.title].filter(Boolean).join(" · "),
+    maptilerKey: context.cloudflare.env.MAPTILER_KEY ?? null,
     comments: commentsData as CommentWithAuthor[],
     currentUser: { id: user.id, email: user.email },
     userRole,
@@ -286,6 +343,11 @@ export async function loader({ params, context }: Route.LoaderArgs) {
     readOnlyReason,
     projectId: params.projectId,
     descriptiveStandard,
+    // Approve and Send back, for whoever may review the entry's task
+    // while it waits for review.
+    canReview: accessLevel === "review" && task !== null && task.state === "in_review",
+    // Who reviews it, for whoever may change that.
+    reviewerChange: await reviewerChange(db, tenant, actor, task),
   };
 }
 
@@ -298,6 +360,7 @@ export default function DescriptionEditorRoute({
     entry: initialEntry,
     volume,
     pages,
+    lastPage,
     allEntries,
     comments,
     currentUser,
@@ -307,11 +370,28 @@ export default function DescriptionEditorRoute({
     readOnlyReason,
     projectId,
     descriptiveStandard,
+    canReview,
+    reviewerChange,
+    entryLinks,
+    hiddenLinks,
+    roles,
+    roleFixIds,
+    canEditLinks,
+    proposals,
+    citedLabel,
+    maptilerKey,
   } = loaderData;
+  // A new record proposed from the section's search, and a sent-back proposal reopened by its proposer.
+  const [proposing, setProposing] = useState<{ recordType: "entity" | "place"; name: string } | null>(null);
+  const [resend, setResending] = useCorrectionSelection(proposals?.list);
+  const pendingOf = (recordType: "entity" | "place") =>
+    (proposals?.list ?? []).filter((p) => p.recordType === recordType).map((p) => ({ taskId: p.taskId, kind: p.kind, name: p.name, state: p.state, note: p.note, mine: p.mine }));
 
   const { t } = useTranslation("description");
+  const { t: tWorkflow } = useTranslation("workflow");
   const navigate = useNavigate();
   const revalidator = useRevalidator();
+  const { revalidate } = revalidator;
 
   // Local entry state for optimistic updates
   const [entry, setEntry] = useState<DescriptionEntry>(
@@ -320,7 +400,8 @@ export default function DescriptionEditorRoute({
 
   // Sync entry state when route changes (new entry loaded).
   //
-  // Do NOT touch `saveStatus` here. With `flush()` +
+  // `saveStatus` is not reset here, but for an "unsaved" left behind
+  // (the effect that follows the entry id, below). With `flush()` +
   // flush-before-navigate wiring, the previous entry's save is fully
   // settled (success, error, or aborted) before this effect runs —
   // `runSave` has already pushed `saveStatus` to either "saved" or
@@ -331,6 +412,16 @@ export default function DescriptionEditorRoute({
   useEffect(() => {
     setEntry(initialEntry as DescriptionEntry);
   }, [initialEntry.id]);
+
+  // The status follows the loader's, read again after a submission, a
+  // review or a first save; what is typed in the fields is kept.
+  useEffect(() => {
+    setEntry((prev) =>
+      prev.id === initialEntry.id && prev.descriptionStatus !== initialEntry.descriptionStatus
+        ? { ...prev, descriptionStatus: initialEntry.descriptionStatus as DescriptionStatus }
+        : prev,
+    );
+  }, [initialEntry]);
 
   // Autosave state. Uses the shared `SaveStatusValue` union
   // (saved / saving / unsaved / error) so the route can dispatch the
@@ -352,9 +443,22 @@ export default function DescriptionEditorRoute({
     entryRef.current = entry;
   }, [entry]);
 
-  // Track current entry ID to discard stale saves
+  // The count of edits made, and how many of them the last successful
+  // save carried; `flush` sends nothing while the two are equal.
+  const editsRef = useRef(0);
+  const savedEditsRef = useRef(0);
+
+  // Track current entry ID to discard stale saves. A save of the entry
+  // left that is still waiting for its delay is dropped: the fields it
+  // would send are the new entry's.
   useEffect(() => {
+    if (currentEntryRef.current === initialEntry.id) return;
+    if (debounceRef.current) clearTimeout(debounceRef.current);
+    debounceRef.current = null;
     currentEntryRef.current = initialEntry.id;
+    savedEditsRef.current = editsRef.current;
+    // Left with edits the person chose to leave: nothing is unsaved in this entry.
+    setSaveStatus((s) => (s === "unsaved" ? "saved" : s));
   }, [initialEntry.id]);
 
   // Section completion
@@ -428,6 +532,7 @@ export default function DescriptionEditorRoute({
       fields: Record<string, unknown>,
     ): Promise<SaveResult> => {
       const entryIdAtSave = currentEntryRef.current;
+      const editsAtSave = editsRef.current;
 
       // Abort any in-flight save before starting a fresh one — a
       // newer edit (or an explicit flush) supersedes the prior cycle.
@@ -486,7 +591,11 @@ export default function DescriptionEditorRoute({
         // change — touching it again here would race that. The save
         // itself still landed on the prior entry's server row.
         if (currentEntryRef.current === entryIdAtSave) {
-          setSaveStatus("saved");
+          // An edit made since the save was sent is still unsaved.
+          setSaveStatus(editsRef.current === editsAtSave ? "saved" : "unsaved");
+          savedEditsRef.current = editsAtSave;
+          // The first save starts the entry, so its status is read again.
+          if (entryRef.current.descriptionStatus === "unassigned") revalidate();
         }
         return result;
       }
@@ -502,9 +611,10 @@ export default function DescriptionEditorRoute({
       // affordance lets them fire a fresh attempt against the current
       // fields on the current entry.
       setSaveStatus("error");
+      if (currentEntryRef.current === entryIdAtSave) savedEditsRef.current = -1;
       return result;
     },
-    [],
+    [revalidate],
   );
 
   // Field change handler with autosave. The autosave POST body
@@ -521,6 +631,7 @@ export default function DescriptionEditorRoute({
   // come for free.
   const handleFieldChange = useCallback(
     (fieldName: string, value: string) => {
+      editsRef.current += 1;
       setEntry((prev) => ({ ...prev, [fieldName]: value || null }));
       setSaveStatus("unsaved");
       setValidationErrors((prev) => {
@@ -537,7 +648,9 @@ export default function DescriptionEditorRoute({
         clearTimeout(debounceRef.current);
       }
 
+      const entryIdAtEdit = currentEntryRef.current;
       debounceRef.current = setTimeout(() => {
+        if (currentEntryRef.current !== entryIdAtEdit) return;
         // Build the full-fields payload at fire time so the latest
         // committed state is included alongside the just-edited
         // override. `entryRef.current` is updated by the effect above
@@ -555,7 +668,10 @@ export default function DescriptionEditorRoute({
    * Flush any pending debounced autosave immediately and run the
    * bounded-retry helper against the current fields. Returns the
    * `SaveResult` so callers can discriminate on success vs. failure
-   * without a try/catch.
+   * without a try/catch. Nothing is sent, and the result is a success,
+   * when the editor is read-only, a submission is being sent, or every
+   * edit is saved; edits a read-only editor still holds stay unsaved,
+   * and leaving asks first.
    *
    * Wiring:
    *   - The shared SaveStatus's retry affordance calls this on click.
@@ -568,13 +684,22 @@ export default function DescriptionEditorRoute({
    * Stable via `useCallback` so callers can include it in their own
    * dependency lists.
    */
-  const flush = useCallback(async (): Promise<SaveResult> => {
+  const [submitting, setSubmitting] = useState(false);
+  const flush = useCallback(async (always = false): Promise<SaveResult> => {
     if (debounceRef.current) {
       clearTimeout(debounceRef.current);
       debounceRef.current = null;
     }
+    if (isReadOnly || submitting || (!always && savedEditsRef.current === editsRef.current)) return { ok: true };
     return runSave(buildFieldsPayload());
-  }, [buildFieldsPayload, runSave]);
+  }, [buildFieldsPayload, runSave, isReadOnly, submitting]);
+
+  // Save, as the person asks for it: the first save is what starts an
+  // entry, so one that has not started is sent with nothing changed.
+  const saveNow = useCallback(
+    () => flush(entryRef.current.descriptionStatus === "unassigned"),
+    [flush],
+  );
 
   // Clean up debounce + abort any in-flight save on unmount. Aborting
   // makes `withBoundedRetry` settle to `{ ok: false, error: "aborted" }`
@@ -586,27 +711,29 @@ export default function DescriptionEditorRoute({
     };
   }, []);
 
+  // Set when the move was refused because the access of the person making it changed.
+  const [moveRefused, setMoveRefused] = useState<ReturnType<typeof accessRefusalKey>>(null);
+
   // Submit for review.
   //
   // The submit path has the same race shape as prev/next — firing
   // the "submit" action while a debounced autosave is still pending
   // would push a partially-stale description into the review queue.
-  // The handler awaits `flush()` before firing. On a non-abort
-  // `{ ok: false }` from flush the submit aborts entirely; the pill
-  // is already in `error` state and the user can retry via the
-  // SaveStatus affordance.
+  // The handler awaits a save before firing, always sent. When it fails
+  // nothing is submitted; the pill is in `error` state and the user can
+  // retry via the SaveStatus affordance. The fields are closed from the
+  // save until the page's data is read again, so that no edit is made
+  // that the submission leaves out.
   const handleSubmitForReview = useCallback(async () => {
-    const flushResult = await flush();
-    if (!flushResult.ok && flushResult.error !== "aborted") {
-      // Save settled to error after bounded retries. Abort submit;
-      // the SaveStatus pill is already showing the error and the
-      // retry affordance is the user's exit.
-      return;
-    }
-
+    setMoveRefused(null);
+    if (debounceRef.current) clearTimeout(debounceRef.current);
+    debounceRef.current = null;
+    setSubmitting(true);
     const entryIdAtSave = currentEntryRef.current;
 
     try {
+      const saved = await runSave(buildFieldsPayload());
+      if (!saved.ok) return;
       const res = await fetch("/api/description/save", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -622,21 +749,49 @@ export default function DescriptionEditorRoute({
           descriptionStatus: "described" as DescriptionStatus,
         }));
         setValidationErrors({});
-        revalidator.revalidate();
+        await revalidator.revalidate();
       } else if (data.validationErrors) {
         const errors: Record<string, string> = {};
         for (const err of data.validationErrors) {
           errors[err.field] = err.message;
         }
         setValidationErrors(errors);
+      } else {
+        setMoveRefused(accessRefusalKey(data.reason));
       }
     } catch {
       // Network/parse failure on the submit POST itself. The
       // preceding flush ensured the underlying description was
       // persisted; only the workflow transition failed. The user
       // can retry submitting.
+    } finally {
+      setSubmitting(false);
     }
-  }, [flush, revalidator]);
+  }, [runSave, buildFieldsPayload, revalidator]);
+
+  // Review: approve or send back the entry's task, through the same
+  // endpoint the submission uses; the page reloads its data after.
+  const [sendingBack, setSendingBack] = useState(false);
+  const [reviewBusy, setReviewBusy] = useState(false);
+  const review = useCallback(
+    async (body: { action: "approve" } | { action: "send_back"; comment: string }) => {
+      setReviewBusy(true);
+      setMoveRefused(null);
+      try {
+        const res = await fetch("/api/description/save", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ entryId: currentEntryRef.current, ...body }),
+        });
+        const answer = (await res.json().catch(() => null)) as { reason?: string } | null;
+        setMoveRefused(accessRefusalKey(answer?.reason));
+      } finally {
+        setReviewBusy(false);
+        revalidator.revalidate();
+      }
+    },
+    [revalidator],
+  );
 
   // Entry navigation.
   //
@@ -792,6 +947,8 @@ export default function DescriptionEditorRoute({
 
   const handleUnsavedLeave = useCallback(() => {
     if (blocker.state !== "blocked") return;
+    if (debounceRef.current) clearTimeout(debounceRef.current);
+    debounceRef.current = null;
     // Best-effort fire-and-forget flush via sendBeacon.
     // The Worker accepts the POST even after navigation begins; the
     // 60 KiB strict-less-than guard protects against silent drop for
@@ -831,11 +988,11 @@ export default function DescriptionEditorRoute({
       // via runSave's own state transitions, not this handler.
       // `void` here keeps any aborted-result from surfacing as an
       // unhandled promise rejection.
-      void flush();
+      void saveNow();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [flush]);
+  }, [saveNow]);
 
   return (
     <div className="flex h-full flex-col">
@@ -890,9 +1047,9 @@ export default function DescriptionEditorRoute({
               type="button"
               onClick={() => {
                 // Same fire-and-forget contract as the Cmd/Ctrl+S
-                // handler and the retry affordance — `flush()`
+                // handler — `saveNow()`
                 // drives the pill via runSave's state transitions.
-                void flush();
+                void saveNow();
               }}
               className="font-sans text-xs font-medium text-stone-600 underline-offset-2 hover:text-stone-900 hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-verdigris"
             >
@@ -970,16 +1127,91 @@ export default function DescriptionEditorRoute({
         >
           {/* Form scroll area */}
           <div className="flex-1 overflow-y-auto p-4">
+            <ChangeReviewer change={reviewerChange} showReviewer className="mb-4" />
+            {canReview && (
+              <div className="mb-4 flex items-center justify-end gap-2 rounded-lg border border-indigo-tint bg-indigo-wash px-3 py-2">
+                <button
+                  type="button"
+                  disabled={reviewBusy}
+                  onClick={() => setSendingBack(true)}
+                  className="inline-flex h-8 items-center rounded-md border border-stone-300 bg-white px-3 font-sans text-sm font-semibold text-stone-700 hover:bg-stone-50 disabled:opacity-30"
+                >
+                  {tWorkflow("action.send_back")}
+                </button>
+                <button
+                  type="button"
+                  disabled={reviewBusy}
+                  onClick={() => void review({ action: "approve" })}
+                  className="inline-flex h-8 items-center rounded-md bg-verdigris px-3 font-sans text-sm font-semibold text-white hover:bg-verdigris-deep disabled:opacity-30"
+                >
+                  {tWorkflow("action.approve")}
+                </button>
+              </div>
+            )}
+            <SendBackDialog
+              isOpen={sendingBack}
+              onClose={() => setSendingBack(false)}
+              onConfirm={(comment) => {
+                setSendingBack(false);
+                void review({ action: "send_back", comment });
+              }}
+              volumeName={entry.title || volume.name}
+            />
+            {moveRefused && (
+              <p role="alert" className="px-4 pt-3 font-sans text-sm text-madder-deep">
+                {t(moveRefused)}
+              </p>
+            )}
             <DescriptionForm
               entry={entry}
               onFieldChange={handleFieldChange}
               sectionCompletion={sectionCompletion}
-              isReadOnly={isReadOnly}
+              isReadOnly={isReadOnly || submitting}
               isPaused={isPaused}
               onSubmitForReview={handleSubmitForReview}
               validationErrors={validationErrors}
               standard={descriptiveStandard}
+              links={
+                entryLinks
+                  ? {
+                      entryId: entry.id,
+                      entities: entryLinks.entities,
+                      places: entryLinks.places,
+                      roles,
+                      canEdit: canEditLinks,
+                      roleFixIds,
+                      hidden: hiddenLinks ?? undefined,
+                      pending: { entity: pendingOf("entity"), place: pendingOf("place") },
+                      onPropose: proposals?.mayPropose ? (recordType, name) => setProposing({ recordType, name }) : undefined,
+                      onResend: (taskId) => setResending(taskId),
+                    }
+                  : undefined
+              }
             />
+            {proposing && (
+              <ProposalWindow
+                recordType={proposing.recordType}
+                initialName={proposing.name}
+                description={{ id: entry.id, label: citedLabel }}
+                citesEntry
+                roles={roles}
+                maptilerKey={maptilerKey}
+                onClose={() => setProposing(null)}
+              />
+            )}
+            {resend && resend.proposal.action === "new" && (
+              <ProposalWindow
+                key={`${resend.taskId}:${resend.writeId}`}
+                recordType={resend.recordType}
+                initialName={resend.name}
+                description={{ id: entry.id, label: citedLabel }}
+                citesEntry
+                roles={roles}
+                maptilerKey={maptilerKey}
+                onClose={() => setResending(null)}
+                resend={{ taskId: resend.taskId, writeId: resend.writeId, record: resend.proposal.record as Record<string, unknown> }}
+              />
+            )}
 
             {/* Comments section (pass volumeId through the legacy
                 shim prop path; a future migration moves to the
@@ -1008,7 +1240,7 @@ export default function DescriptionEditorRoute({
           <DescriptionImageViewer
             pages={pages}
             currentEntryStartPage={entry.startPage}
-            currentEntryEndPage={entry.endPage}
+            currentEntryLastPage={lastPage}
             onFlagPage={handleFlagPage}
           />
         </div>
@@ -1286,4 +1518,4 @@ function ResegmentationDialogStub({
   );
 }
 
-// @version v0.10.0
+// @version v0.12.0

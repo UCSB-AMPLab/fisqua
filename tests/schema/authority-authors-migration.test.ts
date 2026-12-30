@@ -19,7 +19,11 @@
  *
  * Every value here is a test value.
  *
- * @version v0.10.0
+ *
+ * The place columns migration 0153 adds after the author columns are left
+ * out of the tables this suite rebuilds and of what it compares.
+ *
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll } from "vitest";
 import { env } from "cloudflare:test";
@@ -31,6 +35,8 @@ type Column = { name: string; type: string; notnull: number; dflt_value: unknown
 type Table = "entities" | "places";
 
 const AUTHOR_COLUMNS = ", created_by TEXT REFERENCES users(id) ON DELETE SET NULL, updated_by TEXT REFERENCES users(id) ON DELETE SET NULL";
+/** The place columns migration 0153 added after the author columns, left out of this suite's tables. */
+const LATER_COLUMNS = ", uncertainty_m REAL CHECK (uncertainty_m IS NULL OR uncertainty_m > 0), location_text TEXT";
 
 const run = (sql: string) => env.DB.prepare(sql).run();
 const columns = async (t: Table) => (await env.DB.prepare(`PRAGMA table_info(${t})`).all<Column>()).results;
@@ -43,7 +49,7 @@ const count = async (t: string) => (await env.DB.prepare(`SELECT COUNT(*) AS n F
 
 /** Drops `t` and builds it again as the mirror had it before 0137, with the mirror's indexes and triggers. */
 async function rebuildBefore(t: Table): Promise<void> {
-  const sql = await tableSql(t);
+  const sql = (await tableSql(t)).replace(LATER_COLUMNS, "");
   if (!sql.includes(AUTHOR_COLUMNS)) throw new Error(`The ${t} mirror does not end with the author columns`);
   const { results: dependents } = await env.DB.prepare(
     "SELECT sql FROM sqlite_master WHERE tbl_name = ? AND type IN ('index', 'trigger') AND sql IS NOT NULL",
@@ -67,6 +73,10 @@ describe("migration 0137 under D1", () => {
     await seedTenants();
     for (const t of ["entities", "places"] as const) {
       mirror[t] = { columns: await columns(t), sql: await tableSql(t) };
+      // The table as it stood after 0137: without the columns 0153 adds.
+      if (mirror[t].sql.includes(LATER_COLUMNS)) {
+        mirror[t] = { columns: mirror[t].columns.filter((c) => c.name !== "uncertainty_m" && c.name !== "location_text"), sql: mirror[t].sql.replace(LATER_COLUMNS, "") };
+      }
       await rebuildBefore(t);
     }
     await run(
@@ -106,4 +116,4 @@ describe("migration 0137 under D1", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.12.0

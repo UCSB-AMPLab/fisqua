@@ -35,7 +35,9 @@
  *     same shared-versus-owned test the mint gate performs, read once
  *     and used twice, so the gate and the mark cannot disagree.
  *
- *     It THROWS when the agency has no prefix configured. Falling back
+ *     It THROWS `MissingCodePrefixError` when the agency has no prefix
+ *     configured; a form catches it (`noPrefixAsNull`) and tells the
+ *     person who can set one. Falling back
  *     to a default would mean minting a code that claims the wrong
  *     institution made the record — the exact failure 0068 exists to
  *     end — and that failure is silent and permanent once the code is
@@ -63,7 +65,7 @@
  * exception was a one-off, reviewed reissue of 500 codes minted on
  * 2026-08-12 and corrected before they were ever published or cited.)
  *
- * @version v0.7.0
+ * @version v0.12.0
  */
 import { eq } from "drizzle-orm";
 import { AUTHORITY_CODE_ALPHABET } from "./validation/authority-code";
@@ -127,6 +129,20 @@ export async function resolveAuthorityCodePrefix(
   return requirePrefix(row?.prefix, kind, "tenants", ownerTenantId);
 }
 
+/** The agency that maintains the record has no prefix for the codes of new records. */
+export class MissingCodePrefixError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "MissingCodePrefixError";
+  }
+}
+
+/** For `.catch()` on `resolveAuthorityCodePrefix`: a missing prefix as null; any other error is thrown again. */
+export function noPrefixAsNull(err: unknown): null {
+  if (err instanceof MissingCodePrefixError) return null;
+  throw err;
+}
+
 /**
  * Turn a possibly-absent prefix into a usable one, or throw naming the
  * exact row and column an operator has to fill. A blank string counts as
@@ -142,7 +158,7 @@ function requirePrefix(
   if (prefix.length === 0) {
     const column =
       kind === "entity" ? "entity_code_prefix" : "place_code_prefix";
-    throw new Error(
+    throw new MissingCodePrefixError(
       `No ${kind} code prefix configured for ${table} row ${id} — set ` +
         `${table}.${column} before minting authority records for this ` +
         "agency; refusing to mint a code under another institution's mark",
@@ -178,3 +194,5 @@ export async function generateUniqueCode(
     `Failed to generate unique ${prefix} code after ${maxRetries} retries`
   );
 }
+
+// @version v0.12.0

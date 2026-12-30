@@ -35,7 +35,11 @@
  * chooses, matched by the side's `code` to the option's. `evidence.loading` says the
  * descriptions are still on their way; the panel says so in their place.
  *
- * @version v0.9.0
+ * A reviewer approving a task's merge opens the dialog with the doer's
+ * survivor (`defaultSurvivorCode`) and evidence (`initialEvidence`)
+ * already chosen.
+ *
+ * @version v0.12.0
  */
 
 import { useState } from "react";
@@ -64,6 +68,7 @@ export function PairMergeDialog({
   reasonPlaceholder,
   pending = false,
   evidence,
+  initialEvidence,
   onCancel,
   onConfirm,
 }: {
@@ -76,6 +81,8 @@ export function PairMergeDialog({
   pending?: boolean;
   /** An entity merge: the two records and their linked descriptions, for the evidence panel. */
   evidence?: { sides: [EvidenceSide, EvidenceSide]; shape?: EvidenceShape; loading?: boolean };
+  /** The evidence the panel starts from: a doer's, for a reviewer approving their merge. */
+  initialEvidence?: EvidenceValue;
   onCancel: () => void;
   onConfirm: (survivorCode: string, reason: string, evidence?: EvidenceValue) => void;
 }) {
@@ -83,7 +90,7 @@ export function PairMergeDialog({
   const [survivor, setSurvivor] = useState(defaultSurvivorCode);
   const [reason, setReason] = useState("");
   // Kept to the descriptions offered now, as the page reloads its data.
-  const [cited, setCited] = usePrunedEvidence(evidence?.sides);
+  const [cited, setCited] = usePrunedEvidence(evidence?.sides, initialEvidence);
   const ready = !evidence || evidenceReady(cited, evidence.sides);
 
   return (
@@ -208,3 +215,5 @@ export function PairMergeDialog({
     </div>
   );
 }
+
+// @version v0.12.0

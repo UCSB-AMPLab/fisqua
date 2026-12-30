@@ -7,7 +7,7 @@
  * checkbox to include it in the batch. Rows already promoted render the
  * PromotedBadge and their checkboxes are disabled.
  *
- * @version v0.3.0
+ * @version v0.12.0
  */
 
 import { useTranslation } from "react-i18next";
@@ -17,7 +17,8 @@ interface EntryRow {
   id: string;
   title: string | null;
   startPage: number;
-  endPage: number | null;
+  /** The last page the entry reaches. */
+  endPage: number;
   parentId: string | null;
   promotedDescriptionId: string | null;
   childCount?: number;
@@ -125,7 +126,7 @@ export function PromotionTable({
                 </td>
                 <td className="whitespace-nowrap px-4 py-2 font-sans text-sm text-stone-700">
                   {entry.startPage}
-                  {entry.endPage != null && entry.endPage !== entry.startPage
+                  {entry.endPage !== entry.startPage
                     ? `\u2013${entry.endPage}`
                     : ""}
                 </td>
@@ -166,3 +167,5 @@ export function PromotionTable({
     </div>
   );
 }
+
+// @version v0.12.0

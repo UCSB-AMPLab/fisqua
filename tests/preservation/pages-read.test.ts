@@ -26,7 +26,7 @@
  *
  * Every value here is a test value.
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -317,6 +317,25 @@ describe("the registry reads", () => {
     expect(copies.find((c) => c.id === b2)!.latestCheck?.result).toBe("pass");
   });
 
+  it("list copies by location type in the policy's order, then locator, with retired ones last", async () => {
+    const object = await objectRow(F, T, "co-tt/co-tt-050");
+    const copy = async (locationType: string, role: string, locator: string, state = "present") => {
+      const id = await copyRow(T, object, locationType, role);
+      await run("UPDATE preservation_copies SET locator = ?, state = ? WHERE id = ?", locator, state, id);
+      return id;
+    };
+    const nas = await copy("nas", "local", "nas/a/");
+    const retired = await copy("b2", "canonical", "b2/0/", "retired");
+    const dropbox = await copy("dropbox", "offsite", "dropbox/a/");
+    const second = await copy("b2", "offsite", "b2/z/");
+    const first = await copy("b2", "canonical", "b2/a/");
+    const db = drizzle(env.DB);
+    expect((await readObjectCopies(db, object)).map((c) => c.id)).toEqual([first, second, dropbox, nas, retired]);
+    const page = await readFederationPage(db, F, policyOf(), parseFederationFilters(new URLSearchParams()), NOW, T, 50);
+    const row = page.groups.flatMap((g) => g.rows).find((r) => r.id === object)!;
+    expect(row.copies.map((c) => c.id)).toEqual([first, second, dropbox, nas]);
+  });
+
   it("read only the federation's objects, with the description only of the object's own workspace", async () => {
     const otherRepo = await seedRepository(OTHER_T);
     const otherDesc = await seedDescription({ tenantId: OTHER_T, repositoryId: otherRepo, referenceCode: "co-tt-009" });
@@ -484,4 +503,4 @@ describe("the object page", () => {
   });
 });
 
-// @version v0.11.0
+// @version v0.12.0

@@ -5,9 +5,10 @@
  * renders a volume's pages from a IIIF image service. Lets the cataloguer
  * zoom and scroll through hundreds of pages without loading every tile,
  * exposes handles for programmatic scroll, and hosts the comment
- * region-pin overlay when comments exist.
+ * region-pin overlay when comments exist. While an entry's marker is
+ * dragged, a place the outline would refuse is drawn as refused.
  *
- * @version v0.3.1
+ * @version v0.12.0
  */
 import {
   useRef,
@@ -23,7 +24,7 @@ import type { PageData } from "../../routes/_auth.viewer.$projectId.$volumeId";
 import type { Entry } from "../../lib/boundary-types";
 import { pointerToPagePosition, useAutoScroll } from "../../lib/drag-utils";
 import type { PagePosition } from "../../lib/drag-utils";
-import { MIN_Y_GAP } from "../../lib/boundary-reducer";
+import { canStartAt } from "../../lib/boundary-reducer";
 import { BoundaryMarker } from "./boundary-marker";
 import { DragOverlay } from "./drag-overlay";
 import { PageGap } from "./page-gap";
@@ -703,8 +704,8 @@ export const IIIFViewer = forwardRef<IIIFViewerHandle, IIIFViewerProps>(
  );
 
  /**
- * Validate whether a drag target position is valid for the given entry.
- * Checks: min gap, parent containment, parent-outside-children.
+ * Whether the entry can be dropped at a place: where the outline accepts
+ * it (`canStartAt`), and for one with children, not past the first.
  */
  const isDragPositionValid = useCallback(
  (entryId: string, targetPage: number, targetY: number): boolean => {
@@ -712,23 +713,7 @@ export const IIIFViewer = forwardRef<IIIFViewerHandle, IIIFViewerProps>(
  const entry = boundaries.find(e => e.id === entryId);
  if (!entry) return false;
 
- // Min gap check: any other entry on the same page too close?
- for (const e of boundaries) {
- if (e.id === entryId) continue;
- if (e.startPage === targetPage && Math.abs(e.startY - targetY) < MIN_Y_GAP) {
- return false;
- }
- }
-
- // Child containment: if entry has a parent, must stay within parent range
- if (entry.parentId !== null) {
- const parent = boundaries.find(e => e.id === entry.parentId);
- if (parent) {
- // Child must be >= parent's (page, y)
- if (targetPage < parent.startPage) return false;
- if (targetPage === parent.startPage && targetY < parent.startY) return false;
- }
- }
+ if (!canStartAt(boundaries, entry, targetPage, targetY)) return false;
 
  // Parent check: if entry has children, cannot move past its own children
  const children = boundaries.filter(e => e.parentId === entryId);

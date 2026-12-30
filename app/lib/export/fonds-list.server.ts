@@ -15,12 +15,13 @@
  * run sees the UNION across its members, keyed to each fonds' owning
  * tenant so the workflow reads each from the right place.
  *
- * @version v0.4.2
+ * @version v0.12.0
  */
 
-import { eq, and, isNull, inArray } from "drizzle-orm";
+import { eq, and, isNull, inArray, sql } from "drizzle-orm";
 import { descriptions } from "../../db/schema";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
+import { idsOf } from "../tasks/by-id";
 import type { ExportTenant } from "./types";
 
 /**
@@ -58,7 +59,7 @@ export async function getScopedFondsList(
     .from(descriptions)
     .where(
       and(
-        inArray(descriptions.tenantId, tenantIds),
+        inArray(descriptions.tenantId, sql`(${idsOf(tenantIds)})`),
         isNull(descriptions.parentId)
       )
     )
@@ -105,7 +106,7 @@ export async function getFondsOwners(
     .from(descriptions)
     .where(
       and(
-        inArray(descriptions.tenantId, tenantIds),
+        inArray(descriptions.tenantId, sql`(${idsOf(tenantIds)})`),
         isNull(descriptions.parentId)
       )
     )
@@ -117,3 +118,5 @@ export async function getFondsOwners(
   }
   return owners;
 }
+
+// @version v0.12.0

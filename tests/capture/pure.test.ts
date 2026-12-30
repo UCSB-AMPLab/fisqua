@@ -17,7 +17,7 @@
  *     the continuation token, and an answer that is not a listing;
  *   - `mastersListTarget`, which names what is missing and never a value.
  *
- * @version v0.8.0
+ * @version v0.12.0
  */
 import { describe, it, expect } from "vitest";
 import { captureLinkState, type StatusInput, type StatusRun } from "../../app/lib/capture/status";
@@ -165,6 +165,14 @@ describe("captureLinkState", () => {
         captureQc: { state: "approved", enteredAt: 250 },
       }).state,
     ).toBe("running");
+  });
+
+  it("answers retakes_requested for a reopened volume that waits for a missing opening, until it is processed again", () => {
+    const captureQc = { state: "approved" as const, enteredAt: 90, openingAsked: true };
+    const base = { delivery: delivery("registered"), captureQc };
+    expect(captureLinkState({ ...base, volume: volume("received"), run: null })).toMatchObject({ state: "retakes_requested", enteredAt: 200 });
+    expect(captureLinkState({ ...base, volume: volume("received", { heldByRunId: "r-1" }), run: run() }).state).toBe("running");
+    expect(captureLinkState({ ...base, volume: volume("published"), run: null }).state).toBe("published");
   });
 
   it("answers retakes_requested for a delivery with a rejected record and nothing else to approve", () => {
@@ -455,4 +463,4 @@ describe("scanMasters", () => {
   });
 });
 
-// @version v0.8.0
+// @version v0.12.0

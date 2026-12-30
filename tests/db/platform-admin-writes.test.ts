@@ -31,7 +31,7 @@
  * rather than passing quietly. A reviewed site that is not found fails
  * too.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 import { describe, it, expect } from "vitest";
 import { users } from "../../app/db/schema";
@@ -64,6 +64,16 @@ const SQL_NAME_SITES: Array<{ file: string; line: RegExp; why: string }> = [
     line: /"SELECT email, locale FROM users WHERE \(tenant_id = \? OR is_platform_admin = 1\)/,
     why: "the scanner keys notice reads the flag to find the operators to mail",
   },
+  {
+    file: "app/lib/privilege-guards.server.ts",
+    line: /return sql`EXISTS \(SELECT 1 FROM users pu WHERE pu\.id = \$\{userId\} AND pu\.is_platform_admin = 1/,
+    why: "a lead's or an admin's entry link write guards, in its batch, the platform admin's admission it was allowed on",
+  },
+  {
+    file: "app/lib/privilege-guards.server.ts",
+    line: /const PLATFORM_ADMIN = sql\.raw\(`\(u\.is_platform_admin = 1 AND/,
+    why: "a write's batch asks again for the platform admin's admission it was allowed on",
+  },
 ];
 
 /**
@@ -79,6 +89,11 @@ const COLUMN_REF_SITES: Array<{ file: string; reads: RegExp; why: string }> = [
     why: "readIsPlatformAdmin reads the flag for one person",
   },
   {
+    file: "app/lib/platform-admin.server.ts",
+    reads: /\beq\(users\.isPlatformAdmin, true\)/g,
+    why: "platformAdminsAmong and platformAdminsAtHome read the flag for many people at once",
+  },
+  {
     file: "app/lib/users-area.server.ts",
     reads: /\beq\(users\.isPlatformAdmin, (true|false)\)/g,
     why: "the users list separates platform admins from the workspace's people",
@@ -87,6 +102,21 @@ const COLUMN_REF_SITES: Array<{ file: string; reads: RegExp; why: string }> = [
     file: "app/routes/_auth.admin.users.$id.tsx",
     reads: /\beq\(users\.isPlatformAdmin, false\)/g,
     why: "the detail page resolves its target only among people without the flag",
+  },
+  {
+    file: "app/routes/_auth.admin.cataloguing.team.tsx",
+    reads: /\beq\(users\.isPlatformAdmin, false\)/g,
+    why: "the Team page lists the workspace's people and grant-holders, never platform admins",
+  },
+  {
+    file: "app/lib/standings.ts",
+    reads: /\beq\(users\.isPlatformAdmin, true\)/g,
+    why: "lists show a platform admin as the Reviewer the middleware makes them",
+  },
+  {
+    file: "app/lib/volunteer.server.ts",
+    reads: /\.select\(\{ isPlatformAdmin: users\.isPlatformAdmin \}\)/g,
+    why: "a platform admin is never confined as a volunteer",
   },
 ];
 
@@ -298,4 +328,4 @@ describe("no app code writes is_platform_admin", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.12.0

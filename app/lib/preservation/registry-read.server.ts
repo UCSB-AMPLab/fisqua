@@ -62,7 +62,7 @@
  * policy value or a time written into the SQL text is an integer the
  * builders check.
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 
 import { sql, type SQL } from "drizzle-orm";
@@ -106,6 +106,14 @@ const COPY_COLUMNS = sql`c.id AS id, c.object_id AS objectId, c.location_type AS
   c.last_check_event_id AS checkId, c.last_check_result AS result, e.method AS method, e.origin AS origin,
   c.last_check_at AS occurredAt, c.last_check_recorded_at AS recordedAt,
   json_extract(e.detail, '$.hashed_scope') AS hashedScope, e.version AS checkVersion`;
+
+/**
+ * The order copies are listed in: retired ones last, then by location
+ * type (`LOCATION_TYPES`), locator and id. `byCopyOrder` in `./pages.ts`
+ * is the same order over rows already read.
+ */
+const copyOrderSql = () =>
+  `c.state = 'retired', CASE c.location_type ${LOCATION_TYPES.map((l, i) => `WHEN '${l}' THEN ${i}`).join(" ")} ELSE ${LOCATION_TYPES.length} END, c.locator, c.id`;
 
 const CHECK_JOIN = sql`LEFT JOIN preservation_events e ON e.id = c.last_check_event_id`;
 
@@ -309,7 +317,7 @@ export async function readFederationPage(
             c.object_id AS objectId, c.location_type AS locationType, ${sql.raw(copyStatusSql(policy, now))} AS status
           FROM preservation_copies c JOIN preservation_objects o ON o.id = c.object_id
           WHERE c.object_id IN (SELECT value FROM json_each(${JSON.stringify(ids)})) AND ${sql.raw(notRetiredSql())}
-          ORDER BY c.id`);
+          ORDER BY ${sql.raw(copyOrderSql())}`);
   const wanted = (s: CopyStatusName) =>
     filters.fixity === null || (filters.fixity === "needs-check" ? NEEDS_CHECK.includes(s) : s === filters.fixity);
   const copiesOf = new Map<string, FederationRow["copies"]>();
@@ -398,12 +406,12 @@ export function readObjectVersions(db: Db, objectId: string): Promise<ObjectVers
     FROM preservation_versions WHERE object_id = ${objectId} ORDER BY number`);
 }
 
-/** The object's copies, each with its latest full check, retired ones included. */
+/** The object's copies, each with its latest full check, retired ones included and last. */
 export async function readObjectCopies(db: Db, objectId: string): Promise<RegistryCopy[]> {
   const rows = await db.all<CopyRow>(sql`SELECT ${COPY_COLUMNS}
     FROM preservation_copies c ${CHECK_JOIN}
     WHERE c.object_id = ${objectId}
-    ORDER BY c.id`);
+    ORDER BY ${sql.raw(copyOrderSql())}`);
   return rows.map(toCopy);
 }
 
@@ -453,4 +461,4 @@ export async function readFederationLocationTypes(db: Db, federationId: string):
   return LOCATION_TYPES.filter((l) => present.has(l));
 }
 
-// @version v0.11.0
+// @version v0.12.0

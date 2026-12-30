@@ -22,8 +22,15 @@
  *   4. On success, `MARK_SAVED` — guarded by `versionAtSaveRef` so a
  *      save that completes after the user has typed further edits
  *      does not clear the dirty flag prematurely.
- *   5. On bounded-retry exhaustion, `MARK_ERROR` — the pill goes red
- *      and surfaces a retry affordance.
+ *   5. On bounded-retry exhaustion, `MARK_ERROR` — the pill goes red.
+ *      A save refused because it would delete an entry an open record
+ *      proposal cites records the names proposed in the error
+ *      (`ENTRY_CITED_ERROR`, read back by `entryCitedNames`),
+ *      which the viewer shows above the outline. Such a refusal is not
+ *      retried, and surfaces a retry affordance.
+ *      A save refused because the volume's pages were changed after the
+ *      screen was opened (`PAGES_CHANGED_ERROR`) is not retried either;
+ *      the viewer offers to reload.
  *   6. An `AbortController` is passed into the helper so an unmount
  *      mid-save aborts the backoff loop cleanly (no
  *      dispatch-after-unmount, no unhandled-rejection noise).
@@ -55,7 +62,11 @@
  * symmetry with the description editor's `flush()` is deliberate)
  * can `await` and discriminate on `.ok`.
  *
- * @version v0.4.1
+ * When a save answers that it moved the work (`moved`: the volume left
+ * unstarted, or the task started), `opts.onMoved` runs once the save
+ * has settled, so the viewer can reload the volume's status and task.
+ *
+ * @version v0.12.0
  */
 import { useCallback, useEffect, useRef } from "react";
 import type { BoundaryState, BoundaryAction } from "./boundary-types";
@@ -65,8 +76,16 @@ export function useAutosave(
   state: BoundaryState,
   dispatch: React.Dispatch<BoundaryAction>,
   volumeId: string,
+  /** The revision of the volume's pages the outline was drawn on. */
+  pagesRevision: number,
+  opts: { onMoved?: () => void } = {},
 ) {
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Set when a save answers that it moved the work; `onMoved` then runs
+  // once the save settles.
+  const movedRef = useRef(false);
+  const onMovedRef = useRef(opts.onMoved);
+  onMovedRef.current = opts.onMoved;
   const savedVersionRef = useRef(state.version);
   const versionAtSaveRef = useRef(state.version);
 
@@ -115,9 +134,10 @@ export function useAutosave(
     const controller = new AbortController();
     abortRef.current = controller;
 
-    const saveFn = async (): Promise<{ ok: boolean; error?: string }> => {
+    const saveFn = async (): Promise<{ ok: boolean; error?: string; terminal?: boolean }> => {
       const formData = new FormData();
       formData.set("volumeId", volumeId);
+      formData.set("pagesRevision", String(pagesRevision));
       formData.set("entries", JSON.stringify(entriesRef.current));
 
       try {
@@ -128,8 +148,23 @@ export function useAutosave(
           signal: controller.signal,
         });
         if (res.ok) {
-          // Endpoint returns `{ success: true }` (api.entries.save).
+          // Endpoint returns `{ success: true, moved }` (api.entries.save).
+          const body = (await res.json().catch(() => null)) as { moved?: boolean } | null;
+          if (body?.moved) movedRef.current = true;
           return { ok: true };
+        }
+        // An entry an open record proposal cites was not deleted: the
+        // error carries the names proposed, which the viewer shows.
+        if (res.status === 409) {
+          const body = (await res.json().catch(() => null)) as { error?: string; names?: string[] } | null;
+          // The volume's pages were changed since the screen was opened: only a reload helps.
+          if (body?.error === PAGES_CHANGED_ERROR) {
+            return { ok: false, terminal: true, error: PAGES_CHANGED_ERROR };
+          }
+          if (body?.error === "entry_cited") {
+            // Terminal: a retry would meet the same citation.
+            return { ok: false, terminal: true, error: `${ENTRY_CITED_ERROR}${JSON.stringify(body.names ?? [])}` };
+          }
         }
         return { ok: false, error: `HTTP ${res.status}` };
       } catch (err) {
@@ -150,6 +185,11 @@ export function useAutosave(
     // installed a new controller via the abort-and-supersede path.
     if (abortRef.current === controller) {
       abortRef.current = null;
+    }
+
+    if (result.ok && movedRef.current) {
+      movedRef.current = false;
+      onMovedRef.current?.();
     }
 
     if (result.ok) {
@@ -176,7 +216,7 @@ export function useAutosave(
     // Save now / Cmd/Ctrl+S) can still flush.
     dispatch({ type: "MARK_ERROR", error: result.error });
     return result;
-  }, [dispatch, volumeId]);
+  }, [dispatch, volumeId, pagesRevision]);
 
   // Debounced save trigger.
   useEffect(() => {
@@ -219,7 +259,8 @@ export function useAutosave(
   // actually surface the unload prompt; the spec change ~2022
   // deprecated `preventDefault()` alone for this case.
   useEffect(() => {
-    if (!state.isDirty) return;
+    // Work on pages since changed cannot be saved, so there is nothing to stay for.
+    if (!state.isDirty || pagesChanged(state.lastError)) return;
 
     const handler = (e: BeforeUnloadEvent) => {
       e.preventDefault();
@@ -228,7 +269,7 @@ export function useAutosave(
 
     window.addEventListener("beforeunload", handler);
     return () => window.removeEventListener("beforeunload", handler);
-  }, [state.isDirty]);
+  }, [state.isDirty, state.lastError]);
 
   // Cleanup on unmount: clear debounce, abort any in-flight save so
   // the bounded-retry helper resolves with `error: "aborted"` and
@@ -243,4 +284,35 @@ export function useAutosave(
   return { saveStatus: state.saveStatus, flush };
 }
 
-/* @version v0.4.1 */
+/** The error of a save refused because the volume's pages were changed after the screen was opened. */
+export const PAGES_CHANGED_ERROR = "pages_changed";
+
+/** Whether the save was refused because the volume's pages were changed. */
+export const pagesChanged = (lastError: string | null): boolean => lastError === PAGES_CHANGED_ERROR;
+
+/** The prefix of the error a save refused for an entry an open record proposal cites, followed by the names, JSON. */
+export const ENTRY_CITED_ERROR = "entry_cited:";
+
+/** The names of the proposals that refused the save, or null for any other error. */
+export function entryCitedNames(lastError: string | null): string[] | null {
+  if (!lastError?.startsWith(ENTRY_CITED_ERROR)) return null;
+  try {
+    const names = JSON.parse(lastError.slice(ENTRY_CITED_ERROR.length));
+    return Array.isArray(names) ? names.filter((n): n is string => typeof n === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+/** The viewer's banner for a save refused for a cited entry: its message key and names, or null. */
+export function entryCitedBanner(saveStatus: string, lastError: string | null): { key: string; names: string } | null {
+  if (saveStatus !== "error") return null;
+  const names = entryCitedNames(lastError);
+  if (!names) return null;
+  return {
+    key: "viewer:save_status.entry_cited",
+    names: names.filter(Boolean).join(", ") || "—",
+  };
+}
+
+/* @version v0.12.0 */

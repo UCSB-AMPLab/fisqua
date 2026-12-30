@@ -17,7 +17,7 @@
  * editor's correctness — a regression here is a regression
  * everywhere downstream.
  *
- * @version v0.4.0
+ * @version v0.12.0
  */
 import { describe, it, expect } from "vitest";
 import type { Entry, BoundaryState } from "../../app/lib/boundary-types";
@@ -356,6 +356,21 @@ describe("MOVE_BOUNDARY", () => {
     const child = result.entries.find((e) => e.id === "child")!;
     expect(child.startPage).toBe(5);
     expect(child.startY).toBe(0.8);
+  });
+
+  it("rejects a move past the entry's own end, and takes one up to it", () => {
+    // The parent reaches partway down page 9, where the next entry starts; the child has an end of its own on page 8.
+    const state = makeState({
+      entries: [
+        makeEntry({ id: "parent", position: 0, startPage: 4 }),
+        makeEntry({ id: "next", position: 1, startPage: 9, startY: 0.5 }),
+        makeEntry({ id: "child", parentId: "parent", position: 0, startPage: 6, endPage: 8, endY: 0.6 }),
+      ],
+    });
+    const move = (startPage: number, toY: number) => boundaryReducer(state, { type: "MOVE_BOUNDARY", entryId: "child", startPage, toY });
+    expect(move(9, 0.25)).toBe(state);
+    expect(move(8, 0.6)).toBe(state);
+    expect(move(8, 0.5).entries.find((e) => e.id === "child")).toMatchObject({ startPage: 8, startY: 0.5, endPage: 8 });
   });
 
   it("rejects move when target is too close to existing boundary (min gap)", () => {

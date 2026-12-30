@@ -140,11 +140,66 @@
  *     Dropbox copy at v1 is registered the next tick starts its copy-only
  *     run; when that copy is registered by `fisqua preservation register`
  *     with a `dropbox:` location, run here against the binding over a
- *     Dropbox folder held in memory, the waiting v2 resumes the same way.
+ *     Dropbox folder held in memory, the waiting v2 resumes the same way;
+ *   - while the preservation hold (migration 0147) is set, a tick starts
+ *     no run and no copy retry, and a hold set between the tick's check
+ *     and its claim makes the claim write nothing; a volume callback and
+ *     a chunk report of a preservation run are answered 503
+ *     `preservation_held` and write nothing, an expired token included,
+ *     and so does a report whose batch runs after the hold was set; once
+ *     the hold is lifted the same report is taken, as its run's first
+ *     attempt; a held tick's log line says it was held, not its counts;
+ *   - a hold set while a tick is under way: a run or copy retry claimed
+ *     before it is not dispatched and is taken back, so the next tick
+ *     starts it as its first attempt with no decline recorded; a
+ *     dispatch that GitHub answers after the hold was set writes nothing
+ *     more, and the run's report is taken once the hold is lifted; a
+ *     report or chunk report whose batch the hold suppressed is answered
+ *     503 from the batch's own result, even when the hold is lifted
+ *     before the read-back; an expired token met after the route's check
+ *     closes nothing and is answered 503;
+ *   - a hold set while the installation token for a dispatch is fetched
+ *     sends no dispatch, and the claim is taken back; while the hold is
+ *     set, no preservation run is closed, revoked or held for review by
+ *     the scheduled sweep, a workspace's expiry or the tick (a hold set
+ *     after the tick's check included), and other runs close as before;
+ *   - processing and review runs expire with no hold table, in the
+ *     scheduled sweep and a workspace's expiry, and an expired processing
+ *     callback is answered 401: only the preservation statement names the
+ *     hold, and it fails there; the sweep still ingests flags and
+ *     resolves publications, then throws the preservation expiry's
+ *     failure;
+ *   - a dispatch check that fails sends nothing and takes the claim back,
+ *     so the next tick starts the run as its first attempt; when the
+ *     take-back fails too, the claim stays as it is and both errors are
+ *     logged by name;
+ *   - a claim the hold stops before anything is sent is taken back and
+ *     counts as no attempt: when the first hold read after the claim
+ *     fails (the read's error is thrown), when the hold is set before a
+ *     failed spec store's batch, and when it is set while a token that
+ *     cannot be minted is fetched (the tick is held);
+ *   - a whole hold cycle (set and lifted) between an operation's start
+ *     and its write makes the write do nothing, by the hold's
+ *     generation: a volume callback, a chunk report and an expired
+ *     token's closure answer 503, a claim leaves the tick held with no
+ *     decline counted, and a dispatch whose token was fetched across the
+ *     cycle is not sent and its claim is taken back;
+ *   - while the hold is set, the tick marks no delivery considered and
+ *     records no copy-retry decline, and ends held;
+ *   - a Worker that runs before migration 0147 refuses: with no hold
+ *     table the tick and a preservation callback fail (the route answers
+ *     500, which the runner retries) and write nothing;
+ *   - a copy-only spec refused for the federation's secret names (a
+ *     prefix the runner reserves) leaves the federation out of the rest
+ *     of the tick, so more of its versions than a tick reads do not keep
+ *     a later federation's retry from starting in that tick, and nothing
+ *     is recorded, so its versions are tried once the prefix is
+ *     corrected; a copy-only spec refused for the version's own spec
+ *     declines that version alone.
  *
  * Every value here is a test value.
  *
- * @version v0.11.1
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -156,6 +211,8 @@ import {
   seedFederations,
   DEFAULT_TEST_FEDERATION_ID,
   DEFAULT_TEST_TENANT_ID,
+  SECOND_TEST_FEDERATION_ID,
+  PRESERVATION_HOLD_DDL,
 } from "../helpers/db";
 import { createTestDescription } from "../helpers/descriptions";
 import { createTestRepository } from "../helpers/repositories";
@@ -171,6 +228,9 @@ import {
 import { clearGitHubAppCaches } from "../../app/lib/pipeline/github-app.server";
 import { getPipelineSpecStore, pipelineKey } from "../../app/lib/pipeline/store.server";
 import { handleChunkComplete, handleVolumeCallback } from "../../app/lib/pipeline/callback.server";
+import { runPipelineSweep } from "../../app/lib/pipeline/sweep.server";
+import { expirePreservationRuns, expireRun } from "../../app/lib/pipeline/run-state.server";
+import { mintRunToken } from "../../app/lib/pipeline/token.server";
 import { validatePreserveVolumeSpec, type PreserveVolumeSpec } from "../../app/lib/pipeline/run-spec";
 import {
   COPY_RETRY_GAPS_MS,
@@ -182,6 +242,7 @@ import {
   INTAKE_RETRY_GAPS_MS,
   INTAKE_TOKEN_MS,
   intakeDepsFor,
+  intakeTickLine,
   registryId,
   runPreservationIntakeTick,
   SpecStoreUnavailable,
@@ -1189,7 +1250,7 @@ describe("the capture QC revision a start records", () => {
     await post(v1, reportFor(v1));
     clock += 60_000;
     const again = await deliver([{ record: 1, name: "p1" }, { record: 2, name: "p2" }]);
-    const stale = { ...deps(), db: drizzle(beforeStatementD1("SET preservation_considered_at", async () => { await excludeRecord(again, 2); })) };
+    const stale = { ...deps(), db: drizzle(beforeBatchWithD1("SET preservation_considered_at", async () => { await excludeRecord(again, 2); })) };
     expect((await runPreservationIntakeTick(stale)).started).toBe(0);
     expect(await first("SELECT preservation_considered_at FROM capture_deliveries WHERE id = ?", again)).toEqual({ preservation_considered_at: null });
     expect((await runPreservationIntakeTick(deps())).started).toBe(1);
@@ -1339,6 +1400,74 @@ describe("the tick's share of starts", () => {
     expect(await all("SELECT id, token_revoked_at IS NOT NULL AS closed FROM pipeline_runs ORDER BY id")).toEqual([
       { id: "media-run", closed: 0 }, { id: "preserve-run", closed: 1 },
     ]);
+  });
+});
+
+describe("records whose reference codes changed", () => {
+  const OTHER = "co-ahr-not-t010";
+  const recode = (id: string, code: string) => env.DB.prepare("UPDATE descriptions SET reference_code = ? WHERE id = ?").bind(code, id).run();
+  const describedBy = async (volume: string) =>
+    (await first<{ description_id: string }>("SELECT description_id FROM pipeline_volumes WHERE id = ?", volume)).description_id;
+
+  it("after an exchange of codes, each delivery adds a version to its own record's object", async () => {
+    const otherVolumeId = await otherVolume(OTHER);
+    const other = await describedBy(otherVolumeId);
+    await deliver([{ record: 1, name: "a1" }]);
+    await deliver([{ record: 1, name: "b1" }], { volume: otherVolumeId, code: OTHER });
+    expect((await runPreservationIntakeTick(deps())).started).toBe(2);
+    for (const run of await runs()) {
+      const spec = await specOf(run.id);
+      expect((await post(spec, reportFor(spec))).status).toBe(200);
+    }
+    const before = await all<{ description_id: string; ocfl_id: string }>("SELECT description_id, ocfl_id FROM preservation_objects ORDER BY ocfl_id");
+    expect(before).toEqual([{ description_id: descriptionId, ocfl_id: OCFL_ID }, { description_id: other, ocfl_id: `co-ahr/${OTHER}` }]);
+
+    await recode(descriptionId, "exchange");
+    await recode(other, CODE);
+    await recode(descriptionId, OTHER);
+    clock += 60_000;
+    await deliver([{ record: 1, name: "a2", take: "retake" }]);
+    expect((await runPreservationIntakeTick(deps())).started).toBe(1);
+    const v2 = await specOf((await runs()).at(-1)!.id);
+    expect(v2.volumes[0].object).toMatchObject({ id: OCFL_ID, reference_code: CODE, version: "v2" });
+    expect((await post(v2, reportFor(v2))).status).toBe(200);
+    expect(await all("SELECT description_id, ocfl_id, reference_code, head_version FROM preservation_objects ORDER BY ocfl_id")).toEqual([
+      { description_id: descriptionId, ocfl_id: OCFL_ID, reference_code: CODE, head_version: 2 },
+      { description_id: other, ocfl_id: `co-ahr/${OTHER}`, reference_code: OTHER, head_version: 1 },
+    ]);
+  });
+
+  it("refuses a record without an object whose code belongs to another record's object", async () => {
+    await deliver([{ record: 1, name: "a1" }]);
+    await runPreservationIntakeTick(deps());
+    const v1 = await specOf((await runs())[0].id);
+    await post(v1, reportFor(v1));
+    await recode(descriptionId, "co-ahr-not-t011");
+    await env.DB.prepare("UPDATE pipeline_volumes SET reference_code = 'co-ahr-not-t011' WHERE description_id = ?").bind(descriptionId).run();
+    clock += 60_000;
+    const later = await otherVolume(CODE);
+    await deliver([{ record: 1, name: "b1" }], { volume: later, code: CODE });
+    expect(await runPreservationIntakeTick(deps())).toMatchObject({ started: 0, declined: 1 });
+    expect(await first("SELECT preservation_considered_reason FROM capture_deliveries WHERE pipeline_volume_id = ?", later))
+      .toEqual({ preservation_considered_reason: "object_id_taken" });
+    expect(await all("SELECT head_version FROM preservation_objects")).toEqual([{ head_version: 1 }]);
+  });
+
+  it("links a new object to its record when the code changes while the runner works", async () => {
+    await deliver([{ record: 1, name: "a1" }]);
+    await runPreservationIntakeTick(deps());
+    const v1 = await specOf((await runs())[0].id);
+    await recode(descriptionId, "co-ahr-not-t011");
+    expect((await post(v1, reportFor(v1))).status).toBe(200);
+    expect(await all("SELECT description_id, reference_code FROM preservation_objects")).toEqual([{ description_id: descriptionId, reference_code: CODE }]);
+  });
+
+  it("claims nothing when the codes are exchanged between the read and the claim", async () => {
+    await registeredObject();
+    await deliver([{ record: 1, name: "a1" }]);
+    const DB = beforeClaimD1(async () => { await recode(descriptionId, OTHER); });
+    expect((await runPreservationIntakeTick({ ...deps(), db: drizzle(DB) as any })).started).toBe(0);
+    expect(await count("pipeline_runs")).toBe(0);
   });
 });
 
@@ -2113,4 +2242,922 @@ describe("a spec store whose reads fail", () => {
   });
 });
 
-// @version v0.11.1
+/** Sets the preservation hold (migration 0147) as `scripts/deploy.mjs` does, or lifts it. */
+async function setHold(held: boolean) {
+  if (held) {
+    // As the deploy sets it: only while it is off, one generation on.
+    await env.DB.prepare(
+      "INSERT INTO preservation_hold (id, held, generation, changed_at, changed_by) VALUES (1, 1, 1, ?, 'deploy:test') " +
+        "ON CONFLICT (id) DO UPDATE SET held = 1, generation = preservation_hold.generation + 1, changed_at = excluded.changed_at, " +
+        "changed_by = excluded.changed_by WHERE preservation_hold.held = 0",
+    ).bind(clock).run();
+    return;
+  }
+  await env.DB.prepare(
+    "INSERT INTO preservation_hold (id, held, generation, changed_at, changed_by) VALUES (1, 0, 0, ?, 'deploy:test') " +
+      "ON CONFLICT (id) DO UPDATE SET held = 0, changed_at = excluded.changed_at, changed_by = excluded.changed_by",
+  ).bind(clock).run();
+}
+
+/** A whole hold cycle, set and lifted: the hold ends off, one generation on. */
+async function cycleHold() {
+  await setHold(true);
+  await setHold(false);
+}
+
+/** A D1 binding that runs `before` once, just before the first batch holding a statement whose SQL includes `text`. */
+function beforeBatchWithD1(text: string, before: () => Promise<void>): D1Database {
+  const sqlOf = new WeakMap<object, string>();
+  let fired = false;
+  return new Proxy(env.DB, {
+    get(target, prop) {
+      if (prop === "prepare") {
+        return (query: string) => {
+          const statement = target.prepare(query);
+          sqlOf.set(statement, query);
+          return new Proxy(statement, {
+            get(t, p) {
+              if (p === "bind") {
+                return (...values: unknown[]) => {
+                  const bound = t.bind(...values);
+                  sqlOf.set(bound, query);
+                  return bound;
+                };
+              }
+              const v = Reflect.get(t, p, t);
+              return typeof v === "function" ? v.bind(t) : v;
+            },
+          });
+        };
+      }
+      if (prop === "batch") {
+        return async (statements: D1PreparedStatement[]) => {
+          if (!fired && statements.some((st) => (sqlOf.get(st) ?? "").includes(text))) {
+            fired = true;
+            await before();
+          }
+          return target.batch(statements);
+        };
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
+/** The chunk-complete report of a preservation run's one chunk, through `binding`. */
+async function completeChunkVia(runId: string, token: string, binding: D1Database) {
+  const body = { spec_version: 1, run_id: runId, chunk_index: 0, attempt: "1.1", conclusion: "success", unreported_volume_ids: [], halted_volume_ids: [] };
+  const request = new Request(`${ORIGIN}/api/pipeline/runs/${runId}/complete`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}`, "Idempotency-Key": `${runId}:chunk:0:1.1` },
+    body: JSON.stringify(body),
+  });
+  const res = await handleChunkComplete({ db: drizzle(binding), env: testEnv(), now: () => clock, newId: () => crypto.randomUUID() }, request, { runId });
+  const text = await res.text();
+  return { status: res.status, json: text ? JSON.parse(text) : null, retryAfter: res.headers.get("Retry-After") };
+}
+
+/** What a run's intake row, chunk and registry hold: unchanged by a refused callback. */
+async function written(runId: string) {
+  return {
+    intake: await first("SELECT status, claim_id, idempotency_key, stored_response, error, reported_at FROM preservation_intake_runs WHERE run_id = ?", runId),
+    chunk: await first("SELECT status, claim_id, idempotency_key, stored_response FROM pipeline_run_chunks WHERE run_id = ?", runId),
+    run: await first("SELECT status, volumes_reported, token_revoked_at, error FROM pipeline_runs WHERE id = ?", runId),
+    registry: [await count("preservation_objects"), await count("preservation_versions"), await count("preservation_copies"), await count("preservation_events")],
+  };
+}
+
+describe("the preservation hold", () => {
+  it("starts no run and no copy retry while it is set, and starts them once it is lifted", async () => {
+    await deliver([{ record: 1, name: "p1" }]);
+    await setHold(true);
+    expect(await runPreservationIntakeTick(deps())).toEqual({ held: true, started: 0, copyRetries: 0, considered: 0, declined: 0 });
+    expect([await count("pipeline_runs"), sent.length]).toEqual([0, 0]);
+    await setHold(false);
+    expect((await runPreservationIntakeTick(deps())).started).toBe(1);
+
+    const v1 = await specOf((await runs())[0].id);
+    expect((await post(v1, secondCopyFailed(v1))).status).toBe(200);
+    clock += COPY_RETRY_GAPS_MS[0];
+    await setHold(true);
+    expect(await runPreservationIntakeTick(deps())).toEqual({ held: true, started: 0, copyRetries: 0, considered: 0, declined: 0 });
+    expect(await count("pipeline_runs")).toBe(1);
+    await setHold(false);
+    expect((await runPreservationIntakeTick(deps())).copyRetries).toBe(1);
+  });
+
+  it("gives a tick whose log line says it was held, not its counts", async () => {
+    await setHold(true);
+    const held = await runPreservationIntakeTick(deps());
+    expect(intakeTickLine(held)).toBe("preservation intake: held, nothing read or started");
+    await setHold(false);
+    const counted = await runPreservationIntakeTick(deps());
+    expect(counted.held).toBe(false);
+    expect(intakeTickLine(counted)).toBe("preservation intake: started=0 copy_retries=0 considered=0 declined=0");
+  });
+
+  it("starts nothing when it is set between the tick's check and the claim", async () => {
+    await deliver([{ record: 1, name: "p1" }]);
+    const raced = { ...deps(), db: drizzle(claimBeforeBatchD1(() => setHold(true))) };
+    // The claim's batch reads the hold: the tick ends held, with no decline counted.
+    expect(await runPreservationIntakeTick(raced)).toMatchObject({ held: true, started: 0, declined: 0 });
+    expect([await count("pipeline_runs"), await count("preservation_intake_runs"), sent.length]).toEqual([0, 0, 0]);
+    // A held claim records nothing on the delivery, so it starts once the hold is lifted.
+    await setHold(false);
+    expect((await runPreservationIntakeTick(deps())).started).toBe(1);
+  });
+
+  it("refuses a volume callback with 503 and writes nothing; the same report is taken once it is lifted", async () => {
+    await deliver([{ record: 1, name: "p1" }]);
+    await runPreservationIntakeTick(deps());
+    const spec = await specOf((await runs())[0].id);
+    const before = await written(spec.run_id);
+    await setHold(true);
+    for (const body of [reportFor(spec), secondCopyFailed(spec), { ...reportFor(spec, "failed"), error: { class: "destination", stage: "canonical", message: "x" } }]) {
+      const held = await post(spec, body);
+      expect([held.status, held.json]).toEqual([503, { error: "preservation_held" }]);
+    }
+    expect(await written(spec.run_id)).toEqual(before);
+    // A refusal is no attempt and no stored decline: the report is taken in full once the hold is lifted.
+    await setHold(false);
+    const ok = await post(spec, reportFor(spec));
+    expect(ok.status).toBe(200);
+    expect(ok.json).toMatchObject({ accepted: true, status: "done" });
+    expect((await first<{ attempt: number }>("SELECT attempt FROM preservation_intake_runs WHERE run_id = ?", spec.run_id)).attempt).toBe(1);
+  });
+
+  it("refuses a volume callback whose token has expired without closing the run", async () => {
+    await deliver([{ record: 1, name: "p1" }]);
+    await runPreservationIntakeTick(deps());
+    const spec = await specOf((await runs())[0].id);
+    const before = await written(spec.run_id);
+    await setHold(true);
+    clock += INTAKE_TOKEN_MS + 1;
+    expect((await post(spec, reportFor(spec))).status).toBe(503);
+    expect(await written(spec.run_id)).toEqual(before);
+  });
+
+  it("writes nothing for a volume callback when it is set between the check and the batch, and answers 503", async () => {
+    await deliver([{ record: 1, name: "p1" }]);
+    await runPreservationIntakeTick(deps());
+    const spec = await specOf((await runs())[0].id);
+    const before = await written(spec.run_id);
+    const res = await post(spec, reportFor(spec), spec.callback.token, `${spec.run_id}:report`, claimBeforeBatchD1(() => setHold(true)));
+    expect([res.status, res.json]).toEqual([503, { error: "preservation_held" }]);
+    expect(await written(spec.run_id)).toEqual(before);
+    await setHold(false);
+    expect((await post(spec, reportFor(spec))).status).toBe(200);
+  });
+
+  it("refuses a chunk report with 503 and Retry-After, and writes nothing, also when set between the check and the batch", async () => {
+    await deliver([{ record: 1, name: "p1" }]);
+    await runPreservationIntakeTick(deps());
+    const spec = await specOf((await runs())[0].id);
+    const before = await written(spec.run_id);
+    await setHold(true);
+    const held = await completeChunkVia(spec.run_id, spec.callback.token, env.DB);
+    expect([held.status, held.json, held.retryAfter]).toEqual([503, { error: "preservation_held" }, "60"]);
+    expect(await written(spec.run_id)).toEqual(before);
+    await setHold(false);
+    const raced = await completeChunkVia(spec.run_id, spec.callback.token, claimBeforeBatchD1(() => setHold(true)));
+    expect([raced.status, raced.json]).toEqual([503, { error: "preservation_held" }]);
+    expect(await written(spec.run_id)).toEqual(before);
+    await setHold(false);
+    expect((await completeChunkVia(spec.run_id, spec.callback.token, env.DB)).status).toBe(200);
+  });
+});
+
+/** `request` with its body sent only once `during` has run, as a body that takes long to arrive. */
+function slowBody(url: string, headers: Record<string, string>, body: unknown, during: () => Promise<void>): Request {
+  const stream = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      await during();
+      controller.enqueue(new TextEncoder().encode(JSON.stringify(body)));
+      controller.close();
+    },
+  }, { highWaterMark: 0 });
+  return new Request(url, { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: stream });
+}
+
+describe("a hold set and lifted while a report's body arrives", () => {
+  it("answers a volume callback and a chunk report 503 and writes nothing, and the same reports are taken afterwards", async () => {
+    await deliver([{ record: 1, name: "p1" }]);
+    await runPreservationIntakeTick(deps());
+    const spec = await specOf((await runs())[0].id);
+    const before = await written(spec.run_id);
+    const auth = { Authorization: `Bearer ${spec.callback.token}` };
+    const vid = spec.volumes[0].volume_id;
+    const volume = await handleVolumeCallback(
+      { ...deps(), waitUntil: () => undefined } as any,
+      slowBody(`${ORIGIN}/api/pipeline/runs/${spec.run_id}/volumes/${vid}/callback`, { ...auth, "Idempotency-Key": `${spec.run_id}:report` }, reportFor(spec), cycleHold),
+      { runId: spec.run_id, volumeId: vid },
+    );
+    expect([volume.status, await volume.json()]).toEqual([503, { error: "preservation_held" }]);
+    expect(await written(spec.run_id)).toEqual(before);
+    const chunkBody = { spec_version: 1, run_id: spec.run_id, chunk_index: 0, attempt: "1.1", conclusion: "success", unreported_volume_ids: [], halted_volume_ids: [] };
+    const chunk = await handleChunkComplete(
+      { db: drizzle(env.DB), env: testEnv(), now: () => clock, newId: () => crypto.randomUUID() },
+      slowBody(`${ORIGIN}/api/pipeline/runs/${spec.run_id}/complete`, { ...auth, "Idempotency-Key": `${spec.run_id}:chunk:0:1.1` }, chunkBody, cycleHold),
+      { runId: spec.run_id },
+    );
+    expect([chunk.status, await chunk.json()]).toEqual([503, { error: "preservation_held" }]);
+    expect(await written(spec.run_id)).toEqual(before);
+    expect((await post(spec, reportFor(spec))).status).toBe(200);
+  });
+});
+
+/** `base` for the object `ocflId`, its second copy's path with it: a spec that validates. */
+function withObjectId(base: PreserveVolumeSpec, ocflId: string): PreserveVolumeSpec {
+  const v = base.volumes[0];
+  const secondCopy = v.second_copy === null ? null : { ...v.second_copy, path: `${v.second_copy.root}/${ocflId}/` };
+  return validatePreserveVolumeSpec({ ...base, run_id: crypto.randomUUID(), volumes: [{ ...v, object: { ...v.object, id: ocflId }, second_copy: secondCopy }] });
+}
+
+/** A D1 binding that runs `before` just before its first batch and `after` just after it, once. */
+function aroundBatchD1(before: () => Promise<void>, after: () => Promise<void>): D1Database {
+  let fired = false;
+  return new Proxy(env.DB, {
+    get(target, prop) {
+      if (prop === "batch") {
+        return async (statements: D1PreparedStatement[]) => {
+          if (fired) return target.batch(statements);
+          fired = true;
+          await before();
+          const result = await target.batch(statements);
+          await after();
+          return result;
+        };
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
+/** The tick's dependencies with a dispatch that runs `during` before it answers `status`. */
+function dispatchingDeps(status: number, during: () => Promise<void>, db: D1Database = env.DB): IntakeDeps {
+  const dispatch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    sent.push(JSON.parse(String(init?.body ?? "{}")));
+    await during();
+    return new Response(null, { status });
+  }) as typeof fetch;
+  return { ...deps(), db: drizzle(db), fetchImpl: withTokenExchange(dispatch) };
+}
+
+describe("the preservation hold set while a tick is under way", () => {
+  it("leaves a run claimed before the hold undispatched, and the next tick starts it as its first attempt", async () => {
+    await deliver([{ record: 1, name: "p1" }]);
+    const raced = { ...deps(), db: drizzle(hookedD1(() => setHold(true))) };
+    const counts = await runPreservationIntakeTick(raced);
+    expect(counts).toMatchObject({ held: true, started: 0, declined: 0 });
+    expect(intakeTickLine(counts)).toBe("preservation intake: held, nothing read or started");
+    expect([sent.length, await count("pipeline_runs"), await count("pipeline_run_chunks"), await count("preservation_intake_runs"),
+      await count("preservation_volume_holders")]).toEqual([0, 0, 0, 0, 0]);
+    expect((await first<{ c: string | null }>("SELECT preservation_considered_at AS c FROM capture_deliveries")).c).toBeNull();
+    await setHold(false);
+    expect((await runPreservationIntakeTick(deps())).started).toBe(1);
+    expect(await all("SELECT attempt, status FROM preservation_intake_runs")).toEqual([{ attempt: 1, status: "dispatched" }]);
+    expect(sent).toHaveLength(1);
+  });
+
+  it("leaves a copy retry claimed before the hold undispatched, counts no attempt and records no decline", async () => {
+    await deliver([{ record: 1, name: "p1" }]);
+    await runPreservationIntakeTick(deps());
+    const v1 = await specOf((await runs())[0].id);
+    expect((await post(v1, secondCopyFailed(v1))).status).toBe(200);
+    clock += COPY_RETRY_GAPS_MS[0];
+    sent = [];
+    const raced = { ...deps(), db: drizzle(hookedD1(() => setHold(true))) };
+    expect(await runPreservationIntakeTick(raced)).toMatchObject({ held: true, copyRetries: 0, declined: 0 });
+    expect(sent).toHaveLength(0);
+    expect(await count("pipeline_runs")).toBe(1);
+    expect(await all("SELECT copy_only, status, json_extract(error, '$.copy_retry_declined') AS declined FROM preservation_intake_runs"))
+      .toEqual([{ copy_only: 0, status: "second_copy_failed", declined: null }]);
+    await setHold(false);
+    expect((await runPreservationIntakeTick(deps())).copyRetries).toBe(1);
+    expect(await first("SELECT attempt FROM preservation_intake_runs WHERE copy_only = 1")).toEqual({ attempt: 1 });
+  });
+
+  it("writes nothing after a dispatch GitHub took while the hold was set; the run's report is taken once it is lifted", async () => {
+    await deliver([{ record: 1, name: "p1" }]);
+    expect((await runPreservationIntakeTick(dispatchingDeps(204, () => setHold(true)))).started).toBe(1);
+    expect(sent).toHaveLength(1);
+    const runId = (await runs())[0].id;
+    expect(await first("SELECT status FROM pipeline_runs WHERE id = ?", runId)).toEqual({ status: "pending" });
+    expect(await first("SELECT status FROM pipeline_run_chunks WHERE run_id = ?", runId)).toEqual({ status: "pending" });
+    expect(await first("SELECT status FROM preservation_intake_runs WHERE run_id = ?", runId)).toEqual({ status: "dispatched" });
+    await setHold(false);
+    const spec = await specOf(runId);
+    expect((await post(spec, reportFor(spec))).status).toBe(200);
+  });
+
+  it("writes nothing after a dispatch that failed while the hold was set", async () => {
+    await deliver([{ record: 1, name: "p1" }]);
+    await runPreservationIntakeTick(dispatchingDeps(500, () => setHold(true)));
+    const runId = (await runs())[0].id;
+    expect(await first("SELECT status, error FROM pipeline_runs WHERE id = ?", runId)).toEqual({ status: "pending", error: null });
+    expect(await first("SELECT status, error FROM preservation_intake_runs WHERE run_id = ?", runId)).toEqual({ status: "dispatched", error: null });
+  });
+
+  it("answers 503, not 409, a volume callback whose batch the hold suppressed, though the hold is lifted before the read-back", async () => {
+    await deliver([{ record: 1, name: "p1" }]);
+    await runPreservationIntakeTick(deps());
+    const spec = await specOf((await runs())[0].id);
+    const before = await written(spec.run_id);
+    const res = await post(spec, reportFor(spec), spec.callback.token, `${spec.run_id}:report`,
+      aroundBatchD1(() => setHold(true), () => setHold(false)));
+    expect([res.status, res.json]).toEqual([503, { error: "preservation_held" }]);
+    expect(await written(spec.run_id)).toEqual(before);
+    expect((await post(spec, reportFor(spec))).status).toBe(200);
+  });
+
+  it("answers 503, not 409, a disagreeing report whose batch the hold suppressed", async () => {
+    await deliver([{ record: 1, name: "p1" }]);
+    await runPreservationIntakeTick(deps());
+    const spec = await specOf((await runs())[0].id);
+    const before = await written(spec.run_id);
+    const res = await post(spec, reportFor(spec, "done", { bucketHead: { name: "v9", inventoryOf: "elsewhere" } }), spec.callback.token,
+      `${spec.run_id}:report`, aroundBatchD1(() => setHold(true), () => setHold(false)));
+    expect([res.status, res.json]).toEqual([503, { error: "preservation_held" }]);
+    expect(await written(spec.run_id)).toEqual(before);
+  });
+
+  it("answers 503, not 409, a chunk report whose batch the hold suppressed, though the hold is lifted before the read-back", async () => {
+    await deliver([{ record: 1, name: "p1" }]);
+    await runPreservationIntakeTick(deps());
+    const spec = await specOf((await runs())[0].id);
+    const before = await written(spec.run_id);
+    const res = await completeChunkVia(spec.run_id, spec.callback.token, aroundBatchD1(() => setHold(true), () => setHold(false)));
+    expect([res.status, res.json]).toEqual([503, { error: "preservation_held" }]);
+    expect(await written(spec.run_id)).toEqual(before);
+    expect((await completeChunkVia(spec.run_id, spec.callback.token, env.DB)).status).toBe(200);
+  });
+
+  it("closes no run whose token expired when the hold is set after the route's check, and answers 503", async () => {
+    await deliver([{ record: 1, name: "p1" }]);
+    await runPreservationIntakeTick(deps());
+    const spec = await specOf((await runs())[0].id);
+    const before = await written(spec.run_id);
+    clock += INTAKE_TOKEN_MS + 1;
+    const volume = await post(spec, reportFor(spec), spec.callback.token, `${spec.run_id}:report`, claimBeforeBatchD1(() => setHold(true)));
+    expect([volume.status, volume.json]).toEqual([503, { error: "preservation_held" }]);
+    expect(await written(spec.run_id)).toEqual(before);
+    await setHold(false);
+    const chunk = await completeChunkVia(spec.run_id, spec.callback.token, claimBeforeBatchD1(() => setHold(true)));
+    expect([chunk.status, chunk.json]).toEqual([503, { error: "preservation_held" }]);
+    expect(await written(spec.run_id)).toEqual(before);
+    await setHold(false);
+    expect((await post(spec, reportFor(spec))).status).toBe(401);
+    expect((await first<{ revoked: number | null }>("SELECT token_revoked_at AS revoked FROM pipeline_runs WHERE id = ?", spec.run_id)).revoked).not.toBeNull();
+  });
+});
+
+describe("the preservation hold and the dispatch request", () => {
+  it("sends no dispatch when the hold is set while the installation token is fetched, and takes the claim back", async () => {
+    await deliver([{ record: 1, name: "p1" }]);
+    const dispatch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      sent.push(JSON.parse(String(init?.body ?? "{}")));
+      return new Response(null, { status: 204 });
+    }) as typeof fetch;
+    const exchange = withTokenExchange(dispatch);
+    let tokens = 0;
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (/access_tokens/.test(String(input))) {
+        tokens++;
+        await setHold(true);
+      }
+      return exchange(input, init);
+    }) as typeof fetch;
+    const counts = await runPreservationIntakeTick({ ...deps(), fetchImpl });
+    expect(tokens).toBe(1);
+    expect(counts).toMatchObject({ held: true, started: 0 });
+    expect(sent).toHaveLength(0);
+    expect([await count("pipeline_runs"), await count("preservation_intake_runs"), await count("preservation_volume_holders")]).toEqual([0, 0, 0]);
+    await setHold(false);
+    expect((await runPreservationIntakeTick(deps())).started).toBe(1);
+    expect(await all("SELECT attempt FROM preservation_intake_runs")).toEqual([{ attempt: 1 }]);
+  });
+});
+
+describe("the preservation hold and the closing of expired runs", () => {
+  /** A preservation run dispatched and silent past its token's expiry, and a volume run past its own. */
+  async function expiredRuns() {
+    await deliver([{ record: 1, name: "p1" }]);
+    await runPreservationIntakeTick(deps());
+    const preserve = (await runs())[0].id;
+    await seedRun("volume-run-1", "volume_run", clock + 1000);
+    clock += INTAKE_TOKEN_MS + 1;
+    return preserve;
+  }
+  const state = async (runId: string) =>
+    first("SELECT p.status, p.token_revoked_at AS revoked, i.status AS intake FROM pipeline_runs p " +
+      "LEFT JOIN preservation_intake_runs i ON i.run_id = p.id WHERE p.id = ?", runId);
+  const sweepDeps = (db: D1Database = env.DB) => ({
+    db: drizzle(db), reader: { getText: async () => null } as any, now: clock, workingBucket: "test-working", canonicalFor: async () => null,
+  });
+
+  it("closes no preservation run in the scheduled sweep while the hold is set, and closes other runs as before", async () => {
+    const preserve = await expiredRuns();
+    const before = await state(preserve);
+    await setHold(true);
+    await runPipelineSweep(sweepDeps());
+    expect(await state(preserve)).toEqual(before);
+    expect((await first<{ revoked: number | null }>("SELECT token_revoked_at AS revoked FROM pipeline_runs WHERE id = 'volume-run-1'")).revoked)
+      .not.toBeNull();
+    await setHold(false);
+    await runPipelineSweep(sweepDeps());
+    expect((await state(preserve)).revoked).not.toBeNull();
+  });
+
+  it("closes no preservation run by a workspace's expiry while the hold is set", async () => {
+    const preserve = await expiredRuns();
+    const before = await state(preserve);
+    await setHold(true);
+    await expireRun(drizzle(env.DB), { tenantId: DEFAULT_TEST_TENANT_ID }, clock);
+    expect(await state(preserve)).toEqual(before);
+    expect((await first<{ revoked: number | null }>("SELECT token_revoked_at AS revoked FROM pipeline_runs WHERE id = 'volume-run-1'")).revoked)
+      .not.toBeNull();
+  });
+
+  it("closes nothing and holds nothing for review in a tick when the hold is set after the tick's check", async () => {
+    const preserve = await expiredRuns();
+    const before = await state(preserve);
+    expect(before).toMatchObject({ revoked: null, intake: "dispatched" });
+    const raced = { ...deps(), db: drizzle(beforeStatementD1('update "pipeline_runs"', () => setHold(true))) };
+    await runPreservationIntakeTick(raced);
+    expect(await state(preserve)).toEqual(before);
+    await setHold(false);
+    await runPreservationIntakeTick(deps());
+    expect(await state(preserve)).toMatchObject({ intake: "needs_review" });
+    expect((await state(preserve)).revoked).not.toBeNull();
+  });
+
+  it("holds nothing for review in a tick when the hold is set between the tick's expiry and its review hold", async () => {
+    const preserve = await expiredRuns();
+    // The run is closed by another reader first, so only the review hold remains for the tick.
+    await expirePreservationRuns(drizzle(env.DB), { runId: preserve, tenantId: DEFAULT_TEST_TENANT_ID }, clock);
+    const before = await state(preserve);
+    const raced = { ...deps(), db: drizzle(beforeStatementD1("UPDATE preservation_intake_runs SET status = 'needs_review'", () => setHold(true))) };
+    await runPreservationIntakeTick(raced);
+    expect(await state(preserve)).toEqual(before);
+    expect(before).toMatchObject({ intake: "dispatched" });
+  });
+});
+
+/** A run of `kind` whose callback token, `token`, expires at `expiresAt`. */
+async function seedKindRun(id: string, kind: "volume_run" | "review_run", tokenHash: string, expiresAt: number) {
+  await insertRow("pipeline_runs", {
+    id, tenant_id: DEFAULT_TEST_TENANT_ID, federation_id: DEFAULT_TEST_FEDERATION_ID,
+    user_id: kind === "volume_run" ? deciderId : null, kind, purpose: kind === "volume_run" ? "wave" : null,
+    status: "dispatched", runner_image: `ghcr.io/test/runner@sha256:${digest("image")}`, script_version: "v1.6.0",
+    arch: "x64", max_review_frac: 1, spec_key: `specs/${id}.json`, spec_sha256: digest(`spec ${id}`), spec_url_expires_at: expiresAt - 1,
+    chunk_count: 1, volume_count: 1, volumes_reported: 0, callback_token_hash: tokenHash, token_expires_at: expiresAt,
+    token_revoked_at: null, created_at: clock,
+  });
+}
+
+/** Runs `body` with no `preservation_hold` table, as a database before migration 0147 has none, and puts it back. */
+async function withoutHoldTable(body: () => Promise<void>) {
+  await env.DB.exec("DROP TABLE preservation_hold");
+  try {
+    await body();
+  } finally {
+    await env.DB.prepare(PRESERVATION_HOLD_DDL).run();
+  }
+}
+
+describe("processing and review runs, whatever becomes of the hold", () => {
+  const revoked = async (id: string) =>
+    (await first<{ revoked: number | null }>("SELECT token_revoked_at AS revoked FROM pipeline_runs WHERE id = ?", id)).revoked;
+
+  it("expire in the scheduled sweep and a workspace's expiry with no hold table; the sweep runs every step, then fails", async () => {
+    await withoutHoldTable(async () => {
+      await seedKindRun("volume-a", "volume_run", digest("a"), clock + 1000);
+      await seedKindRun("review-a", "review_run", digest("b"), clock + 1000);
+      await seedKindRun("volume-b", "volume_run", digest("c"), clock + 1000);
+      clock += 2000;
+      // Every statement the sweep prepares, in order, so the steps after the failed preservation expiry can be seen.
+      const prepared: string[] = [];
+      const recording = new Proxy(env.DB, {
+        get(target, prop) {
+          if (prop === "prepare") return (query: string) => { prepared.push(query); return target.prepare(query); };
+          const value = Reflect.get(target, prop, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+      await expect(runPipelineSweep({
+        db: drizzle(recording), reader: { getText: async () => null } as any, now: clock, workingBucket: "test-working", canonicalFor: async () => null,
+      })).rejects.toThrow(/preservation_hold/);
+      // Processing and review runs closed; the flag ingestion and the publications step ran after the failure.
+      expect([await revoked("volume-a"), await revoked("review-a"), await revoked("volume-b")]).toEqual([clock, clock, clock]);
+      const failedAt = prepared.findIndex((q) => q.includes("preservation_hold"));
+      expect(failedAt).toBeGreaterThan(-1);
+      expect(prepared.slice(failedAt + 1).some((q) => q.includes('from "pipeline_run_volumes"'))).toBe(true);
+      expect(prepared.slice(failedAt + 1).some((q) => q.includes("pipeline_publications"))).toBe(true);
+      await seedKindRun("volume-c", "volume_run", digest("d"), clock + 1000);
+      clock += 2000;
+      await expireRun(drizzle(env.DB), { tenantId: DEFAULT_TEST_TENANT_ID }, clock);
+      expect(await revoked("volume-c")).toBe(clock);
+      await expect(expirePreservationRuns(drizzle(env.DB), { allTenants: true }, clock)).rejects.toThrow(/preservation_hold/);
+    });
+  });
+
+  it("answer an expired processing callback 401 with no hold table, and close the run", async () => {
+    await withoutHoldTable(async () => {
+      const minted = await mintRunToken();
+      await seedKindRun("volume-x", "volume_run", minted.hash, clock + 1000);
+      clock += 2000;
+      const request = new Request(`${ORIGIN}/api/pipeline/runs/volume-x/complete`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${minted.token}`, "Idempotency-Key": "volume-x:chunk:0:1.1" },
+        body: "{}",
+      });
+      const res = await handleChunkComplete({ db: drizzle(env.DB), env: testEnv(), now: () => clock, newId: () => crypto.randomUUID() }, request, { runId: "volume-x" });
+      expect([res.status, await res.json()]).toEqual([401, { error: "token_expired" }]);
+      expect(await revoked("volume-x")).toBe(clock);
+      const volume = new Request(`${ORIGIN}/api/pipeline/runs/volume-x/volumes/v-1/callback`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${minted.token}`, "Idempotency-Key": "k" },
+        body: "{}",
+      });
+      const res2 = await handleVolumeCallback(
+        { db: drizzle(env.DB), env: testEnv(), reader: { getText: async () => null } as any, waitUntil: () => {}, now: () => clock, newId: () => crypto.randomUUID() },
+        volume,
+        { runId: "volume-x", volumeId: "v-1" },
+      );
+      expect(res2.status).toBe(401);
+    });
+  });
+
+  it("never name the hold table in the statements that expire them", () => {
+    const db = drizzle(env.DB);
+    for (const scope of [{ allTenants: true as const }, { tenantId: DEFAULT_TEST_TENANT_ID }, { runId: "r", tenantId: DEFAULT_TEST_TENANT_ID }]) {
+      expect(expireRun(db, scope, clock).toSQL().sql).not.toContain("preservation_hold");
+      expect(expirePreservationRuns(db, scope, clock).toSQL().sql).toContain("preservation_hold");
+    }
+  });
+});
+
+describe("a dispatch check that fails", () => {
+  /** The tick's dependencies with a fetch that runs `onToken` when the installation token is fetched. */
+  function tokenHookDeps(onToken: () => Promise<void>, db: D1Database = env.DB): IntakeDeps {
+    const dispatch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      sent.push(JSON.parse(String(init?.body ?? "{}")));
+      return new Response(null, { status: 204 });
+    }) as typeof fetch;
+    const exchange = withTokenExchange(dispatch);
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (/access_tokens/.test(String(input))) await onToken();
+      return exchange(input, init);
+    }) as typeof fetch;
+    return { ...deps(), db: drizzle(db), fetchImpl };
+  }
+  /** Console errors written while `body` runs. */
+  async function errorsDuring(body: () => Promise<void>): Promise<string[]> {
+    const lines: string[] = [];
+    const original = console.error;
+    console.error = (...args: unknown[]) => { lines.push(args.map(String).join(" ")); };
+    try {
+      await body();
+    } finally {
+      console.error = original;
+    }
+    return lines;
+  }
+
+  it("sends nothing and takes the claim back, so the next tick starts the run as its first attempt", async () => {
+    await deliver([{ record: 1, name: "p1" }]);
+    const tick = tokenHookDeps(() => env.DB.exec("DROP TABLE preservation_hold").then(() => undefined));
+    try {
+      await expect(runPreservationIntakeTick(tick)).rejects.toThrow(/preservation_hold/);
+    } finally {
+      await env.DB.prepare(PRESERVATION_HOLD_DDL).run();
+    }
+    expect(sent).toHaveLength(0);
+    expect([await count("pipeline_runs"), await count("pipeline_run_chunks"), await count("preservation_intake_runs"),
+      await count("preservation_volume_holders")]).toEqual([0, 0, 0, 0]);
+    expect((await runPreservationIntakeTick(deps())).started).toBe(1);
+    expect(await all("SELECT attempt, status FROM preservation_intake_runs")).toEqual([{ attempt: 1, status: "dispatched" }]);
+  });
+
+  it("leaves the claim as it is and logs both errors when it cannot be taken back", async () => {
+    await deliver([{ record: 1, name: "p1" }]);
+    let broken = false;
+    const binding = new Proxy(env.DB, {
+      get(target, prop) {
+        if (prop === "batch" && broken) return async () => { throw new Error("D1 batch failed"); };
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const tick = tokenHookDeps(async () => {
+      broken = true;
+      await env.DB.exec("DROP TABLE preservation_hold");
+    }, binding);
+    let lines: string[] = [];
+    try {
+      lines = await errorsDuring(async () => {
+        await expect(runPreservationIntakeTick(tick)).rejects.toThrow(/preservation_hold/);
+      });
+    } finally {
+      await env.DB.prepare(PRESERVATION_HOLD_DDL).run();
+    }
+    expect(sent).toHaveLength(0);
+    const runId = (await runs())[0].id;
+    expect(await first("SELECT status FROM preservation_intake_runs WHERE run_id = ?", runId)).toEqual({ status: "dispatched" });
+    expect(await first("SELECT status, token_revoked_at AS revoked FROM pipeline_runs WHERE id = ?", runId)).toEqual({ status: "pending", revoked: null });
+    const line = lines.find((l) => l.includes(runId));
+    expect(line).toBeDefined();
+    expect(line).toMatch(/the hold could not be read before the dispatch \(Error\)/);
+    expect(line).toMatch(/the claim could not be taken back \(Error\)/);
+  });
+});
+
+/** A D1 binding that runs `before` once, just before its `n`th batch (counting from 1). */
+function beforeNthBatchD1(n: number, before: () => Promise<void>): D1Database {
+  let seen = 0;
+  return new Proxy(env.DB, {
+    get(target, prop) {
+      if (prop === "batch") {
+        return async (statements: D1PreparedStatement[]) => {
+          seen++;
+          if (seen === n) await before();
+          return target.batch(statements);
+        };
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
+describe("a claim the hold stops before anything is sent", () => {
+  const claimRows = async () =>
+    [await count("pipeline_runs"), await count("pipeline_run_chunks"), await count("preservation_intake_runs"), await count("preservation_volume_holders")];
+  /** The next tick, with the hold off and its table in place, starts the run as its first attempt. */
+  async function startsAsFirstAttempt() {
+    expect((await runPreservationIntakeTick(deps())).started).toBe(1);
+    expect(await all("SELECT attempt, status FROM preservation_intake_runs")).toEqual([{ attempt: 1, status: "dispatched" }]);
+  }
+
+  it("is taken back when the first hold read after the claim fails, and the read's error is thrown", async () => {
+    await deliver([{ record: 1, name: "p1" }]);
+    // After the claim's batch, the hold table goes, so the next read of the hold fails.
+    const tick = { ...deps(), db: drizzle(hookedD1(() => env.DB.exec("DROP TABLE preservation_hold").then(() => undefined))) };
+    try {
+      await expect(runPreservationIntakeTick(tick)).rejects.toThrow(/preservation_hold/);
+    } finally {
+      await env.DB.prepare(PRESERVATION_HOLD_DDL).run();
+    }
+    expect(sent).toHaveLength(0);
+    expect(await claimRows()).toEqual([0, 0, 0, 0]);
+    await startsAsFirstAttempt();
+  });
+
+  it("is taken back, and the tick held, when the hold is set before a failed spec store's batch", async () => {
+    await deliver([{ record: 1, name: "p1" }]);
+    const failingStore = { putSpec: async () => { throw new Error("spec store down"); }, presignGet: async () => "https://spec.test/x" };
+    // The claim is the first batch; the spec store's failure batch is the second.
+    const tick = { ...deps(), specStore: failingStore, db: drizzle(beforeNthBatchD1(2, () => setHold(true))) };
+    expect(await runPreservationIntakeTick(tick)).toMatchObject({ held: true, started: 0 });
+    expect(sent).toHaveLength(0);
+    expect(await claimRows()).toEqual([0, 0, 0, 0]);
+    await setHold(false);
+    await startsAsFirstAttempt();
+  });
+
+  it("is taken back, and the tick held, when the hold is set while a token that cannot be minted is fetched", async () => {
+    await deliver([{ record: 1, name: "p1" }]);
+    const dispatch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      sent.push(JSON.parse(String(init?.body ?? "{}")));
+      return new Response(null, { status: 204 });
+    }) as typeof fetch;
+    const refused = withTokenExchange(dispatch, { status: 500 });
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (/access_tokens/.test(String(input))) await setHold(true);
+      return refused(input, init);
+    }) as typeof fetch;
+    expect(await runPreservationIntakeTick({ ...deps(), fetchImpl })).toMatchObject({ held: true, started: 0 });
+    expect(sent).toHaveLength(0);
+    expect(await claimRows()).toEqual([0, 0, 0, 0]);
+    await setHold(false);
+    clearGitHubAppCaches();
+    await startsAsFirstAttempt();
+  });
+});
+
+describe("a whole hold cycle between an operation's start and its write", () => {
+  it("makes a volume callback write nothing and answer 503; the report is taken when sent again", async () => {
+    await deliver([{ record: 1, name: "p1" }]);
+    await runPreservationIntakeTick(deps());
+    const spec = await specOf((await runs())[0].id);
+    const before = await written(spec.run_id);
+    const res = await post(spec, reportFor(spec), spec.callback.token, `${spec.run_id}:report`, claimBeforeBatchD1(cycleHold));
+    expect([res.status, res.json]).toEqual([503, { error: "preservation_held" }]);
+    expect(await written(spec.run_id)).toEqual(before);
+    expect((await post(spec, reportFor(spec))).status).toBe(200);
+  });
+
+  it("makes a chunk report and an expired token's closure write nothing and answer 503", async () => {
+    await deliver([{ record: 1, name: "p1" }]);
+    await runPreservationIntakeTick(deps());
+    const spec = await specOf((await runs())[0].id);
+    const before = await written(spec.run_id);
+    const chunk = await completeChunkVia(spec.run_id, spec.callback.token, claimBeforeBatchD1(cycleHold));
+    expect([chunk.status, chunk.json]).toEqual([503, { error: "preservation_held" }]);
+    expect(await written(spec.run_id)).toEqual(before);
+    clock += INTAKE_TOKEN_MS + 1;
+    const expired = await post(spec, reportFor(spec), spec.callback.token, `${spec.run_id}:report`, claimBeforeBatchD1(cycleHold));
+    expect([expired.status, expired.json]).toEqual([503, { error: "preservation_held" }]);
+    expect(await written(spec.run_id)).toEqual(before);
+  });
+
+  it("makes a claim write nothing; the tick ends held, counts no decline, and the next tick starts the run", async () => {
+    await deliver([{ record: 1, name: "p1" }]);
+    const raced = { ...deps(), db: drizzle(beforeBatchWithD1("INSERT INTO pipeline_runs", cycleHold)) };
+    expect(await runPreservationIntakeTick(raced)).toMatchObject({ held: true, started: 0, declined: 0 });
+    expect([await count("pipeline_runs"), await count("preservation_intake_runs"), sent.length]).toEqual([0, 0, 0]);
+    expect((await runPreservationIntakeTick(deps())).started).toBe(1);
+  });
+
+  it("stops a dispatch whose token was fetched across the cycle, and takes the claim back", async () => {
+    await deliver([{ record: 1, name: "p1" }]);
+    const dispatch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      sent.push(JSON.parse(String(init?.body ?? "{}")));
+      return new Response(null, { status: 204 });
+    }) as typeof fetch;
+    const exchange = withTokenExchange(dispatch);
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (/access_tokens/.test(String(input))) await cycleHold();
+      return exchange(input, init);
+    }) as typeof fetch;
+    expect(await runPreservationIntakeTick({ ...deps(), fetchImpl })).toMatchObject({ held: true, started: 0 });
+    expect(sent).toHaveLength(0);
+    expect([await count("pipeline_runs"), await count("preservation_intake_runs")]).toEqual([0, 0]);
+    expect((await runPreservationIntakeTick(deps())).started).toBe(1);
+    expect(await all("SELECT attempt FROM preservation_intake_runs")).toEqual([{ attempt: 1 }]);
+  });
+});
+
+describe("the tick's own records while the hold is set", () => {
+  it("does not mark a delivery considered: the tick ends held, and the next tick marks it", async () => {
+    await deliver([{ record: 1, name: "p1" }]);
+    await runPreservationIntakeTick(deps());
+    const v1 = await specOf((await runs())[0].id);
+    expect((await post(v1, reportFor(v1))).status).toBe(200);
+    clock += 60_000;
+    // The same captures again: the delivery is declined as unchanged, and marked considered.
+    await deliver([{ record: 1, name: "p1" }]);
+    const raced = { ...deps(), db: drizzle(beforeBatchWithD1("SET preservation_considered_at", () => setHold(true))) };
+    expect(await runPreservationIntakeTick(raced)).toMatchObject({ held: true, considered: 0 });
+    const marked = () => first<{ n: number }>("SELECT COUNT(*) AS n FROM capture_deliveries WHERE preservation_considered_reason = 'unchanged'");
+    expect((await marked()).n).toBe(0);
+    await setHold(false);
+    expect((await runPreservationIntakeTick(deps())).considered).toBe(1);
+    expect((await marked()).n).toBe(1);
+  });
+
+  it("records no copy-retry decline: the tick ends held, and the next tick records it", async () => {
+    await seedUnstartableCopies(1, 1_000_000_000);
+    clock += 1;
+    const recorded = async () =>
+      (await first<{ n: number }>("SELECT COUNT(*) AS n FROM preservation_intake_runs WHERE json_extract(error, '$.copy_retry_declined') IS NOT NULL")).n;
+    const raced = { ...deps(), db: drizzle(beforeBatchWithD1("copy_retry_declined", () => setHold(true))) };
+    expect(await runPreservationIntakeTick(raced)).toMatchObject({ held: true, declined: 0 });
+    expect(await recorded()).toBe(0);
+    await setHold(false);
+    expect((await runPreservationIntakeTick(deps())).declined).toBe(1);
+    expect(await recorded()).toBe(1);
+  });
+});
+
+describe("a Worker that runs before migration 0147", () => {
+  it("refuses: with no hold table, a tick and a preservation callback fail, and write nothing", async () => {
+    await deliver([{ record: 1, name: "p1" }]);
+    await runPreservationIntakeTick(deps());
+    const spec = await specOf((await runs())[0].id);
+    const before = await written(spec.run_id);
+    await env.DB.exec("DROP TABLE preservation_hold");
+    try {
+      await expect(runPreservationIntakeTick(deps())).rejects.toThrow(/preservation_hold/);
+      await expect(post(spec, reportFor(spec))).rejects.toThrow(/preservation_hold/);
+      expect(await written(spec.run_id)).toEqual(before);
+      expect(await count("pipeline_runs")).toBe(1);
+    } finally {
+      await env.DB.prepare(PRESERVATION_HOLD_DDL).run();
+    }
+  });
+});
+
+/**
+ * `n` versions 1 of objects of one volume in `federationId`, each with a full run that reported `second_copy_failed`
+ * `age` ms ago and whose stored spec is `base` with the object's own id: a spec that validates.
+ */
+async function seedCopiesWithSpecs(n: number, age: number, federationId: string, base: PreserveVolumeSpec) {
+  const volumeId = await anotherVolume("co-ahr-not-f001");
+  const deliveryId = crypto.randomUUID();
+  await insertRow("capture_deliveries", {
+    tenant_id: DEFAULT_TEST_TENANT_ID, id: deliveryId, route: "file", scanner_id: null, reference_code: "f1", pipeline_volume_id: volumeId,
+    body_sha256: digest(`body ${deliveryId}`), state: "registered", problems: "[]", answer_status: 200, answer_body: "{}", records: "[]",
+    openings: 0, rejected_records: 0, received_at: clock, seq: ++seq, preservation_considered_at: clock, preservation_considered_reason: "seeded",
+    preservation_considered_revision: 0,
+  });
+  const statements: D1PreparedStatement[] = [];
+  for (let k = 0; k < n; k++) {
+    const runId = `fed-${k}`;
+    const ocflId = `co-ahr/fed-${k}`;
+    const at = clock - age + k;
+    const spec = withObjectId(base, ocflId);
+    await env.SPEC_BUCKET.put(`specs/${runId}.json`, JSON.stringify(spec));
+    statements.push(
+      env.DB.prepare(
+        "INSERT INTO pipeline_runs (id, tenant_id, federation_id, user_id, kind, purpose, status, runner_image, script_version, arch, " +
+          "max_review_frac, spec_key, spec_sha256, spec_url_expires_at, chunk_count, volume_count, volumes_reported, callback_token_hash, " +
+          "token_expires_at, token_revoked_at, created_at) VALUES (?, ?, ?, NULL, 'preserve_volume', NULL, 'completed', ?, 'v1.6.0', 'x64', 1, ?, ?, ?, 1, 1, 0, ?, ?, ?, ?)",
+      ).bind(runId, DEFAULT_TEST_TENANT_ID, federationId, `ghcr.io/test/runner@sha256:${digest("image")}`, `specs/${runId}.json`,
+        digest(`spec ${runId}`), at, digest(`token ${runId}`), at + 1, at, at),
+      env.DB.prepare(
+        "INSERT INTO preservation_objects (id, federation_id, tenant_id, ocfl_id, reference_code, unit_kind, head_version, inventory_sha256, created_at, updated_at) " +
+          "VALUES (?, ?, ?, ?, ?, 'tomo', 1, ?, ?, ?)",
+      ).bind(`object-fed-${k}`, federationId, DEFAULT_TEST_TENANT_ID, ocflId, `f-${k}`, digest(`inventory f${k}`), at, at),
+      env.DB.prepare(
+        "INSERT INTO preservation_versions (tenant_id, object_id, number, created, message, user_name, file_count, byte_count, inventory_sha256, recorded_at) " +
+          "VALUES (?, ?, 1, '2026-07-20T00:00:00Z', 'Seeded', 'Neogranadina', 1, 10, ?, ?)",
+      ).bind(DEFAULT_TEST_TENANT_ID, `object-fed-${k}`, digest(`inventory f${k}`), at),
+      env.DB.prepare(
+        "INSERT INTO preservation_intake_runs (tenant_id, run_id, federation_id, pipeline_volume_id, delivery_id, ocfl_id, version, copy_only, attempt, " +
+          "qc_revision, spec_sha256, masters_set_sha256, expect, status, reported_at, created_at) " +
+          "VALUES (?, ?, ?, ?, ?, ?, 1, 0, 1, 0, ?, ?, '{}', 'second_copy_failed', ?, ?)",
+      ).bind(DEFAULT_TEST_TENANT_ID, runId, federationId, volumeId, deliveryId, ocflId, digest(`spec ${runId}`), digest(`masters f${k}`), at, at),
+    );
+  }
+  for (let k = 0; k < statements.length; k += 90) await env.DB.batch(statements.slice(k, k + 90));
+}
+
+describe("a federation whose secret prefix gives runner secret names the runner reserves", () => {
+  /** The second federation, with preservation on, its second copy on Dropbox and the secret prefix `prefix`. */
+  const enableSecond = (prefix: string) =>
+    env.DB.prepare(
+      "UPDATE federations SET preservation_enabled = 1, preservation_bucket = 'test-preservation-second', preservation_endpoint = ?, " +
+        "preservation_second_copy_type = 'dropbox', preservation_second_copy_root = 'Second Root', preservation_secret_prefix = ? WHERE id = ?",
+    ).bind(TEST_DELIVERY_ENDPOINT, prefix, SECOND_TEST_FEDERATION_ID).run();
+  /** The first federation's v1, whose second copy failed: a copy retry that can start. */
+  async function failedSecondCopy(): Promise<PreserveVolumeSpec> {
+    await deliver([{ record: 1, name: "p1" }]);
+    await runPreservationIntakeTick(deps());
+    const v1 = await specOf((await runs())[0].id);
+    expect((await post(v1, secondCopyFailed(v1))).status).toBe(200);
+    return v1;
+  }
+  const secondFederationRuns = async () =>
+    (await first<{ n: number }>("SELECT COUNT(*) AS n FROM preservation_intake_runs WHERE federation_id = ? AND copy_only = 1", SECOND_TEST_FEDERATION_ID)).n;
+  const declinesRecorded = async () =>
+    (await first<{ n: number }>("SELECT COUNT(*) AS n FROM preservation_intake_runs WHERE json_extract(error, '$.copy_retry_declined') IS NOT NULL")).n;
+
+  it("is left out of the tick's copy retries at its first refusal, so a later federation's retry starts in the same tick", { timeout: 120_000 }, async () => {
+    await enableSecond("GITHUB_ARCHIVE");
+    const v1 = await failedSecondCopy();
+    // More than both of a tick's passes read, every one older than the first federation's version.
+    await seedCopiesWithSpecs(2 * INTAKE_CANDIDATE_PAGE * INTAKE_CANDIDATE_PAGES + 1, 1_000_000_000, SECOND_TEST_FEDERATION_ID, v1);
+    clock += COPY_RETRY_GAPS_MS[0];
+    expect(await runPreservationIntakeTick(deps())).toMatchObject({ copyRetries: 1, declined: 1 });
+    const retry = await specOf((await runs()).at(-1)!.id);
+    expect([retry.volumes[0].copy_only, retry.volumes[0].object.id]).toEqual([true, OCFL_ID]);
+    expect([await secondFederationRuns(), await declinesRecorded()]).toEqual([0, 0]);
+  });
+
+  it("has its versions tried again once the prefix is corrected", { timeout: 60_000 }, async () => {
+    await enableSecond("RUNNER_ARCHIVE");
+    const v1 = await failedSecondCopy();
+    await seedCopiesWithSpecs(INTAKE_CANDIDATE_PAGE + 1, 1_000_000_000, SECOND_TEST_FEDERATION_ID, v1);
+    clock += COPY_RETRY_GAPS_MS[0];
+    expect((await runPreservationIntakeTick(deps())).declined).toBe(1);
+    expect([await secondFederationRuns(), await declinesRecorded()]).toEqual([0, 0]);
+    await enableSecond("PRESERVATION_SECOND");
+    clock += 60_000;
+    expect((await runPreservationIntakeTick(deps())).copyRetries).toBeGreaterThanOrEqual(1);
+    expect(await secondFederationRuns()).toBe(1);
+    const run = await first<{ id: string }>("SELECT run_id AS id FROM preservation_intake_runs WHERE federation_id = ? AND copy_only = 1", SECOND_TEST_FEDERATION_ID);
+    const retry = await specOf(run.id);
+    expect(retry.volumes[0].secrets.dropbox_token).toBe("PRESERVATION_SECOND_DROPBOX_TOKEN");
+    expect(retry.volumes[0].object.id).toBe("co-ahr/fed-0");
+  });
+
+  it("declines only the version when the version's own spec is the cause", async () => {
+    const v1 = await failedSecondCopy();
+    // A stored spec whose object id is not the version's: the copy path disagrees, for this version alone.
+    await enableSecond("PRESERVATION_SECOND");
+    await seedCopiesWithSpecs(2, 1_000_000_000, SECOND_TEST_FEDERATION_ID, v1);
+    await env.SPEC_BUCKET.put("specs/fed-0.json", JSON.stringify(withObjectId(v1, "co-ahr/elsewhere")));
+    clock += COPY_RETRY_GAPS_MS[0];
+    // fed-0 is declined alone and nothing is recorded; fed-1 of the same federation still starts, and so does the
+    // first federation's version.
+    expect(await runPreservationIntakeTick(deps())).toMatchObject({ copyRetries: 2, declined: 1 });
+    expect([await secondFederationRuns(), await declinesRecorded()]).toEqual([1, 0]);
+    const run = await first<{ ocfl: string }>("SELECT ocfl_id AS ocfl FROM preservation_intake_runs WHERE federation_id = ? AND copy_only = 1", SECOND_TEST_FEDERATION_ID);
+    expect(run.ocfl).toBe("co-ahr/fed-1");
+  });
+});
+
+// @version v0.12.0

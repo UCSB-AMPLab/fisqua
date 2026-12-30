@@ -4,7 +4,8 @@
  * This module deals with the IIIF manifests (the file a viewer reads to
  * show a sequence of images) that a `set-images` row of the descriptions
  * change file gives a description, made from canvases of manifests
- * already published. `./images.ts` reads and plans those rows and the
+ * already published, and with those an `update-manifest` row replaces
+ * (`./replace-manifests.ts`). `./images.ts` reads and plans those rows and the
  * other rows of the same kind of list; this module holds what is about
  * the manifests alone. A manifest built here is the one the manifests
  * already published under the federation's address were built as, byte
@@ -22,7 +23,15 @@
  *                       `first_image` and `last_image` agree with
  *                       `images`, no file is named twice, every file is
  *                       `<volume>-img_NNNN.<ext>`, and a source is given.
- *   parseManifest       a fetched manifest's text as JSON, or why not.
+ *   manifestText        a fetched manifest's bytes as text that encodes
+ *                       to the same bytes: a byte order mark is kept,
+ *                       and bytes that are not UTF-8 are an error.
+ *   parseManifest       a fetched manifest's text as JSON, or why not. A
+ *                       text is parsed once, however many rows take
+ *                       canvases from it, so what it returns is not to
+ *                       be changed.
+ *   rebuildManifest     a published manifest with its canvases as they
+ *                       are and its descriptive fields built again.
  *   buildManifest       the manifest a row's images make at the record's
  *                       address. Each file is matched to the canvas, in
  *                       any of the row's sources, whose painting body id
@@ -53,13 +62,13 @@
  *   sameJson            JSON equality with object keys in any order, which
  *                       decides whether an address already holds the
  *                       manifest built.
- *   manifestIdentity    an address without fragment or query, scheme and
- *                       host lowercased, which is how sources are compared.
+ *                       A source is compared with its `id` by the manifest
+ *                       both name (`app/lib/manifest-address.ts`).
  *   appendFormerCodes   `legacy_ids` with codes appended under
  *                       `former-reference-code`, the text read kept as it
  *                       is; `legacyIsArray` tells whether it can be.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
 import {
@@ -68,6 +77,7 @@ import {
   type ManifestRepository,
 } from "../../../app/lib/pipeline/manifest-inputs";
 import { ManifestInputsError } from "../../../app/lib/pipeline/run-spec";
+import { manifestObject } from "../../../app/lib/manifest-address";
 import { FORMER_REFERENCE_PROVIDER } from "../../../app/lib/export/former-codes.server";
 import type { FederationHosting } from "../../../app/lib/export/attribution";
 import type { RowReader } from "../authority-links";
@@ -225,9 +235,14 @@ function paintingOf(canvas: Json): Json | null {
   return a && typeof a === "object" && a.body && typeof a.body.id === "string" ? a : null;
 }
 
+const canvasMaps = new WeakMap<Json, Map<string, Array<{ canvas: Json; segment: string }>>>();
+
 /** The source's canvases by the `img_NNNN` their painting body shows, each with its path segment. */
 function canvasesByImage(source: Json): Map<string, Array<{ canvas: Json; segment: string }>> {
+  const known = canvasMaps.get(source);
+  if (known) return known;
   const out = new Map<string, Array<{ canvas: Json; segment: string }>>();
+  canvasMaps.set(source, out);
   for (const canvas of Array.isArray(source.items) ? source.items : []) {
     const a = paintingOf(canvas);
     const m = a ? BODY_IMAGE.exec(a.body.id) : null;
@@ -277,22 +292,6 @@ export function sameJson(a: unknown, b: unknown): boolean {
   return ka.length === kb.length && ka.every((k) => k in (b as object) && sameJson((a as Json)[k], (b as Json)[k]));
 }
 
-/**
- * A manifest's identity: its address without fragment or query, scheme
- * and host lowercased (the URL parser's spelling). Null when it is not
- * an absolute URL.
- */
-export function manifestIdentity(address: string): string | null {
-  try {
-    const u = new URL(address);
-    u.hash = "";
-    u.search = "";
-    return u.toString();
-  } catch {
-    return null;
-  }
-}
-
 /** The bytes a manifest is uploaded as: its JSON and a line break. */
 export const manifestBody = (manifest: Json) => JSON.stringify(manifest) + "\n";
 
@@ -303,11 +302,27 @@ export interface Fetched {
   error?: string;
 }
 
+/** A manifest's bytes as text that encodes to the same bytes, or an error when they are not UTF-8. */
+export function manifestText(bytes: ArrayBuffer | Uint8Array): Fetched {
+  try {
+    return { status: 200, text: new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes) };
+  } catch {
+    return { status: 200, error: "not UTF-8" };
+  }
+}
+
 /** A fetched manifest's JSON, or why it is not one. */
 export function parseManifest(got: Fetched): { json: Json } | { error: string } {
-  if (got.status !== 200) return { error: got.error ?? `HTTP ${got.status}` };
+  let parsed = parsedManifests.get(got);
+  if (!parsed) parsedManifests.set(got, (parsed = parsedAnew(got)));
+  return parsed;
+}
+const parsedManifests = new WeakMap<Fetched, { json: Json } | { error: string }>();
+
+function parsedAnew(got: Fetched): { json: Json } | { error: string } {
+  if (got.status !== 200 || got.error) return { error: got.error ?? `HTTP ${got.status}` };
   try {
-    const json = JSON.parse(got.text ?? "");
+    const json = JSON.parse((got.text ?? "").replace(/^\ufeff/, ""));
     if (!json || typeof json !== "object" || Array.isArray(json)) return { error: "not a JSON object" };
     return { json };
   } catch (err) {
@@ -329,21 +344,19 @@ export function buildManifest(
   repositoryId: string,
   place: Place,
   fetched: Map<string, Fetched>,
-): { bad: string } | { manifest: Json; canvases: number; identities: string[] } {
+): { bad: string } | { manifest: Json; canvases: number } {
   const sources: Json[] = [];
-  const identities: string[] = [];
   for (const s of row.sources) {
-    const identity = manifestIdentity(s);
+    const identity = manifestObject(s);
     if (identity === null) return { bad: `the source manifest ${s} is not an absolute URL` };
     const got = parseManifest(fetched.get(s) ?? { status: 0, error: "not fetched" });
     if ("error" in got || !Array.isArray(got.json.items)) {
       return { bad: `the source manifest ${s} cannot be fetched: ${"error" in got ? got.error : "it has no items"}` };
     }
     // A source is known by its address and its id, which must agree.
-    const own = typeof got.json.id === "string" ? manifestIdentity(got.json.id) : null;
+    const own = typeof got.json.id === "string" ? manifestObject(got.json.id) : null;
     if (own !== identity) return { bad: `the source manifest ${s} is not the manifest at its address: its id is ${JSON.stringify(got.json.id)}` };
     sources.push(got.json);
-    identities.push(identity);
   }
   const maps = sources.map(canvasesByImage);
   const canvases: Json[] = [];
@@ -369,16 +382,50 @@ export function buildManifest(
     canvases.push(hits[0].c[0]);
   }
   if (missing.length > 0) return { bad: `not in ${row.sources.join(" ")}: ${missing.join(", ")}` };
+  const top = topOf(row.referenceCode, url, fields, repository, repositoryId, place);
+  if ("bad" in top) return top;
+  const at = url.replace(/\/manifest\.json$/, "");
+  return { manifest: manifestOf(top.top, canvases.map((c, i) => renumbered(c, at, i + 1))), canvases: canvases.length };
+}
+
+/** The descriptive fields of the manifest at `url`, or why they cannot be built. */
+function topOf(
+  referenceCode: string,
+  url: string,
+  fields: ManifestDescription,
+  repository: Record<string, unknown> | undefined,
+  repositoryId: string,
+  place: Place,
+): { bad: string } | { top: Json } {
   if (!repository) return { bad: `its repository ${repositoryId} is not found` };
-  let top: Json;
   try {
-    top = resolveManifestInputs(place.baseUrl, row.referenceCode, fields, manifestRepository(repository), place.tenant, place.hosting) as unknown as Json;
+    const top = resolveManifestInputs(place.baseUrl, referenceCode, fields, manifestRepository(repository), place.tenant, place.hosting);
+    // The address may be made from another code than the record's present one.
+    return { top: { ...top, id: url } };
   } catch (err) {
     if (err instanceof ManifestInputsError) return { bad: `its manifest fields cannot be built: ${err.message}` };
     throw err;
   }
-  const at = url.replace(/\/manifest\.json$/, "");
-  return { manifest: manifestOf(top, canvases.map((c, i) => renumbered(c, at, i + 1))), canvases: canvases.length, identities };
+}
+
+/** The top-level fields `manifestOf` writes from the record; every other field of a published manifest is kept as it is. */
+const BUILT_FIELDS = new Set(["@context", "id", "type", "label", "metadata", "summary", "requiredStatement", "rights", "provider", "seeAlso", "homepage", "items"]);
+
+/** The manifest published at `url` with its descriptive fields built again and everything else as it is. */
+export function rebuildManifest(
+  held: Json,
+  referenceCode: string,
+  url: string,
+  fields: ManifestDescription,
+  repository: Record<string, unknown> | undefined,
+  repositoryId: string,
+  place: Place,
+): { bad: string } | { manifest: Json; canvases: number } {
+  const top = topOf(referenceCode, url, fields, repository, repositoryId, place);
+  if ("bad" in top) return top;
+  const { behavior: _paged, items, ...built } = manifestOf(top.top, held.items);
+  const kept = Object.fromEntries(Object.entries(held).filter(([key]) => !BUILT_FIELDS.has(key)));
+  return { manifest: { ...built, ...kept, items }, canvases: items.length };
 }
 
 // ---------------------------------------------------------------------------
@@ -403,4 +450,4 @@ export function legacyIsArray(stored: string | null): boolean {
   }
 }
 
-// @version v0.9.0
+// @version v0.12.0

@@ -92,9 +92,10 @@
  * repository), and its `childCount` is replaced by the count of
  * published children.
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 
+import { readQcVolumesOf } from "./capture/qc-people.server";
 import { redirect } from "react-router";
 import type { MiddlewareFunction } from "react-router";
 import { and, asc, count, eq, sql } from "drizzle-orm";
@@ -106,7 +107,6 @@ import {
   descriptionPlaces,
   entities,
   federationMemberships,
-  captureQcReviewers,
   places,
   projects,
   repositories,
@@ -153,7 +153,7 @@ const MAX_ANCESTOR_DEPTH = 10;
  * tenant has the digitization capability), a federation membership in
  * its federation, a federation grant into it, or an impersonation
  * envelope. Each of these gives a member work without a role flag, so
- * each makes them staff.
+ * each makes them staff, as a standing in the workspace does.
  */
 export function memberAccessFrom(
   user: Pick<
@@ -162,7 +162,7 @@ export function memberAccessFrom(
     | "isSuperAdmin"
     | "isCollabAdmin"
     | "isUserManager"
-    | "isCataloguer"
+    | "standing"
     | "isArchiveUser"
     | AreaFlag
   >,
@@ -179,7 +179,7 @@ export function memberAccessFrom(
     user.isSuperAdmin ||
     user.isCollabAdmin ||
     user.isUserManager ||
-    user.isCataloguer ||
+    user.standing !== null ||
     Object.values(AREA_ADMIN_FLAGS).some((flag) => user[flag]) ||
     held.hasProjectMembership ||
     held.isCaptureReviewer ||
@@ -195,8 +195,9 @@ export function memberAccessFrom(
 /**
  * `memberAccessFrom` with the reads done here, for a member with no
  * staff flag, grant or envelope only. Three reads, each scoped to the
- * request tenant: a project membership in one of its projects; a capture
- * QC review assignment on one of its volumes, read only where the tenant
+ * request tenant: a project membership in one of its projects; being the
+ * doer or named reviewer of a capture QC review on one of its volumes
+ * (`readQcVolumesOf`), read only where the tenant
  * has the digitization capability (elsewhere the capture screens are
  * gone, so the assignment gives no work); a federation membership, as
  * steward or staff, in its federation. The last covers a member reached
@@ -225,19 +226,7 @@ export async function memberAccess(
   const [membership, review, federation] = await Promise.all([
     read("member_project_membership", () => activeProjectMemberships(db, tenant, user.id, 1)),
     tenant.digitizationEnabled
-      ? read("member_capture_review", () =>
-          db
-            .select({ id: captureQcReviewers.pipelineVolumeId })
-            .from(captureQcReviewers)
-            .where(
-              and(
-                eq(captureQcReviewers.tenantId, tenant.id),
-                eq(captureQcReviewers.reviewerId, user.id),
-              ),
-            )
-            .limit(1)
-            .all(),
-        )
+      ? read("member_capture_review", () => readQcVolumesOf(db, tenant.id, user.id, 1))
       : Promise.resolve([]),
     read("member_federation_membership", () =>
       db
@@ -626,4 +615,4 @@ export function readerHiddenColumns(): string[] {
   return [...NEVER_RENDERED].filter((column) => column !== "repositoryId");
 }
 
-// @version v0.11.0
+// @version v0.12.0

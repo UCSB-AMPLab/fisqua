@@ -18,10 +18,13 @@
  * still the tenant's; no description holds an id or, in the tenant, a code the
  * file creates; every description the file deletes still holds every
  * column read (`FULL_READ`), and no pipeline volume, recipe declaration
- * or entry names it, no cataloguing volume is anchored to it, and no
- * description has it as parent; the tenant's
+ * or entry names it, no cataloguing volume is anchored to it, no
+ * preservation object is linked to it, and no description has it as parent; the tenant's
  * federation, its manifest address and bucket, when the file gives
- * images; no description of the tenant's federation, as it is when the
+ * images; no other description and no volume in cataloguing names a
+ * manifest the file replaces, none belongs to a pipeline volume, and no
+ * manifest is still to be written in its place
+ * (`./manifest-owners.ts`); no description of the tenant's federation, as it is when the
  * file is applied, but one the file deletes has a former code of the
  * file's rows as its reference code; and each changelog
  * row the file writes is still absent.
@@ -43,8 +46,11 @@
  *     break; NULL when the rows give none), and the diff `computeDiff`
  *     gives over the editor's keys, in `FIELDS` order and then
  *     `hasDigital` (a boolean, as the editor's diff has it) and
- *     `legacyIds`, under the id `descriptionJournalId` gives;
- *   - the changelog row carries, in `decision_id`, the decision the
+ *     `legacyIds`, under the id `descriptionJournalId` gives. A record
+ *     whose manifest an `update-manifest` row replaces is written so even
+ *     when no column changes, with `manifestSha256` in the diff
+ *     (`./replace-manifests.ts`);
+ *   - the changelog row carries, in `cited_task_id`, the query task the
  *     record's rows cite (`./decisions.ts`), or none;
  *   - for a parent the file creates under or deletes from, the child
  *     count raised by the records created and lowered by the records
@@ -76,28 +82,40 @@
  * Deletes, after every other write, as the editor's delete deletes: an
  * `unlink` changelog row for each of the record's entity and place
  * links, read from the stored junction rows (`composeStoredLinkJournal`,
- * each under an id made in SQL), a DELETE conditioned on the tenant, the
+ * each under an id made in SQL), and for each of its links to related
+ * descriptions, against it, read from the stored pair rows
+ * (`composeDescriptionLinkUnlinks`), a DELETE conditioned on the tenant, the
  * id and the version read (the links go with it by the schema's
  * cascade), and a `delete` changelog row with every value the record
  * held (`deleteSnapshotDiff`), the row's note, under the id
  * `descriptionDeleteJournalId` gives. A rerun reads no links of a record
  * already deleted, so it writes no `unlink` row.
  *
- * Last, as the editor's create and delete do in their batches, the
- * descriptions of the federation that record a created or deleted code
- * as a former one take a new version (`formerCodeHoldersFollow`), except
- * the descriptions the file writes
- * above, which have taken theirs: every record takes one new version per
- * file, however many reasons the file has to write it.
+ * Changes of reference code (`./recode.ts`): before the writes to the
+ * descriptions read, every record of the file takes a temporary code;
+ * then its new code is among the columns of its one UPDATE, and
+ * `referenceCode` leads the diff of its changelog row.
  *
- * Closing guards: each record changed holds its fields as planned, its
- * new version and the acting user; each record written holds its
+ * Links between related descriptions, before the deletes, as
+ * `./description-links.ts` writes them: an added link and its `link`
+ * row, a dropped link's `unlink` row and its DELETE, with their own
+ * opening and closing guards.
+ *
+ * Last, as the editor's create and delete do in their batches, the
+ * descriptions of the federation that record a created or deleted code,
+ * or the old or new code of a record recoded, as a former one take a new
+ * version (`formerCodeHoldersFollow`), except the descriptions the file
+ * writes above, which have taken theirs: every record takes one new
+ * version per file, however many reasons the file has to write it.
+ *
+ * Closing guards: each record changed holds its code and fields as
+ * planned, its new version and the acting user; each record written holds its
  * position, child count and new version as planned; each record created
  * holds the values planned; each record deleted is gone, and its
  * survivor records its code as a former one; each changelog row is
  * there.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 
 import { and, eq } from "drizzle-orm";
@@ -106,12 +124,18 @@ import { computeDiff } from "../../../app/lib/changelog.server";
 import { formerCodeHoldersFollow } from "../../../app/lib/export/former-codes.server";
 import { nextVersion } from "../../../app/lib/record-version.server";
 import { composeStoredLinkJournal, createSnapshotDiff } from "../../../app/lib/stewardship.server";
+import { openQueryOn } from "../../../app/lib/tasks/open-query";
+import { composeTasksLetGo } from "../../../app/lib/description-delete.server";
+import { composeDescriptionLinkUnlinks } from "../../../app/lib/description-links.server";
 import { chunks, composer, guard, idList, matchingGuards, oversizedStatements, render } from "../authority-merges";
 import { escapeSql } from "../sql";
 import { FORMER_REFERENCE_PROVIDER } from "../../../app/lib/export/former-codes.server";
 import { FIELDS, UPDATE_FIELDS } from "./change-file";
-import { FULL_READ, deleteDiffOf, placeCheck } from "./images";
+import { FULL_READ, OPEN_THREAD, deleteDiffOf, placeCheck, writtenManifests } from "./images";
+import { buildLinkStatements } from "./description-links";
+import { ownerGuards } from "./manifest-owners";
 import { CHILD_READ, READ, type CreatePlan, type DescriptionsPlan, type DescriptionsState, type StoredDescription } from "./plan";
+import { recodeStatements, type RecodePlan } from "./recode";
 import { appendAll } from "../arrays";
 
 export interface BuildOptions {
@@ -133,11 +157,15 @@ export interface RecordWrite {
   note: string | null;
   journalId: string;
   /** The decision the changelog row cites, or null. */
-  decisionId: string | null;
+  citedTaskId: string | null;
   /** The new child count, for a parent the file creates under. */
   childCount?: number;
   /** The new position, for a child an `after` moves. */
   position?: number;
+  /** The SHA-256 of the manifest replaced and of the one after it, which only the changelog row records. */
+  manifest?: { old: string | null; new: string };
+  /** The change of the record's reference code. */
+  recode?: RecodePlan;
   /** The snapshot the write is conditioned on. */
   read: StoredDescription;
 }
@@ -167,6 +195,9 @@ export const GUARD_MESSAGES = {
   deleted: "a description the file deletes has changed since it was read",
   pipeline: "a pipeline record names a description the file deletes",
   volume: "a description the file deletes is a volume in cataloguing; remove the volume from its projects first",
+  thread: "a description the file deletes has an open comment thread",
+  query: "a description the file deletes has an open query",
+  object: "a description the file deletes has a linked preservation object",
   deletedChildren: "a description the file deletes has a child",
   place: "the federation's manifest address or bucket has changed since it was read",
   formerLive: "a former code the file adds is the reference code of a description of the federation",
@@ -183,7 +214,7 @@ export function recordWritesOf(plan: DescriptionsPlan, state: DescriptionsState,
       const from = Number(read.updated_at);
       w = {
         id, code: text(read.reference_code), from, to: nextVersion(from, now), set: {}, diff: {}, note: null,
-        journalId: state.journalIds.get(id) ?? "", decisionId: plan.citations.decisionOfRecord.get(id) ?? null, read,
+        journalId: state.journalIds.get(id) ?? "", citedTaskId: plan.citations.decisionOfRecord.get(id) ?? null, read,
       };
       out.set(id, w);
     }
@@ -201,6 +232,16 @@ export function recordWritesOf(plan: DescriptionsPlan, state: DescriptionsState,
     const d = rows[0].description!;
     const w = writeOf(id, d);
     const before: Record<string, unknown> = {};
+    const recode = rows[0].recode;
+    if (recode) {
+      w.recode = recode;
+      w.set.referenceCode = recode.to;
+      before.referenceCode = recode.from;
+      if (recode.legacyIds !== null) {
+        w.set.legacyIds = recode.legacyIds;
+        before.legacyIds = d.legacy_ids;
+      }
+    }
     for (const f of UPDATE_FIELDS) {
       const p = rows.find((x) => x.spec?.field === f.field);
       if (!p) continue;
@@ -225,6 +266,11 @@ export function recordWritesOf(plan: DescriptionsPlan, state: DescriptionsState,
     }
     const notes = [...new Set(rows.map((x) => x.row.cells.changelog_note).filter(Boolean))];
     w.diff = computeDiff(before, w.set) ?? {};
+    const replacement = rows.find((x) => x.replacement)?.replacement;
+    if (replacement) {
+      w.manifest = { old: replacement.replacedSha256, new: replacement.sha256 };
+      w.diff.manifestSha256 = w.manifest;
+    }
     w.note = notes.length > 0 ? notes.join("\n") : null;
   }
   for (const [id, k] of plan.newChildren) {
@@ -281,7 +327,10 @@ export function createDiffOf(c: CreateWrite): Record<string, { old: unknown; new
   return { ...createSnapshotDiff(c.values), after: { old: null, new: c.plan.row.cells.after } };
 }
 
-const COLUMN_OF: Record<string, string> = { ...Object.fromEntries(FIELDS.map((f) => [f.key, f.column])), hasDigital: "has_digital", legacyIds: "legacy_ids" };
+/** Whether the record takes a changelog row: a column of it changes, or its manifest. */
+const isChanged = (r: RecordWrite) => Object.keys(r.set).length > 0 || r.manifest !== undefined;
+
+const COLUMN_OF: Record<string, string> = { ...Object.fromEntries(FIELDS.map((f) => [f.key, f.column])), hasDigital: "has_digital", legacyIds: "legacy_ids", referenceCode: "reference_code" };
 /** The columns a created record is checked on after the write. */
 const CREATED_COLUMNS = [
   "id", "tenant_id", "reference_code", "parent_id", "position", "depth", "child_count", "root_description_id", "path_cache",
@@ -294,7 +343,7 @@ export function buildDescriptionStatements(plan: DescriptionsPlan, state: Descri
   const T = escapeSql(opts.tenantId);
   const records = recordWritesOf(plan, state, opts.now);
   const created = createWritesOf(plan, opts);
-  const changed = records.filter((r) => Object.keys(r.set).length > 0);
+  const changed = records.filter(isChanged);
   const before: string[] = [];
   const writes: string[] = [];
   const after: string[] = [];
@@ -342,14 +391,18 @@ export function buildDescriptionStatements(plan: DescriptionsPlan, state: Descri
   }
   for (const part of chunks(deletes.map((x) => x.id), 100)) {
     before.push(guard(`NOT EXISTS (SELECT 1 FROM volumes WHERE description_id IN (${idList(part)}))`, GUARD_MESSAGES.volume));
+    before.push(guard(`NOT EXISTS (SELECT 1 FROM comments WHERE description_id IN (${idList(part)}) AND ${OPEN_THREAD})`, GUARD_MESSAGES.thread));
+    before.push(guard(`NOT EXISTS (SELECT 1 FROM descriptions WHERE id IN (${idList(part)}) AND ${openQueryOn("descriptions.id")})`, GUARD_MESSAGES.query));
+    before.push(guard(`NOT EXISTS (SELECT 1 FROM preservation_objects WHERE description_id IN (${idList(part)}))`, GUARD_MESSAGES.object));
   }
   for (const part of chunks(deletes.map((x) => x.id), 100)) {
     before.push(guard(`NOT EXISTS (SELECT 1 FROM descriptions WHERE parent_id IN (${idList(part)}))`, GUARD_MESSAGES.deletedChildren));
   }
   // The manifests' address and bucket, and the tenant's federation, as the plan read them.
   const place = state.ops?.place;
-  if (place && plan.ops.images.length > 0) {
+  if (place && plan.ops.images.length + plan.ops.replacements.length > 0) {
     before.push(guard(`(${placeCheck(place, opts.tenantId).replace("count(*) AS n", "count(*)")}) = 1`, GUARD_MESSAGES.place));
+    if (state.ops?.owners) appendAll(before, ownerGuards(writtenManifests(plan.ops), place, state.ops.owners));
   }
   // No description of the federation holds a former code the file adds as its reference code, but one the file deletes.
   // Every code of the file's add-former-code rows, held already or added, and the tenant's federation as it is when the file is applied.
@@ -368,9 +421,15 @@ export function buildDescriptionStatements(plan: DescriptionsPlan, state: Descri
     before.push(guard(`NOT EXISTS (SELECT 1 FROM changelog WHERE id IN (${idList(ids)}))`, GUARD_MESSAGES.journal));
   }
 
+  // The records recoded: the codes are free, nothing holds a copy, and every record takes its temporary code.
+  const recoded = records.filter((r): r is RecordWrite & { recode: RecodePlan } => r.recode !== undefined);
+  const recodes = recodeStatements(recoded, opts.tenantId);
+  appendAll(before, recodes.before);
+  appendAll(writes, recodes.first);
+
   // The records read: the editor's save, the parent's count, the reorder.
   for (const r of records) {
-    const fields = Object.keys(r.set).length > 0;
+    const fields = isChanged(r);
     writes.push(render(db.update(descriptions).set({
       ...r.set,
       ...(fields ? { updatedBy: opts.userId } : {}),
@@ -384,7 +443,7 @@ export function buildDescriptionStatements(plan: DescriptionsPlan, state: Descri
     writes.push(render(db.insert(changelog).values({
       id: r.journalId, recordId: r.id, recordType: "description", userId: opts.userId, note: r.note, diff: JSON.stringify(r.diff),
       runId: null, kind: "update", createdAt: opts.now, actedAs: opts.actedAs ?? null,
-      ...(r.decisionId ? { decisionId: r.decisionId } : {}),
+      ...(r.citedTaskId ? { citedTaskId: r.citedTaskId } : {}),
     })));
   }
 
@@ -397,7 +456,13 @@ export function buildDescriptionStatements(plan: DescriptionsPlan, state: Descri
       createdAt: opts.now, actedAs: opts.actedAs ?? null,
     })));
   }
-  // The editor's delete, after every other write: an unlink changelog row for each of the record's links, the record (its links
+  // Links between related descriptions, with their changelog rows (`./description-links.ts`).
+  const links = buildLinkStatements(plan.rows, opts);
+  appendAll(before, links.before);
+  appendAll(writes, links.writes);
+  appendAll(after, links.after);
+  // The editor's delete, after every other write: an unlink changelog row for each of the record's links, the tasks it is the volume of
+  // cleared of it, the record (its links
   // follow by the schema's cascade) and its delete changelog row.
   for (const x of deletes) {
     const linkJournal = { userId: opts.userId, now: opts.now, actedAs: opts.actedAs ?? null, kind: "unlink" as const };
@@ -406,6 +471,8 @@ export function buildDescriptionStatements(plan: DescriptionsPlan, state: Descri
       const where = junction === "entity" ? eq(descriptionEntities.descriptionId, x.id) : eq(descriptionPlaces.descriptionId, x.id);
       writes.push(render(composeStoredLinkJournal(db, { ...linkJournal, junction, where }) as unknown as Parameters<typeof render>[0]));
     }
+    writes.push(render(composeDescriptionLinkUnlinks(db, { descriptionId: x.id, tenantId: opts.tenantId }, linkJournal) as unknown as Parameters<typeof render>[0]));
+    writes.push(render(composeTasksLetGo(db, opts.tenantId, [x.id])));
     writes.push(render(db.delete(descriptions).where(
       and(eq(descriptions.tenantId, opts.tenantId), eq(descriptions.id, x.id), eq(descriptions.updatedAt, Number(x.read.updated_at))),
     )));
@@ -415,20 +482,22 @@ export function buildDescriptionStatements(plan: DescriptionsPlan, state: Descri
     })));
   }
   // A record the file writes already takes its one new version above.
-  const holders = formerCodeHoldersFollow(db, opts.tenantId, [...created.map((c) => c.plan.code), ...deletes.map((x) => x.code)], opts.now);
+  const holders = formerCodeHoldersFollow(db, opts.tenantId, [
+    ...created.map((c) => c.plan.code), ...deletes.map((x) => x.code), ...recoded.flatMap((r) => [r.recode.from, r.recode.to]),
+  ], opts.now);
   if (holders) {
     const s = render(holders);
     writes.push(records.length === 0 ? s : `${s.slice(0, -1)} AND "descriptions"."id" NOT IN (${idList(records.map((r) => r.id))});`);
   }
 
   // Closing guards: the file did what it planned.
-  const columns = ["id", "tenant_id", "updated_at", "updated_by", ...FIELDS.map((f) => f.column), "has_digital", "legacy_ids"];
+  const columns = ["id", "tenant_id", "updated_at", "updated_by", ...FIELDS.map((f) => f.column), "has_digital", "legacy_ids", "reference_code"];
   appendAll(after, matchingGuards("descriptions", columns, changed.map((r) => {
     const value = (column: string) => {
       const key = Object.keys(COLUMN_OF).find((k) => COLUMN_OF[k] === column);
       return key && key in r.set ? r.set[key] : r.read[column];
     };
-    return [r.id, opts.tenantId, r.to, opts.userId, ...FIELDS.map((f) => value(f.column)), value("has_digital"), value("legacy_ids")];
+    return [r.id, opts.tenantId, r.to, opts.userId, ...FIELDS.map((f) => value(f.column)), value("has_digital"), value("legacy_ids"), value("reference_code")];
   }), "a description the file changes is not as planned"));
   appendAll(after, matchingGuards("descriptions", ["id", "tenant_id", "updated_at", "position", "child_count"], records.map((r) => [
     r.id, opts.tenantId, r.to, r.position ?? r.read.position, r.childCount ?? r.read.child_count,
@@ -462,4 +531,4 @@ export function buildDescriptionStatements(plan: DescriptionsPlan, state: Descri
   return { sql, oversized: oversizedStatements(sql), records, created };
 }
 
-// @version v0.10.0
+// @version v0.12.0

@@ -3,15 +3,16 @@
  *
  * This suite pins the constraints of `pipeline_publications`, the table
  * that records each attempt to publish a ready volume. The migration
- * files themselves (0088, then 0089) are run here, not the hand-built mirror in
+ * files themselves (0088, 0089, the statements of 0163 that change the
+ * table, then 0165) are run here, not the hand-built mirror in
  * `tests/helpers/db.ts`, so the CHECKs and partial unique indexes under
  * test are the ones D1 will see; one case compares the file-built table
  * with the mirror so the mirror the other suites use cannot drift.
  *
  * What the constraints carry: at most one in-flight publication
  * (`claimed` or `copying`) per volume, at most one `published` row per
- * volume, and at most one in-flight or published row per canonical key
- * across every tenant, because the canonical key space is shared. A
+ * volume that no later one supersedes, and at most one in-flight row
+ * and one such published row per canonical key across every tenant, because the canonical key space is shared. A
  * `published` row has a publication time and no other row has one; a
  * `copying` row has the time it started copying. A NULL status is
  * refused even inside a batch, and the batch then applies nothing,
@@ -20,12 +21,12 @@
  * two columns that record migrated OCR text kept before a publish
  * replaced it are nullable, and a digest, when present, is 64 characters.
  *
- * @version v0.8.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll } from "vitest";
 import { env } from "cloudflare:test";
 import { applyMigrations, cleanDatabase } from "../helpers/db";
-import { runMigrationFile } from "../helpers/migration-file";
+import { migrationStatements, runMigrationFile, splitSql } from "../helpers/migration-file";
 import { seedPipelineRun, insertRow, type SeededRun } from "../helpers/media-pipeline";
 import { DACS_TEST_TENANT_ID } from "../../app/lib/tenant";
 
@@ -77,7 +78,7 @@ async function setStatus(id: string, status: string, extra = ""): Promise<void> 
 
 let mirror: { columns: unknown[]; indexes: unknown[] };
 
-describe("migrations 0088 and 0089", () => {
+describe("migrations 0088, 0089, 0163 and 0165", () => {
   beforeAll(async () => {
     await applyMigrations();
     mirror = await shape();
@@ -85,6 +86,11 @@ describe("migrations 0088 and 0089", () => {
     await env.DB.prepare("DROP TABLE IF EXISTS pipeline_publications").run();
     await runMigrationFile("0088_pipeline_publications.sql");
     await runMigrationFile("0089_publication_previous_ocr.sql");
+    // Of 0163, the statements that change this table.
+    for (const s of splitSql(migrationStatements("0163_retake_fulfilment.sql").join("\n"))) {
+      if (/^\s*(ALTER TABLE|DROP INDEX|CREATE UNIQUE INDEX) pipeline_publications/.test(s)) await env.DB.prepare(s).run();
+    }
+    await runMigrationFile("0165_publication_delivery.sql");
   });
 
   it("builds the same table as the test mirror", async () => {
@@ -110,10 +116,12 @@ describe("migrations 0088 and 0089", () => {
     // Another tenant's volume naming the same canonical key.
     const other = await seedPipelineRun({ tenantId: DACS_TEST_TENANT_ID });
     const sameKey = { canonical_key: second.canonical_key };
-    await expect(insertRow("pipeline_publications", row(other, sameKey))).rejects.toThrow();
-    await setStatus(second.id as string, "failed", ", published_at = NULL");
+    // A standing publication leaves room for a claim, as a republished volume needs; the claim's own
+    // statement refuses another volume's (publish.test.ts), and the index refuses to publish it.
     const otherRow = row(other, sameKey);
     await insertRow("pipeline_publications", otherRow);
+    await expect(setStatus(otherRow.id as string, "published", ", published_at = 3")).rejects.toThrow();
+    await setStatus(second.id as string, "failed", ", published_at = NULL");
     await expect(insertRow("pipeline_publications", row(run, sameKey))).rejects.toThrow();
     await setStatus(otherRow.id as string, "failed");
     await insertRow("pipeline_publications", row(run, sameKey));
@@ -207,3 +215,5 @@ describe("migrations 0088 and 0089", () => {
     ).rejects.toThrow();
   });
 });
+
+// @version v0.12.0

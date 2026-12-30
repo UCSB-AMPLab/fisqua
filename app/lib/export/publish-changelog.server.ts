@@ -29,7 +29,7 @@
  * They are zero when the tenant has the authorities capability off,
  * because the workflow skips those steps.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
 import type { DrizzleD1Database } from "drizzle-orm/d1";
@@ -44,6 +44,8 @@ import {
   exportRuns,
 } from "../../db/schema";
 import { authorityScope } from "../authority-ownership.server";
+import { idsOf } from "../tasks/by-id";
+import { hasCode } from "./authority-code.server";
 import type { ChangelogData } from "../../components/publish/changelog-section";
 
 export interface PublishChangelogScope {
@@ -98,8 +100,8 @@ export async function getPublishChangelog(
     FROM ${descriptions} d
     JOIN ${descriptions} root ON d.root_description_id = root.id
     WHERE root.parent_id IS NULL
-      AND d.tenant_id IN (${sql.join(memberTenantIds.map((id) => sql`${id}`), sql`, `)})
-      AND root.tenant_id IN (${sql.join(memberTenantIds.map((id) => sql`${id}`), sql`, `)})
+      AND d.tenant_id IN (${idsOf(memberTenantIds)})
+      AND root.tenant_id IN (${idsOf(memberTenantIds)})
     GROUP BY root.reference_code, root.title
     ORDER BY root.reference_code
   `);
@@ -124,7 +126,7 @@ export async function getPublishChangelog(
         .from(repositories)
         .where(
           and(
-            inArray(repositories.tenantId, memberTenantIds),
+            inArray(repositories.tenantId, sql`(${idsOf(memberTenantIds)})`),
             gt(repositories.updatedAt, lastExportedAt)
           )
         )
@@ -132,7 +134,7 @@ export async function getPublishChangelog(
     : await db
         .select({ count: sql<number>`count(*)` })
         .from(repositories)
-        .where(inArray(repositories.tenantId, memberTenantIds))
+        .where(inArray(repositories.tenantId, sql`(${idsOf(memberTenantIds)})`))
         .get();
 
   let entityCount: { count: number } | undefined;
@@ -140,9 +142,10 @@ export async function getPublishChangelog(
   if (authoritiesEnabled) {
     const entityCountConditions = [
       authorityScope(entities, federationId, memberTenantIds),
-      inArray(descriptions.tenantId, memberTenantIds),
+      inArray(descriptions.tenantId, sql`(${idsOf(memberTenantIds)})`),
       eq(descriptions.isPublished, true),
       isNull(entities.mergedInto),
+      hasCode(entities.entityCode),
     ];
     if (lastExportedAt) {
       entityCountConditions.push(gt(entities.updatedAt, lastExportedAt));
@@ -163,9 +166,10 @@ export async function getPublishChangelog(
 
     const placeCountConditions = [
       authorityScope(places, federationId, memberTenantIds),
-      inArray(descriptions.tenantId, memberTenantIds),
+      inArray(descriptions.tenantId, sql`(${idsOf(memberTenantIds)})`),
       eq(descriptions.isPublished, true),
       isNull(places.mergedInto),
+      hasCode(places.placeCode),
     ];
     if (lastExportedAt) {
       placeCountConditions.push(gt(places.updatedAt, lastExportedAt));
@@ -190,4 +194,4 @@ export async function getPublishChangelog(
   };
 }
 
-// @version v0.9.0
+// @version v0.12.0

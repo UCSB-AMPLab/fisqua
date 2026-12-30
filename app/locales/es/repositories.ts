@@ -9,7 +9,7 @@
  * labels follow ISAAR(CPF)'s phrasing for archival institutions,
  * and the record's fields follow ISDIAH's element names.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 export default {
   title: "Repositorios",
@@ -24,7 +24,7 @@ export default {
   delete_modal_dismiss: "Volver",
   delete_modal_title: "Eliminar repositorio",
   delete_modal_body:
-    "¿Estás seguro de que deseas eliminar {{name}}? Esta acción no se puede deshacer.",
+    "¿Eliminar {{name}}? Esta acción no se puede deshacer.",
   delete_modal_confirm_label: 'Escribe “{{code}}” para confirmar',
   delete_blocked:
     "No se puede eliminar — {{count}} descripciones vinculadas",
@@ -71,6 +71,7 @@ export default {
     "Un texto breve sobre la reproducción de las imágenes digitalizadas. Aparece tal como lo escribas en el sitio publicado.",
   enabled_help:
     "Un repositorio deshabilitado desaparece de los selectores de registros, de las confirmaciones de importación y del índice publicado de repositorios; sus registros existentes se conservan.",
+  delete_has_open_thread: "Este repositorio tiene un hilo de comentarios abierto. Podrás eliminarlo cuando el hilo esté resuelto.",
   last_repository_note:
     "El único repositorio del espacio de trabajo no se puede eliminar: en él se archivan los registros, incluidos los importados.",
   "field.country": "País",
@@ -154,4 +155,4 @@ export default {
   overwrite_cancel: "Cancelar",
 } as const;
 
-// @version v0.9.0
+// @version v0.12.0

@@ -10,13 +10,19 @@
  * tasks is not deleted (tasks are kept, and name their project); the
  * page says so and points to archiving instead.
  *
+ * A standing project of the workspace (authority work, capture QC, the
+ * headings of a subject index) cannot be renamed, archived, restored or
+ * deleted (`standingProjectRefusal`): the page shows its name as text, with the note that says why directly under it, and
+ * has no danger zone; saving its settings keeps the mark that makes it
+ * the standing project.
+ *
  * The settings JSON blob is split into typed helpers in
  * `app/lib/project-settings.ts`; this page still exposes a raw JSON
  * textarea for any future per-project flags not yet modelled at the
  * type level, while `documentSubtypes` owns its own dedicated form
  * and action handler.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { useState } from "react";
 import { requireWorkSystem } from "../lib/tenant";
@@ -57,8 +63,9 @@ export async function loader({ params, context }: Route.LoaderArgs) {
   }
 
   const documentSubtypes = getDocumentSubtypes(project.settings);
+  const { standingMarkOf } = await import("../lib/projects.server");
 
-  return { project, isSuperAdmin: user.isSuperAdmin, documentSubtypes };
+  return { project, isSuperAdmin: user.isSuperAdmin, documentSubtypes, standing: standingMarkOf(project.settings) };
 }
 
 export async function action({ request, params, context }: Route.ActionArgs) {
@@ -92,6 +99,16 @@ export async function action({ request, params, context }: Route.ActionArgs) {
   const formData = await request.formData();
   const intent = formData.get("_action") as string;
 
+  // A standing project of the workspace (authority work, capture QC, headings)
+  // keeps its name and is never archived or deleted; its settings keep
+  // its own mark.
+  const { getProject, standingMarkOf, standingProjectRefusal } = await import("../lib/projects.server");
+  const current = await getProject(db, tenant.id, params.id);
+  if (!current) throw new Response("Not Found", { status: 404 });
+  const standing = standingMarkOf(current.settings);
+  const refused = standingProjectRefusal(current, { intent, name: intent === "updateSettings" ? ((formData.get("name") as string) || "").trim() : undefined });
+  if (refused) return { ok: false, error: refused, _action: intent };
+
   if (intent === "updateSettings") {
     const name = ((formData.get("name") as string) || "").trim();
     const description = ((formData.get("description") as string) || "").trim();
@@ -124,7 +141,7 @@ export async function action({ request, params, context }: Route.ActionArgs) {
         name,
         description: description || null,
         conventions: conventions || null,
-        settings: settings || null,
+        settings: standing ? JSON.stringify({ ...(settings ? JSON.parse(settings) : {}), standing }) : settings || null,
         updatedAt: Date.now(),
       })
       .where(eq(projects.id, params.id));
@@ -223,6 +240,11 @@ export async function action({ request, params, context }: Route.ActionArgs) {
       if (isBatchGuardError(error, "project_has_tasks")) {
         return { ok: false, error: "project_has_tasks", _action: "deleteProject" };
       }
+      // A volume deleted with the project keeps an entry an open record proposal cites.
+      const { ENTRY_CITED } = await import("../lib/entry-citations.server");
+      if (isBatchGuardError(error, ENTRY_CITED)) {
+        return { ok: false, error: "entry_cited", _action: "deleteProject" };
+      }
       throw error;
     }
 
@@ -234,7 +256,7 @@ export async function action({ request, params, context }: Route.ActionArgs) {
 }
 
 export default function ProjectSettings({ loaderData }: Route.ComponentProps) {
-  const { project, isSuperAdmin, documentSubtypes } = loaderData;
+  const { project, isSuperAdmin, documentSubtypes, standing } = loaderData;
   const actionData = useActionData<typeof action>();
   const navigation = useNavigation();
   const { t } = useTranslation(["project", "common"]);
@@ -303,28 +325,38 @@ export default function ProjectSettings({ loaderData }: Route.ComponentProps) {
 
         <Form method="post" className="mt-6 max-w-xl space-y-5">
           <input type="hidden" name="_action" value="updateSettings" />
-          <div>
-            <label
-              htmlFor="name"
-              className="block font-sans text-sm font-medium text-indigo"
-            >
-              {t("project:settings.project_name")}
-            </label>
-            <input
-              type="text"
-              id="name"
-              name="name"
-              required
-              maxLength={200}
-              defaultValue={project.name}
-              className="mt-1 block w-full rounded-lg border border-stone-200 px-3 py-2 font-serif text-base text-stone-700 shadow-sm focus:border-indigo focus:ring-1 focus:ring-indigo focus:outline-none"
-            />
-            {actionData?.errors?.name && (
-              <p className="mt-1 text-sm text-madder-deep">
-                {actionData.errors.name}
-              </p>
-            )}
-          </div>
+          {standing ? (
+            // The standing project keeps its name: shown as text, with why.
+            <div>
+              <p className="block font-sans text-sm font-medium text-indigo">{t("project:settings.project_name")}</p>
+              <input type="hidden" name="name" value={project.name} />
+              <p className="mt-1 font-serif text-base text-stone-700">{project.name}</p>
+              <p className="mt-1.5 font-sans text-sm text-stone-500">{t(standing === "capture" ? "project:settings.standing_note_capture" : standing === "headings" ? "project:settings.standing_note_headings" : "project:settings.standing_note")}</p>
+            </div>
+          ) : (
+            <div>
+              <label
+                htmlFor="name"
+                className="block font-sans text-sm font-medium text-indigo"
+              >
+                {t("project:settings.project_name")}
+              </label>
+              <input
+                type="text"
+                id="name"
+                name="name"
+                required
+                maxLength={200}
+                defaultValue={project.name}
+                className="mt-1 block w-full rounded-lg border border-stone-200 px-3 py-2 font-serif text-base text-stone-700 shadow-sm focus:border-indigo focus:ring-1 focus:ring-indigo focus:outline-none"
+              />
+              {actionData?.errors?.name && (
+                <p className="mt-1 text-sm text-madder-deep">
+                  {actionData.errors.name}
+                </p>
+              )}
+            </div>
+          )}
 
           <div>
             <label
@@ -534,7 +566,8 @@ export default function ProjectSettings({ loaderData }: Route.ComponentProps) {
         </Form>
       </section>
 
-      {/* Danger zone */}
+      {/* Danger zone; the standing project for authority work has none. */}
+      {!standing && (
       <section className="border-t border-stone-200 pt-8">
         <h2 className="font-sans text-2xl font-semibold text-stone-700">
           {t("project:settings.danger_zone")}
@@ -596,6 +629,11 @@ export default function ProjectSettings({ loaderData }: Route.ComponentProps) {
                   {t("project:error.project_has_tasks")}
                 </p>
               )}
+              {actionData?._action === "deleteProject" && "error" in actionData && actionData.error === "entry_cited" && (
+                <p role="alert" className="mt-2 font-sans text-sm text-madder">
+                  {t("project:error.entry_cited_project")}
+                </p>
+              )}
               {showDeleteConfirm && (
                 <div className="mt-3 rounded-md border border-madder bg-madder-tint p-4">
                   <p className="font-sans text-sm text-stone-700">
@@ -636,8 +674,9 @@ export default function ProjectSettings({ loaderData }: Route.ComponentProps) {
           )}
         </div>
       </section>
+      )}
     </div>
   );
 }
 
-// @version v0.10.0
+// @version v0.12.0

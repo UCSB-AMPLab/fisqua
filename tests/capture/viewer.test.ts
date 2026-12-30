@@ -41,8 +41,9 @@
  *
  * Every value here is a test value: no real tenant, volume or person.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
+import { giveQcReview } from "../helpers/qc-review";
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
 import { drizzle } from "drizzle-orm/d1";
@@ -257,23 +258,11 @@ beforeEach(async () => {
     role: "right",
     quarter_turns: 1,
   });
-  await insertRow("capture_qc_reviewers", {
-    tenant_id: t,
-    pipeline_volume_id: mine.id,
-    reviewer_id: reviewer.id,
-    assigned_by: admin.id,
-    assigned_at: T0,
-  });
+  await giveQcReview({ tenantId: t, volumeId: mine.id, userId: reviewer.id, assignedBy: admin.id });
 
   // Another volume, with a delivery and its own reviewer.
   await delivery(t, other.referenceCode, other.id, { records: [{ captuaRecordId: 1, sequence: 1, status: "in_review" }] });
-  await insertRow("capture_qc_reviewers", {
-    tenant_id: t,
-    pipeline_volume_id: other.id,
-    reviewer_id: otherReviewer.id,
-    assigned_by: admin.id,
-    assigned_at: T0,
-  });
+  await giveQcReview({ tenantId: t, volumeId: other.id, userId: otherReviewer.id, assignedBy: admin.id });
 
   // The second tenant's volume, with a delivery.
   await delivery(SECOND_TEST_TENANT_ID, foreign.referenceCode, foreign.id, {
@@ -305,11 +294,13 @@ describe("who may open the viewer", () => {
     expect(await status(load(world.reviewer, world.mine.id))).toBe(200);
   });
 
-  it("lets in a federation staff grant on a volume not assigned to them, able to decide", async () => {
+  it("lets in a federation staff grant on a volume not assigned to them, who decides only while no review holds it", async () => {
     const staff = await createGrantUser("staff", { name: "Test Staff" });
     const data = await load(staff, world.mine.id);
     expect(data.volume.id).toBe(world.mine.id);
-    expect(data.canDecide).toBe(true);
+    // The review given to the reviewer holds the delivery: only its doer decides.
+    expect(data.canDecide).toBe(false);
+    expect((await load(world.reviewer, world.mine.id)).canDecide).toBe(true);
   });
 });
 
@@ -359,6 +350,7 @@ describe("what the viewer reads", () => {
       reason: null,
       side: null,
       note: null,
+      problem: null,
       decidedBy: "Test Reviewer",
       decidedAt: T0 + 10,
       sentAt: null,
@@ -369,7 +361,11 @@ describe("what the viewer reads", () => {
     expect(third.decision).toMatchObject({ decision: "rejected", reason: "other", side: "right", note: "Torn" });
     expect(data.counts).toEqual({ openings: 3, images: 5, approved: 1, rejected: 1, excluded: 0, decided: 2 });
     expect(data.revision).toBe(1);
-    expect(data.canDecide).toBe(true);
+    // A handover under contract 1.1 offers no missing pages or requests, and has none.
+    expect(data.missing).toEqual({ offered: false, why: "contract" });
+    expect(data.requests).toEqual([]);
+    // A review given to the reviewer holds the delivery, so an admin does not decide.
+    expect(data.canDecide).toBe(false);
     expect(data.locked).toBe(false);
     expect(data.tiles).toEqual({ state: "none" });
   });
@@ -671,6 +667,14 @@ describe("the review images", () => {
       expect((await earlierOf())[0]).toEqual([101, null]);
     });
 
+    it("keeps an earlier missing page a missing page, with its side and no reason", async () => {
+      await reviewRun(latest, { status: "review_ready", runStatus: "completed", tokenRevokedAt: NOW - 500 });
+      await env.DB.prepare("UPDATE capture_qc_decisions SET decision = 'missing_page', reason = NULL, side = 'left', problem = 'missing' WHERE delivery_id = ? AND captua_record_id = 101")
+        .bind(latest)
+        .run();
+      expect((await earlierOf())[0][1]).toMatchObject({ decision: { decision: "missing_page", reason: null, side: "left" } });
+    });
+
     it("is not given while that handover's tiles are not ready, or once their purge has started", async () => {
       expect((await earlierOf())[0][1]).toBeNull();
       await reviewRun(latest, { status: "dispatched" });
@@ -687,4 +691,4 @@ describe("the review images", () => {
   }
 });
 
-// @version v0.9.0
+// @version v0.12.0

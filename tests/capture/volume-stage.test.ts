@@ -13,7 +13,7 @@
  *
  * Every value here is a test value.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -62,6 +62,10 @@ const EXPECTED: Record<ScreenState, CaptureStage> = {
   retakes_requested: "retakes_requested",
   approved: "qc_passed",
   processing: "qc_passed",
+  pages_to_check: "qc_passed",
+  process_again: "qc_passed",
+  waiting_sample: "qc_passed",
+  ready: "qc_passed",
   published: "qc_passed",
   failed: "qc_passed",
   refused: "refused",
@@ -152,4 +156,4 @@ describe("readCaptureStages", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.12.0

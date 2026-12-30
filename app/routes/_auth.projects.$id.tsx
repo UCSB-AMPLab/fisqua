@@ -3,7 +3,11 @@
  *
  * This layout is the shared frame for every project-scoped page: the
  * sidebar project selector, the secondary navigation pills (Overview,
- * Volumes, Members, Settings), and the project header. It loads the project
+ * Volumes, Pendientes, Users, General settings), and the project header.
+ * Pendientes, the project's backlog, shows to whoever may assign the
+ * project's work: its Lead, a workspace admin or the cataloguing area's
+ * admin. The loader admits them whether or not they belong to the
+ * project, as Pendientes does; anyone else needs a membership. It loads the project
  * record once and passes it to children through the React Router
  * outlet context.
  *
@@ -14,7 +18,7 @@
  * `tests/lib/work-system-capability.test.ts` fails when a child route
  * is added without its own gate.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 
 import { Outlet, NavLink, Link } from "react-router";
@@ -52,8 +56,16 @@ export async function loader({ params, context }: Route.LoaderArgs) {
     throw new Response("Not Found", { status: 404 });
   }
 
-  // Check membership (admin bypasses the role check, not the tenant scope)
-  await requireProjectRole(db, tenant.id, user.id, params.id, [...PROJECT_ROLES], user.isAdmin);
+  // Whoever may assign the project's work (`mayAssign`: its Lead, a
+  // workspace admin, the cataloguing area's admin) opens the project, as
+  // its Pendientes does; anyone else needs a membership (an admin
+  // bypasses the role check, not the tenant scope).
+  const { loadTaskActor } = await import("../lib/tasks/actor.server");
+  const { mayAssign } = await import("../lib/tasks/policy");
+  const assigner = mayAssign(await loadTaskActor(db, tenant, user), { projectId: params.id, module: "cataloguing" });
+  if (!assigner) {
+    await requireProjectRole(db, tenant.id, user.id, params.id, [...PROJECT_ROLES], user.isAdmin);
+  }
 
   // Get user's specific role for conditional UI
   const membership = await db
@@ -67,12 +79,13 @@ export async function loader({ params, context }: Route.LoaderArgs) {
     )
     .get();
 
-  return { project, user, userRole: membership?.role || null };
+  return { project, user, userRole: membership?.role || null, mayAssign: assigner };
 }
 
 export default function ProjectLayout({ loaderData }: Route.ComponentProps) {
   const { project, user, userRole } = loaderData;
   const isLead = userRole === "lead" || user.isAdmin;
+  const mayAssignWork = loaderData.mayAssign;
   const { t } = useTranslation("project");
 
   const tabClass = ({ isActive }: { isActive: boolean }) =>
@@ -103,9 +116,9 @@ export default function ProjectLayout({ loaderData }: Route.ComponentProps) {
             {t("tab.volumes")}
           </NavLink>
         )}
-        {isLead && (
-          <NavLink to={`/projects/${project.id}/assignments`} className={tabClass}>
-            {t("tab.assignments")}
+        {mayAssignWork && (
+          <NavLink to={`/projects/${project.id}/pendientes`} className={tabClass}>
+            {t("tab.backlog")}
           </NavLink>
         )}
         {isLead && (
@@ -124,3 +137,5 @@ export default function ProjectLayout({ loaderData }: Route.ComponentProps) {
     </div>
   );
 }
+
+// @version v0.12.0

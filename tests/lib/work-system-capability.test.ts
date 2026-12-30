@@ -21,7 +21,7 @@
  *
  * Every value here is a test value.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -43,6 +43,10 @@ import { makeTenantContext, makeUserContext } from "../helpers/context";
 import routeConfig from "../../app/routes";
 import { hasCapability, PLATFORM_TENANT_ID } from "../../app/lib/tenant";
 import { diffCapabilities, normalizeCapabilities } from "../../app/lib/operator-actions.server";
+import { createTestDescription } from "../helpers/descriptions";
+import { createTestRepository } from "../helpers/repositories";
+import { createTestEntity } from "../helpers/entities";
+import { createTestPlace } from "../helpers/places";
 import { backfillProjectVolumes } from "../helpers/project-volumes";
 
 /**
@@ -54,13 +58,13 @@ import { backfillProjectVolumes } from "../helpers/project-volumes";
  * The list is fixed here, not read from the source, so a gate removed
  * from a handler fails the test instead of dropping the handler out of
  * it.
+ * The Create descriptions page is not on it: without a task it opens
+ * only while the work system is off (its own suite pins both ways).
  */
 const GATED: readonly (readonly [string, "loader" | "action", Record<string, string>?])[] = [
   ["_auth.admin.cataloguing._index.tsx", "loader"],
   ["_auth.admin.cataloguing.projects.tsx", "loader"],
   ["_auth.admin.cataloguing.projects.tsx", "action"],
-  ["_auth.admin.cataloguing.promote.tsx", "loader"],
-  ["_auth.admin.cataloguing.promote.tsx", "action"],
   ["_auth.admin.cataloguing.team.tsx", "loader"],
   ["_auth.admin.cataloguing.team.tsx", "action"],
   ["_auth.admin.cataloguing.tsx", "loader"],
@@ -68,13 +72,12 @@ const GATED: readonly (readonly [string, "loader" | "action", Record<string, str
   ["_auth.description.$projectId.$entryId.tsx", "loader"],
   ["_auth.projects.$id._index.tsx", "loader"],
   ["_auth.projects.$id.assignments.description.$volumeId.tsx", "loader"],
-  ["_auth.projects.$id.assignments.description.$volumeId.tsx", "action"],
   ["_auth.projects.$id.assignments.tsx", "loader"],
-  ["_auth.projects.$id.assignments.tsx", "action"],
+  ["_auth.projects.$id.pendientes.tsx", "loader"],
+  ["_auth.projects.$id.pendientes.tsx", "action"],
   ["_auth.projects.$id.members.tsx", "loader"],
   ["_auth.projects.$id.members.tsx", "action"],
   ["_auth.projects.$id.overview.tsx", "loader"],
-  ["_auth.projects.$id.overview.tsx", "action"],
   ["_auth.projects.$id.settings.tsx", "loader"],
   ["_auth.projects.$id.settings.tsx", "action"],
   ["_auth.projects.$id.tsx", "loader"],
@@ -85,6 +88,19 @@ const GATED: readonly (readonly [string, "loader" | "action", Record<string, str
   ["_auth.projects.new.tsx", "loader"],
   ["_auth.projects.new.tsx", "action"],
   ["_auth.proyectos.tsx", "loader"],
+  ["_auth.tablero.tsx", "loader"],
+  ["_auth.volumenes.tsx", "loader"],
+  ["_auth.comentarios.tsx", "loader"],
+  ["_auth.admin.descriptions.$id.comments.tsx", "loader"],
+  ["_auth.admin.descriptions.$id.comments.tsx", "action"],
+  ["_auth.admin.repositories.$id.comments.tsx", "loader"],
+  ["_auth.admin.repositories.$id.comments.tsx", "action"],
+  ["_auth.admin.entities.$id.comments.tsx", "loader"],
+  ["_auth.admin.entities.$id.comments.tsx", "action"],
+  ["_auth.admin.places.$id.comments.tsx", "loader"],
+  ["_auth.admin.places.$id.comments.tsx", "action"],
+  ["_auth.por-revisar.tsx", "loader"],
+  ["_auth.mi-trabajo.tsx", "loader"],
   ["_auth.users.$userId.activity.tsx", "loader"],
   ["_auth.viewer.$projectId.$volumeId.tsx", "loader"],
   ["api.comments.$id.resolve.tsx", "action"],
@@ -98,10 +114,8 @@ const GATED: readonly (readonly [string, "loader" | "action", Record<string, str
   ["api.resegmentation.tsx", "loader"],
   ["api.resegmentation.tsx", "action"],
   ["api.workflow.tsx", "action"],
-  // The user page's project-membership intents.
-  ["_auth.admin.users.$id.tsx", "action", { _action: "assignToProject" }],
-  ["_auth.admin.users.$id.tsx", "action", { _action: "changeRole" }],
-  ["_auth.admin.users.$id.tsx", "action", { _action: "removeFromProject" }],
+  // The user page's standing intent.
+  ["_auth.admin.users.$id.tsx", "action", { _action: "setStanding", standing: "reviewer", standingShown: "unset" }],
 ];
 
 type RouteFn = (args: { request: Request; params: Record<string, string>; context: unknown }) => unknown;
@@ -156,7 +170,7 @@ async function seedWorld(): Promise<World> {
   const membershipId = crypto.randomUUID();
   await run("INSERT INTO projects (id, tenant_id, name, created_by, created_at, updated_at) VALUES (?, ?, 'Proyecto', ?, 1, 1)", projectId, DEFAULT_TEST_TENANT_ID, adminId);
   await run("INSERT INTO project_members (id, project_id, user_id, role, created_at) VALUES (?, ?, ?, 'lead', 1)", crypto.randomUUID(), projectId, adminId);
-  await run("INSERT INTO project_members (id, project_id, user_id, role, created_at) VALUES (?, ?, ?, 'cataloguer', 1)", membershipId, projectId, targetId);
+  await run("INSERT INTO project_members (id, project_id, user_id, role, created_at) VALUES (?, ?, ?, 'member', 1)", membershipId, projectId, targetId);
   await run(
     "INSERT INTO volumes (id, tenant_id, project_id, name, reference_code, manifest_url, page_count, status, assigned_to, created_at, updated_at) VALUES (?, ?, ?, 'Tomo 1', 'co-test-gates-1', 'https://example.test/m.json', 2, 'segmented', ?, 1, 1)",
     volumeId,
@@ -174,6 +188,13 @@ async function seedWorld(): Promise<World> {
     volumeId,
     adminId,
   );
+  // A comment, under the project's id, for the handlers at `/api/comments/:id`.
+  await run("INSERT INTO comments (id, tenant_id, volume_id, entry_id, author_id, text, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'x', 1, 1)", projectId, DEFAULT_TEST_TENANT_ID, volumeId, entryId, adminId);
+  // One record of each type, under the project's id, for the pages at `/admin/<type>/:id`.
+  const repository = await createTestRepository({ id: projectId });
+  await createTestDescription({ id: projectId, repositoryId: repository.id });
+  await createTestEntity({ id: projectId });
+  await createTestPlace({ id: projectId });
   // Hold the volume in its project, as migration 0139's backfill does.
   await backfillProjectVolumes();
   return { adminId, targetId, projectId, volumeId, entryId, membershipId };
@@ -183,7 +204,7 @@ async function contextFor(w: World, workSystem: boolean): Promise<RouterContextP
   const ctx = new RouterContextProvider();
   ctx.set(
     userContext,
-    makeUserContext({ id: w.adminId, tenantId: DEFAULT_TEST_TENANT_ID, isAdmin: true, isSuperAdmin: true, isCollabAdmin: true, isUserManager: true, isCataloguer: true }),
+    makeUserContext({ id: w.adminId, tenantId: DEFAULT_TEST_TENANT_ID, isAdmin: true, isSuperAdmin: true, isCollabAdmin: true, isUserManager: true, standing: "cataloguer" }),
   );
   ctx.set(tenantContext, makeTenantContext({ id: DEFAULT_TEST_TENANT_ID, workSystemEnabled: workSystem }));
   ctx.set(impersonationContext, null);
@@ -369,4 +390,4 @@ describe("the volunteers switch", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.12.0

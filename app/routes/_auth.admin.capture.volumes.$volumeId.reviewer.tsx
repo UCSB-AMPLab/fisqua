@@ -1,18 +1,18 @@
 /**
  * Capture QC — Assign the Reviewer
  *
- * This action-only resource route assigns, reassigns or clears the
- * capture QC reviewer of one pipeline volume that came from a Captua
- * delivery. It has no page of its own; the Capture QC queue posts to
- * it. The auth layout has already resolved the session, the tenant and
- * the user, so the route hands the request to `assignReviewerAction`,
- * which lets through only the tenant's digitization admins and the federation's
- * stewards (anyone else gets a bare 403), reads `{ "reviewerId": ... }`
- * (null clears it) and answers with the reviewer now assigned, or with
- * a refusal code. A tenant without the digitization capability gets a
- * bare 404 first. GET answers 405.
+ * This action-only resource route assigns, reassigns or releases the
+ * capture QC review (the `capture.qc` task) of one pipeline volume's
+ * current delivery. It has no page of its own; the Capture QC queue
+ * posts to it. The route hands the request to `assignQcReviewAction`
+ * (`qc-tasks.server.ts`), which lets through only those who work in
+ * capture (anyone else gets a bare 403), reads `{ "reviewerId": ... }`
+ * (null releases the review to the backlog), files the review given to
+ * the person when the delivery has none, and answers with the person
+ * now holding it, or with a refusal code. A tenant without the
+ * digitization capability gets a bare 404 first. GET answers 405.
  *
- * @version@version v0.8.0
+ * @version v0.12.0
  */
 import type { Route } from "./+types/_auth.admin.capture.volumes.$volumeId.reviewer";
 import { tenantContext, userContext } from "../context";
@@ -27,18 +27,12 @@ export async function action({ request, context, params }: Route.ActionArgs) {
   requireCapability(tenant, "digitization");
   const user = context.get(userContext);
   const { drizzle } = await import("drizzle-orm/d1");
-  const { assignReviewerAction } = await import("~/lib/capture/qc.server");
-  return assignReviewerAction(
-    { db: drizzle(context.cloudflare.env.DB), now: () => Date.now(), newId: () => crypto.randomUUID() },
-    request,
-    params.volumeId,
-    tenant,
-    user,
-  );
+  const { assignQcReviewAction } = await import("~/lib/capture/qc-tasks.server");
+  return assignQcReviewAction(drizzle(context.cloudflare.env.DB), request, params.volumeId, tenant, user, Date.now());
 }
 
 export async function loader() {
   return new Response(null, { status: 405, headers: { Allow: "POST" } });
 }
 
-// @version@version v0.8.0
+// @version v0.12.0

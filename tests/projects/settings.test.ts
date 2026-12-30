@@ -16,7 +16,7 @@
  * applied selectively across the app; this file pins the 403
  * choice for the project-internal surface.
  *
- * @version v0.3.0
+ * @version v0.12.0
  */
 import {
   describe,
@@ -193,7 +193,7 @@ describe("project settings", () => {
         id: "pm-s5",
         projectId: "proj-s5",
         userId: user.id,
-        role: "cataloguer",
+        role: "member",
         createdAt: now,
       });
 
@@ -207,3 +207,5 @@ describe("project settings", () => {
     });
   });
 });
+
+// @version v0.12.0

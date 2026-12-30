@@ -20,7 +20,7 @@
  * work-system capability itself: the layout's check runs in its
  * loader, which does not guard a POST to this route.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 
 import { useState } from "react";
@@ -42,11 +42,15 @@ import {
 } from "~/components/admin/save-feedback";
 import type { Route } from "./+types/_auth.admin.cataloguing.projects";
 import { pageMeta, heading } from "../lib/page-title";
+import { PeoplePill } from "~/components/people/people-pill";
+import { PersonName } from "~/components/people/person-name";
+import type { Pronouns } from "~/lib/people";
 
 interface ProjectMember {
   userId: string;
   name: string | null;
   email: string;
+  pronouns: Pronouns | null;
   role: string;
 }
 
@@ -63,12 +67,6 @@ interface ProjectDetail {
   members: ProjectMember[];
   statusCounts: Record<string, number>;
 }
-
-const ROLE_BADGE_COLORS: Record<string, string> = {
-  lead: "bg-verdigris-tint text-verdigris",
-  cataloguer: "bg-indigo-tint text-indigo",
-  reviewer: "bg-verdigris-tint text-verdigris",
-};
 
 const STATUS_BADGE_COLORS: Record<string, string> = {
   unstarted: "bg-stone-100 text-stone-600",
@@ -136,6 +134,7 @@ export async function loader({ request, context }: Route.LoaderArgs) {
           role: projectMembers.role,
           userName: users.name,
           userEmail: users.email,
+          userPronouns: users.pronouns,
         })
         .from(projectMembers)
         .innerJoin(users, eq(projectMembers.userId, users.id))
@@ -151,6 +150,7 @@ export async function loader({ request, context }: Route.LoaderArgs) {
         userId: m.userId,
         name: m.userName,
         email: m.userEmail,
+        pronouns: m.userPronouns ?? null,
         role: m.role,
       }));
 
@@ -379,13 +379,9 @@ function ProjectRow({ project }: { project: ProjectDetail }) {
                     className="inline-flex items-center gap-1.5 rounded-full bg-white px-2.5 py-1 ring-1 ring-stone-200"
                   >
                     <span className="font-sans text-xs text-stone-700">
-                      {member.name || member.email}
+                      <PersonName name={member.name} email={member.email} pronouns={member.pronouns} />
                     </span>
-                    <span
-                      className={`rounded-full px-1.5 py-0.5 font-sans text-10 font-semibold ${ROLE_BADGE_COLORS[member.role] || "bg-stone-100 text-stone-600"}`}
-                    >
-                      {t(`workflow:role.${member.role}`)}
-                    </span>
+                    {member.role === "lead" && <PeoplePill kind="lead" pronouns={member.pronouns} size="house" />}
                   </span>
                 ))}
               </div>
@@ -496,4 +492,4 @@ export default function AdminCataloguingProjects({
   );
 }
 
-// @version v0.10.0
+// @version v0.12.0

@@ -1,18 +1,22 @@
 /**
  * Imports Admin — stewardship run list
  *
- * This page lists the tenant's import runs (imports spec §5; stewardship
+ * This page lists the workspace's runs (imports spec §5; stewardship
  * record spec §5 stage 1): message, kind, status, author, counts, and
  * created date, newest first. Rows whose status is still `pending` or
  * `running` refresh on an interval — the same live-progress affordance the
  * publish-run surface uses — so an operator watching a commit sees it
  * advance without a manual reload.
  *
- * The loader gates on the admin role and the `imports` capability and reads
- * runs tenant-scoped: `stewardship_runs` carries a first-class `tenant_id`,
- * so one tenant can never see another's runs.
+ * The list has the imports and their reverts for whoever works in the
+ * imports area, and the runs that apply an approved ruling, with their
+ * reverts, for whoever works in the area of its query (`mayOpenRun`);
+ * each person is given only the runs they open. Someone outside imports, or
+ * in a workspace without it, is refused while there is none for them. The reads are tenant-scoped:
+ * `stewardship_runs` carries a first-class `tenant_id`, so one tenant can
+ * never see another's runs.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
 import { useEffect } from "react";
@@ -38,14 +42,19 @@ export async function loader({ context }: Route.LoaderArgs) {
   const { drizzle } = await import("drizzle-orm/d1");
   const { listRuns } = await import("~/lib/import/runs.server");
 
-  const user = context.get(userContext);
-  requireAreaWork(user, "imports");
-  const tenant = context.get(tenantContext);
-  requireCapability(tenant, "imports");
+  const { mayOpenRun } = await import("~/lib/import/ruling-runs.server");
 
+  const user = context.get(userContext);
+  const tenant = context.get(tenantContext);
+  const opensImports = mayOpenRun(user, tenant, null);
   const db = drizzle(context.cloudflare.env.DB);
-  const runs = await listRuns(db, tenant.id);
-  return { runs };
+  const opensRulings = mayOpenRun(user, tenant, "records.name-form") || mayOpenRun(user, tenant, "authorities.name-form");
+  const runs = opensImports || opensRulings ? (await listRuns(db, tenant.id)).filter((r) => mayOpenRun(user, tenant, r.taskKind)) : [];
+  if (!opensImports && runs.length === 0) {
+    requireAreaWork(user, "imports");
+    requireCapability(tenant, "imports");
+  }
+  return { runs, opensImports };
 }
 
 /**
@@ -65,7 +74,7 @@ function parseCounts(json: string | null): Record<string, number> | null {
 export default function ImportRunsPage({ loaderData }: Route.ComponentProps) {
   const { t } = useTranslation("imports");
   const { formatIsoDateTime } = useFormatters();
-  const { runs } = loaderData;
+  const { runs, opensImports } = loaderData;
   const revalidator = useRevalidator();
 
   // Live refresh while any run is still in flight (the publish-run pattern).
@@ -78,11 +87,13 @@ export default function ImportRunsPage({ loaderData }: Route.ComponentProps) {
 
   return (
     <div className="mx-auto max-w-5xl px-8 py-12">
-      <nav aria-label={t("nav.breadcrumb")} className="mb-4 text-sm">
-        <Link to="/admin/imports" className="text-stone-500 hover:text-stone-700">
-          {t("nav.back")}
-        </Link>
-      </nav>
+      {opensImports && (
+        <nav aria-label={t("nav.breadcrumb")} className="mb-4 text-sm">
+          <Link to="/admin/imports" className="text-stone-500 hover:text-stone-700">
+            {t("nav.back")}
+          </Link>
+        </nav>
+      )}
 
       <div className="flex items-center gap-2">
         <h1 className="font-serif text-2xl font-semibold text-stone-700">{t("runs.heading")}</h1>
@@ -138,9 +149,17 @@ export default function ImportRunsPage({ loaderData }: Route.ComponentProps) {
                               kept:
                                 (counts.skippedEdited ?? 0) +
                                 (counts.skippedForeignChildren ?? 0) +
-                                (counts.skippedConflict ?? 0),
+                                (counts.skippedOpenThread ?? 0) +
+                                (counts.skippedOpenQuery ?? 0) +
+                                (counts.skippedPreservationObject ?? 0) +
+                                (counts.skippedConflict ?? 0) +
+                                (counts.skippedGone ?? 0) +
+                                (counts.skippedShared ?? 0) +
+                                (counts.skippedNoRoom ?? 0),
                             })
-                          : t("runs.countsSummary", {
+                          : run.kind === "bulk"
+                            ? t("runs.bulkCountsSummary", { changed: counts.changed ?? 0, done: counts.done ?? 0, left: counts.left ?? 0 })
+                            : t("runs.countsSummary", {
                               created: counts.created ?? 0,
                               updated: counts.updated ?? 0,
                               unchanged: counts.unchanged ?? 0,
@@ -162,4 +181,4 @@ export default function ImportRunsPage({ loaderData }: Route.ComponentProps) {
   );
 }
 
-/* @version v0.9.0 */
+/* @version v0.12.0 */

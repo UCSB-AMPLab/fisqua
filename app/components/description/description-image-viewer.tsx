@@ -3,8 +3,8 @@
  *
  * This component is the image pane that sits beside the description
  * form in the per-entry description editor. It renders only the IIIF
- * pages that belong to the current entry — derived from the entry's
- * `startPage` / `endPage` range — so the cataloguer is never asked to
+ * pages that belong to the current entry — from the entry's
+ * first page to the last one it reaches — so the cataloguer is never asked to
  * scroll past pages from neighbouring entries while they describe.
  * The viewer carries its own zoom controls (a pair of zoom-in / zoom-out
  * buttons plus a fit-to-width affordance) but no panning UI; the
@@ -18,7 +18,7 @@
  * focused on getting the right pages in front of the cataloguer at the
  * right scale.
  *
- * @version v0.4.2
+ * @version v0.12.0
  */
 
 import { useState, useRef, useEffect, useCallback } from "react";
@@ -35,7 +35,8 @@ type Page = {
 type DescriptionImageViewerProps = {
   pages: Page[];
   currentEntryStartPage: number;
-  currentEntryEndPage: number | null;
+  /** The last page the entry reaches (`lib/pages/entry-ends.ts`), which its row may leave out. */
+  currentEntryLastPage: number;
   manifestUrl?: string;
   // Plumbed from the description editor route so a per-page flag UI
   // can hook the existing QC flag dialog. The component does not yet
@@ -109,7 +110,7 @@ function MaximizeIcon() {
 export function DescriptionImageViewer({
   pages,
   currentEntryStartPage,
-  currentEntryEndPage,
+  currentEntryLastPage,
   onFlagPage: _onFlagPage,
 }: DescriptionImageViewerProps) {
   const { t } = useTranslation("description");
@@ -118,13 +119,11 @@ export function DescriptionImageViewer({
   const panelRef = useRef<HTMLDivElement>(null);
   const firstCurrentRef = useRef<HTMLDivElement>(null);
 
-  const effectiveEndPage = currentEntryEndPage ?? currentEntryStartPage;
-
   const isCurrentPage = useCallback(
     (position: number) => {
-      return position >= currentEntryStartPage && position <= effectiveEndPage;
+      return position >= currentEntryStartPage && position <= currentEntryLastPage;
     },
-    [currentEntryStartPage, effectiveEndPage]
+    [currentEntryStartPage, currentEntryLastPage]
   );
 
   // Auto-scroll to first page of current entry on mount
@@ -206,3 +205,5 @@ export function DescriptionImageViewer({
     </div>
   );
 }
+
+// @version v0.12.0

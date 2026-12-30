@@ -57,10 +57,10 @@
  * the revert would then keep it as edited. The incremental publish's
  * fingerprint covers the descriptions those two leave unmoved.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
-import { sql } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import { descriptions } from "../../db/schema";
 import { nextVersionSql } from "../record-version.server";
@@ -162,38 +162,23 @@ export function formerCodesFor(
 }
 
 /**
- * The statement that moves the version (`nextVersionSql`) of every
- * description in `tenantId`'s federation whose `legacy_ids` record one
- * of `codes` under `FORMER_REFERENCE_PROVIDER`, as `legacyIdsOf` reads
- * them: entries of a JSON array whose provider is that one and whose id
- * is a non-empty string or a number, compared as text. A `legacy_ids`
+ * The condition that a description's `legacy_ids` record, under
+ * `FORMER_REFERENCE_PROVIDER`, a code for which `is` holds, as
+ * `legacyIdsOf` reads them: entries of a JSON array whose provider is
+ * that one and whose id is a non-empty string or a number, compared as
+ * text. A `legacy_ids`
  * that is not JSON, or not an array, records nothing, and an entry that
  * is not an object is skipped. Every JSON function is reached only
  * through a `CASE` that has already checked its input (`json_valid`,
  * then the array type, then json_each's own `type` of the entry), since
  * SQLite does not order the terms of an `AND`: no content of
- * `legacy_ids` can make the statement, and the write it follows, fail.
- * Null when `codes` is empty.
- *
- * The `LIKE` term only skips rows whose text cannot hold the provider;
- * the match itself is the `json_each` test. The codes go as one JSON
- * parameter.
+ * `legacy_ids` can make a statement fail. The `LIKE` term only skips
+ * rows whose text cannot hold the provider; the match itself is the
+ * `json_each` test.
  */
-export function formerCodeHoldersFollow(
-  db: DrizzleD1Database<any>,
-  tenantId: string,
-  codes: readonly string[],
-  now: number = Date.now()
-) {
-  const wanted = [...new Set(codes.filter((c) => c !== ""))];
-  if (wanted.length === 0) return null;
+export function recordsFormerCode(is: (code: SQL) => SQL): SQL {
   const ids = descriptions.legacyIds;
-  return db
-    .update(descriptions)
-    .set({ updatedAt: nextVersionSql(descriptions.updatedAt, now) })
-    .where(
-      sql`${descriptions.tenantId} IN (SELECT m.id FROM tenants m WHERE m.federation_id = (SELECT t.federation_id FROM tenants t WHERE t.id = ${tenantId}))
-        AND ${ids} LIKE ${"%" + FORMER_REFERENCE_PROVIDER + "%"}
+  return sql`(${ids} LIKE ${"%" + FORMER_REFERENCE_PROVIDER + "%"}
         AND EXISTS (
           SELECT 1 FROM json_each(
             CASE WHEN json_valid(${ids}) THEN
@@ -204,10 +189,32 @@ export function formerCodeHoldersFollow(
               json_extract(e.value, '$.provider') = ${FORMER_REFERENCE_PROVIDER}
               AND json_type(e.value, '$.id') IN ('text', 'integer', 'real')
               AND json_extract(e.value, '$.id') <> ''
-              AND CAST(json_extract(e.value, '$.id') AS TEXT) IN (SELECT value FROM json_each(${JSON.stringify(wanted)}))
+              AND ${is(sql`CAST(json_extract(e.value, '$.id') AS TEXT)`)}
             ELSE 0 END
-        )`
+        ))`;
+}
+
+/**
+ * The statement that moves the version (`nextVersionSql`) of every
+ * description in `tenantId`'s federation that records one of `codes` as
+ * a former code (`recordsFormerCode`). Null when `codes` is empty. The
+ * codes go as one JSON parameter.
+ */
+export function formerCodeHoldersFollow(
+  db: DrizzleD1Database<any>,
+  tenantId: string,
+  codes: readonly string[],
+  now: number = Date.now()
+) {
+  const wanted = [...new Set(codes.filter((c) => c !== ""))];
+  if (wanted.length === 0) return null;
+  return db
+    .update(descriptions)
+    .set({ updatedAt: nextVersionSql(descriptions.updatedAt, now) })
+    .where(
+      sql`${descriptions.tenantId} IN (SELECT m.id FROM tenants m WHERE m.federation_id = (SELECT t.federation_id FROM tenants t WHERE t.id = ${tenantId}))
+        AND ${recordsFormerCode((code) => sql`${code} IN (SELECT value FROM json_each(${JSON.stringify(wanted)}))`)}`
     );
 }
 
-// @version v0.9.0
+// @version v0.12.0

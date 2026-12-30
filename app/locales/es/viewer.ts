@@ -25,7 +25,7 @@
  * descripción para que el catalogador vea el mismo diálogo en los
  * dos editores. Forma tú (sin voseo).
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 export default {
   toolbar: {
@@ -60,6 +60,11 @@ export default {
       "Tienes cambios sin guardar. Si sales de esta página ahora, vas a perder cualquier trabajo que no se haya guardado todavía.",
     unsaved_dialog_stay: "Seguir en la página",
     unsaved_dialog_leave: "Salir de todas formas",
+    pages_changed:
+      "Las páginas de este volumen se actualizaron después de que lo abriste, así que tus últimos cambios no se guardaron. Vuelve a cargar el volumen y hazlos de nuevo.",
+    pages_changed_reload: "Volver a cargar",
+    entry_cited:
+      "Este cambio de límites eliminaría una entrada citada en una propuesta de registro ({{names}}), así que no se guardó nada. Deshaz el cambio o espera a que la administración de la federación resuelva la propuesta.",
   },
   move_tool: {
     not_author: "Solo puedes mover tus propias anotaciones.",
@@ -103,8 +108,7 @@ export default {
     },
     comments_label: "Comentarios",
     has_comments: "Tiene comentarios",
-    reviewer_comment_label: "Comentario del revisor:",
-    accepting: "Aceptando...",
+    reviewer_comment_label: "Comentario de la revisión:",
     // Etiquetas de las tarjetas de comentario
     // en el esquema y copia de advertencia al eliminar una entrada.
     comment_kind_annotation: "Anotación",
@@ -150,4 +154,4 @@ export default {
   },
 } as const;
 
-/* @version v0.11.0 */
+/* @version v0.12.0 */

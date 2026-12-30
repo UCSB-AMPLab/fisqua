@@ -18,14 +18,22 @@
  * its federation keeps authorities private, NULL when it shares them,
  * with the same setting deciding whether a steward is required.
  *
- * The place is written through `composePlaceCreate`, in one batch with
- * its `create` row of the journal, stamped with the person saving.
+ * The place is written through `composePlaceCreateWithLink`, in one
+ * batch with its `create` row of the journal, stamped with the person
+ * saving, and its link to the cited description. Every new place meets
+ * the minimum (`authority-minimum.ts`): a type, a cited description
+ * chosen by its reference code with the name as written and the role,
+ * and coordinates with a precision picked on the map (a pin fixed at
+ * the centre, a search bar, a radius of uncertainty) or typed; or, by
+ * exception, coordinates marked unknown and where the place is in
+ * words.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 
 import { useState } from "react";
-import { Form, useActionData, redirect, Link } from "react-router";
+import type { BatchItem } from "drizzle-orm/batch";
+import { Form, useActionData, useLoaderData, redirect, Link } from "react-router";
 import { useTranslation } from "react-i18next";
 import { ChevronRight } from "lucide-react";
 import { tenantContext, userContext } from "../context";
@@ -33,7 +41,8 @@ import { requireCapability } from "../lib/tenant";
 import { CollapsibleSection } from "~/components/admin/collapsible-section";
 import { NameVariantInput } from "~/components/forms/name-variant-input";
 import { LodLinkField } from "~/components/forms/lod-link-field";
-import { CoordinateInput } from "~/components/forms/coordinate-input";
+import { PlaceLocationPicker } from "~/components/authorities/place-location-picker";
+import { CitedDescriptionFields } from "~/components/authorities/cited-description-fields";
 import { PLACE_TYPES } from "~/lib/validation/enums";
 import type { Route } from "./+types/_auth.admin.places.new";
 import { pageMeta, heading } from "../lib/page-title";
@@ -56,7 +65,10 @@ export async function loader({ context }: Route.LoaderArgs) {
   requireAreaWork(user, "authorities");
   const tenant = context.get(tenantContext);
   requireCapability(tenant, "authorities");
-  return {};
+  const { drizzle } = await import("drizzle-orm/d1");
+  const { readRolePickers } = await import("~/lib/vocabulary.server");
+  const pickers = await readRolePickers(drizzle(context.cloudflare.env.DB), tenant.federationId, context);
+  return { roleOptions: pickers.placeOptions, maptilerKey: context.cloudflare.env.MAPTILER_KEY ?? null };
 }
 
 // ---------------------------------------------------------------------------
@@ -106,11 +118,15 @@ export async function action({ request, context }: Route.ActionArgs) {
   const coordinatePrecision =
     (formData.get("coordinatePrecision") as string)?.trim() || undefined;
 
-  // Parse coordinates
+  // Parse coordinates, the radius of uncertainty and the written location
   const latStr = (formData.get("latitude") as string)?.trim();
   const lngStr = (formData.get("longitude") as string)?.trim();
   const latitude = latStr ? parseFloat(latStr) : null;
   const longitude = lngStr ? parseFloat(lngStr) : null;
+  const radiusStr = (formData.get("uncertaintyM") as string)?.trim();
+  const uncertaintyM = radiusStr && !isNaN(parseFloat(radiusStr)) ? parseFloat(radiusStr) : null;
+  const coordinatesUnknown = formData.get("coordinatesUnknown") === "1";
+  const locationText = (formData.get("locationText") as string)?.trim() || null;
 
   // LOD identifiers
   const tgnId =
@@ -126,15 +142,17 @@ export async function action({ request, context }: Route.ActionArgs) {
   // resolved: the federation's prefix for a shared mint, the minting
   // tenant's for an owned one. It is never re-derived later — ownership
   // is transferable, a published code is not.
-  const { resolveAuthorityCodePrefix } = await import("~/lib/codes.server");
+  const { noPrefixAsNull, resolveAuthorityCodePrefix } = await import("~/lib/codes.server");
+  const prefix = await resolveAuthorityCodePrefix(
+    db,
+    "place",
+    tenant.federationId,
+    ownerTenantId
+  ).catch(noPrefixAsNull);
+  if (prefix === null) return { ok: false as const, error: "no_code_prefix" };
   const placeCode = await generateUniqueCode(
     db,
-    await resolveAuthorityCodePrefix(
-      db,
-      "place",
-      tenant.federationId,
-      ownerTenantId
-    ),
+    prefix,
     places,
     places.placeCode
   );
@@ -152,12 +170,47 @@ export async function action({ request, context }: Route.ActionArgs) {
     tgnId: tgnId || null,
     hgisId: hgisId || null,
     whgId: whgId || null,
+    uncertaintyM,
+    locationText: coordinatesUnknown ? locationText : null,
   });
 
-  if (!parsed.success) {
+  // The minimum for a new record (authority-minimum.ts): a type, a cited
+  // description with the name as written and the role, and coordinates
+  // with a precision, or, marked unknown, where the place is in words.
+  const { placeMinimum, minimumErrors } = await import("~/lib/authority-minimum");
+  const { citedFromForm } = await import("~/lib/authority-create-form.server");
+  const { cited } = await citedFromForm(db, tenant.id, formData);
+  let variants: string[] = [];
+  try {
+    variants = JSON.parse(nameVariantsRaw || "[]");
+  } catch {
+    variants = [];
+  }
+  const minimum = placeMinimum.safeParse({
+    type: "place",
+    name: label ?? "",
+    placeType,
+    variants,
+    coordinatesUnknown,
+    latitude: latitude != null && !isNaN(latitude) ? latitude : null,
+    longitude: longitude != null && !isNaN(longitude) ? longitude : null,
+    precision: coordinatePrecision ?? null,
+    uncertaintyM,
+    locationText,
+    cited,
+  });
+  const minimumFieldErrors: Record<string, string[]> = {};
+  if (!minimum.success) {
+    const formName: Record<string, string> = { name: "label", precision: "coordinatePrecision" };
+    for (const [key, messages] of Object.entries(minimumErrors(minimum.error))) {
+      minimumFieldErrors[formName[key] ?? key] = messages;
+    }
+  }
+
+  if (!parsed.success || !minimum.success) {
     return {
       ok: false as const,
-      errors: parsed.error.flatten().fieldErrors,
+      errors: { ...minimumFieldErrors, ...(parsed.success ? {} : parsed.error.flatten().fieldErrors) } as Record<string, string[] | undefined>,
     };
   }
 
@@ -165,8 +218,8 @@ export async function action({ request, context }: Route.ActionArgs) {
   const now = Date.now();
 
   try {
-    const { composePlaceCreate } = await import("~/lib/authority-create.server");
-    await db.batch(composePlaceCreate(db, {
+    const { composePlaceCreateWithLink } = await import("~/lib/authority-create.server");
+    await db.batch(composePlaceCreateWithLink(db, { values: {
       federationId: tenant.federationId,
       tenantId: ownerTenantId,
       id,
@@ -178,10 +231,17 @@ export async function action({ request, context }: Route.ActionArgs) {
       tgnId: parsed.data.tgnId ?? null,
       hgisId: parsed.data.hgisId ?? null,
       whgId: parsed.data.whgId ?? null,
+      uncertaintyM: parsed.data.uncertaintyM ?? null,
+      locationText: parsed.data.locationText ?? null,
       mergedInto: null,
       createdAt: now,
       updatedAt: now,
-    }, { userId: user.id, now }));
+    },
+      federationId: tenant.federationId,
+      cited: minimum.data.cited,
+      citedDates: null,
+      journal: { userId: user.id, now },
+    }) as unknown as [BatchItem<"sqlite">, ...BatchItem<"sqlite">[]]);
   } catch (e) {
     if (String(e).includes("UNIQUE constraint failed")) {
       return { ok: false as const, error: "duplicate_code" };
@@ -197,8 +257,9 @@ export async function action({ request, context }: Route.ActionArgs) {
 // ---------------------------------------------------------------------------
 
 export default function NewPlacePage() {
+  const { roleOptions, maptilerKey } = useLoaderData<typeof loader>();
   const actionData = useActionData<typeof action>();
-  const { t } = useTranslation("places");
+  const { t } = useTranslation(["places", "authorities"]);
 
   const errors =
     actionData && "errors" in actionData ? actionData.errors : undefined;
@@ -207,9 +268,6 @@ export default function NewPlacePage() {
 
   // Controlled state for complex fields
   const [nameVariants, setNameVariants] = useState<string[]>([]);
-  const [latitude, setLatitude] = useState<number | null>(null);
-  const [longitude, setLongitude] = useState<number | null>(null);
-  const [precision, setPrecision] = useState("approximate");
   const [tgnId, setTgnId] = useState("");
   const [hgisId, setHgisId] = useState("");
   const [whgId, setWhgId] = useState("");
@@ -245,7 +303,9 @@ export default function NewPlacePage() {
         <div className="mt-4 rounded-md border border-indigo bg-indigo-tint px-4 py-3 text-sm text-stone-700">
           {globalError === "duplicate_code"
             ? t("errorDuplicateCode")
-            : t("errorGeneric")}
+            : globalError === "no_code_prefix"
+              ? t("authorities:noCodePrefix")
+              : t("errorGeneric")}
         </div>
       )}
 
@@ -257,21 +317,6 @@ export default function NewPlacePage() {
             type="hidden"
             name="nameVariants"
             value={JSON.stringify(nameVariants)}
-          />
-          <input
-            type="hidden"
-            name="latitude"
-            value={latitude != null ? String(latitude) : ""}
-          />
-          <input
-            type="hidden"
-            name="longitude"
-            value={longitude != null ? String(longitude) : ""}
-          />
-          <input
-            type="hidden"
-            name="coordinatePrecision"
-            value={precision}
           />
           <input type="hidden" name="tgnId" value={tgnId} />
           <input type="hidden" name="hgisId" value={hgisId} />
@@ -351,6 +396,11 @@ export default function NewPlacePage() {
             </div>
           </CollapsibleSection>
 
+          {/* The cited description every new record carries */}
+          <CollapsibleSection title={t("proposals:cited")}>
+            <CitedDescriptionFields roleOptions={roleOptions} errors={errors} />
+          </CollapsibleSection>
+
           {/* Historical Context section removed alongside the column
               drops in drizzle/0036_union_schema.sql —
               historicalGobernacion, historicalPartido,
@@ -361,14 +411,7 @@ export default function NewPlacePage() {
             <div className="space-y-4">
               {/* countryCode, adminLevel1, adminLevel2 dropped on
                   places in 0036 (0% populated). */}
-              <CoordinateInput
-                latitude={latitude}
-                longitude={longitude}
-                precision={precision}
-                onLatChange={setLatitude}
-                onLngChange={setLongitude}
-                onPrecisionChange={setPrecision}
-              />
+              <PlaceLocationPicker maptilerKey={maptilerKey} errors={errors} />
               <LodLinkField
                 label={t("field.tgnId")}
                 value={tgnId}
@@ -454,4 +497,4 @@ function FieldInput({
   );
 }
 
-// @version v0.10.0
+// @version v0.12.0

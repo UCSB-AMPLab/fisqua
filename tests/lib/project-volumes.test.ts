@@ -12,7 +12,7 @@
  *
  * Every value here is a test value.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -72,17 +72,18 @@ describe("project-volumes helpers", () => {
   });
 
   it("requireVolumeRole picks the first holding project where the user has a required role", async () => {
-    expect((await requireVolumeRole(db, { id: T, workSystemEnabled: true }, u, v1, ["reviewer"])).projectId).toBe(pB);
+    expect((await requireVolumeRole(db, { id: T, workSystemEnabled: true }, u, v1, ["member"])).projectId).toBe(pB);
   });
 
   it("requireVolumeRole returns the user's memberships across every holding project", async () => {
     await seedMember(pA, u, "cataloguer");
-    const { memberships } = await requireVolumeRole(db, { id: T, workSystemEnabled: true }, u, v1, ["reviewer"]);
-    expect(memberships.map((m) => m.role).sort()).toEqual(["cataloguer", "reviewer"]);
+    const { memberships } = await requireVolumeRole(db, { id: T, workSystemEnabled: true }, u, v1, ["member"]);
+    expect(memberships.map((m) => m.projectId).sort()).toEqual([pA, pB].sort());
+    expect(memberships.map((m) => m.role)).toEqual(["member", "member"]);
   });
 
   it("requireVolumeRole counts no membership while the work system is off", async () => {
-    await expect(requireVolumeRole(db, { id: T, workSystemEnabled: false }, u, v1, ["reviewer"])).rejects.toMatchObject({ status: 403 });
+    await expect(requireVolumeRole(db, { id: T, workSystemEnabled: false }, u, v1, ["member"])).rejects.toMatchObject({ status: 403 });
   });
 
   it("requireVolumeRole refuses a user with no required role in any holding project", async () => {
@@ -132,4 +133,4 @@ describe("project-volumes helpers", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.12.0

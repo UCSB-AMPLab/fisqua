@@ -5,7 +5,9 @@
  * scoping, located-only, minimal fields, link counts, MapTiler key
  * pass-through, capability gate), the missing-coordinates filter (the
  * geocoding worklist), the coordinate-save path on the place update
- * action (range validation, NaN rejection, precision persistence), and
+ * action (range validation, NaN rejection, a malformed coordinate or
+ * radius refused as a field error, a tiny radius and small signed
+ * coordinates saved as the form posts them, precision persistence), and
  * the detail loader's preview payload. Coordinate status is DERIVED,
  * not stored (migration 0060 dropped needs_geocoding): a save persists
  * the precision vocabulary value and never touches a flag. MapLibre
@@ -20,7 +22,7 @@
  * to the plain route with a redirect, and the missing-coordinates chip
  * empties the points so the map dims.
  *
- * @version v0.8.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -378,6 +380,43 @@ describe("place coordinate save", () => {
     expect(after!.coordinatePrecision).toBe("approximate");
   });
 
+  it("refuses a malformed coordinate or radius as a field error, never as its leading digits or a removal", async () => {
+    const { ctxUser, place } = await seedPlace();
+    await env.DB.prepare("UPDATE places SET latitude = 6.25, longitude = -75.56, coordinate_precision = 'approximate', uncertainty_m = 2000 WHERE id = ?").bind(place.id).run();
+    const updatedAt = (await env.DB.prepare("SELECT updated_at AS u FROM places WHERE id = ?").bind(place.id).first<{ u: number }>())!.u;
+    const { action } = await import("../../app/routes/_auth.admin.places.$id");
+    for (const [field, value] of [["uncertaintyM", "invalid"], ["uncertaintyM", "12abc"], ["uncertaintyM", "1e3"], ["latitude", "12abc"], ["latitude", "1e309"], ["latitude", "invalid"], ["longitude", "invalid"]] as const) {
+      const result: any = await action({
+        request: updateForm({ label: "Geocode Me", displayName: "Geocode Me", latitude: "6.25", longitude: "-75.56", coordinatePrecision: "approximate", uncertaintyM: "2000", [field]: value, _updatedAt: String(updatedAt) }),
+        context: buildContext(ctxUser),
+        params: { id: place.id },
+      } as any);
+      expect(result.ok, `${field}=${value}`).toBe(false);
+      expect(Object.keys(result.errors)).toContain(field);
+    }
+    const after = await env.DB.prepare("SELECT latitude, longitude, uncertainty_m AS r FROM places WHERE id = ?").bind(place.id).first<{ latitude: number; longitude: number; r: number }>();
+    expect(after).toEqual({ latitude: 6.25, longitude: -75.56, r: 2000 });
+  });
+
+  it("saves a tiny radius and small signed coordinates as the editor's form posts them", async () => {
+    const { ctxUser, place } = await seedPlace();
+    const { coordinateFormValues } = await import("../../app/lib/radius");
+    // 0.0000000000000001 km typed is 1e-13 m; String() would post "1e-13", which the server refuses.
+    const posted = coordinateFormValues(-0.0000001, 0.00000025, 1e-13);
+    expect(posted).toEqual({ latitude: "-0.0000001", longitude: "0.00000025", uncertaintyM: "0.0000000000001" });
+    // A number input's `1e309` reads as Infinity: posted as invalid, never as a blank field the action takes as a removal.
+    expect(coordinateFormValues(Number("1e309"), -Infinity, Number.NaN)).toEqual({ latitude: "invalid", longitude: "invalid", uncertaintyM: "invalid" });
+    const { action } = await import("../../app/routes/_auth.admin.places.$id");
+    const result: any = await action({
+      request: updateForm({ label: "Geocode Me", displayName: "Geocode Me", coordinatePrecision: "approximate", ...posted, _updatedAt: String(place.updatedAt) }),
+      context: buildContext(ctxUser),
+      params: { id: place.id },
+    } as any);
+    expect(result).toMatchObject({ ok: true });
+    const after = await env.DB.prepare("SELECT latitude, longitude, uncertainty_m AS r FROM places WHERE id = ?").bind(place.id).first<{ latitude: number; longitude: number; r: number }>();
+    expect(after).toEqual({ latitude: -0.0000001, longitude: 0.00000025, r: 1e-13 });
+  });
+
   it("coerces an empty precision select to null (not recorded)", async () => {
     const { ctxUser, place } = await seedPlace();
     const { action } = await import("../../app/routes/_auth.admin.places.$id");
@@ -542,3 +581,5 @@ describe("place detail — map preview payload", () => {
     expect(data.maptilerKey.length).toBeGreaterThan(0);
   });
 });
+
+/* @version v0.12.0 */

@@ -11,7 +11,7 @@
  *
  * The `User` shape also defines the role-flag surface that gates access
  * across the app. A plain `isAdmin` is no longer enough at v0.3 -- the
- * admin back-office splits responsibilities across five role flags:
+ * admin back-office splits responsibilities across four role flags:
  *
  *   - `isSuperAdmin` unlocks the publish pipeline and promote, and is
  *     the only role that can flip other users' role flags.
@@ -21,8 +21,6 @@
  *   - `isUserManager` unlocks day-to-day user administration --
  *     invites, profile edits, project assignment -- without publish
  *     rights.
- *   - `isCataloguer` marks a user as cataloguing staff so they appear
- *     in project team pickers and see the cataloguing sidebar.
  *   - `isArchiveUser` is the Reader: read-only access to the
  *     workspace's published records under `/records`. A Reader with
  *     no other role is kept to those pages (`app/lib/reader.server.ts`).
@@ -35,6 +33,16 @@
  * impersonate them and a federation grant sets them all to false.
  * `worksInEveryArea` is set only by a federation grant: the holder does
  * the work of every area without administering one.
+ *
+ * `standing` is the person's standing (Volunteer, Cataloguer or
+ * Reviewer) in the request workspace, or null for none, and
+ * `standingSource` says where it comes from: the workspace's own row,
+ * the federation's default for a grant-holder with no row, or the
+ * platform admin's fixed Reviewer (`app/lib/standings.server.ts`). A
+ * person with a standing sees collaborative cataloguing and can be
+ * added to projects. `pronouns` is the person's own choice of she, he
+ * or they, or null; screens show it beside the name and the Spanish
+ * bundle chooses the form of every noun about the person from it.
  *
  * Plus `githubId` for users who signed in with GitHub OAuth, so the
  * profile UI can show the link and prevent accidental duplicate accounts.
@@ -78,13 +86,15 @@
  * `serviceBusyMiddleware` can answer that request's 500 with a 503 and
  * name the reads in its log line.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 
 // --- TEMPLATE INFRASTRUCTURE --- do not modify when extending
 
 import { createContext } from "react-router";
 import type { tenants } from "./db/schema";
+import type { Standing } from "./lib/validation/enums";
+import type { Pronouns, StandingSource } from "./lib/people";
 
 export type User = {
   id: string;
@@ -96,7 +106,6 @@ export type User = {
   isCollabAdmin: boolean;
   isArchiveUser: boolean;
   isUserManager: boolean;
-  isCataloguer: boolean;
   isRecordsAdmin: boolean;
   isAuthoritiesAdmin: boolean;
   isImportsAdmin: boolean;
@@ -107,6 +116,10 @@ export type User = {
    * any (`canWorkInArea`). Never read from or written to `users`.
    */
   worksInEveryArea?: boolean;
+  /** The standing in the request workspace; null for none. */
+  standing: Standing | null;
+  standingSource: StandingSource;
+  pronouns: Pronouns | null;
   lastActiveAt: number | null;
   githubId: string | null;
 };
@@ -196,4 +209,4 @@ export type GrantState = {
 
 export const grantContext = createContext<GrantState | null>();
 
-// @version v0.10.0
+// @version v0.12.0

@@ -66,7 +66,7 @@
  * the invite modal because the modal closes on submit — a result
  * rendered inside it would be unmounted before it could be read.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
 import { useState } from "react";
@@ -192,7 +192,9 @@ export async function action({ request, context }: Route.ActionArgs) {
     const { handleUsersAction } = await import(
       "./_auth.admin.users.action.server"
     );
-    const i18n = await import("i18next");
+    // The request's own instance; the global one is never initialized on the server.
+    const { getInstance } = await import("~/middleware/i18next");
+    const i18n = getInstance(context);
     const { requestLanguage } = await import("../lib/email-locale.server");
     const origin = new URL(request.url).origin;
     return handleUsersAction(
@@ -755,4 +757,4 @@ function LanguageSection({ defaultLocale }: { defaultLocale: "en" | "es" | null 
   );
 }
 
-// @version v0.9.0
+// @version v0.12.0

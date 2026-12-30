@@ -33,22 +33,33 @@
  * pair (the same name or a near spelling, overlapping dates with both
  * spans, a shared external id), already translated. They inform the
  * reader and are not evidence: a merge still needs a fact and the
- * descriptions that show it, chosen in the merge dialog.
+ * descriptions that show it, given on the pair's task.
  *
  * Entity pairs pass `facts` instead of `signals`: the stored facts block
  * (`DuplicateFacts`), shown in the same place under the heading.
  *
- * @version v0.9.0
+ * The card rules nothing: a pair is answered on its task's page.
+ * `selection` puts a tick box at the card's left edge, for choosing the
+ * pairs to make tasks of. `onTakeIt` gives the button with which the
+ * person takes the pair as a task of their own, and `taskLine` takes its
+ * place when the pair has an open task: the kind, the task's state, who
+ * reviews, and a link to the task. `note` shows the note of the pair's
+ * last task when it was answered "can't tell yet". Each pane's code links
+ * to its record.
+ *
+ * @version v0.12.0
  */
 
-import { ChevronRight, Merge } from "lucide-react";
+import { Link } from "react-router";
 import { useTranslation } from "react-i18next";
 import { useFormatters } from "~/lib/use-formatters";
-import { AskPanel, SectionLabelRow } from "./decision-panels";
+import { AskPanel } from "./decision-panels";
 
 export interface PairPaneRecord {
   /** Authority code, e.g. "ne-9v4vda". Set in mono. */
   code: string;
+  /** The record's page. */
+  to: string;
   /** Pre-translated record type, e.g. t("typePerson"). Rendered uppercase. */
   typeLabel: string;
   /** Where the record came from, in prose. */
@@ -80,7 +91,9 @@ function PairPane({ record }: { record: PairPaneRecord }) {
     <div className="rounded-md border border-stone-200 bg-stone-50 px-3.5 py-3">
       <div className="flex items-baseline justify-between gap-2.5">
         <p className="font-mono text-11 font-medium tracking-[0.04em] text-stone-500">
-          {record.code}
+          <Link to={record.to} className="hover:text-indigo hover:underline">
+            {record.code}
+          </Link>
         </p>
         <p className="text-11 font-semibold uppercase tracking-[0.06em] text-stone-400">
           {record.typeLabel}
@@ -103,11 +116,12 @@ export function DuplicatePairCard({
   directionNote,
   signals = [],
   facts,
-  children,
   pending,
-  onLookCloser,
-  onKeepBoth,
-  onMerge,
+  selection,
+  taskLine,
+  onTakeIt,
+  takeItLabel,
+  note,
 }: {
   /** The shared name both records answer to. */
   object: string;
@@ -124,21 +138,35 @@ export function DuplicatePairCard({
   signals?: string[];
   /** Entities: the stored facts block (`DuplicateFacts`), shown under the heading. */
   facts?: React.ReactNode;
-  /** The comment thread — pass a `DecisionThread`. */
-  children?: React.ReactNode;
-  /** Disables the three actions while a ruling is in flight. */
+  /** Disables the button while the pair is being taken. */
   pending?: boolean;
-  /** Opens the pair collation page. */
-  onLookCloser: () => void;
-  /** Must confirm through `DismissDialog` with `tone="neutral"`. */
-  onKeepBoth: () => void;
-  /** Must confirm through the pair merge dialog. Never merges without the direction step. */
-  onMerge: () => void;
+  /** A tick box for choosing the pair, labelled for screen readers. */
+  selection?: { checked: boolean; label: string; onChange: (checked: boolean) => void };
+  /** The pair's open task, shown in place of the button. */
+  taskLine?: React.ReactNode;
+  /** Takes the pair as a task of one's own. */
+  onTakeIt?: () => void;
+  takeItLabel?: string;
+  /** The note of the pair's last task, answered "can't tell yet". */
+  note?: React.ReactNode;
 }) {
   const { t } = useTranslation("decisions");
   const { t: ta } = useTranslation("authorities");
   return (
-    <div className="rounded-lg border border-stone-200 px-6 pb-4 pt-5 transition-shadow duration-150 hover:shadow-sm">
+    <div
+      className={`relative rounded-lg px-6 pb-4 pt-5 transition-shadow duration-150 hover:shadow-sm ${
+        selection ? "pl-[60px]" : ""
+      } ${selection?.checked ? "border-2 border-indigo" : "border border-stone-200"}`}
+    >
+      {selection ? (
+        <input
+          type="checkbox"
+          aria-label={selection.label}
+          checked={selection.checked}
+          onChange={(e) => selection.onChange(e.target.checked)}
+          className="absolute left-[22px] top-6 h-5 w-5 rounded border-stone-400 text-indigo focus:ring-indigo"
+        />
+      ) : null}
       <h3 className="font-serif text-2xl font-semibold leading-tight tracking-[-0.01em] text-indigo">
         {object}
       </h3>
@@ -169,41 +197,24 @@ export function DuplicatePairCard({
 
       <AskPanel value={question} judgement eyebrow={t("askQuestionEyebrow")} />
 
-      {children ? (
-        <>
-          <SectionLabelRow label={t("commentsHeading")} />
-          {children}
-        </>
-      ) : null}
+      {note ? <div className="mt-4 rounded-md bg-saffron-tint px-3 py-2 text-13 leading-[1.5] text-stone-700">{note}</div> : null}
 
-      <div className="mt-4 flex items-center gap-2 border-t border-stone-200 pt-3">
-        <button
-          type="button"
-          onClick={onLookCloser}
-          disabled={pending}
-          className="mr-auto inline-flex h-[42px] items-center gap-1.5 rounded-lg px-1.5 text-15 font-semibold text-indigo hover:underline disabled:cursor-not-allowed disabled:opacity-30"
-        >
-          {t("lookCloser")}
-          <ChevronRight size={16} strokeWidth={1.75} />
-        </button>
-        <button
-          type="button"
-          onClick={onKeepBoth}
-          disabled={pending}
-          className="inline-flex h-[42px] items-center rounded-lg border border-stone-300 bg-white px-4 text-15 font-semibold text-indigo hover:border-stone-400 hover:bg-stone-50 disabled:cursor-not-allowed disabled:opacity-30"
-        >
-          {t("keepBoth")}
-        </button>
-        <button
-          type="button"
-          onClick={onMerge}
-          disabled={pending}
-          className="inline-flex h-[42px] items-center gap-1.5 rounded-lg bg-verdigris pl-3.5 pr-4 text-15 font-semibold text-white hover:bg-verdigris-deep disabled:cursor-not-allowed disabled:opacity-30"
-        >
-          <Merge size={16} strokeWidth={1.75} />
-          {t("mergeIntoOne")}
-        </button>
-      </div>
+      {taskLine || onTakeIt ? (
+        <div className="mt-4 flex items-center justify-end gap-2 border-t border-stone-200 pt-3">
+          {taskLine ?? (
+            <button
+              type="button"
+              onClick={onTakeIt}
+              disabled={pending}
+              className="inline-flex h-[42px] items-center rounded-lg bg-indigo px-4 text-15 font-semibold text-white hover:bg-indigo-deep disabled:cursor-not-allowed disabled:opacity-30"
+            >
+              {takeItLabel}
+            </button>
+          )}
+        </div>
+      ) : null}
     </div>
   );
 }
+
+// @version v0.12.0

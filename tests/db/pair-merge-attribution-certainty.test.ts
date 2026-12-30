@@ -20,7 +20,7 @@
  * Fixtures follow tests/db/pair-merge.test.ts. Every value here is a
  * test value.
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -34,7 +34,7 @@ import {
   NEOGRANADINA_TENANT_ID,
   NEOGRANADINA_FEDERATION_ID,
 } from "../../app/lib/tenant";
-import { rulePairMerge } from "../../app/lib/pair-merge.server";
+import { mergePair } from "../helpers/pair-merge";
 import { mergeWithEvidence } from "../helpers/merge-evidence";
 import type { Tenant, User } from "../../app/context";
 
@@ -58,7 +58,9 @@ function makeUser(
     isCollabAdmin: false,
     isArchiveUser: false,
     isUserManager: false,
-    isCataloguer: false,
+    standing: null,
+    standingSource: "workspace",
+    pronouns: null,
     isRecordsAdmin: false,
     isAuthoritiesAdmin: false,
     isImportsAdmin: false,
@@ -296,7 +298,7 @@ describe("pair merge — attribution certainty", () => {
     const probable = await linkPlace(descId, loserId, "created", "probable");
     const possible = await linkPlace(descId, loserId, "mentioned", "possible");
 
-    const result = await rulePairMerge(db(), alphaAdmin(), alpha, "place", survivorId, loserId, "One place");
+    const result = await mergePair(db(), alphaAdmin(), alpha, "place", survivorId, loserId, "One place");
     expect(result).toMatchObject({ movedLinks: 2, droppedLinks: 0 });
     const rows = await db().select().from(schema.descriptionPlaces).where(eq(schema.descriptionPlaces.descriptionId, descId)).all();
     const byId = Object.fromEntries(rows.map((r) => [r.id, r]));
@@ -361,7 +363,7 @@ describe("pair merge — attribution certainty", () => {
       cases.push({ descId, keptId, droppedId, kept, expected });
     }
 
-    const result = await rulePairMerge(db(), alphaAdmin(), alpha, "place", survivorId, loserId, "One place");
+    const result = await mergePair(db(), alphaAdmin(), alpha, "place", survivorId, loserId, "One place");
     expect(result).toMatchObject({ movedLinks: 0, droppedLinks: COLLISIONS.length });
 
     const rows = await db().select().from(schema.descriptionPlaces).all();
@@ -383,4 +385,4 @@ describe("pair merge — attribution certainty", () => {
   });
 });
 
-/* @version v0.11.0 */
+/* @version v0.12.0 */

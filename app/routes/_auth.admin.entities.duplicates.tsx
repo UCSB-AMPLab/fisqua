@@ -1,14 +1,11 @@
 /**
  * Entities duplicates — moved
  *
- * The entity possible-duplicates worklist now lives as one tab of the
- * Pending decisions surface, at `/admin/decisions/duplicates`, beside
- * the authority proposals and the vocabulary review queue. This route
- * stays registered so bookmarks, the sidebar entry as it was, and any
- * link written before the move keep resolving; it holds nothing but
- * the forward.
+ * The possible duplicates of entities are on the Duplicates page, at
+ * `/admin/decisions/duplicates`. This route forwards there, so that
+ * bookmarks and older links keep working.
  *
- * @version v0.7.0
+ * @version v0.12.0
  */
 
 import { redirect } from "react-router";

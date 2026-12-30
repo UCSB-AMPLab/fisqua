@@ -21,7 +21,7 @@
  * editing `title` alone does not null any of the other ten
  * description columns.
  *
- * @version v0.4.1
+ * @version v0.12.0
  */
 import {
   describe,
@@ -70,7 +70,7 @@ describe("Description autosave (DESC-06)", () => {
       id: crypto.randomUUID(),
       projectId,
       userId: user.id,
-      role: "cataloguer",
+      role: "member",
       createdAt: now,
     });
 
@@ -381,3 +381,5 @@ describe("Description autosave (DESC-06)", () => {
     expect(after.internalNotes).toBe("Internal notes");
   });
 });
+
+// @version v0.12.0

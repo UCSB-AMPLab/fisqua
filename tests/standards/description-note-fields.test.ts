@@ -12,13 +12,14 @@
  *     own area, under the standard's own label, never required;
  *   - an import binds a CSV column to each, through the canonical
  *     template and, for ISAD(G), through the AtoM starter;
- *   - the published JSON carries related materials and the archivist's
- *     note under the keys the Zasqua data contract names, and the
- *     canonical CSV carries all three as columns.
+ *   - the published JSON carries related materials, the publication
+ *     note and the archivist's note under the keys the Zasqua data
+ *     contract names, and the canonical CSV carries all three as
+ *     columns.
  *
  * Every value here is a test value.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { describe, it, expect } from "vitest";
 import {
@@ -222,6 +223,7 @@ describe("export", () => {
       title: "Test title",
       dateExpression: null,
       dateStart: null,
+      dateCertainty: null,
       hasDigital: false,
       iiifManifestUrl: null,
       scopeContent: null,
@@ -266,6 +268,13 @@ describe("export", () => {
       const out = formatDescription(row({ processingInfo }), { code: "TEST", country: null }, null, []);
       expect(out.related_materials).toBeNull();
       expect("archivist_note" in out).toBe(false);
+    }
+  });
+
+  it("the published JSON writes the publication note as stored, and null when empty", () => {
+    expect(formatDescription(row({ publicationNote: "Test publication" }), { code: "TEST", country: null }, null, []).publication_note).toBe("Test publication");
+    for (const publicationNote of [null, ""]) {
+      expect(formatDescription(row({ publicationNote }), { code: "TEST", country: null }, null, []).publication_note).toBeNull();
     }
   });
 

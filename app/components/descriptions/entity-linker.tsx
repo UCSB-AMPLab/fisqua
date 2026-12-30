@@ -28,7 +28,19 @@
  * marked probable or possible shows the qualifier next to the person's
  * name.
  *
- * @version v0.11.0
+ * When no record matches the search, the page may offer a record proposal
+ * (`onPropose`), and the names proposed from the description that wait
+ * for review are listed with «Por aprobar» (`PendingProposals`).
+ *
+ * On the project description editor the linker edits an entry's links
+ * (`entryId`): the search names the entry, each link carries the values
+ * the page read (`asRead`), which an edit or a removal sends back so the
+ * action can refuse a link changed since, and the action's refusals
+ * (`entry_link_error_<code>`) are shown above the list. A removal sends
+ * the values read when its confirmation opened, and the confirmation
+ * closes once the page reloads the link with other values.
+ *
+ * @version v0.12.0
  */
 
 import { Fragment, useState } from "react";
@@ -42,6 +54,7 @@ import {
   Plus,
 } from "lucide-react";
 import { SearchPopover } from "./search-popover";
+import { PendingProposals, type PendingItem } from "~/components/authorities/pending-proposals";
 import {
   AttributionCertaintyQualifier,
   AttributionCertaintySelect,
@@ -57,6 +70,7 @@ import {
   type RolePickers,
 } from "~/lib/role-options";
 import { isRelationRefusal, isRelationSide, relationAsReadFields } from "~/lib/relation-as-read";
+import { isEntryLinkRefusal } from "~/lib/entry-link-refusals";
 
 export interface DescriptionEntityLink {
   id: string;
@@ -69,6 +83,8 @@ export interface DescriptionEntityLink {
   function: string | null;
   nameAsRecorded: string | null;
   attributionCertainty?: string | null;
+  /** On an entry's link: the link as the page read it, JSON, sent back with an edit or a removal. */
+  asRead?: string;
   createdAt: number;
   entityDisplayName: string;
   entityCode: string | null;
@@ -85,6 +101,20 @@ interface EntityLinkerProps {
   links: DescriptionEntityLink[];
   roles: RolePickers;
   isEditing: boolean;
+  /** Offered in the search when no record matches: opens the page's record proposal window. */
+  onPropose?: (name: string) => void;
+  /** The proposals citing this description that wait on someone. */
+  pending?: PendingItem[];
+  /** Reopens a sent-back proposal, prefilled, for its proposer to resend. */
+  onResend?: (taskId: string) => void;
+  /** The entry whose links these are, on the project description editor. */
+  entryId?: string;
+  /**
+   * On an approved entry, the links whose role the federation no longer
+   * approves, which an admin or a lead may give another role and nothing
+   * else (`../../lib/entry-links.server.ts`).
+   */
+  roleFixIds?: readonly string[];
 }
 
 interface SelectedEntity {
@@ -98,6 +128,11 @@ export function EntityLinker({
   links,
   roles,
   isEditing,
+  onPropose,
+  pending = [],
+  onResend,
+  entryId,
+  roleFixIds,
 }: EntityLinkerProps) {
   const { t } = useTranslation("descriptions_admin");
   const fetcher = useFetcher();
@@ -120,13 +155,19 @@ export function EntityLinker({
   const [addNameAsRecorded, setAddNameAsRecorded] = useState("");
   const [addCertainty, setAddCertainty] = useState("");
   const [editingId, setEditingId] = useState<string | null>(null);
+  // An entry link's values as read when editing began; the save sends them back.
+  const [editAsRead, setEditAsRead] = useState<string | undefined>(undefined);
   const [editRole, setEditRole] = useState("");
   const [editHonorific, setEditHonorific] = useState("");
   const [editFunction, setEditFunction] = useState("");
   const [editNameAsRecorded, setEditNameAsRecorded] = useState("");
   // The certainty read when the editor opened, and the draft.
   const [editCertainty, setEditCertainty] = useState<CertaintyEdit>(startCertaintyEdit(null));
-  const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
+  // The link whose removal waits for confirmation, with its values as read when the confirmation opened.
+  const [confirmRemove, setConfirmRemove] = useState<{ id: string; asRead: string | undefined } | null>(null);
+  // A confirmation closes when the page reloads the link with other values (a split or a merge repointed it, say).
+  const confirmRemoveId = confirmRemove && links.some((l) => l.id === confirmRemove.id && l.asRead === confirmRemove.asRead) ? confirmRemove.id : null;
+  if (confirmRemove && !confirmRemoveId) setConfirmRemove(null);
 
   const existingEntityIds = links.map((l) => l.entityId);
 
@@ -167,6 +208,7 @@ export function EntityLinker({
 
   function startEdit(link: DescriptionEntityLink) {
     setEditingId(link.id);
+    setEditAsRead(link.asRead);
     setEditRole(link.role);
     setEditHonorific(link.honorific ?? "");
     setEditFunction(link.function ?? "");
@@ -181,7 +223,7 @@ export function EntityLinker({
       {
         _action: "update_entity_link",
         linkId: editingId,
-        ...relationAsReadFields(link ?? {}),
+        ...(editAsRead !== undefined ? { asRead: editAsRead } : relationAsReadFields(link ?? {})),
         role: editRole,
         honorific: editHonorific,
         function: editFunction,
@@ -195,14 +237,30 @@ export function EntityLinker({
 
   function handleRemove(linkId: string) {
     const link = links.find((l) => l.id === linkId);
+    // The values as read when the confirmation opened, so a link changed since is refused, not removed.
+    const asRead = confirmRemove?.id === linkId ? confirmRemove.asRead : link?.asRead;
     fetcher.submit(
-      { _action: "remove_entity_link", linkId, ...relationAsReadFields(link ?? {}) },
+      { _action: "remove_entity_link", linkId, ...(asRead !== undefined ? { asRead } : relationAsReadFields(link ?? {})) },
       { method: "post" }
     );
-    setConfirmRemoveId(null);
+    setConfirmRemove(null);
   }
 
   function handleReorder(linkId: string, direction: "up" | "down") {
+    // On an entry, the whole order goes: the one shown and the one wanted.
+    if (entryId) {
+      const seen = links.map((l) => l.id);
+      const at = seen.indexOf(linkId);
+      const to = direction === "up" ? at - 1 : at + 1;
+      if (at < 0 || to < 0 || to >= seen.length) return;
+      const order = [...seen];
+      [order[at], order[to]] = [order[to], order[at]];
+      fetcher.submit(
+        { _action: "reorder_entity_link", asReadOrder: JSON.stringify(seen), order: JSON.stringify(order) },
+        { method: "post" }
+      );
+      return;
+    }
     fetcher.submit(
       { _action: "reorder_entity_link", linkId, direction },
       { method: "post" }
@@ -225,6 +283,11 @@ export function EntityLinker({
       {isRelationRefusal(refusal) && fetcher.state === "idle" && (
         <p role="alert" className="mb-2 rounded border border-madder-soft bg-madder-tint px-3 py-2 text-sm text-madder-deep">
           {t(`link_error_${refusal}`)}
+        </p>
+      )}
+      {isEntryLinkRefusal(refusal) && fetcher.state === "idle" && (
+        <p role="alert" className="mb-2 rounded border border-madder-soft bg-madder-tint px-3 py-2 text-sm text-madder-deep">
+          {t(`entry_link_error_${refusal}`)}
         </p>
       )}
 
@@ -279,6 +342,7 @@ export function EntityLinker({
                   >
                     <RoleGroupOptions groups={withCurrentGroup(roleGroups, link.role, labelOf(link))} />
                   </select>
+                  {isEditing && (<>
                   <input
                     type="text"
                     value={editHonorific}
@@ -301,6 +365,7 @@ export function EntityLinker({
                     className="w-full rounded border border-stone-200 px-2 py-1 text-sm"
                   />
                   <AttributionCertaintySelect value={editCertainty.draft} onChange={(draft) => setEditCertainty({ ...editCertainty, draft })} />
+                  </>)}
                   <div className="flex gap-2">
                     <button
                       type="button"
@@ -337,7 +402,7 @@ export function EntityLinker({
               )}
 
               {/* Action buttons (edit mode, not inline editing) */}
-              {isEditing && editingId !== link.id && (
+              {(isEditing || roleFixIds?.includes(link.id)) && editingId !== link.id && (
                 <div className="flex gap-1">
                   <button
                     type="button"
@@ -347,7 +412,7 @@ export function EntityLinker({
                   >
                     <Pencil className="h-4 w-4" />
                   </button>
-                  {confirmRemoveId === link.id ? (
+                  {!isEditing ? null : confirmRemoveId === link.id ? (
                     <div className="flex items-center gap-1">
                       <button
                         type="button"
@@ -358,7 +423,7 @@ export function EntityLinker({
                       </button>
                       <button
                         type="button"
-                        onClick={() => setConfirmRemoveId(null)}
+                        onClick={() => setConfirmRemove(null)}
                         className="text-xs text-stone-500 hover:text-stone-700"
                       >
                         {t("link_cancel")}
@@ -370,7 +435,7 @@ export function EntityLinker({
                       aria-label={t("aria_remove_link", {
                         name: link.entityDisplayName,
                       })}
-                      onClick={() => setConfirmRemoveId(link.id)}
+                      onClick={() => setConfirmRemove({ id: link.id, asRead: link.asRead })}
                       className="text-stone-500 hover:text-madder"
                     >
                       <X className="h-4 w-4" />
@@ -386,6 +451,8 @@ export function EntityLinker({
       {links.length === 0 && !isEditing && (
         <p className="text-sm text-stone-500">{"\u2014"}</p>
       )}
+
+      <PendingProposals items={pending} onResend={onResend} />
 
       {/* Add entity flow */}
       {isEditing && !selectedEntity && (
@@ -403,7 +470,16 @@ export function EntityLinker({
               type="entity"
               onSelect={handleSelect}
               onClose={() => setShowSearch(false)}
+              entryId={entryId}
               excludeIds={existingEntityIds}
+              onPropose={
+                onPropose
+                  ? (name) => {
+                      setShowSearch(false);
+                      onPropose(name);
+                    }
+                  : undefined
+              }
             />
           )}
         </div>
@@ -524,4 +600,4 @@ export function RoleGroupOptions({ groups }: { groups: RoleOptionGroup[] }) {
   );
 }
 
-/* @version v0.11.0 */
+/* @version v0.12.0 */

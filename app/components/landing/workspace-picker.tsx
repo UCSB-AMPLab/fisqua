@@ -27,7 +27,7 @@
  * stripped from the URL before the action runs, so the action's
  * URL parsing is unaffected.
  *
- * @version v0.4.0
+ * @version v0.12.0
  */
 import { useTranslation } from "react-i18next";
 
@@ -107,7 +107,7 @@ export function WorkspacePicker({ error }: { error?: PickerError }) {
       method="post"
       action="/?index"
       noValidate
-      className="flex w-full flex-col gap-2"
+      className="@container flex w-full flex-col gap-2"
     >
       <label
         htmlFor="workspace-slug"
@@ -122,9 +122,10 @@ export function WorkspacePicker({ error }: { error?: PickerError }) {
         {t("picker.label")}
       </label>
 
-      <div className="flex items-stretch gap-3">
+      {/* The button stands beside the input only where the form itself, not the window, leaves room to type. */}
+      <div className="flex flex-col gap-3 @lg:flex-row @lg:items-stretch">
         <div
-          className={`flex h-14 flex-1 items-center overflow-hidden rounded-md border bg-white transition-[border-color,box-shadow] duration-100 ${shellClass}`}
+          className={`flex h-14 items-center overflow-hidden @lg:flex-1 rounded-md border bg-white transition-[border-color,box-shadow] duration-100 ${shellClass}`}
         >
           <input
             id="workspace-slug"
@@ -209,4 +210,4 @@ export function WorkspacePicker({ error }: { error?: PickerError }) {
   );
 }
 
-// @version v0.4.0
+// @version v0.12.0

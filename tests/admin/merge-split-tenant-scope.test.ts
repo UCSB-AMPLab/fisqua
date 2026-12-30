@@ -13,14 +13,14 @@
  *   - the acting tenant's link moves (or, on a collision with the
  *     survivor, is dropped as before);
  *   - the second tenant's link stays exactly as it was, on the record
- *     merged away or split, even when the form names its id and even
- *     when the survivor already holds the same description and role;
+ *     merged away or split; a form that names its id is refused whole as
+ *     a conflict, and nothing moves;
  *   - the pair merge, which names no link ids, leaves the second
  *     tenant's link where it was.
  *
  * Every value here is a test value.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -47,7 +47,7 @@ import { action as entityMergeAction } from "../../app/routes/_auth.admin.entiti
 import { action as placeMerge } from "../../app/routes/_auth.admin.places.$id.merge";
 import { action as entitySplit } from "../../app/routes/_auth.admin.entities.$id.split";
 import { action as placeSplit } from "../../app/routes/_auth.admin.places.$id.split";
-import { rulePairMerge } from "../../app/lib/pair-merge.server";
+import { mergePair } from "../helpers/pair-merge";
 import { mergeWithEvidence, withEvidence } from "../helpers/merge-evidence";
 const entityMerge = withEvidence(entityMergeAction);
 
@@ -128,11 +128,19 @@ describe("merges and splits and the request tenant", () => {
     // B's link would be dropped as a collision if it were processed.
     await entityLink("sb", descB, survivor.id);
 
-    await post(entityMerge, loser.id, {
+    // Naming the other tenant's link refuses the whole change, and nothing moves.
+    expect(await post(entityMerge, loser.id, {
       reason: "same person",
       loserId: loser.id,
       survivorId: survivor.id,
       linkIds: JSON.stringify(["la", "lb"]),
+    })).toMatchObject({ ok: false, error: "conflict" });
+    expect((await entityLinkRow("la"))?.entityId).toBe(loser.id);
+    await post(entityMerge, loser.id, {
+      reason: "same person",
+      loserId: loser.id,
+      survivorId: survivor.id,
+      linkIds: JSON.stringify(["la"]),
     });
     expect((await entityLinkRow("la"))?.entityId).toBe(survivor.id);
     expect((await entityLinkRow("lb"))?.entityId).toBe(loser.id);
@@ -146,11 +154,19 @@ describe("merges and splits and the request tenant", () => {
     await placeLink("pb", descB, loser.id);
     await placeLink("ps", descB, survivor.id);
 
-    await post(placeMerge, loser.id, {
+    // Naming the other tenant's link refuses the whole change, and nothing moves.
+    expect(await post(placeMerge, loser.id, {
       reason: "same place",
       loserId: loser.id,
       survivorId: survivor.id,
       linkIds: JSON.stringify(["pa", "pb"]),
+    })).toMatchObject({ ok: false, error: "conflict" });
+    expect((await placeLinkRow("pa"))?.placeId).toBe(loser.id);
+    await post(placeMerge, loser.id, {
+      reason: "same place",
+      loserId: loser.id,
+      survivorId: survivor.id,
+      linkIds: JSON.stringify(["pa"]),
     });
     expect((await placeLinkRow("pa"))?.placeId).toBe(survivor.id);
     expect((await placeLinkRow("pb"))?.placeId).toBe(loser.id);
@@ -162,7 +178,8 @@ describe("merges and splits and the request tenant", () => {
     await entityLink("la", descA, source.id);
     await entityLink("lb", descB, source.id);
 
-    await post(entitySplit, source.id, {
+    // Naming the other tenant's link refuses the whole change, and nothing moves.
+    expect(await post(entitySplit, source.id, {
       reason: "two people",
       nameA: "First",
       nameB: "Second",
@@ -174,6 +191,20 @@ describe("merges and splits and the request tenant", () => {
         dbeId: "original",
       }),
       linkIds: JSON.stringify(["la", "lb"]),
+    })).toMatchObject({ ok: false, error: "conflict" });
+    expect((await entityLinkRow("la"))?.entityId).toBe(source.id);
+    await post(entitySplit, source.id, {
+      reason: "two people",
+      nameA: "First",
+      nameB: "Second",
+      choices: JSON.stringify({
+        datesOfExistence: "original",
+        history: "original",
+        wikidataId: "original",
+        viafId: "original",
+        dbeId: "original",
+      }),
+      linkIds: JSON.stringify(["la"]),
     });
     expect((await entityLinkRow("la"))?.entityId).not.toBe(source.id);
     expect((await entityLinkRow("lb"))?.entityId).toBe(source.id);
@@ -184,7 +215,8 @@ describe("merges and splits and the request tenant", () => {
     await placeLink("pa", descA, source.id);
     await placeLink("pb", descB, source.id);
 
-    await post(placeSplit, source.id, {
+    // Naming the other tenant's link refuses the whole change, and nothing moves.
+    expect(await post(placeSplit, source.id, {
       reason: "two places",
       nameA: "North",
       nameB: "South",
@@ -195,6 +227,19 @@ describe("merges and splits and the request tenant", () => {
         whgId: "original",
       }),
       linkIds: JSON.stringify(["pa", "pb"]),
+    })).toMatchObject({ ok: false, error: "conflict" });
+    expect((await placeLinkRow("pa"))?.placeId).toBe(source.id);
+    await post(placeSplit, source.id, {
+      reason: "two places",
+      nameA: "North",
+      nameB: "South",
+      choices: JSON.stringify({
+        coordinates: "original",
+        tgnId: "original",
+        hgisId: "original",
+        whgId: "original",
+      }),
+      linkIds: JSON.stringify(["pa"]),
     });
     expect((await placeLinkRow("pa"))?.placeId).not.toBe(source.id);
     expect((await placeLinkRow("pb"))?.placeId).toBe(source.id);
@@ -223,3 +268,5 @@ describe("merges and splits and the request tenant", () => {
     expect((await entityLinkRow("sb"))?.entityId).toBe(survivor.id);
   });
 });
+
+// @version v0.12.0

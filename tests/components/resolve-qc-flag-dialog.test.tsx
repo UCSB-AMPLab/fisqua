@@ -11,15 +11,19 @@
  * self-describing; `other` would otherwise close the flag without
  * any explanation in the audit trail.
  *
- * No React rendering — the predicate is a boolean over three
- * scalar inputs and the truth table is what this file pins. Same
- * Workers-pool / pure-function pattern as the rest of
- * `tests/components/*.test.tsx`.
+ * The dialog is also rendered to static markup in both languages, to
+ * pin the headings of its two groups of choices.
  *
- * @version v0.3.0
+ * @version v0.12.0
  */
 import { describe, it, expect } from "vitest";
-import { isValidResolve } from "../../app/components/qc-flags/resolve-qc-flag-dialog";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import i18next from "i18next";
+import { I18nextProvider } from "react-i18next";
+import { createRoutesStub } from "react-router";
+import resources from "../../app/locales";
+import { isValidResolve, ResolveQcFlagDialog } from "../../app/components/qc-flags/resolve-qc-flag-dialog";
 
 describe("isValidResolve", () => {
   it("returns false when status is null", () => {
@@ -76,3 +80,20 @@ describe("isValidResolve", () => {
   });
 });
 
+
+describe("the dialog's headings", () => {
+  it.each([
+    ["en", ["Outcome", "What was done"]],
+    ["es", ["Resultado", "Qué se hizo"]],
+  ] as const)("name the outcome and what was done (%s)", async (lng, headings) => {
+    const i18n = i18next.createInstance();
+    await i18n.init({ lng, resources: resources as any, interpolation: { escapeValue: false } });
+    const Stub = createRoutesStub([
+      { path: "/", Component: () => <ResolveQcFlagDialog open onClose={() => {}} flagId="flag-1" userRole="lead" /> },
+    ]);
+    const html = renderToStaticMarkup(<I18nextProvider i18n={i18n}><Stub initialEntries={["/"]} /></I18nextProvider>);
+    expect([...html.matchAll(/<h3[^>]*>([^<]*)<\/h3>/g)].map((m) => m[1])).toEqual(headings);
+  });
+});
+
+// @version v0.12.0

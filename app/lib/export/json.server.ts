@@ -51,7 +51,10 @@
  * line in the order they were entered (`readFunctionsTextByEntity`), or
  * `null`; the `entities.functions` column is not read.
  *
- * @version v0.9.0
+ * The place block carries the radius of uncertainty in metres and the
+ * written location (migration 0153) after the coordinate precision.
+ *
+ * @version v0.12.0
  */
 
 import { ENTITY_COLUMNS, PLACE_COLUMNS } from "./canonical-csv.server";
@@ -304,6 +307,8 @@ function placeObject(
     placeLatitude: row.latitude,
     placeLongitude: row.longitude,
     placeCoordinatePrecision: row.coordinatePrecision,
+    placeUncertaintyM: row.uncertaintyM,
+    placeLocationText: row.locationText,
     placeTgnId: row.tgnId,
     placeHgisId: row.hgisId,
     placeWhgId: row.whgId,
@@ -332,4 +337,4 @@ function inColumnOrder(
   return out;
 }
 
-/* @version v0.9.0 */
+/* @version v0.12.0 */

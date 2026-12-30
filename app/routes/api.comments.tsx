@@ -7,22 +7,25 @@
  * project-role guard so a cataloguer never sees a thread on a project
  * they do not belong to.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { userContext, tenantContext } from "../context";
 import { requireCapability } from "../lib/tenant";
 import { apiErrorToken } from "../lib/api-error.server";
-import type { WorkflowRole } from "../lib/workflow";
-import { PROJECT_ROLES } from "../lib/validation/enums";
+import { ACCESS_CHANGED } from "../lib/access-refusal";
+import { PROJECT_ROLES, type CommentAuthorRole } from "../lib/validation/enums";
+import { commentAuthorRole } from "../lib/people";
 import type { Route } from "./+types/api.comments";
 
 export async function action({ request, context }: Route.ActionArgs) {
   const { drizzle } = await import("drizzle-orm/d1");
   const { eq } = await import("drizzle-orm");
-  const { requireEntryAccess, requirePageAccess, highestProjectRole } =
+  const { requireEntryAccess, requirePageAccess } =
     await import("../lib/permissions.server");
   const { requireVolumeRole } = await import("../lib/project-volumes.server");
   const { createComment } = await import("../lib/comments.server");
+  const { accessRefusal, composeAccessHeld, volumeHeld } = await import("../lib/privilege-guards.server");
+  const { requireVolunteerTaskAccess } = await import("../lib/volunteer.server");
   const { logActivity } = await import("../lib/workflow.server");
   const { qcFlags } = await import("../db/schema");
   const { z } = await import("zod");
@@ -92,7 +95,7 @@ export async function action({ request, context }: Route.ActionArgs) {
  parsed.data;
 
  try {
- let authorRole: WorkflowRole;
+ let authorRole: CommentAuthorRole | null;
  let projectId: string;
 
  if (entryId) {
@@ -109,7 +112,8 @@ export async function action({ request, context }: Route.ActionArgs) {
  { status: 400 }
  );
  }
- authorRole = highestProjectRole(memberships) ?? "cataloguer";
+ await requireVolunteerTaskAccess(db, context, [{ type: "entry", id: entryId, needed: "read" }]);
+ authorRole = commentAuthorRole(memberships, user.standing);
  projectId = volume.projectId;
  } else if (pageId) {
  const { volume } = await requirePageAccess(
@@ -125,6 +129,7 @@ export async function action({ request, context }: Route.ActionArgs) {
  { status: 400 }
  );
  }
+ await requireVolunteerTaskAccess(db, context, [{ type: "volume", id: volume.id, needed: "read" }]);
  // requirePageAccess does not return the member rows; resolve the
       // caller's roles on the volume so comments carry the correct
       // provenance on page-targeted posts too.
@@ -136,7 +141,7 @@ export async function action({ request, context }: Route.ActionArgs) {
         [...PROJECT_ROLES],
         user.isAdmin
       );
- authorRole = highestProjectRole(memberships) ?? "cataloguer";
+ authorRole = commentAuthorRole(memberships, user.standing);
  projectId = volume.projectId;
  } else {
  // qcFlag-targeted post. Resolve flag → volume → projectId server-
@@ -171,7 +176,8 @@ export async function action({ request, context }: Route.ActionArgs) {
         [...PROJECT_ROLES],
         user.isAdmin
       );
-      authorRole = highestProjectRole(volumeRole.memberships) ?? "cataloguer";
+      await requireVolunteerTaskAccess(db, context, [{ type: "volume", id: flag.volumeId, needed: "read" }]);
+      authorRole = commentAuthorRole(volumeRole.memberships, user.standing);
       projectId = volumeRole.projectId;
  }
 
@@ -186,7 +192,7 @@ export async function action({ request, context }: Route.ActionArgs) {
  authorId: user.id,
  authorRole,
  text,
- });
+ }, [composeAccessHeld(db, tenant, volumeHeld(user, volumeId, PROJECT_ROLES))]);
 
  // Log activity. The event literal stays `comment_added`; the detail
  // blob carries whichever target id is set so the Messages feed can
@@ -206,6 +212,7 @@ export async function action({ request, context }: Route.ActionArgs) {
 
  return Response.json({ ok: true, commentId: result.id });
  } catch (err) {
+ if (accessRefusal(err)) return Response.json({ error: ACCESS_CHANGED }, { status: 403 });
  if (err instanceof Response) {
  return Response.json({ error: apiErrorToken(err.status) }, { status: err.status });
  }
@@ -235,6 +242,7 @@ export async function loader({ request, context }: Route.LoaderArgs) {
   const { getCommentsForEntry, getCommentsForPage } = await import(
  "../lib/comments.server"
   );
+  const { requireVolunteerTaskAccess } = await import("../lib/volunteer.server");
 
   const user = context.get(userContext);
   const tenant = context.get(tenantContext);
@@ -261,11 +269,13 @@ export async function loader({ request, context }: Route.LoaderArgs) {
   try {
  if (entryId) {
  await requireEntryAccess(db, tenant, entryId, user.id, user.isAdmin);
+ await requireVolunteerTaskAccess(db, context, [{ type: "entry", id: entryId, needed: "read" }]);
  const comments = await getCommentsForEntry(db, entryId);
  return Response.json({ comments });
  }
 
- await requirePageAccess(db, tenant, pageId!, user.id, user.isAdmin);
+ const { volume } = await requirePageAccess(db, tenant, pageId!, user.id, user.isAdmin);
+ await requireVolunteerTaskAccess(db, context, [{ type: "volume", id: volume.id, needed: "read" }]);
  const comments = await getCommentsForPage(db, pageId!);
  return Response.json({ comments });
   } catch (err) {
@@ -278,4 +288,4 @@ export async function loader({ request, context }: Route.LoaderArgs) {
   }
 }
 
-// @version v0.10.0
+// @version v0.12.0

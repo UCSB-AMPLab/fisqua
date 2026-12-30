@@ -4,7 +4,7 @@
  * This module exports the pair of badge components that label every
  * workflow status across the cataloguing surfaces. `StatusBadge`
  * renders the segmentation (volume-level) statuses — unstarted,
- * in_progress, segmented, sent_back, reviewed, approved — while
+ * in_progress, segmented, approved — while
  * `DescriptionStatusBadge` renders the parallel description (per-entry)
  * statuses. The two variants pick deliberately different mappings of
  * the same six colour pairs from `app.css`, so a segmentation badge
@@ -16,7 +16,7 @@
  * `BADGE_SHAPE` is exported for badges elsewhere that keep the same
  * shape with their own colour pairs (the Digitization screens).
  *
- * @version v0.8.0
+ * @version v0.12.0
  */
 
 import { useTranslation } from "react-i18next";
@@ -34,8 +34,6 @@ export const STATUS_STYLES: Record<
   unstarted: { bg: "bg-stone-100", text: "text-stone-600" },
   in_progress: { bg: "bg-indigo-tint", text: "text-indigo" },
   segmented: { bg: "bg-saffron-tint", text: "text-saffron-deep" },
-  sent_back: { bg: "bg-madder-tint", text: "text-madder-deep" },
-  reviewed: { bg: "bg-sage-tint", text: "text-sage-deep" },
   approved: { bg: "bg-verdigris-tint", text: "text-verdigris-deep" },
 };
 
@@ -45,12 +43,10 @@ export const DESCRIPTION_STATUS_STYLES: Record<
   { bg: string; text: string }
 > = {
   unassigned: { bg: "bg-stone-100", text: "text-stone-600" },
-  assigned: { bg: "bg-indigo-tint", text: "text-indigo" },
   in_progress: { bg: "bg-saffron-tint", text: "text-saffron-deep" },
   described: { bg: "bg-sage-tint", text: "text-sage-deep" },
-  reviewed: { bg: "bg-sage-tint", text: "text-sage-deep" },
   approved: { bg: "bg-verdigris-tint", text: "text-verdigris-deep" },
-  sent_back: { bg: "bg-madder-tint", text: "text-madder-deep" },
+  promoted: { bg: "bg-indigo-tint", text: "text-indigo" },
 };
 
 // One shape, one size, one style — only the colour pair varies.
@@ -93,4 +89,4 @@ export function DescriptionStatusBadge({ status }: StatusBadgeProps) {
   );
 }
 
-// @version v0.8.0
+// @version v0.12.0

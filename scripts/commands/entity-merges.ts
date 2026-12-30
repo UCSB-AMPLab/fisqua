@@ -8,7 +8,7 @@
  * `entity-merges-final.csv` pairs them, and was reviewed and ruled on
  * 2026-10-24. The plan covers its MATCH rows, holding those whose merge
  * waits on a cataloguing decision: each loser merges into its survivor as
- * the decisions surface merges a pair, survivors take the labels the list
+ * a possible duplicate's task merges a pair, survivors take the labels the list
  * gives, transcription slips stay out of the variants, and every effect is
  * journaled and every pair has its ledger row. Which rows merge or are
  * held, the name rules, the refusals and the SQL are in
@@ -40,8 +40,9 @@
  * merge names a shared record. Each journal row records in `acted_as`
  * how they acted (NULL for a user of the tenant); the SQL file opens
  * with the guards that this still holds, and anything else refuses the
- * run. Open duplicate-pair decisions that name a record
- * in the list are reported and left open. The losers keep their
+ * run. The report names the open tasks the merges withdraw, which are
+ * those that cover a loser, and the open possible-duplicate tasks on
+ * survivors alone, which stay open. The losers keep their
  * `legacy_ids`; the retired-codes command follows `merged_into`, so a
  * rerun of it after the merge records the losers' published codes on
  * their survivors.
@@ -66,7 +67,7 @@
  *   npx tsx scripts/commands/entity-merges.ts --target staging --tenant neogranadina \
  *     --list .import/authority-review/entity-merges-final.csv
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -74,6 +75,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { JunctionRow } from "../../app/lib/pair-merge.server";
 import type { EntityFunctionRow } from "../../app/lib/entity-functions.server";
+import { openTaskLines, openTaskSummary, readOpenTasks, type MergeTask } from "../lib/merge-tasks";
 import { escapeSql } from "../lib/sql";
 import { AuthorityLinksStop, resolveCommandActor } from "../lib/authority-links";
 import {
@@ -255,7 +257,7 @@ interface Report {
   exclusions: EntityPlan["exclusions"];
   labelChanges: EntityBuildResult["labelChanges"];
   idsLeftOnLoser: EntityPlan["idsLeftOnLoser"];
-  openDecisions: Array<{ id: string; sourceRef: string | null }>;
+  openTasks: MergeTask[];
   merges: Array<{ ref: string; loser: string; loserName: string; survivor: string; survivorName: string }>;
 }
 
@@ -292,9 +294,7 @@ function formatMarkdown(r: Report): string {
   lines.push("", "## Ids only the loser holds (left on the loser)", "");
   if (r.idsLeftOnLoser.length === 0) lines.push("None.");
   for (const x of r.idsLeftOnLoser) lines.push(`- ${x.ref} (${x.loserCode}): ${x.what}`);
-  lines.push("", "## Open duplicate-pair decisions naming a record in the list", "");
-  if (r.openDecisions.length === 0) lines.push("None.");
-  for (const d of r.openDecisions) lines.push(`- ${d.id} (${d.sourceRef ?? "no source_ref"}) — left open`);
+  lines.push(...openTaskLines(r.openTasks));
   lines.push("", "## Merges", "", "| Row | Loser | Survivor |", "|---|---|---|");
   for (const m of r.merges) lines.push(`| ${m.ref} | ${m.loserName} (${m.loser}) | ${m.survivorName} (${m.survivor}) |`);
   return lines.join("\n") + "\n";
@@ -359,13 +359,8 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
     }
   }
 
-  const involved = new Set(entityIds);
-  const openDecisions = query<{ id: string; source_ref: string | null; payload: string }>(
-    target,
-    `SELECT id, source_ref, payload FROM pending_decisions WHERE status = 'open' AND kind = 'duplicate-pair'`,
-  )
-    .filter((d) => [...involved].some((id) => (d.source_ref ?? "").includes(id) || (d.payload ?? "").includes(id)))
-    .map((d) => ({ id: d.id, sourceRef: d.source_ref }));
+  const loserIds = plan.groups.flatMap((g) => g.pairs.map((p) => p.loser.id));
+  const openTasks = readOpenTasks((q) => query(target, q), "entity", loserIds, entityIds);
 
   const now = Date.now();
   const functionsByEntity = readFunctions(target, plan.groups.flatMap((g) => [g.survivor.id, ...g.pairs.map((p) => p.loser.id)]));
@@ -408,7 +403,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
     exclusions: plan.exclusions,
     labelChanges: built.labelChanges,
     idsLeftOnLoser: plan.idsLeftOnLoser,
-    openDecisions,
+    openTasks,
     merges: plan.groups.flatMap((g) =>
       g.pairs.map((p) => ({
         ref: p.row.ref, loser: p.loser.code, loserName: p.loser.displayName, survivor: g.survivor.code, survivorName: g.labelNew,
@@ -430,7 +425,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
   for (const h of list.held) console.log(`  held ${h.ref}: ${h.why}`);
   for (const x of plan.exclusions) console.log(`  excluded ${x.ref}: "${x.name}" (${x.why})`);
   for (const l of built.labelChanges) console.log(`  relabel ${l.survivorCode}: ${l.old} → ${l.new}`);
-  if (openDecisions.length > 0) console.log(`  ${openDecisions.length} open duplicate-pair decision(s) name a record in the list (left open)`);
+  if (openTasks.length > 0) console.log(`  ${openTaskSummary(openTasks)}`);
   console.log(`  ${c.statements} statement(s), ${(c.sqlBytes / 1_048_576).toFixed(2)} MiB, largest ${c.largestStatement} bytes`);
   console.log(`Report: ${base}.md`);
 
@@ -447,7 +442,6 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
   writeFileSync(sqlPath, sql);
   applyFile(target, sqlPath);
   console.log("\nRead back:");
-  const loserIds = plan.groups.flatMap((g) => g.pairs.map((p) => p.loser.id));
   let merged = 0;
   let stillLinked = 0;
   for (let i = 0; i < loserIds.length; i += 200) {
@@ -474,4 +468,4 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   });
 }
 
-// @version v0.11.0
+// @version v0.12.0

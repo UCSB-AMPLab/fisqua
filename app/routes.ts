@@ -25,9 +25,11 @@
  * records admin. `/admin/publish` and `/admin/promote` are superadmin
  * only, gated in their own loaders; `/admin/publish/counts` is the
  * publish page's pre-flight counts, a resource route the page fetches
- * after it renders, with the same gates. `/admin/decisions/*` is the
- * cross-module Pending decisions surface; each of its tabs keeps the
- * capability gate the page carried before it moved there.
+ * after it renders, with the same gates. `/admin/decisions/duplicates`
+ * and `/admin/decisions/vocabulary` are the Duplicates and Vocabulary
+ * pages of the Authorities section, each gated in its loader; every
+ * other address under `/admin/decisions` leads to a task or to the Work
+ * board.
  *
  * `/search` is the odd one out: a bare tenant-level path that reads
  * across three admin modules at once. It sits with the other non-admin
@@ -78,20 +80,27 @@
  * `/admin/media/volumes/:volumeId/publish` another that publishes one
  * ready pipeline volume; neither has a page, and both are gated in
  * their action. `/admin/capture/volumes/:volumeId/decisions`,
- * `/reviewer` and `/review-run` are action-only too: they record capture QC decisions on
- * a volume's openings, assign its reviewer and start its review run,
- * each gated in its action.
+ * `/drafts`, `/qc-task`, `/reviewer` and `/review-run` are action-only
+ * too: they record capture QC decisions on a volume's openings, record
+ * a review's drafts, move the volume's capture QC review (send it to the
+ * scanner, approve it, send it back), assign its reviewer and start its
+ * review run, each gated in its action. `/changes`, under the same
+ * address, is action-only: it marks, discards and sends the changes asked
+ * of a published volume's pages.
  * `/admin/capture/volumes/:volumeId/review-access` is loader-only: it
  * hands the capture QC viewer download tokens for the volume's review
  * tiles, gated in its loader. `/admin/decisions/evidence` is
- * loader-only too: it hands a duplicates card's merge dialog the
+ * loader-only too: it hands a pair task's merge form the
  * descriptions of the pair's two records, gated in its loader.
- * `/admin/capture/volumes`, `/admin/capture/qc` and
+ * `/admin/capture/volumes`, `/admin/capture/collections` (whose action
+ * saves settings and passes samples), `/admin/capture/qc` and
  * `/admin/capture/retakes` and `/admin/capture/scanner` are the
  * Digitization section's pages, gated in their loaders (and the
  * scanner's in its action), as is `/admin/capture/queue`, whose action
  * changes the queue; `/admin/capture/queue/add` is action-only, with `/admin/capture/qc/:volumeId`, the
- * capture QC viewer, gated in its loader. `/admin/preservation` and
+ * capture QC viewer, gated in its loader. `/admin/capture/volumes/:volumeId`
+ * is the page of one volume and `/pages/:pageKey` under it the page of one
+ * of its pages, gated in their loaders. `/admin/preservation` and
  * `/admin/preservation/objects/:objectId` are the read-only preservation
  * pages, gated in their loaders by the federation's preservation
  * capability and by stewardship. The viewers and the
@@ -109,7 +118,7 @@
  * tenant subdomain falls through to React Router's no-match 404
  * because no `/operator/*` route is registered on `_auth`.
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 
 import {
@@ -195,6 +204,16 @@ export default [
     route("handlists/add", "routes/_auth.handlists.add.tsx"),
     route("handlists/:id", "routes/_auth.handlists.$id.tsx"),
     route("proyectos", "routes/_auth.proyectos.tsx"),
+    // The common home: the work board, the volume board, the open
+    // comment threads, what waits for review, and each person's own tasks.
+    route("tablero", "routes/_auth.tablero.tsx"),
+    route("volumenes", "routes/_auth.volumenes.tsx"),
+    route("comentarios", "routes/_auth.comentarios.tsx"),
+    route("por-revisar", "routes/_auth.por-revisar.tsx"),
+    route("mi-trabajo", "routes/_auth.mi-trabajo.tsx"),
+    // A query task's page: a reading or name-form query, its evidence
+    // and its ruling.
+    route("tareas/:taskId", "routes/_auth.tareas.$taskId.tsx"),
     // The Reader's pages: the published records list and one published
     // record, read-only. Gated in their loaders (Readers, workspace
     // admins, super admins), and published records only for everyone.
@@ -213,6 +232,8 @@ export default [
       // --- EXTENSION POINT --- add your domain-specific routes below
       route("projects/:id/volumes", "routes/_auth.projects.$id.volumes.tsx"),
       route("projects/:id/volumes/:volumeId/manage", "routes/_auth.projects.$id.volumes.$volumeId.manage.tsx"),
+      // A project's backlog. The former Assignments addresses redirect here.
+      route("projects/:id/pendientes", "routes/_auth.projects.$id.pendientes.tsx"),
       route("projects/:id/assignments", "routes/_auth.projects.$id.assignments.tsx"),
       route("projects/:id/assignments/description/:volumeId", "routes/_auth.projects.$id.assignments.description.$volumeId.tsx"),
     ]),
@@ -238,6 +259,10 @@ export default [
     // API routes
     route("api/entries/save", "routes/api.entries.save.tsx"),
     route("api/workflow", "routes/api.workflow.tsx"),
+    // Raising a reading or name-form query from a passage of a field.
+    route("api/queries/raise", "routes/api.queries.raise.tsx"),
+    // Who can review a task that waits for review, and naming one of them.
+    route("api/tasks/:taskId/reviewer", "routes/api.tasks.$taskId.reviewer.tsx"),
     route("api/description/save", "routes/api.description.save.tsx"),
     route("api/comments", "routes/api.comments.tsx"),
     route("api/comments/:id", "routes/api.comments.$id.tsx"),
@@ -252,8 +277,11 @@ export default [
       { path: "admin/cataloguing", file: "routes/_auth.admin.cataloguing._index.tsx" },
       route("admin/cataloguing/projects", "routes/_auth.admin.cataloguing.projects.tsx"),
       route("admin/cataloguing/team", "routes/_auth.admin.cataloguing.team.tsx"),
-      route("admin/cataloguing/promote", "routes/_auth.admin.cataloguing.promote.tsx"),
     ]),
+    // Create descriptions: outside the layout, whose gate admits
+    // cataloguing admins only; the page opens to a description creation
+    // task's doer and reviewer and to records and workspace admins.
+    route("admin/cataloguing/promote", "routes/_auth.admin.cataloguing.promote.tsx"),
     // The old cataloguing users address, kept as a redirect to
     // /admin/users. Outside the layout so the layout's gates do not
     // refuse a user manager before the redirect runs.
@@ -265,6 +293,8 @@ export default [
     route("admin/descriptions", "routes/_auth.admin.descriptions.tsx"),
     route("admin/descriptions/new", "routes/_auth.admin.descriptions.new.tsx"),
     route("admin/descriptions/:id", "routes/_auth.admin.descriptions.$id.tsx"),
+    route("admin/descriptions/:id/comments", "routes/_auth.admin.descriptions.$id.comments.tsx"),
+    route("admin/descriptions/:id/history", "routes/_auth.admin.descriptions.$id.history.tsx"),
     route("admin/descriptions/:id/transcript", "routes/_auth.admin.descriptions.$id.transcript.tsx"),
     route("admin/descriptions/api/children/:parentId", "routes/_auth.admin.descriptions.api.children.$parentId.tsx"),
     route("admin/entities", "routes/_auth.admin.entities.tsx"),
@@ -273,6 +303,7 @@ export default [
     route("admin/entities/:id", "routes/_auth.admin.entities.$id.tsx"),
     route("admin/entities/:id/merge", "routes/_auth.admin.entities.$id.merge.tsx"),
     route("admin/entities/:id/split", "routes/_auth.admin.entities.$id.split.tsx"),
+    route("admin/entities/:id/comments", "routes/_auth.admin.entities.$id.comments.tsx"),
     route("admin/entities/:id/history", "routes/_auth.admin.entities.$id.history.tsx"),
     route("admin/places", "routes/_auth.admin.places.tsx"),
     route("admin/places/new", "routes/_auth.admin.places.new.tsx"),
@@ -280,10 +311,13 @@ export default [
     route("admin/places/:id", "routes/_auth.admin.places.$id.tsx"),
     route("admin/places/:id/merge", "routes/_auth.admin.places.$id.merge.tsx"),
     route("admin/places/:id/split", "routes/_auth.admin.places.$id.split.tsx"),
+    route("admin/places/:id/comments", "routes/_auth.admin.places.$id.comments.tsx"),
     route("admin/places/:id/history", "routes/_auth.admin.places.$id.history.tsx"),
     route("admin/repositories", "routes/_auth.admin.repositories.tsx"),
     route("admin/repositories/new", "routes/_auth.admin.repositories.new.tsx"),
     route("admin/repositories/:id", "routes/_auth.admin.repositories.$id.tsx"),
+    route("admin/repositories/:id/comments", "routes/_auth.admin.repositories.$id.comments.tsx"),
+    route("admin/repositories/:id/history", "routes/_auth.admin.repositories.$id.history.tsx"),
     route("admin/publish", "routes/_auth.admin.publish.tsx"),
     route("admin/publish/counts", "routes/_auth.admin.publish.counts.tsx"),
     route("admin/publish/runs/:exportId", "routes/_auth.admin.publish.runs.$exportId.tsx"),
@@ -360,6 +394,14 @@ export default [
     // capture QC queue and the retakes. Each gated in the loader by the
     // digitization capability and by role.
     route("admin/capture/volumes", "routes/_auth.admin.capture.volumes.tsx"),
+    // One volume, with its pages and its history, and one of its pages.
+    // Gated in their loaders as the list is.
+    route("admin/capture/volumes/:volumeId", "routes/_auth.admin.capture.volumes.$volumeId.tsx"),
+    route(
+      "admin/capture/volumes/:volumeId/pages/:pageKey",
+      "routes/_auth.admin.capture.volumes.$volumeId.pages.$pageKey.tsx",
+    ),
+    route("admin/capture/collections", "routes/_auth.admin.capture.collections.tsx"),
     route("admin/capture/qc", "routes/_auth.admin.capture.qc.tsx"),
     // The capture QC viewer for one volume. Gated in the loader by the
     // digitization capability, and by role and assignment.
@@ -388,12 +430,48 @@ export default [
       "routes/_auth.admin.capture.volumes.$volumeId.decisions.tsx",
     ),
     route(
+      "admin/capture/volumes/:volumeId/drafts",
+      "routes/_auth.admin.capture.volumes.$volumeId.drafts.tsx",
+    ),
+    route(
+      "admin/capture/volumes/:volumeId/qc-task",
+      "routes/_auth.admin.capture.volumes.$volumeId.qc-task.tsx",
+    ),
+    route(
       "admin/capture/volumes/:volumeId/reviewer",
       "routes/_auth.admin.capture.volumes.$volumeId.reviewer.tsx",
     ),
     route(
       "admin/capture/volumes/:volumeId/review-run",
       "routes/_auth.admin.capture.volumes.$volumeId.review-run.tsx",
+    ),
+    // Processing: sends volumes to be processed, and flags one as
+    // restricted. Action-only, for the federation's stewards.
+    route("admin/capture/volumes/process", "routes/_auth.admin.capture.volumes.process.tsx"),
+    route(
+      "admin/capture/volumes/:volumeId/restricted",
+      "routes/_auth.admin.capture.volumes.$volumeId.restricted.tsx",
+    ),
+    // The page check of a processed volume: one answer, finishing it, and
+    // giving it to a person. Action-only; the first two are for the
+    // check's assignee and the stewards.
+    route(
+      "admin/capture/volumes/:volumeId/page-answers",
+      "routes/_auth.admin.capture.volumes.$volumeId.page-answers.tsx",
+    ),
+    route(
+      "admin/capture/volumes/:volumeId/page-check",
+      "routes/_auth.admin.capture.volumes.$volumeId.page-check.tsx",
+    ),
+    route(
+      "admin/capture/volumes/:volumeId/page-check-person",
+      "routes/_auth.admin.capture.volumes.$volumeId.page-check-person.tsx",
+    ),
+    // The changes asked for on a published volume's page: marked,
+    // discarded and sent. Action-only, for the federation's stewards.
+    route(
+      "admin/capture/volumes/:volumeId/changes",
+      "routes/_auth.admin.capture.volumes.$volumeId.changes.tsx",
     ),
     // Capture QC: download authorisation for a volume's review tiles.
     // Loader-only, gated in the loader.
@@ -402,34 +480,18 @@ export default [
       "routes/_auth.admin.capture.volumes.$volumeId.review-access.tsx",
     ),
 
-    // Pending decisions — the questions the workspace has not
-    // answered yet, gathered from three modules into one surface:
-    // authority proposals, the possible-duplicates worklist, and the
-    // vocabulary review queue. The old addresses of the latter two
-    // (`admin/entities/duplicates`, `admin/places/duplicates`,
-    // `admin/vocabularies/review`) stay registered as redirects.
-    layout("routes/_auth.admin.decisions.tsx", [
-      { path: "admin/decisions", file: "routes/_auth.admin.decisions._index.tsx" },
-      route("admin/decisions/duplicates", "routes/_auth.admin.decisions.duplicates.tsx"),
-      route("admin/decisions/vocabulary", "routes/_auth.admin.decisions.vocabulary.tsx"),
-    ]),
-    // The proposal detail page sits OUTSIDE the tab layout on purpose:
-    // it is the considered, full-screen lane, not a fourth tab. The
-    // literal tab segments above win the match over `:id`.
-    //
-    // The pair collation page ("Look closer") is the same lane for a
-    // duplicate pair, and is likewise a static segment that outranks
-    // `:id`. It addresses its pair by query string (`?type=&a=&b=`)
-    // rather than by path, because a pair has two ids and no id of its
-    // own until someone comments on it or rules it.
-    route(
-      "admin/decisions/pair",
-      "routes/_auth.admin.decisions.pair.tsx",
-    ),
-    // The descriptions a duplicate pair's merge may cite, loaded by the
-    // card's merge dialog when it opens. Loader-only, gated in the loader.
+    // Duplicates and Vocabulary, two pages of the Authorities section.
+    // Their earlier addresses (`admin/entities/duplicates`,
+    // `admin/places/duplicates`, `admin/vocabularies/review`) stay
+    // registered as redirects.
+    route("admin/decisions/duplicates", "routes/_auth.admin.decisions.duplicates.tsx"),
+    route("admin/decisions/vocabulary", "routes/_auth.admin.decisions.vocabulary.tsx"),
+    // The descriptions a duplicate pair's merge may cite. Loader-only,
+    // gated in the loader.
     route("admin/decisions/evidence", "routes/_auth.admin.decisions.evidence.tsx"),
-    route("admin/decisions/:id", "routes/_auth.admin.decisions.$id.tsx"),
+    // The addresses the pending decisions had: each leads to its task, or
+    // to the Work board.
+    route("admin/decisions/*", "routes/_auth.admin.decisions.$.tsx"),
 
     // Vocabulary management
     layout("routes/_auth.admin.vocabularies.tsx", [
@@ -454,4 +516,4 @@ export default [
   ]),
 ] satisfies RouteConfig;
 
-// @version v0.11.0
+// @version v0.12.0

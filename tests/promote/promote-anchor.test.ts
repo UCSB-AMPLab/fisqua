@@ -1,7 +1,7 @@
 /**
  * Tests — promotion finds the parent through the volume's anchor
  *
- * This suite runs `promoteEntries` against D1 and pins where a promoted
+ * This suite runs the engine end to end (`createVia`) against D1 and pins where a promoted
  * entry lands. An anchored volume's entries go under the description the
  * volume is anchored to, even when the volume's own reference code
  * differs from the description's (the manage page lets a lead edit it). An
@@ -10,7 +10,7 @@
  *
  * Every value here is a test value.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -18,7 +18,7 @@ import { drizzle } from "drizzle-orm/d1";
 import { applyMigrations, cleanDatabase, DEFAULT_TEST_TENANT_ID as T } from "../helpers/db";
 import { createTestUser } from "../helpers/auth";
 import { seedRepository, seedDescription, seedProject, seedVolume, holdVolume, seedPage } from "../helpers/project-volumes";
-import { promoteEntries } from "../../app/lib/promote/promote.server";
+import { createVia } from "../helpers/promotion";
 
 const db = drizzle(env.DB);
 const writer = { put: async () => null };
@@ -48,17 +48,10 @@ describe("promotion and the anchor", () => {
     repo = await seedRepository();
   });
 
-  const promote = (volumeId: string, entryId: string, referenceCode: string) =>
-    promoteEntries({
-      db,
-      manifestsBucket: writer,
-      entries: [{ entryId, referenceCode }],
-      volumeId,
-      userId: u,
-      tenantId: T,
-      standard: "isadg",
-      manifestBaseUrl: "https://manifests.example.test",
-    });
+  const promote = async (volumeId: string, entryId: string, referenceCode: string) => {
+    const out = await createVia({ writer, entries: [{ entryId, referenceCode }], volumeId, userId: u, tenantId: T, standard: "isadg" });
+    return { errors: out.plan.errors, promoted: out.plan.rows.map((r) => ({ descriptionId: r.descriptionId })) };
+  };
 
   it("entries are promoted under the anchored description when the volume's reference code is stale", async () => {
     const anchoredDesc = await seedDescription({ repositoryId: repo, referenceCode: "CO-VA-ANCHOR" });
@@ -85,4 +78,4 @@ describe("promotion and the anchor", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.12.0

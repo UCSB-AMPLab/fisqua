@@ -6,10 +6,10 @@
  * bits), distinct keys diverge, and the stamped `created_at` is the
  * documented import-date constant (2026-04-16Z) — never a run date.
  *
- * @version v0.8.0
+ * @version v0.12.0
  */
 import { describe, it, expect } from "vitest";
-import { uuidv5, PHASE_13_CREATED_AT_MS, BACKFILL_USER_EMAIL } from "../../scripts/backfill/ids";
+import { uuidv5, IMPORT_CREATED_AT_MS, BACKFILL_USER_EMAIL } from "../../scripts/backfill/ids";
 
 describe("backfill/ids", () => {
   it("uuidv5 is deterministic for the same key", () => {
@@ -28,11 +28,11 @@ describe("backfill/ids", () => {
   });
 
   it("import-date constant is 2026-04-16T00:00:00Z, not now", () => {
-    expect(PHASE_13_CREATED_AT_MS).toBe(Date.UTC(2026, 3, 16));
-    expect(new Date(PHASE_13_CREATED_AT_MS).toISOString()).toBe(
+    expect(IMPORT_CREATED_AT_MS).toBe(Date.UTC(2026, 3, 16));
+    expect(new Date(IMPORT_CREATED_AT_MS).toISOString()).toBe(
       "2026-04-16T00:00:00.000Z",
     );
-    expect(PHASE_13_CREATED_AT_MS).toBeLessThan(Date.now());
+    expect(IMPORT_CREATED_AT_MS).toBeLessThan(Date.now());
   });
 
   it("acting user is email-keyed", () => {
@@ -40,4 +40,4 @@ describe("backfill/ids", () => {
   });
 });
 
-// Version: v0.8.0
+// Version: v0.12.0

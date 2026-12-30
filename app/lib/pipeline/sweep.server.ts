@@ -8,16 +8,21 @@
  * every write that follows from them is scoped by the tenant read from
  * the row.
  *
- * `runPipelineSweep` does three things and returns their counts:
+ * `runPipelineSweep` does seven things and returns their counts:
  *
- *   1. Token expiry. One statement closes every open run whose token
- *      has expired, in every tenant, with the same rule a late callback
- *      or a start-run request applies: a halted run keeps its status
- *      and halt error, a run whose volumes all reported with no error
- *      completes, any other run ends in error, keeping a dispatch error
- *      or recording `token_expired`. No volume row changes. A closed
- *      run holds nothing, but its volumes were already free once the
- *      token expired; the sweep records what happened.
+ *   1. Token expiry. One statement closes every open run but the
+ *      preservation runs whose token has expired, in every tenant, with
+ *      the same rule a late callback or a start-run request applies: a
+ *      halted run keeps its status and halt error, a run whose volumes
+ *      all reported with no error completes, any other run ends in
+ *      error, keeping a dispatch error or recording `token_expired`. No
+ *      volume row changes. A closed run holds nothing, but its volumes
+ *      were already free once the token expired; the sweep records what
+ *      happened. A second statement closes the expired preservation
+ *      runs while the preservation hold is off; it is the only one that
+ *      reads the hold. Its failure does not stop the rest of the sweep:
+ *      the flags and the publications still run, and the failure is
+ *      thrown after them, as a failure of the first two steps is.
  *   2. Truncated flags. Up to 20 run volumes whose flag list was too
  *      long for the callback and whose ingest has not finished are
  *      handed to `ingestTruncatedFlags`, oldest first, each under its
@@ -40,6 +45,22 @@
  *      in the first two, and its own failure is logged without touching
  *      their counts; a failure in the first two is still thrown, after
  *      it has run.
+ *   4. Page changes. The manifests of the descriptions made from a
+ *      volume published again after a retake are rebuilt where the
+ *      publish request stopped (`resumePageChanges`), within the queries
+ *      `pageChanges.budget` gives. Skipped without `pageChanges`.
+ *   5. Queued retakes. The retake requests that waited are sent to the
+ *      scanner, for up to five volumes that can take them
+ *      (`sendDueRequests`), within a budget of D1 queries; the next sweep
+ *      carries on.
+ *   6. Page checks. The checks of prepared captured volumes that nothing
+ *      else opened, 20 at most, those whose flags step 2 finished
+ *      included (`sweepPageChecks`), and 20 checked volumes at most made
+ *      ready that lacked something when their check ended.
+ *   7. Capture previews. One run at most is started to delete the
+ *      previews that published volumes no longer need (`startPreviewCleanups`), where
+ *      `previewCleanups` is given. A failure of 4, 5, 6 or 7 is logged
+ *      only.
  *
  * The sweep is idempotent: a second run over the same state changes
  * nothing. Where no scheduled handler runs, expired runs close at the
@@ -47,20 +68,28 @@
  * start-run request, and truncated flags rely on the request's own
  * background ingest.
  *
- * @version v0.8.0
+ * @version v0.12.0
  */
 
 import { and, asc, eq, isNull, lt, sql } from "drizzle-orm";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import { pipelineRunVolumes } from "../../db/schema";
 import { ingestTruncatedFlags } from "./flags-ingest.server";
-import { expireRun } from "./run-state.server";
+import { expirePreservationRuns, expireRun } from "./run-state.server";
 import type { MediaObjectReader } from "./store.server";
 import type { CanonicalManifestStore } from "./canonical.server";
 import { resolveStalledPublications } from "./publish.server";
+import { resumePageChanges, type ResumeDeps } from "../pages/apply.server";
+import { sendDueRequests } from "../capture/retake-requests.server";
+import { sweepPageChecks } from "./page-check.server";
+import { startPreviewCleanups, type PreviewCleanupDeps } from "./preview-cleanup.server";
 
 /** Run volumes whose flag ingest one tick retries. */
 export const SWEEP_FLAG_ROWS = 20;
+/** Volumes whose queued retake requests one tick sends. */
+export const SWEEP_RETAKE_VOLUMES = 5;
+/** D1 queries one sweep spends on them. */
+export const SWEEP_RETAKE_QUERIES = 300;
 /** Insert statements one tick may spend on flag ingest. */
 export const SWEEP_FLAG_STATEMENTS = 400;
 /** Retries without progress after which a row is no longer selected. */
@@ -78,6 +107,12 @@ export interface PipelineSweepDeps {
    * destination is not set up.
    */
   canonicalFor: (tenantId: string) => Promise<CanonicalManifestStore | null>;
+  /** The D1 queries the invocation has left, which the stalled publications stop at. */
+  queriesLeft?: () => number;
+  /** Where each tenant's description manifests go, and the D1 queries this tick may spend on them. */
+  pageChanges?: { destinationFor: ResumeDeps["destinationFor"]; budget: () => number };
+  /** What starting a run needs; without it no capture previews are deleted. */
+  previewCleanups?: PreviewCleanupDeps;
 }
 
 export interface PipelineSweepCounts {
@@ -86,6 +121,11 @@ export interface PipelineSweepCounts {
   flagsCompleted: number;
   publicationsResolved: number;
   publicationsUnresolved: number;
+  pageChangesDone: number;
+  pageChangesLeft: number;
+  retakesSent: number;
+  checksOpened: number;
+  cleanupsStarted: number;
 }
 
 export async function runPipelineSweep(deps: PipelineSweepDeps): Promise<PipelineSweepCounts> {
@@ -95,7 +135,9 @@ export async function runPipelineSweep(deps: PipelineSweepDeps): Promise<Pipelin
   let flagsCompleted = 0;
   let earlierFailure: unknown = null;
   try {
-    ({ expired, flagsAttempted, flagsCompleted } = await expireAndIngestFlags(deps));
+    let preservationFailure: unknown;
+    ({ expired, flagsAttempted, flagsCompleted, preservationFailure } = await expireAndIngestFlags(deps));
+    earlierFailure = preservationFailure;
   } catch (err) {
     earlierFailure = err;
   }
@@ -104,25 +146,82 @@ export async function runPipelineSweep(deps: PipelineSweepDeps): Promise<Pipelin
   let publicationsResolved = 0;
   let publicationsUnresolved = 0;
   try {
-    const out = await resolveStalledPublications({ db, canonicalFor: deps.canonicalFor }, now);
+    const out = await resolveStalledPublications({ db, canonicalFor: deps.canonicalFor, queriesLeft: deps.queriesLeft }, now);
     publicationsResolved = out.resolved;
     publicationsUnresolved = out.unresolved;
   } catch (err) {
     console.error(`pipeline sweep: publications failed: ${err instanceof Error ? err.name : "error"}`);
   }
 
+  // 4. The manifests page changes still have to rebuild.
+  let changes = { done: 0, left: 0 };
+  if (deps.pageChanges) {
+    try {
+      changes = await resumePageChanges(
+        // The time as each write is made, not the tick's: a query filed while the manifests were rebuilt is refused by it.
+        { db, destinationFor: deps.pageChanges.destinationFor, now: Date.now },
+        { budget: deps.pageChanges.budget() },
+      );
+    } catch (err) {
+      console.error(`pipeline sweep: page changes failed: ${err instanceof Error ? err.name : "error"}`);
+    }
+  }
+
+  // 5. Retake requests that waited for a publication.
+  let retakesSent = 0;
+  try {
+    ({ sent: retakesSent } = await sendDueRequests({ db, now: () => now, newId: () => crypto.randomUUID() }, {
+      limit: SWEEP_RETAKE_VOLUMES,
+      budget: Math.min(SWEEP_RETAKE_QUERIES, deps.pageChanges?.budget() ?? SWEEP_RETAKE_QUERIES),
+    }));
+  } catch (err) {
+    console.error(`pipeline sweep: queued retakes failed: ${err instanceof Error ? err.name : "error"}`);
+  }
+
+  // 6. Page checks nothing else opened, and checked volumes nothing else made ready.
+  let checksOpened = 0;
+  try {
+    ({ opened: checksOpened } = await sweepPageChecks({ db, now: () => now, newId: () => crypto.randomUUID() }, { budget: deps.pageChanges?.budget }));
+  } catch (err) {
+    console.error(`pipeline sweep: page checks failed: ${err instanceof Error ? err.name : "error"}`);
+  }
+
+  // 7. The previews that published volumes no longer need.
+  let cleanupsStarted = 0;
+  if (deps.previewCleanups) {
+    try {
+      ({ started: cleanupsStarted } = await startPreviewCleanups(deps.previewCleanups, { max: 1, budget: deps.pageChanges?.budget }));
+    } catch (err) {
+      console.error(`pipeline sweep: preview clean-up failed: ${err instanceof Error ? err.name : "error"}`);
+    }
+  }
+
   if (earlierFailure !== null) throw earlierFailure;
-  return { expired, flagsAttempted, flagsCompleted, publicationsResolved, publicationsUnresolved };
+  return {
+    expired, flagsAttempted, flagsCompleted, publicationsResolved, publicationsUnresolved,
+    pageChangesDone: changes.done, pageChangesLeft: changes.left, retakesSent, checksOpened, cleanupsStarted,
+  };
 }
 
 async function expireAndIngestFlags(
   deps: PipelineSweepDeps,
-): Promise<{ expired: number; flagsAttempted: number; flagsCompleted: number }> {
+): Promise<{ expired: number; flagsAttempted: number; flagsCompleted: number; preservationFailure: unknown }> {
   const { db, now } = deps;
 
-  // 1. Token expiry, across tenants.
+  // 1. Token expiry, across tenants: every kind but preservation runs,
+  // then preservation runs in a statement of their own, which reads the
+  // preservation hold. A failure of that one is kept and returned, so
+  // the other kinds, the flags and the publications still run before the
+  // sweep throws it.
   const expiry = await expireRun(db, { allTenants: true }, now);
-  const expired = Number((expiry as { meta?: { changes?: number } }).meta?.changes ?? 0);
+  let expired = Number((expiry as { meta?: { changes?: number } }).meta?.changes ?? 0);
+  let preservationFailure: unknown = null;
+  try {
+    const preserved = await expirePreservationRuns(db, { allTenants: true }, now);
+    expired += Number((preserved as { meta?: { changes?: number } }).meta?.changes ?? 0);
+  } catch (err) {
+    preservationFailure = err;
+  }
 
   // 2. Truncated flags, across tenants, each ingested under its own.
   const pending = await db
@@ -168,7 +267,7 @@ async function expireAndIngestFlags(
     }
   }
 
-  return { expired, flagsAttempted, flagsCompleted };
+  return { expired, flagsAttempted, flagsCompleted, preservationFailure };
 }
 
-// @version v0.8.0
+// @version v0.12.0

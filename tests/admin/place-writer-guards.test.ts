@@ -18,7 +18,7 @@
  *     between the reads and the batch returns the conflict; a record
  *     other records were merged into is not deleted.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -33,7 +33,7 @@ import { createTestDescription } from "../helpers/descriptions";
 import { createTestRepository } from "../helpers/repositories";
 import { tenantContext, userContext, type User } from "../../app/context";
 import { makeTenantContext, makeUserContext } from "../helpers/context";
-import { rulePairMerge } from "../../app/lib/pair-merge.server";
+import { mergePair } from "../helpers/pair-merge";
 // Warm the route module graph so the in-test `await import()` resolves
 // from cache (see the note in vocab-merge-split-action.test.ts).
 import "../../app/routes/_auth.admin.places.$id";
@@ -130,7 +130,7 @@ async function pair() {
 
 /** `loser` merged into `survivor` on the decisions surface, at clock 9,000. */
 const merge = (survivor: string, loser: string) => () =>
-  rulePairMerge(db(), admin, makeTenantContext(), "place", survivor, loser, null, 9_000);
+  mergePair(db(), admin, makeTenantContext(), "place", survivor, loser, null, 9_000);
 
 async function placeIds() {
   const all = await db().select({ id: schema.places.id }).from(schema.places).all();
@@ -279,4 +279,4 @@ describe("the place hard delete holds to the version it read", () => {
   });
 });
 
-/* @version v0.9.0 */
+/* @version v0.12.0 */

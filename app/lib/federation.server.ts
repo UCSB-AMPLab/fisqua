@@ -43,6 +43,9 @@
  *     companion 404-gate for steward tenant-management surfaces, which
  *     exist only when the federation may have members at all
  *     (`multi_member_enabled`, spec §5).
+ *     `listFederationStewardIds` lists the people the same rule admits
+ *     on one of a federation's workspaces, for the notifications that go
+ *     to its stewards.
  *
  * Audit: grant-access WRITES in a member tenant are captured at the
  * middleware envelope (a single chokepoint, mirroring where
@@ -51,12 +54,12 @@
  * target = the member tenant (invariant I6). Reads are not audited,
  * consistent with the operator-surface precedent in `audit.server.ts`.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
-import { auditLog, federationMemberships, federations } from "../db/schema";
+import { auditLog, federationMemberships, federations, users } from "../db/schema";
 import type { Tenant, User } from "../context";
 import { retryD1Read, type D1Site } from "./d1-overload";
 
@@ -71,9 +74,11 @@ export type Federation = typeof federations.$inferSelect;
 
 /**
  * The role-flag surface a grant-access user carries in the member
- * tenant. Mirrors the six role flags and the four area-admin flags on
+ * tenant. Mirrors the five role flags and the four area-admin flags on
  * `User`. Computed per request from the federation role; never
- * persisted to the member tenant.
+ * persisted to the member tenant. A grant carries no standing: the
+ * auth middleware reads it from the member workspace's row, and with
+ * no row the holder is a Cataloguer by the federation's default.
  */
 export interface GrantRoleFlags {
   isAdmin: boolean;
@@ -81,7 +86,6 @@ export interface GrantRoleFlags {
   isCollabAdmin: boolean;
   isArchiveUser: boolean;
   isUserManager: boolean;
-  isCataloguer: boolean;
   isRecordsAdmin: boolean;
   isAuthoritiesAdmin: boolean;
   isImportsAdmin: boolean;
@@ -101,7 +105,7 @@ export interface GrantRoleFlags {
  *     runs through the steward provisioning surfaces gated by
  *     `assertStewardProvisioningEnabled`, not through a member-tenant
  *     superadmin flag.
- *   - `staff` -> cataloguer/editor-equivalent. Every administrative flag
+ *   - `staff` -> editor-equivalent. Every administrative flag
  *     is false: staff access NEVER confers member-tenant administration
  *     (I6). `worksInEveryArea` is true: staff open and do the work of
  *     every area (records, authorities, imports, digitization) through
@@ -122,7 +126,6 @@ export function grantEffectiveRoleFlags(role: FederationRole): GrantRoleFlags {
         isCollabAdmin: true,
         isArchiveUser: false,
         isUserManager: true,
-        isCataloguer: true,
         isRecordsAdmin: false,
         isAuthoritiesAdmin: false,
         isImportsAdmin: false,
@@ -136,7 +139,6 @@ export function grantEffectiveRoleFlags(role: FederationRole): GrantRoleFlags {
         isCollabAdmin: false,
         isArchiveUser: false,
         isUserManager: false,
-        isCataloguer: true,
         isRecordsAdmin: false,
         isAuthoritiesAdmin: false,
         isImportsAdmin: false,
@@ -181,7 +183,7 @@ export interface GrantAccess {
  */
 export async function resolveGrant(
   db: DrizzleD1Database<any>,
-  user: User,
+  user: Pick<User, "id" | "tenantId">,
   tenant: Tenant,
   site: Omit<D1Site, "read"> = {},
 ): Promise<GrantAccess | null> {
@@ -328,6 +330,70 @@ export async function isFederationSteward(
 }
 
 /**
+ * Everyone `isFederationSteward` admits on the workspace `tenantId` of
+ * the federation, as user ids: the holders of a `steward` membership
+ * covering it (B), and, when that workspace is the federation's lead,
+ * the lead workspace's home admins (A). On a member workspace a lead
+ * admin is a steward only through a `steward` membership. Empty when the
+ * federation does not exist or is not active.
+ */
+export async function listFederationStewardIds(
+  db: DrizzleD1Database<any>,
+  federationId: string,
+  tenantId: string,
+): Promise<string[]> {
+  const fed = await db
+    .select({ leadTenantId: federations.leadTenantId, status: federations.status })
+    .from(federations)
+    .where(eq(federations.id, federationId))
+    .get();
+  if (!fed || fed.status !== "active") return [];
+  const ids = new Set<string>();
+  if (tenantId === fed.leadTenantId) {
+    const leadAdmins = await db
+      .select({ id: users.id })
+      .from(users)
+      .where(and(eq(users.tenantId, fed.leadTenantId), eq(users.isAdmin, true)))
+      .all();
+    for (const row of leadAdmins) ids.add(row.id);
+  }
+  const stewards = await db
+    .select({ userId: federationMemberships.userId })
+    .from(federationMemberships)
+    .where(and(eq(federationMemberships.federationId, federationId), eq(federationMemberships.role, "steward")))
+    .all();
+  for (const row of stewards) ids.add(row.userId);
+  return [...ids];
+}
+
+/**
+ * What `resolveGrant` and `isFederationSteward` read, for many people in
+ * two queries: `grantOf` and `isSteward` answer as those two do.
+ */
+export async function loadFederationRoles(
+  db: DrizzleD1Database<any>,
+  tenant: Tenant,
+  userIds: readonly string[],
+): Promise<{ grantOf: (user: Pick<User, "id" | "tenantId">) => GrantAccess | null; isSteward: (user: User) => boolean }> {
+  const fed = await db.select({ leadTenantId: federations.leadTenantId, status: federations.status }).from(federations).where(eq(federations.id, tenant.federationId)).get();
+  if (!fed || fed.status !== "active") return { grantOf: () => null, isSteward: () => false };
+  const rows = await db
+    .select({ userId: federationMemberships.userId, role: federationMemberships.role })
+    .from(federationMemberships)
+    .where(and(sql`${federationMemberships.userId} IN (SELECT value FROM json_each(${JSON.stringify(userIds)}))`, eq(federationMemberships.federationId, tenant.federationId)))
+    .all();
+  const roles = new Map(rows.map((r) => [r.userId, r.role as FederationRole]));
+  const closed = tenant.status === "suspended" || tenant.disabledAt !== null;
+  return {
+    grantOf(user) {
+      const role = roles.get(user.id);
+      return role === undefined || closed || user.tenantId === tenant.id ? null : { role, federationId: tenant.federationId, homeTenantId: user.tenantId };
+    },
+    isSteward: (user) => (user.tenantId === tenant.id && tenant.id === fed.leadTenantId && user.isAdmin) || roles.get(user.id) === "steward",
+  };
+}
+
+/**
  * Throw a bare 403 unless `user` is a federation steward for `tenant`.
  * Drop into an authority-mutation action after the existing
  * `requireAdmin(user)` + `const tenant = context.get(tenantContext)`
@@ -402,4 +468,4 @@ export async function logGrantWrite(
   });
 }
 
-// @version v0.9.0
+// @version v0.12.0

@@ -9,16 +9,16 @@
  * is given one, a new description linked to it, so the merge moves (or
  * keeps) that link as it does any other. `evidenceFields` gives the same
  * evidence as the form fields the evidence panel posts, and
- * `mergeWithEvidence` rules a pair merge with it, and `withEvidence` wraps
+ * `mergeWithEvidence` makes a pair merge with it, and `withEvidence` wraps
  * a route action so that the form it is posted carries it.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 import { env } from "cloudflare:test";
 import { createTestRepository } from "./repositories";
 import { createTestDescription } from "./descriptions";
 import { DEFAULT_TEST_TENANT_ID } from "./db";
-import { rulePairMerge } from "../../app/lib/pair-merge.server";
+import { mergePair } from "./pair-merge";
 
 export interface EvidenceInput {
   facts: string[];
@@ -99,14 +99,14 @@ export function withEvidence<T extends (args: any) => any>(action: T, tenantId =
 }
 
 /**
- * `rulePairMerge` for an entity pair, with evidence for it
+ * `mergePair` for an entity pair, with evidence for it
  * (`evidenceFor`, on the tenant's descriptions) given as the steward
  * would give it.
  */
-export async function mergeWithEvidence(...args: Parameters<typeof rulePairMerge>): ReturnType<typeof rulePairMerge> {
+export async function mergeWithEvidence(...args: Parameters<typeof mergePair>): ReturnType<typeof mergePair> {
   const [db, user, tenant, recordType, survivorId, loserId, reason, now = Date.now(), timeZone] = args;
   const evidence = recordType === "entity" && survivorId !== loserId ? await evidenceFor(loserId, survivorId, tenant.id) : undefined;
-  return rulePairMerge(db, user, tenant, recordType, survivorId, loserId, reason, now, timeZone, evidence);
+  return mergePair(db, user, tenant, recordType, survivorId, loserId, reason, now, timeZone, evidence);
 }
 
-// @version v0.9.0
+// @version v0.12.0

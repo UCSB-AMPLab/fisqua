@@ -8,7 +8,7 @@
  * exercises the structural layer.
  *
  * The dormant-flag case covers a key invariant: a user carrying
- * `isCataloguer = true` on a `crowdsourcing = off` tenant cannot
+ * a standing on a `crowdsourcing = off` tenant cannot
  * reach the cataloguing surface (the route 404s); the flag stays in
  * the DB unchanged because nothing auto-clears it. The flag becomes
  * a no-op precisely because every route that consumes it is gated by
@@ -26,7 +26,7 @@
  * Threat model coverage: direct-URL access to a capability-off
  * route; dormant-flag backstop.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -85,7 +85,7 @@ async function seedUser(
     isCollabAdmin: false,
     isArchiveUser: false,
     isUserManager: false,
-    isCataloguer: false,
+    pronouns: null,
     createdAt: now,
     updatedAt: now,
     ...args.flags,
@@ -164,22 +164,24 @@ describe("admin cataloguing layout capability gate", () => {
     expect(res.user.tenantId).toBe(DEFAULT_TEST_TENANT_ID);
   });
 
- it("dormant flag: isCataloguer=true on crowdsourcing-off tenant cannot reach surface", async () => {
+ it("dormant standing: a Cataloguer on a crowdsourcing-off tenant cannot reach the surface", async () => {
     const db = drizzle(env.DB);
-    // Seed a user with isCataloguer=true on the second tenant. The
-    // flag is dormant -- crowdsourcing is off, so it cannot activate
-    // the cataloguing surface, and nothing auto-clears it.
+    // Seed a user with a standing on the second tenant. The standing
+    // is dormant -- crowdsourcing is off, so it cannot activate the
+    // cataloguing surface, and nothing clears it.
     const userId = await seedUser(db, {
       tenantId: SECOND_TEST_TENANT_ID,
-      flags: { isAdmin: true, isCollabAdmin: true, isCataloguer: true },
+      flags: { isAdmin: true, isCollabAdmin: true },
     });
+    await env.DB.prepare("INSERT INTO workspace_standings (tenant_id, user_id, standing, set_at) VALUES (?, ?, 'cataloguer', 1)")
+      .bind(SECOND_TEST_TENANT_ID, userId).run();
 
     const dormantUser = makeUserContext({
       id: userId,
       tenantId: SECOND_TEST_TENANT_ID,
       isAdmin: true,
       isCollabAdmin: true,
-      isCataloguer: true,
+      standing: "cataloguer",
     });
     const ctx = buildContext({
       user: dormantUser,
@@ -204,14 +206,18 @@ describe("admin cataloguing layout capability gate", () => {
       expect((e as Response).status).toBe(404);
     }
 
-    // The dormant flag stays in the DB unchanged -- no auto-clear.
+    // The dormant standing and flag stay in the DB unchanged -- no auto-clear.
     const row = await db
       .select()
       .from(schema.users)
       .where(eq(schema.users.id, userId))
       .get();
     expect(row).toBeTruthy();
-    expect(row!.isCataloguer).toBeTruthy();
     expect(row!.isCollabAdmin).toBeTruthy();
+    const standing = await env.DB.prepare("SELECT standing FROM workspace_standings WHERE tenant_id = ? AND user_id = ?")
+      .bind(SECOND_TEST_TENANT_ID, userId).first<{ standing: string }>();
+    expect(standing?.standing).toBe("cataloguer");
   });
 });
+
+// @version v0.12.0

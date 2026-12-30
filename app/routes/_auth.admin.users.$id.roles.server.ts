@@ -9,7 +9,7 @@
  * request. The route's loader reads `writableRoleFlags` to decide which
  * checkboxes to enable; its action calls `applyUpdateRoles`.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 
 import type { DrizzleD1Database } from "drizzle-orm/d1";
@@ -34,15 +34,14 @@ const FLAG_CAPABILITY: Partial<
   >
 > = {
   isCollabAdmin: "workSystemEnabled",
-  isCataloguer: "workSystemEnabled",
   isAuthoritiesAdmin: "authoritiesEnabled",
   isImportsAdmin: "importsEnabled",
   isDigitizationAdmin: "digitizationEnabled",
 };
 
 /**
- * The flags of `flags` the workspace has the area for: the cataloguing
- * pair needs the work system, and each area admin needs its area. The
+ * The flags of `flags` the workspace has the area for: the Cataloguing
+ * admin needs the work system, and each area admin needs its area. The
  * others belong to every workspace.
  */
 export function writableRoleFlags(
@@ -159,4 +158,4 @@ export async function applyUpdateRoles(args: {
   });
 }
 
-// @version v0.10.0
+// @version v0.12.0

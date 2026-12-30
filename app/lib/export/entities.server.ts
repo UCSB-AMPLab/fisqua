@@ -17,7 +17,11 @@
  * null; `known_only_from_relation` is the stored flag; `qualified_name`
  * the stored text, or null.
  *
- * @version v0.10.0
+ * A null in a field the Zasqua data contract types as text only (name
+ * parts, honorific, function, dates of existence, history) is written
+ * as "", so that an empty field has one form in the export.
+ *
+ * @version v0.12.0
  */
 
 import type { ExportEntity } from "./types";
@@ -74,19 +78,19 @@ export function formatEntity(row: {
     entity_code: row.entityCode,
     display_name: row.displayName,
     sort_name: row.sortName,
-    given_name: row.givenName,
+    given_name: row.givenName ?? "",
     particle: null,
-    surname: row.surname,
+    surname: row.surname ?? "",
     entity_type: row.entityType,
-    honorific: row.honorific,
-    primary_function: row.primaryFunctionCanonical ?? row.primaryFunction,
+    honorific: row.honorific ?? "",
+    primary_function: row.primaryFunctionCanonical ?? row.primaryFunction ?? "",
     name_variants: JSON.parse(row.nameVariants ?? "[]"),
-    dates_of_existence: row.datesOfExistence,
+    dates_of_existence: row.datesOfExistence ?? "",
     date_earliest: row.dateStart,
     date_latest: row.dateEnd,
     date_start: row.dateStart,
     date_end: row.dateEnd,
-    history: row.history,
+    history: row.history ?? "",
     // Dropped in 0036 (0% populated); preserved as null in export shape.
     legal_status: null,
     ...(row.entityFunctions && row.entityFunctions.length > 0
@@ -163,4 +167,4 @@ export function filterLinkedEntities<T extends { id: string }>(
   return entities.filter((e) => linkedEntityIds.has(e.id));
 }
 
-// @version v0.10.0
+// @version v0.12.0

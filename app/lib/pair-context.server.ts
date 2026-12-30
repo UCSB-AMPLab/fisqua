@@ -1,11 +1,13 @@
 /**
  * Pair context — what a reviewer needs to rule on a duplicate pair
  *
- * This module deals with the evidence the duplicate pair page shows
+ * This module deals with the evidence a possible duplicate's page shows
  * under its comparison table, for each of the two records: the
  * descriptions that name the record, the entities and places those
  * descriptions also name, and where the record came from.
  *
+ * A page reads it through `loadPairContextFor`, which gives each reader
+ * the notes and reasons their view of the record's history would give.
  * `loadPairContext` reads all of it for both records in ONE D1 batch of
  * six statements, whatever the size of either record; the statements
  * themselves come from `pairContextStatements`:
@@ -55,7 +57,7 @@
  * above. Each statement binds at most ten parameters, and statement 6
  * is the only compound SELECT, with two terms.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
 import { sql, type SQL } from "drizzle-orm";
@@ -63,6 +65,8 @@ import type { DrizzleD1Database } from "drizzle-orm/d1";
 import { SQLiteAsyncDialect } from "drizzle-orm/sqlite-core";
 import { notFunctionCarry } from "./authority-operations.server";
 import { authorityScopeSql } from "./authority-ownership.server";
+import { tenantContext, userContext, type Tenant, type User } from "../context";
+import { mayReadWords, openTasksAmong, readRuns, readsSharedNotes } from "./record-words.server";
 
 const dialect = new SQLiteAsyncDialect();
 
@@ -129,7 +133,8 @@ export interface PairOrigin {
   splitFrom: {
     createdAt: number;
     userName: string | null;
-    sourceId: string;
+    /** Null when the record is not one the reader is shown. */
+    sourceId: string | null;
     /** Set when the parent is a record this tenant can see. */
     sourceName: string | null;
     sourceCode: string | null;
@@ -309,7 +314,7 @@ export function pairContextStatements(opts: {
       neighbourStatement(kind, "entities", ids, tenantId, federationId),
       neighbourStatement(kind, "places", ids, tenantId, federationId),
       sql`
-        SELECT record_id, user_name, note, created_at, run_id, run_visible,
+        SELECT record_id, user_name, note, created_at, run_id, task_id, run_visible,
                run_message, run_created_at, filename
           FROM (
             SELECT c.record_id AS record_id,
@@ -317,6 +322,7 @@ export function pairContextStatements(opts: {
                    c.note AS note,
                    c.created_at AS created_at,
                    c.run_id AS run_id,
+                   COALESCE(c.task_id, c.cited_task_id) AS task_id,
                    r.id AS run_visible,
                    r.message AS run_message,
                    r.created_at AS run_created_at,
@@ -390,8 +396,57 @@ export function pairContextStatements(opts: {
   ];
 }
 
+/** The task and the run that wrote the words of a record's origin. */
+interface OriginCauses {
+  journalTask: string | null;
+  journalRun: string | null;
+  pipelineTask: string | null;
+}
+
 /**
- * Read the context for both records of a pair in one batch.
+ * The context of both records as the person of the request may read it:
+ * `loadPairContext`, less the words of each record's origin that its
+ * history would not give them (`record-words.server.ts`), and without
+ * the id of a record outside their scope that one was split from.
+ * `ownedHere` holds the records the request workspace owns.
+ */
+export async function loadPairContextFor(
+  db: DrizzleD1Database<any>,
+  opts: {
+    context: { get: (key: any) => any };
+    requestUrl: string;
+    kind: PairRecordKind;
+    seeds: [PairRecordSeed, PairRecordSeed];
+    ownedHere: ReadonlySet<string>;
+  },
+): Promise<Record<string, PairRecordContext>> {
+  const user: User = opts.context.get(userContext);
+  const tenant: Tenant = opts.context.get(tenantContext);
+  const { records, causes } = await readPairContext(db, { kind: opts.kind, tenantId: tenant.id, federationId: tenant.federationId, seeds: opts.seeds });
+  const all = Object.values(causes);
+  const ids = (list: (string | null)[]) => [...new Set(list.filter((x) => x !== null))];
+  const [openable, { runs, here: runsHere }, readsShared] = await Promise.all([
+    openTasksAmong(db, opts.context, opts.requestUrl, ids(all.flatMap((c) => [c.journalTask, c.pipelineTask]))),
+    readRuns(db, user, tenant, ids(all.map((c) => c.journalRun))),
+    readsSharedNotes(db, user, tenant),
+  ]);
+  for (const [id, { origin }] of Object.entries(records)) {
+    const cause = causes[id];
+    const known = { openable, runsHere, readsAllNotes: readsShared || opts.ownedHere.has(id) };
+    if (origin.journal) {
+      if (!mayReadWords(known, cause.journalTask, cause.journalRun)) origin.journal.note = null;
+      // A run of this workspace whose message the reader is not given is not told of.
+      if (origin.journal.run?.visible && (runs.get(cause.journalRun!)?.message ?? null) === null) origin.journal.run = null;
+    }
+    if (origin.pipeline && !mayReadWords(known, cause.pipelineTask, null)) origin.pipeline.reasoning = null;
+    for (const split of origin.splitFrom) if (split.sourceName === null) split.sourceId = null;
+  }
+  return records;
+}
+
+/**
+ * Read the context for both records of a pair in one batch, with every
+ * note and reason as it is stored. A page reads `loadPairContextFor`.
  *
  * `seeds` carries each record's id with the row facts the route has
  * already read (`created_at`, `legacy_ids`). The result is keyed by
@@ -400,13 +455,22 @@ export function pairContextStatements(opts: {
  */
 export async function loadPairContext(
   db: DrizzleD1Database<any>,
-  opts: {
-    kind: PairRecordKind;
-    tenantId: string;
-    federationId: string;
-    seeds: [PairRecordSeed, PairRecordSeed];
-  },
+  opts: PairContextOptions,
 ): Promise<Record<string, PairRecordContext>> {
+  return (await readPairContext(db, opts)).records;
+}
+
+interface PairContextOptions {
+  kind: PairRecordKind;
+  tenantId: string;
+  federationId: string;
+  seeds: [PairRecordSeed, PairRecordSeed];
+}
+
+async function readPairContext(
+  db: DrizzleD1Database<any>,
+  opts: PairContextOptions,
+): Promise<{ records: Record<string, PairRecordContext>; causes: Record<string, OriginCauses> }> {
   const { kind, tenantId, federationId, seeds } = opts;
   const ids: [string, string] = [seeds[0].id, seeds[1].id];
   const statements = pairContextStatements({
@@ -435,7 +499,9 @@ export async function loadPairContext(
   ).map((result) => result.results ?? []);
 
   const out: Record<string, PairRecordContext> = {};
+  const causes: Record<string, OriginCauses> = {};
   for (const seed of seeds) {
+    causes[seed.id] = { journalTask: null, journalRun: null, pipelineTask: null };
     out[seed.id] = {
       descriptions: [],
       descriptionTotal: 0,
@@ -498,6 +564,7 @@ export async function loadPairContext(
   for (const r of journalRows) {
     const ctx = out[r.record_id as string];
     if (!ctx) continue;
+    Object.assign(causes[r.record_id as string], { journalTask: str(r.task_id), journalRun: str(r.run_id) });
     ctx.origin.journal = {
       userName: str(r.user_name),
       note: str(r.note),
@@ -517,6 +584,7 @@ export async function loadPairContext(
     const ctx = out[r.source_id as string];
     if (!ctx) continue;
     const d = parseDetail(r.detail);
+    causes[r.source_id as string].pipelineTask = str(d.taskId);
     ctx.origin.pipeline = {
       createdAt: Number(r.created_at),
       decisionSource: str(d.decisionSource),
@@ -550,7 +618,7 @@ export async function loadPairContext(
     ctx.origin.splitFrom.sort((x, y) => x.createdAt - y.createdAt);
   }
 
-  return out;
+  return { records: out, causes };
 }
 
-/* @version v0.9.0 */
+/* @version v0.12.0 */

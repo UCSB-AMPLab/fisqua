@@ -75,7 +75,7 @@
  *
  * Every value here is a test value.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -1590,7 +1590,7 @@ describe("the Prepare and Retry action", () => {
   it("lets admins, stewards and federation staff start, and refuses anyone else with a bare 403", async () => {
     const { volumeId } = await deliver(manifest(volume(CODE)));
     expect((await retry(volumeId, world.outsider)).status).toBe(403);
-    const cataloguer = { ...world.outsider, isCataloguer: true };
+    const cataloguer = { ...world.outsider, standing: "cataloguer" as const };
     expect((await retry(volumeId, cataloguer)).status).toBe(403);
     expect(await counts()).toEqual({ runs: 0, chunks: 0, reviews: 0 });
     const staff = await createGrantUser("staff", { name: "Test Staff" });
@@ -1756,4 +1756,4 @@ describe("the review bucket's download address", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.12.0

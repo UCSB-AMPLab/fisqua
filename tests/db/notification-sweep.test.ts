@@ -5,7 +5,11 @@
  * rendering end to end against a real D1 binding: who the sweep considers
  * due, how many emails a pile of pending outbox rows collapses into, what
  * the links and labels in those emails say, and what happens when the mail
- * transport refuses.
+ * transport fails: the digest is marked before it is sent, so a sweep
+ * running meanwhile sends it no second time; a digest the provider
+ * rejects has its rows and the recipient's clock put back as they were;
+ * and one whose outcome is unknown stays claimed, sent under its claim's
+ * idempotency key.
  *
  * The transport is a captured fake — an array of `{to, subject, html}`
  * the assertions read back — so nothing here touches the network and
@@ -19,11 +23,10 @@
  *
  * FIXTURES sit inside the Neogranadina federation seeded by
  * `cleanDatabase()`: the lead tenant (`neogranadina`) plus one member
- * (`sweep-member`), so a shared-space question with no tenant of its own
- * can be checked to link through the lead's host while its recipient's
- * account link stays on the member's.
+ * (`sweep-member`), whose tasks the notices name
+ * (`tests/helpers/waiting-tasks.ts`).
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -31,11 +34,9 @@ import { drizzle } from "drizzle-orm/d1";
 import { eq } from "drizzle-orm";
 import * as schema from "../../app/db/schema";
 import { applyMigrations, cleanDatabase } from "../helpers/db";
-import {
-  NEOGRANADINA_TENANT_ID,
-  NEOGRANADINA_FEDERATION_ID,
-} from "../../app/lib/tenant";
-import { runNotificationSweep } from "../../app/lib/notification-sweep.server";
+import { seedHeadingTask, seedPairTask } from "../helpers/waiting-tasks";
+import { NEOGRANADINA_FEDERATION_ID } from "../../app/lib/tenant";
+import { DigestRejected, runNotificationSweep } from "../../app/lib/notification-sweep.server";
 import type { AppConfig } from "../../app/lib/config.server";
 
 const MEMBER_TENANT_ID = "5a5a0000-0000-4000-8000-00000000000a";
@@ -103,30 +104,6 @@ async function seedUser(opts: {
   return `${opts.id}@test.local`;
 }
 
-async function seedProposalDecision(opts: {
-  id: string;
-  tenantId: string | null;
-  proposedName?: string;
-  heading?: string;
-}): Promise<void> {
-  const db = drizzle(env.DB, { schema });
-  await db.insert(schema.pendingDecisions).values({
-    id: opts.id,
-    federationId: NEOGRANADINA_FEDERATION_ID,
-    tenantId: opts.tenantId,
-    kind: "authority-proposal",
-    payload: JSON.stringify({
-      heading: opts.heading ?? "Heading as printed",
-      proposedType: "person",
-      proposedName: opts.proposedName ?? "Juan de la Cruz",
-      action: "mint",
-    }),
-    sourceModule: "test-fixture",
-    status: "open",
-    createdAt: Date.now(),
-  });
-}
-
 async function seedEntity(id: string, displayName: string): Promise<void> {
   const db = drizzle(env.DB, { schema });
   const now = Date.now();
@@ -142,45 +119,22 @@ async function seedEntity(id: string, displayName: string): Promise<void> {
   });
 }
 
-async function seedPairDecision(opts: {
-  id: string;
-  tenantId: string | null;
-  pair: [string, string];
-  recordType?: "entity" | "place";
-}): Promise<void> {
-  const db = drizzle(env.DB, { schema });
-  await db.insert(schema.pendingDecisions).values({
-    id: opts.id,
-    federationId: NEOGRANADINA_FEDERATION_ID,
-    tenantId: opts.tenantId,
-    kind: "duplicate-pair",
-    payload: JSON.stringify({
-      recordType: opts.recordType ?? "entity",
-      pair: opts.pair,
-    }),
-    sourceModule: "test-fixture",
-    sourceRef: `${opts.pair[0]}|${opts.pair[1]}`,
-    status: "open",
-    createdAt: Date.now(),
-  });
-}
-
 async function seedOutbox(opts: {
   id: string;
   userId: string;
-  kind: "decision_ruled" | "decision_comment" | "proposal_filed";
-  decisionId: string;
+  kind: "task_assigned" | "task_comment";
+  taskId: string;
   createdAt?: number;
 }): Promise<void> {
   await env.DB.prepare(
-    "INSERT INTO notification_outbox (id, user_id, kind, decision_id, actor_user_id, created_at, sent_at) " +
+    "INSERT INTO notification_outbox (id, user_id, kind, task_id, actor_user_id, created_at, sent_at) " +
       "VALUES (?,?,?,?,?,?,?)",
   )
     .bind(
       opts.id,
       opts.userId,
       opts.kind,
-      opts.decisionId,
+      opts.taskId,
       null,
       opts.createdAt ?? Date.now(),
       null,
@@ -228,12 +182,12 @@ describe("notification sweep", () => {
     const db = drizzle(env.DB, { schema });
     const now = 1_800_000_000_000;
     const email = await seedUser({ id: "u-1", lastDigestAt: null });
-    await seedProposalDecision({ id: "d-1", tenantId: MEMBER_TENANT_ID });
+    await seedHeadingTask({ id: "t-1", name: "Encabezado de prueba", tenantId: MEMBER_TENANT_ID });
     await seedOutbox({
       id: "o-1",
       userId: "u-1",
-      kind: "decision_ruled",
-      decisionId: "d-1",
+      kind: "task_assigned",
+      taskId: "t-1",
     });
 
     const sink: SentMail[] = [];
@@ -248,9 +202,9 @@ describe("notification sweep", () => {
     expect(sink).toHaveLength(1);
     expect(sink[0].to).toBe(email);
     expect(sink[0].html).toContain(
-      `https://${MEMBER_TENANT_SLUG}${HOST_SUFFIX}/admin/decisions/d-1`,
+      `https://${MEMBER_TENANT_SLUG}${HOST_SUFFIX}/tareas/t-1`,
     );
-    expect(sink[0].html).toContain("Juan de la Cruz");
+    expect(sink[0].html).toContain("Encabezado de prueba");
     // The account link goes to the recipient's own workspace.
     expect(sink[0].html).toContain(
       `https://${MEMBER_TENANT_SLUG}${HOST_SUFFIX}/configuracion`,
@@ -264,12 +218,12 @@ describe("notification sweep", () => {
     const db = drizzle(env.DB, { schema });
     const now = 1_800_000_000_000;
     await seedUser({ id: "u-2", lastDigestAt: now - 10 * 60_000 });
-    await seedProposalDecision({ id: "d-2", tenantId: MEMBER_TENANT_ID });
+    await seedHeadingTask({ id: "t-2", name: "Encabezado de prueba", tenantId: MEMBER_TENANT_ID });
     await seedOutbox({
       id: "o-2",
       userId: "u-2",
-      kind: "decision_ruled",
-      decisionId: "d-2",
+      kind: "task_assigned",
+      taskId: "t-2",
     });
 
     const sink: SentMail[] = [];
@@ -294,12 +248,12 @@ describe("notification sweep", () => {
       digestFrequency: "weekly",
       lastDigestAt: now - 6 * DAY,
     });
-    await seedProposalDecision({ id: "d-3", tenantId: MEMBER_TENANT_ID });
+    await seedHeadingTask({ id: "t-3", name: "Encabezado de prueba", tenantId: MEMBER_TENANT_ID });
     await seedOutbox({
       id: "o-3",
       userId: "u-3",
-      kind: "decision_ruled",
-      decisionId: "d-3",
+      kind: "task_assigned",
+      taskId: "t-3",
     });
 
     const early: SentMail[] = [];
@@ -333,12 +287,12 @@ describe("notification sweep", () => {
       digestFrequency: "15min",
       lastDigestAt: now - 10 * 60_000,
     });
-    await seedProposalDecision({ id: "d-4", tenantId: MEMBER_TENANT_ID });
+    await seedHeadingTask({ id: "t-4", name: "Encabezado de prueba", tenantId: MEMBER_TENANT_ID });
     await seedOutbox({
       id: "o-4",
       userId: "u-4",
-      kind: "decision_comment",
-      decisionId: "d-4",
+      kind: "task_comment",
+      taskId: "t-4",
     });
 
     const early: SentMail[] = [];
@@ -371,33 +325,25 @@ describe("notification sweep", () => {
     const db = drizzle(env.DB, { schema });
     const now = 1_800_000_000_000;
     await seedUser({ id: "u-5", lastDigestAt: null });
-    await seedProposalDecision({
-      id: "d-5a",
-      tenantId: MEMBER_TENANT_ID,
-      proposedName: "Comentada",
-    });
-    await seedProposalDecision({
-      id: "d-5b",
-      tenantId: MEMBER_TENANT_ID,
-      proposedName: "Resuelta",
-    });
+    await seedHeadingTask({ id: "t-5a", name: "Comentada", tenantId: MEMBER_TENANT_ID });
+    await seedHeadingTask({ id: "t-5b", name: "Resuelta", tenantId: MEMBER_TENANT_ID });
     await seedOutbox({
       id: "o-5a",
       userId: "u-5",
-      kind: "decision_comment",
-      decisionId: "d-5a",
+      kind: "task_comment",
+      taskId: "t-5a",
     });
     await seedOutbox({
       id: "o-5b",
       userId: "u-5",
-      kind: "decision_comment",
-      decisionId: "d-5a",
+      kind: "task_comment",
+      taskId: "t-5a",
     });
     await seedOutbox({
       id: "o-5c",
       userId: "u-5",
-      kind: "decision_ruled",
-      decisionId: "d-5b",
+      kind: "task_assigned",
+      taskId: "t-5b",
     });
 
     const sink: SentMail[] = [];
@@ -413,9 +359,9 @@ describe("notification sweep", () => {
     // Two items, not three: the duplicate comment row collapses.
     expect(sink[0].subject).toBe("2 novedades en Fisqua");
     expect(sink[0].html.match(/<li[\s>]/g)).toHaveLength(2);
-    expect(sink[0].html).toContain("Se resolvió 1 pregunta que planteaste");
+    expect(sink[0].html).toContain("Te asignaron 1 tarea");
     expect(sink[0].html).toContain(
-      "Hay comentarios nuevos en 1 pregunta en la que participaste",
+      "Hay comentarios nuevos en 1 tarea en la que participas",
     );
     expect(sink[0].html).toContain("Comentada");
     expect(sink[0].html).toContain("Resuelta");
@@ -434,18 +380,18 @@ describe("notification sweep", () => {
     const now = 1_800_000_000_000;
     await seedUser({ id: "u-6en", locale: "en" });
     await seedUser({ id: "u-6es", locale: null });
-    await seedProposalDecision({ id: "d-6", tenantId: MEMBER_TENANT_ID });
+    await seedHeadingTask({ id: "t-6", name: "Encabezado de prueba", tenantId: MEMBER_TENANT_ID });
     await seedOutbox({
       id: "o-6en",
       userId: "u-6en",
-      kind: "decision_ruled",
-      decisionId: "d-6",
+      kind: "task_assigned",
+      taskId: "t-6",
     });
     await seedOutbox({
       id: "o-6es",
       userId: "u-6es",
-      kind: "decision_ruled",
-      decisionId: "d-6",
+      kind: "task_assigned",
+      taskId: "t-6",
     });
 
     const sink: SentMail[] = [];
@@ -459,9 +405,9 @@ describe("notification sweep", () => {
     const english = sink.find((m) => m.to === "u-6en@test.local");
     const spanish = sink.find((m) => m.to === "u-6es@test.local");
     expect(english?.subject).toBe("1 update in Fisqua");
-    expect(english?.html).toContain("1 question you raised was ruled");
+    expect(english?.html).toContain("1 task was assigned to you");
     expect(spanish?.subject).toBe("1 novedad en Fisqua");
-    expect(spanish?.html).toContain("Se resolvió 1 pregunta que planteaste");
+    expect(spanish?.html).toContain("Te asignaron 1 tarea");
   });
 
   it("renders in the workspace default when the recipient has no saved locale", async () => {
@@ -473,18 +419,18 @@ describe("notification sweep", () => {
     try {
       await seedUser({ id: "u-6ws", locale: null });
       await seedUser({ id: "u-6own", locale: "es" });
-      await seedProposalDecision({ id: "d-6ws", tenantId: MEMBER_TENANT_ID });
+      await seedHeadingTask({ id: "t-6ws", name: "Encabezado de prueba", tenantId: MEMBER_TENANT_ID });
       await seedOutbox({
         id: "o-6ws",
         userId: "u-6ws",
-        kind: "decision_ruled",
-        decisionId: "d-6ws",
+        kind: "task_assigned",
+        taskId: "t-6ws",
       });
       await seedOutbox({
         id: "o-6own",
         userId: "u-6own",
-        kind: "decision_ruled",
-        decisionId: "d-6ws",
+        kind: "task_assigned",
+        taskId: "t-6ws",
       });
 
       const sink: SentMail[] = [];
@@ -512,16 +458,16 @@ describe("notification sweep", () => {
   // 6. Transport failure
   // -------------------------------------------------------------------
 
-  it("marks nothing when the transport throws and delivers on the next sweep", async () => {
+  it("leaves nothing marked when the provider rejects the digest and delivers on the next sweep", async () => {
     const db = drizzle(env.DB, { schema });
     const now = 1_800_000_000_000;
     await seedUser({ id: "u-7", lastDigestAt: null });
-    await seedProposalDecision({ id: "d-7", tenantId: MEMBER_TENANT_ID });
+    await seedHeadingTask({ id: "t-7", name: "Encabezado de prueba", tenantId: MEMBER_TENANT_ID });
     await seedOutbox({
       id: "o-7",
       userId: "u-7",
-      kind: "decision_ruled",
-      decisionId: "d-7",
+      kind: "task_assigned",
+      taskId: "t-7",
     });
 
     const counts = await runNotificationSweep(db, {
@@ -529,7 +475,7 @@ describe("notification sweep", () => {
       hostSuffix: HOST_SUFFIX,
       appConfig: APP_CONFIG,
       sendEmail: async () => {
-        throw new Error("provider rejected");
+        throw new DigestRejected("provider rejected");
       },
     });
     expect(counts).toEqual({ due: 1, sent: 0, failed: 1 });
@@ -549,26 +495,98 @@ describe("notification sweep", () => {
     expect((await userRow("u-7"))?.lastDigestAt).toBe(now + HOUR);
   });
 
+  it("marks the digest before it is sent, so a sweep running meanwhile sends it no second time", async () => {
+    const db = drizzle(env.DB, { schema });
+    const now = 1_800_000_000_000;
+    await seedUser({ id: "u-7b", lastDigestAt: now - 2 * HOUR });
+    await seedHeadingTask({ id: "t-7b", name: "Encabezado de prueba", tenantId: MEMBER_TENANT_ID });
+    await seedOutbox({ id: "o-7b", userId: "u-7b", kind: "task_assigned", taskId: "t-7b" });
+    const sink: SentMail[] = [];
+    let during: Awaited<ReturnType<typeof runNotificationSweep>> | null = null;
+    let markedWhenSent: number | null | undefined;
+    const counts = await runNotificationSweep(db, {
+      now,
+      hostSuffix: HOST_SUFFIX,
+      appConfig: APP_CONFIG,
+      sendEmail: async (to, subject, html) => {
+        markedWhenSent = (await outboxRow("o-7b"))?.sentAt;
+        // Another sweep, as an overlapping cron tick would run it.
+        during = await runNotificationSweep(db, { now: now + 1, hostSuffix: HOST_SUFFIX, appConfig: APP_CONFIG, sendEmail: capturingSender(sink) });
+        sink.push({ to, subject, html } as SentMail);
+      },
+    });
+    expect(counts).toEqual({ due: 1, sent: 1, failed: 0 });
+    expect(markedWhenSent).toBe(now);
+    expect(during).toEqual({ due: 0, sent: 0, failed: 0 });
+    expect(sink).toHaveLength(1);
+  });
+
+  it("puts a refused digest's rows and the recipient's clock back as they were", async () => {
+    const db = drizzle(env.DB, { schema });
+    const now = 1_800_000_000_000;
+    await seedUser({ id: "u-7c", lastDigestAt: now - 2 * HOUR });
+    await seedHeadingTask({ id: "t-7c", name: "Encabezado de prueba", tenantId: MEMBER_TENANT_ID });
+    await seedOutbox({ id: "o-7c", userId: "u-7c", kind: "task_assigned", taskId: "t-7c" });
+    const counts = await runNotificationSweep(db, {
+      now,
+      hostSuffix: HOST_SUFFIX,
+      appConfig: APP_CONFIG,
+      sendEmail: async () => {
+        throw new DigestRejected("provider rejected");
+      },
+    });
+    expect(counts).toEqual({ due: 1, sent: 0, failed: 1 });
+    expect((await outboxRow("o-7c"))?.sentAt).toBeNull();
+    expect((await userRow("u-7c"))?.lastDigestAt).toBe(now - 2 * HOUR);
+  });
+
+  it("keeps a digest claimed when the send's outcome is unknown, and names the claim in the idempotency key", async () => {
+    const db = drizzle(env.DB, { schema });
+    const now = 1_800_000_000_000;
+    await seedUser({ id: "u-7d", lastDigestAt: now - 2 * HOUR });
+    await seedHeadingTask({ id: "t-7d", name: "Encabezado de prueba", tenantId: MEMBER_TENANT_ID });
+    await seedOutbox({ id: "o-7d", userId: "u-7d", kind: "task_assigned", taskId: "t-7d" });
+    const keys: Array<string | undefined> = [];
+    const counts = await runNotificationSweep(db, {
+      now,
+      hostSuffix: HOST_SUFFIX,
+      appConfig: APP_CONFIG,
+      sendEmail: async (_to, _subject, _html, options) => {
+        keys.push(options?.idempotencyKey);
+        // No answer, a 5xx, or an answer that does not read.
+        throw new Error("network");
+      },
+    });
+    expect(counts).toEqual({ due: 1, sent: 0, failed: 1 });
+    expect(keys).toEqual([`digest/u-7d/${now}`]);
+    // The message may have gone: nothing is put back, and the next sweep sends nothing again.
+    expect((await outboxRow("o-7d"))?.sentAt).toBe(now);
+    expect((await userRow("u-7d"))?.lastDigestAt).toBe(now);
+    const sink: SentMail[] = [];
+    expect(await runNotificationSweep(db, { now: now + 2 * HOUR, hostSuffix: HOST_SUFFIX, appConfig: APP_CONFIG, sendEmail: capturingSender(sink) })).toEqual({ due: 0, sent: 0, failed: 0 });
+    expect(sink).toEqual([]);
+  });
+
   // -------------------------------------------------------------------
-  // 7-8. Labels, URLs, and shared-space hosts
+  // 7-8. Labels and URLs
   // -------------------------------------------------------------------
 
-  it("labels and links a duplicate pair through the pair route", async () => {
+  it("names both records of a possible duplicate and links its task", async () => {
     const db = drizzle(env.DB, { schema });
     const now = 1_800_000_000_000;
     await seedUser({ id: "u-8" });
     await seedEntity("e-8a", "Bogotá");
     await seedEntity("e-8b", "Santafé");
-    await seedPairDecision({
-      id: "d-8",
+    await seedPairTask({
+      id: "t-8",
       tenantId: MEMBER_TENANT_ID,
       pair: ["e-8a", "e-8b"],
     });
     await seedOutbox({
       id: "o-8",
       userId: "u-8",
-      kind: "decision_comment",
-      decisionId: "d-8",
+      kind: "task_comment",
+      taskId: "t-8",
     });
 
     const sink: SentMail[] = [];
@@ -581,41 +599,9 @@ describe("notification sweep", () => {
 
     expect(sink).toHaveLength(1);
     expect(sink[0].html).toContain(
-      `https://${MEMBER_TENANT_SLUG}${HOST_SUFFIX}/admin/decisions/pair?type=entities&amp;a=e-8a&amp;b=e-8b`,
+      `https://${MEMBER_TENANT_SLUG}${HOST_SUFFIX}/tareas/t-8`,
     );
     expect(sink[0].html).toContain("Bogotá · Santafé");
-  });
-
-  it("links a shared-space question through the federation lead tenant", async () => {
-    const db = drizzle(env.DB, { schema });
-    const now = 1_800_000_000_000;
-    await seedUser({ id: "u-9" });
-    await seedProposalDecision({ id: "d-9", tenantId: null });
-    await seedOutbox({
-      id: "o-9",
-      userId: "u-9",
-      kind: "proposal_filed",
-      decisionId: "d-9",
-    });
-
-    const sink: SentMail[] = [];
-    await runNotificationSweep(db, {
-      now,
-      hostSuffix: HOST_SUFFIX,
-      appConfig: APP_CONFIG,
-      sendEmail: capturingSender(sink),
-    });
-
-    expect(sink).toHaveLength(1);
-    // The question links on the lead tenant's host...
-    expect(sink[0].html).toContain(
-      `https://neogranadina${HOST_SUFFIX}/admin/decisions/d-9`,
-    );
-    // ...while the recipient's settings link stays on their own.
-    expect(sink[0].html).toContain(
-      `https://${MEMBER_TENANT_SLUG}${HOST_SUFFIX}/configuracion`,
-    );
-    expect(sink[0].html).toContain("1 propuesta nueva espera tu decisión");
   });
 
   // -------------------------------------------------------------------
@@ -626,12 +612,12 @@ describe("notification sweep", () => {
     const db = drizzle(env.DB, { schema });
     const now = 1_800_000_000_000;
     await seedUser({ id: "u-10", digestFrequency: "off", lastDigestAt: null });
-    await seedProposalDecision({ id: "d-10", tenantId: MEMBER_TENANT_ID });
+    await seedHeadingTask({ id: "t-10", name: "Encabezado de prueba", tenantId: MEMBER_TENANT_ID });
     await seedOutbox({
       id: "o-10",
       userId: "u-10",
-      kind: "decision_ruled",
-      decisionId: "d-10",
+      kind: "task_assigned",
+      taskId: "t-10",
     });
 
     const sink: SentMail[] = [];
@@ -658,16 +644,16 @@ describe("notification sweep", () => {
     await seedUser({ id: "u-11" });
     await seedEntity("e-11a", "Tunja <b>&");
     await seedEntity("e-11b", "Tunxa");
-    await seedPairDecision({
-      id: "d-11",
+    await seedPairTask({
+      id: "t-11",
       tenantId: MEMBER_TENANT_ID,
       pair: ["e-11a", "e-11b"],
     });
     await seedOutbox({
       id: "o-11",
       userId: "u-11",
-      kind: "decision_comment",
-      decisionId: "d-11",
+      kind: "task_comment",
+      taskId: "t-11",
     });
 
     const sink: SentMail[] = [];
@@ -684,4 +670,4 @@ describe("notification sweep", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.12.0

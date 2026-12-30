@@ -19,7 +19,7 @@
  *     mutation gate: lead admin (home) allowed, member admin denied,
  *     steward grant allowed, staff grant denied (ruled 2026-07-08 + I6).
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -68,7 +68,9 @@ function makeUser(overrides: Partial<User> & Pick<User, "id" | "tenantId">): Use
     isCollabAdmin: false,
     isArchiveUser: false,
     isUserManager: false,
-    isCataloguer: false,
+    standing: null,
+    standingSource: "workspace",
+    pronouns: null,
     isRecordsAdmin: false,
     isAuthoritiesAdmin: false,
     isImportsAdmin: false,
@@ -232,9 +234,9 @@ describe("federation grants + steward authorization", () => {
   });
 
   describe("effective role mapping (invariant I6)", () => {
-    it("staff maps to cataloguer-only; NEVER any administrative flag", () => {
+    it("staff maps to no administrative flag, and no grant carries a cataloguer flag", () => {
       const flags = grantEffectiveRoleFlags("staff");
-      expect(flags.isCataloguer).toBe(true);
+      expect("isCataloguer" in flags).toBe(false);
       expect(flags.isAdmin).toBe(false);
       expect(flags.isSuperAdmin).toBe(false);
       expect(flags.isCollabAdmin).toBe(false);
@@ -246,7 +248,7 @@ describe("federation grants + steward authorization", () => {
       expect(flags.isAdmin).toBe(true);
       expect(flags.isCollabAdmin).toBe(true);
       expect(flags.isUserManager).toBe(true);
-      expect(flags.isCataloguer).toBe(true);
+      expect("isCataloguer" in flags).toBe(false);
       expect(flags.isSuperAdmin).toBe(false);
     });
 
@@ -268,7 +270,6 @@ describe("federation grants + steward authorization", () => {
       // Home admin/superadmin are stripped in the member tenant (I6).
       expect(effective.isAdmin).toBe(false);
       expect(effective.isSuperAdmin).toBe(false);
-      expect(effective.isCataloguer).toBe(true);
     });
 
     it("both roles set every area-admin flag to false", () => {
@@ -423,4 +424,4 @@ describe("federation grants + steward authorization", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.12.0

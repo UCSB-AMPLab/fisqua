@@ -7,10 +7,10 @@
  * It exists so that users hitting an unassigned account see a helpful
  * message instead of a bare 403.
  *
- * @version v0.3.0
+ * @version v0.12.0
  */
 export default {
   title: "Acceso pendiente",
   description:
-    "Tu cuenta está registrada pero aún no se le ha asignado un rol. Un administrador debe otorgarte acceso. Por favor, vuelve más tarde o contacta al administrador de tu proyecto.",
+    "Tu cuenta está registrada, pero aún no tiene un rol asignado. Para entrar, necesitas que te otorguen acceso: vuelve más tarde o escríbele a quien administra tu proyecto.",
 } as const;

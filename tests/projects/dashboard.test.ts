@@ -14,7 +14,7 @@
  * active projects first, by `updatedAt` DESC) so the dashboard
  * surfaces the projects the user is most likely to want next.
  *
- * @version v0.3.0
+ * @version v0.12.0
  */
 import {
   describe,
@@ -67,7 +67,7 @@ describe("dashboard", () => {
 
       await db.insert(schema.projectMembers).values([
         { id: "pm-a1", projectId: "proj-a", userId: user.id, role: "lead", createdAt: now },
-        { id: "pm-b1", projectId: "proj-b", userId: user.id, role: "cataloguer", createdAt: now },
+        { id: "pm-b1", projectId: "proj-b", userId: user.id, role: "member", createdAt: now },
       ]);
 
       const projects = await getUserProjects(db, DEFAULT_TEST_TENANT_ID, user.id, false);
@@ -81,7 +81,7 @@ describe("dashboard", () => {
       expect(projA.roles).toContain("lead");
 
       const projB = projects.find((p) => p.name === "Project B")!;
-      expect(projB.roles).toContain("cataloguer");
+      expect(projB.roles).toContain("member");
     });
 
     it("returns empty array for user with no projects", async () => {
@@ -150,3 +150,5 @@ describe("dashboard", () => {
     });
   });
 });
+
+// @version v0.12.0

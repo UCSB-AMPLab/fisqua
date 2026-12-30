@@ -59,7 +59,7 @@
  * also unreported. `chunkIdempotencyKey` gives the `Idempotency-Key`
  * header value such a report must carry.
  *
- * @version v0.8.0
+ * @version v0.12.0
  */
 
 import { z } from "zod";
@@ -171,6 +171,32 @@ const reviewPurge = z
 
 export type ReviewPurgeReport = z.infer<typeof reviewPurge>;
 
+/** The report of one volume of a clean-up run (`preview-cleanup.server.ts`): only what became of its prefixes. */
+export const cleanupCallbackBodySchema = z
+  .object({
+    spec_version: z.literal(1),
+    run_id: z.string().min(1),
+    volume_id: z.string().min(1),
+    attempt,
+    outcome: z.enum(["purged", "failed"]),
+    error: runnerError.nullable(),
+    runner: jsonObject,
+    review_purge: reviewPurge,
+    elapsed_s: seconds,
+  })
+  .strict()
+  .superRefine((b, ctx) => {
+    if ((b.outcome === "purged") !== (b.review_purge.status === "purged")) {
+      ctx.addIssue({ code: "custom", path: ["outcome"], message: "the outcome is the purge's" });
+    }
+  });
+
+/**
+ * The SHA-256 of each page's image as it was handed to tiling, in canvas
+ * order, from runner v1.8.0. A report of an earlier runner has none.
+ */
+const pageDigests = z.array(z.tuple([z.string().min(1), z.string().regex(/^[0-9a-f]{64}$/)])).min(1);
+
 export const volumeCallbackBodySchema = z
   .object({
     spec_version: z.literal(1),
@@ -188,6 +214,7 @@ export const volumeCallbackBodySchema = z
     outputs,
     elapsed_s: seconds,
     review_purge: reviewPurge.optional(),
+    page_digests: pageDigests.optional(),
   })
   .strict()
   .superRefine((b, ctx) => {
@@ -196,6 +223,11 @@ export const volumeCallbackBodySchema = z
 
     if ((b.outcome === "prepared" || b.outcome === "review_pending") && b.review_purge?.status === "not_reached") {
       issue(["review_purge", "status"], `${b.outcome} reached the purge`);
+    }
+
+    if (b.page_digests !== undefined) {
+      if (b.outcome !== "prepared" && b.outcome !== "review_pending") issue(["page_digests"], `${b.outcome} carries no digests`);
+      if (new Set(b.page_digests.map(([key]) => key)).size !== b.page_digests.length) issue(["page_digests"], "repeated page");
     }
 
     if (b.outcome === "prepared" || b.outcome === "review_pending") {
@@ -343,4 +375,4 @@ export function chunkIdempotencyKey(
   return `${body.run_id}:chunk:${body.chunk_index}:${body.attempt}`;
 }
 
-// @version v0.8.0
+// @version v0.12.0

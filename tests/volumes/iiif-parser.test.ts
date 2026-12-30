@@ -24,13 +24,14 @@
  * fetched, through `parseManifestDocument` and its canvas reader
  * `parseManifestPages`. The last block pins that they return what
  * `parseManifest` returns for the same document, and that a malformed
- * document — no homepage, a non-object, `items` that is not an array of
+ * document — no reference code in either place, a non-object, `items` that is not an array of
  * objects — throws a `ManifestError` token, never a `TypeError`.
  *
- * @version v0.8.0
+ * @version v0.12.0
  */
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { sampleManifest, sampleManifestUrl } from "../helpers/manifests";
+import { manifestMetadata, type ManifestDescription } from "../../app/lib/pipeline/manifest-inputs";
 
 // We'll import from the module under test once it exists
 import {
@@ -331,6 +332,27 @@ describe("IIIF manifest parser", () => {
       const fetched = await parseManifest(sampleManifestUrl);
       expect(parseManifestDocument(sampleManifest, sampleManifestUrl)).toEqual(fetched);
       expect(parseManifestPages(sampleManifest)).toEqual(fetched.pages);
+    });
+
+    it("reads the reference code from the Reference field Fisqua writes, when no homepage is on zasqua.org", () => {
+      const { homepage: _h, ...noHomepage } = sampleManifest as Record<string, unknown>;
+      const written = manifestMetadata({ referenceCode: "ab-c-001", dateExpression: "1701" } as ManifestDescription, { name: "Archive", city: null });
+      const code = (over: Record<string, unknown>) => parseManifestDocument({ ...noHomepage, metadata: written, ...over }, sampleManifestUrl).referenceCode;
+      expect(code({})).toBe("ab-c-001");
+      expect(code({ homepage: [{ id: "https://archive.example/records/7" }] })).toBe("ab-c-001");
+      expect(code({ homepage: [{ id: "https://zasqua.org/co-x-1/" }] })).toBe("co-x-1");
+      for (const asWritten of ["CMD 1", "co-x-0?1#"]) {
+        expect(code({ homepage: [{ id: `https://zasqua.org/${asWritten}/` }] })).toBe(asWritten);
+      }
+      expect(code({ homepage: [{ id: "https://archive.example/zasqua.org/co-x-1/" }] })).toBe("ab-c-001");
+      expect(code({ homepage: [{ id: "https://notzasqua.org/co-x-1/" }] })).toBe("ab-c-001");
+      const twoCodes = manifestMetadata({ referenceCode: "a|b" } as ManifestDescription, { name: "Archive", city: null });
+      const field = (value: string) => ({ label: { en: ["Reference"] }, value: { es: [value] } });
+      // A zasqua.org homepage names the record, whatever the metadata holds.
+      expect(code({ homepage: [{ id: "https://zasqua.org/c/" }], metadata: [field("a"), field("b")] })).toBe("c");
+      for (const metadata of [twoCodes, [field("a"), field("b")], [], "x", [null], [{ label: { en: ["Reference"] }, value: { es: [7] } }]]) {
+        expectToken(() => code({ metadata }), "manifest_ref_code");
+      }
     });
 
     it("throws manifest_ref_code for a missing homepage, a non-object or a non-string homepage id", () => {

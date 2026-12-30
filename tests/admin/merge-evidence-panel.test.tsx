@@ -13,19 +13,17 @@
  * reload no longer offers (`pruneEvidence`), the dialog's confirm disabled
  * while the evidence is incomplete, a place merge's dialog with no panel,
  * and the duplicates card's chips for what the scan found, overlapping
- * dates with both spans among them, and the open dialog's pair read from
- * the loader's current data (`currentPair`) with its descriptions from the
- * evidence route (`evidenceSidesFor`), and the dialog's loading line until
- * the evidence route has answered.
+ * dates with both spans among them, and the dialog's loading line while
+ * its descriptions are read.
  *
  * Rendered with `renderToStaticMarkup` over the real locale bundles, as
- * `tests/admin/decision-pair-render.test.tsx` does. Static markup runs
+ * `tests/admin/pair-task-render.test.tsx` does. Static markup runs
  * the first render only, so the dialogs are rendered in their initial
  * state and the panel with a fixed value.
  *
  * Every value here is a test value.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 import { describe, it, expect } from "vitest";
 import React from "react";
@@ -44,14 +42,7 @@ import {
   type EvidenceSide,
 } from "../../app/components/admin/merge-evidence-panel";
 import { PairMergeDialog } from "../../app/components/admin/pair-merge-dialog";
-import DecisionDuplicatesPage, {
-  currentPair,
-  evidencePath,
-  evidenceSidesFor,
-  evidenceGone,
-  evidenceToLoad,
-  type PairView,
-} from "../../app/routes/_auth.admin.decisions.duplicates";
+import DecisionDuplicatesPage from "../../app/routes/_auth.admin.decisions.duplicates";
 
 async function makeI18n(lang: "en" | "es") {
   const inst = i18next.createInstance();
@@ -258,10 +249,11 @@ describe("the duplicates card's chips", () => {
         loaderData: {
           kind: "entities",
           status: "open",
-          pairs: [{ key: "a|b", a: side("a", "1790–1840"), b: side("b", "1800–1835"), signals, comments: [] }],
+          pairs: [{ key: "a|b", a: side("a", "1790–1840"), b: side("b", "1800–1835"), signals }],
           ruled: [],
           totalPairs: 1,
           truncated: false,
+          tasks: { enabled: true, assignable: [] },
         },
         params: {},
         matches: [],
@@ -279,53 +271,6 @@ describe("the duplicates card's chips", () => {
     const es = await page(["nearName", "dates"], "es");
     expect(es).toContain("Escritura parecida");
     expect(es).toContain("Fechas que se superponen: 1790–1840 · 1800–1835");
-  });
-
-  it("an open dialog reads its pair from the loader's current data and its descriptions from the evidence route", () => {
-    const desc = (id: string) => ({ id, code: `co-${id}`, date: null, title: id });
-    const opened = { key: "a|b", a: side("a", null), b: side("b", null), signals: ["name"], comments: [] } as unknown as PairView;
-    // After a refusal, b is a family in the reloaded queue.
-    const reloaded = { ...opened, b: { ...opened.b, entityType: "family" } } as PairView;
-    const other = { ...opened, key: "c|d", a: side("c", null), b: side("d", null) } as unknown as PairView;
-    const current = currentPair([other, reloaded], opened);
-    expect(current).toBe(reloaded);
-    expect(evidenceShape(current.a.entityType, current.b.entityType)).toBe("generic");
-    // A pair that has left the queue keeps the snapshot taken as the dialog opened.
-    expect(currentPair([other], opened)).toBe(opened);
-
-    // No answer yet, or another pair's: the dialog shows its loading line.
-    expect(evidenceSidesFor(current, undefined)).toBeNull();
-    expect(evidenceSidesFor(current, { a: "c", b: "d", descriptions: {} })).toBeNull();
-    expect(evidencePath(current)).toBe("/admin/decisions/evidence?a=a&b=b");
-    // The answer for this pair, in either order. Reloaded after the refusal, a no longer holds d1 and holds d3.
-    const first = evidenceSidesFor(current, { a: "a", b: "b", descriptions: { a: [desc("d1")], b: [desc("d2")] } })!;
-    const again = evidenceSidesFor(current, { a: "b", b: "a", descriptions: { a: [desc("d3")], b: [desc("d2")] } })!;
-    expect(first.map((x) => x.descriptions.map((d) => d.id))).toEqual([["d1"], ["d2"]]);
-    expect(again[0].descriptions.map((d) => d.id)).toEqual(["d3"]);
-    // d1 is dropped from the citations, and d3 is offered.
-    expect(pruneEvidence({ facts: ["dates"], cited: { a: ["d1"], b: ["d2"] } }, again)).toEqual({ facts: ["dates"], cited: { a: [], b: ["d2"] } });
-  });
-
-  it("loads a pair's descriptions whenever its own fetcher does not hold them and is not loading them", () => {
-    const pairA = { key: "a|b", a: side("a", null), b: side("b", null), signals: [], comments: [] } as unknown as PairView;
-    const answerA = { a: "a", b: "b", descriptions: {} };
-    const answerC = { a: "c", b: "d", descriptions: {} };
-    // Nothing open: nothing to load.
-    expect(evidenceToLoad(null, undefined, "idle")).toBeNull();
-    // Opened for the first time, or reopened after another pair's answer: load.
-    expect(evidenceToLoad(pairA, undefined, "idle")).toBe("/admin/decisions/evidence?a=a&b=b");
-    expect(evidenceToLoad(pairA, answerC, "idle")).toBe("/admin/decisions/evidence?a=a&b=b");
-    // A load of its own in flight, or its answer held: wait, or show it.
-    expect(evidenceToLoad(pairA, undefined, "loading")).toBeNull();
-    expect(evidenceToLoad(pairA, answerA, "idle")).toBeNull();
-    // The route says the pair has gone (after its merge): no reload, no sides, and the dialog closes.
-    const goneA = { a: "a", b: "b", gone: true as const };
-    expect(evidenceToLoad(pairA, goneA, "idle")).toBeNull();
-    expect(evidenceSidesFor(pairA, goneA)).toBeNull();
-    expect(evidenceGone(pairA, goneA)).toBe(true);
-    expect(evidenceGone(pairA, answerA)).toBe(false);
-    expect(evidenceGone(pairA, { a: "c", b: "d", gone: true })).toBe(false);
-    expect(evidenceGone(null, goneA)).toBe(false);
   });
 
   it("the dialog says the descriptions are loading until they arrive, and Merge stays disabled", async () => {
@@ -354,4 +299,4 @@ describe("the duplicates card's chips", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.12.0

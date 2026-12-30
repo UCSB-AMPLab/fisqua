@@ -23,7 +23,13 @@
  * it leaves out keeps its stored value, the function rows are replaced
  * only when `functions` is carried, the primary-function term link
  * changes only when `primaryFunction` is, and a blank field whose
- * stored value is already blank is left as stored.
+ * stored value is already blank is left as stored. When it does, the
+ * save's batch recounts the entities of the term left and the term
+ * joined (every entity of the federation naming the term, as an
+ * approved proposal counts them), and a typed office's term link stays
+ * out of the journal row. A deletion's batch opens with a guard of its
+ * whole condition (id, version, federation, ownership) and recounts the
+ * term the entity named.
  *
  * Authority scope is the federation (migrations 0045-0048). Every
  * read/update/delete of `entities` and every vocabulary-term lookup is
@@ -106,13 +112,43 @@
  * the commit note, goes first in the batch of the save, under the entity
  * UPDATE's own condition, so a save that lost the race leaves no row.
  *
+ * A record that an entry in the project description editor names is not
+ * deleted (`has_entries`): the delete counts every workspace's entry
+ * links first, and the page disables Delete while any exist.
+ *
  * A hard delete writes the `delete` row of the stewardship journal,
  * every field the record had, beside the ledger row, in the batch of
  * the delete and under its condition, so a refused delete leaves none.
  *
- * @version v0.11.0
+ * Read, not edited, a passage selected in one of the person's name or
+ * note fields raises a query (`RaiseQueryArea`) when the workspace has
+ * the work system and authorities on.
+ *
+ * With the work system on, "Make a task" in the header actions files a
+ * split task on the record, or a possible-duplicate task on it and the
+ * record whose code is given (`MakeTaskMenu`). A delete withdraws the
+ * record's open possible-duplicate, split and query tasks in its batch,
+ * with the note "Record deleted".
+ *
+ * The sources of a shared record can name, in the line a merge or a
+ * split added, a record that belongs to another workspace. For someone
+ * who cannot open it, the loader leaves the text out and gives it without
+ * that name (`sourcesOnPage`); the edit form then has no field for it, so
+ * a save keeps the stored text.
+ *
+ * A shared record that the person cannot change offers "Propose a change"
+ * (`ProposeChangeWindow`, intent `propose_change`), which files a
+ * record proposal for the federation's stewards. A save goes through
+ * `composeAuthorityUpdate`.
+ *
+ * @version v0.12.0
  */
 
+import { PendingProposals } from "~/components/authorities/pending-proposals";
+import { ProposeChangeWindow } from "~/components/authorities/propose-change-window";
+import { useCorrectionSelection } from "~/components/authorities/correction-selection";
+import { MakeTaskMenu } from "~/components/admin/make-task-menu";
+import { RaiseQueryArea } from "~/components/queries/raise-query";
 import { useState, useEffect } from "react";
 import { Form, useActionData, redirect } from "react-router";
 import { useTranslation } from "react-i18next";
@@ -132,6 +168,7 @@ import { HandlistPicker } from "~/components/handlists/handlist-picker";
 import { ConflictDialog } from "~/components/admin/conflict-dialog";
 import { useAutosaveDraft } from "~/components/admin/use-autosave-draft";
 import { useFormVersion, useRecordEditMode } from "~/lib/use-form-version";
+import { partsText } from "~/components/admin/record-history";
 import { FieldDisplay } from "~/components/admin/field-display";
 import { EditField, EditTextarea } from "~/components/admin/edit-field";
 import {
@@ -273,6 +310,10 @@ export async function loader({ params, request, context }: Route.LoaderArgs) {
     .innerJoin(descriptions, eq(descriptionEntities.descriptionId, descriptions.id))
     .where(and(eq(descriptionEntities.entityId, id), eq(descriptions.tenantId, tenant.id)))
     .all();
+
+  // Entry links in every workspace: the record is not deleted while an entry names it.
+  const { countRecordEntryLinks } = await import("~/lib/entry-links.server");
+  const entryLinkCount = await countRecordEntryLinks(db, "entity", id);
 
   // A record others were merged into is not deleted; the page disables
   // Delete for it, and the delete action refuses it.
@@ -571,11 +612,37 @@ export async function loader({ params, request, context }: Route.LoaderArgs) {
   const { countHoldingHandlists } = await import("~/lib/handlists.server");
   const holdingHandlists = await countHoldingHandlists(db, tenant, user, id);
 
+  // A shared record that this person cannot change takes a proposed
+  // change instead, for the federation's stewards to review.
+  const { isFederationSteward } = await import("~/lib/federation.server");
+  const proposeChange = entity.tenantId === null && !(await isFederationSteward(db, user, tenant));
+
+  // The change proposals of this workspace's people on the record that
+  // wait: in review, or sent back with the steward's note, which their
+  // proposer corrects and resends here.
+  const { pendingChangesFor } = await import("~/lib/proposal-form.server");
+  const changeProposals = (await pendingChangesFor(db, tenant.id, "entity", id)).map((p) => ({ ...p, mine: p.proposerId === user.id }));
+
+  const { threadCount } = await import("~/lib/record-threads.server");
+  const openThreads = await threadCount(db, user, tenant, { type: "entity", id });
+
+  // The sources can name a record of another workspace, from a merge or a split.
+  const { sourcesOnPage } = await import("~/lib/record-history.server");
+  const sources = await sourcesOnPage(db, tenant, user, entityRow);
+
   return {
-    entity,
+    openThreads,
+    proposeChange,
+    changeProposals,
+    // A passage of a field can raise a query when the work system and authorities are on.
+    queriesEnabled: tenant.workSystemEnabled && tenant.authoritiesEnabled,
+    entity: sources.whole ? entity : { ...entity, sources: null },
+    // The sources without the names the reader may not know; null when `entity` has the text itself.
+    sourcesShown: sources.whole ? null : sources.value,
     // How many handlists this person can reach already hold it.
     holdingHandlists,
     descLinkCount,
+    entryLinkCount,
     isMergeSurvivor: mergeSurvivor,
     mergeTarget,
     mergeBand,
@@ -606,6 +673,7 @@ export async function loader({ params, request, context }: Route.LoaderArgs) {
 // ---------------------------------------------------------------------------
 
 export async function action({ params, request, context }: Route.ActionArgs) {
+  const receivedAt = Date.now();
   const { authorityScope, requireAuthorityMutation } = await import(
     "~/lib/authority-ownership.server"
   );
@@ -674,11 +742,49 @@ export async function action({ params, request, context }: Route.ActionArgs) {
   }
 
   switch (intent) {
+    case "propose_change": {
+      // A change to a shared record, proposed for the stewards' review
+      // (proposal-form.server.ts); the record must be one this
+      // workspace sees.
+      const { changeProposalFromForm, fileProposalFromRequest, recordForChange } = await import("~/lib/proposal-form.server");
+      const visible = await db
+        .select({ id: entities.id })
+        .from(entities)
+        .where(and(eq(entities.id, id), authorityScope(entities, tenant.federationId, tenant.id)))
+        .get();
+      if (!visible) throw notFound();
+      const record = await recordForChange(db, "entity", id);
+      if (!record) throw notFound();
+      const raw = await changeProposalFromForm(db, tenant.id, "entity", record, formData);
+      const out = await fileProposalFromRequest(db, tenant, user, raw, ((formData.get("note") as string) ?? "").trim());
+      return out.ok ? { ok: true as const, message: "proposal_filed" as const } : { ok: false as const, reason: out.reason };
+    }
+
+    case "resubmit_change": {
+      // A change sent back to its proposer, corrected and resent from the record's page.
+      const { changeProposalFromForm, resubmitProposalFromRequest, recordForChange } = await import("~/lib/proposal-form.server");
+      const { proposalTasks } = await import("~/db/schema");
+      const taskId = ((formData.get("taskId") as string) ?? "").trim();
+      const row = await db
+        .select({ taskId: proposalTasks.taskId })
+        .from(proposalTasks)
+        .where(and(eq(proposalTasks.taskId, taskId), eq(proposalTasks.proposerTenantId, tenant.id), eq(proposalTasks.recordType, "entity"), eq(proposalTasks.recordId, id)))
+        .get();
+      if (!row) throw notFound();
+      const record = await recordForChange(db, "entity", id);
+      if (!record) throw notFound();
+      const raw = await changeProposalFromForm(db, tenant.id, "entity", record, formData);
+      const out = await resubmitProposalFromRequest(db, tenant, user, taskId, ((formData.get("writeId") as string) ?? "").trim(), raw, ((formData.get("note") as string) ?? "").trim());
+      return out.ok ? { ok: true as const, message: "proposal_resent" as const } : { ok: false as const, reason: out.reason };
+    }
+
     case "autosave": {
-      const { saveDraft } = await import("~/lib/drafts.server");
+      const { formOpenedAtOf, saveDraft } = await import("~/lib/drafts.server");
       const snapshot = formData.get("snapshot") as string;
       if (snapshot) {
-        await saveDraft(db, tenant.id, id, "entity", user.id, snapshot);
+        const saved = await saveDraft(db, tenant.id, id, "entity", user.id, snapshot, formOpenedAtOf(formData));
+        // A tab opened later holds the draft: the page does not say this one was saved.
+        if (!saved) return { ok: true as const };
       }
       return { ok: true as const, autosaved: true };
     }
@@ -795,6 +901,9 @@ export async function action({ params, request, context }: Route.ActionArgs) {
       // request carries the primary function: without it the stored
       // term link stays as it is.
       const primaryFunctionSubmitted = has("primaryFunction");
+      let termInsert: BatchItem<"sqlite"> | null = null;
+      let termIdSql: import("drizzle-orm").SQL | null = null;
+      let officeTyped = false;
       let resolvedFunctionId: string | null = null;
       const primaryFunctionIdRaw = trimmed("primaryFunctionId");
       const primaryFunctionText = (updates.primaryFunction as string | null | undefined) ?? null;
@@ -832,39 +941,26 @@ export async function action({ params, request, context }: Route.ActionArgs) {
         // request carried.
         updates.primaryFunction = functionResolution.canonical;
       } else if (primaryFunctionSubmitted && primaryFunctionText) {
-        // User typed a value -- check if it matches an existing term (case-insensitive)
-        const { like: likeFn, isNull: isNullFn } = await import("drizzle-orm");
-        const existingTerm = await db
-          .select({ id: vocabularyTerms.id })
-          .from(vocabularyTerms)
-          .where(
-            and(
-              eq(vocabularyTerms.federationId, tenant.federationId),
-              sql`LOWER(${vocabularyTerms.canonical}) = LOWER(${primaryFunctionText})`,
-              isNullFn(vocabularyTerms.mergedInto)
-            )
-          )
-          .get();
-
-        if (existingTerm) {
-          resolvedFunctionId = existingTerm.id;
-        } else {
-          // Create proposed term
-          const newTermId = crypto.randomUUID();
-          const now = Date.now();
-          await db.insert(vocabularyTerms).values({
-            id: newTermId,
-            federationId: tenant.federationId,
-            canonical: primaryFunctionText,
-            category: null,
-            status: "proposed",
-            entityCount: 0,
-            proposedBy: user.id,
-            createdAt: now,
-            updatedAt: now,
-          });
-          resolvedFunctionId = newTermId;
-        }
+        // A typed value names the term of that name, case aside, else a
+        // new proposed term (function-term.server.ts, shared with an
+        // approved record proposal).
+        const { resolveFunctionTerm } = await import("~/lib/function-term.server");
+        // A new term is written in the save's batch, and only while the
+        // entity holds the version read, so a save that loses leaves none
+        // behind; the entity names whichever term of that name the batch
+        // finds, so two saves of one new office link one term.
+        const term = await resolveFunctionTerm(
+          db,
+          tenant.federationId,
+          primaryFunctionText,
+          user.id,
+          Date.now(),
+          sql`EXISTS (SELECT 1 FROM ${entities} WHERE ${entities.id} = ${id} AND ${entities.updatedAt} = ${original!.updatedAt})`,
+        );
+        termInsert = term.insert;
+        termIdSql = term.insert ? term.idSql : null;
+        resolvedFunctionId = term.id;
+        officeTyped = true;
       }
 
       const updatedFields = fieldsToWrite(
@@ -880,14 +976,38 @@ export async function action({ params, request, context }: Route.ActionArgs) {
 
       // The functions go to entity_functions, never to the column.
       const { functions: _functionsText, ...entityFields } = updatedFields;
+      // A term the batch writes is named as the batch reads it. A typed
+      // office's term link is derived, whether the term existed or the
+      // batch writes it: the journal records the function's text, as an
+      // approved proposal's row does. A term picked in the typeahead is
+      // the person's own choice, and its link is journalled.
+      const diffAfter: Record<string, unknown> = { ...updatedFields };
+      if (termIdSql) (entityFields as Record<string, unknown>).primaryFunctionId = termIdSql;
+      if (officeTyped) delete diffAfter.primaryFunctionId;
 
       const { nextVersion } = await import("~/lib/record-version.server");
       const savedVersion = nextVersion(original.updatedAt);
+      const conflict = async () => {
+        const current = await db
+          .select({ updatedAt: entities.updatedAt })
+          .from(entities)
+          .where(eq(entities.id, id))
+          .get();
+        return {
+          ok: false as const,
+          error: "conflict" as const,
+          modifiedAt: current?.updatedAt ?? original.updatedAt,
+        };
+      };
+      const { composeBatchGuard, isBatchGuardError } = await import("~/lib/batch-guard.server");
+      const { RECORD_MOVED } = await import("~/lib/authority-update.server");
       try {
-        // Every statement runs only while the entity holds the version
-        // read above (which the form's version was checked against), the
-        // entity update last: a save that another lands before loses the
-        // whole batch, and the update's changes count says so. The new
+        // The batch opens with a guard that stops all of it unless the
+        // entity, in this workspace's scope, holds exactly the version
+        // read above (which the form's version was checked against): a
+        // save that another lands before, even one that writes the same
+        // next version, writes nothing, no term row included, and
+        // answers `conflict`. The entity update goes last. The new
         // version is past the one read even when the clock is not, so a
         // merge that read the old version always sees the save. The
         // function rows are replaced only when the request carries them.
@@ -899,79 +1019,40 @@ export async function action({ params, request, context }: Route.ActionArgs) {
         const { functionStatements } = functionsSubmitted
           ? entityFunctionsReplacement(db, id, lines, existingFunctions, original.updatedAt, now)
           : { functionStatements: [] };
-        const { computeDiff, composeGuardedJournalEntry } = await import("~/lib/stewardship.server");
-        const saveWhere = and(
-          authorityScope(entities, tenant.federationId, tenant.id),
-          eq(entities.id, id),
-          eq(entities.updatedAt, original.updatedAt)
-        )!;
-        const diff = computeDiff(
-          {
-            ...original,
-            functions: functionsText(existingFunctions),
-          } as unknown as Record<string, unknown>,
-          updatedFields as unknown as Record<string, unknown>
-        );
+        const { composeAuthorityUpdate } = await import("~/lib/authority-update.server");
+        const { composeDraftDelete, formOpenedAtOf } = await import("~/lib/drafts.server");
+        // The terms the entity leaves and joins are recounted after its
+        // update, in the same batch, each count read as the batch runs.
+        const { composeTermCounts } = await import("~/lib/function-term.server");
+        const counts = primaryFunctionSubmitted
+          ? composeTermCounts(db, tenant.federationId, [original.primaryFunctionId, termIdSql ?? resolvedFunctionId], now)
+          : [];
         const results = await db.batch([
-          ...(diff
-            ? [
-                composeGuardedJournalEntry(
-                  db,
-                  {
-                    recordId: id,
-                    recordType: "entity",
-                    userId: user.id,
-                    kind: "update",
-                    diff,
-                    note: (formData.get("commitNote") as string)?.trim() || null,
-                    now,
-                  },
-                  sql`EXISTS (SELECT 1 FROM ${entities} WHERE ${saveWhere})`
-                ),
-              ]
-            : []),
-          ...functionStatements,
-          db
-            .update(entities)
-            .set({ ...entityFields, updatedBy: user.id, updatedAt: now })
-            .where(saveWhere),
+          composeBatchGuard(
+            db,
+            sql`EXISTS (SELECT 1 FROM ${entities} WHERE ${and(authorityScope(entities, tenant.federationId, tenant.id), eq(entities.id, id), eq(entities.updatedAt, original.updatedAt))})`,
+            RECORD_MOVED,
+          ),
+          // The saved fields supersede the person's own autosaved draft. A
+          // request that carried none of them saved nothing, and it is kept.
+          composeDraftDelete(db, { tenantId: tenant.id, recordId: id, recordType: "entity", userId: user.id, upTo: receivedAt, formOpenedAt: formOpenedAtOf(formData), when: carriesFields ? sql`1` : sql`0` }),
+          ...composeAuthorityUpdate(db, {
+            recordType: "entity",
+            federationId: tenant.federationId,
+            tenantId: tenant.id,
+            id,
+            readUpdatedAt: original.updatedAt,
+            before: { ...original, functions: functionsText(existingFunctions) } as unknown as Record<string, unknown>,
+            fields: entityFields as Record<string, unknown>,
+            diffAfter,
+            journal: { userId: user.id, note: (formData.get("commitNote") as string)?.trim() || null, now },
+            between: [...(termInsert ? [termInsert] : []), ...functionStatements],
+          }),
+          ...counts,
         ] as unknown as [BatchItem<"sqlite">, ...BatchItem<"sqlite">[]]);
-        if (((results.at(-1) as { meta?: { changes?: number } }).meta?.changes ?? 0) === 0) {
-          const current = await db
-            .select({ updatedAt: entities.updatedAt })
-            .from(entities)
-            .where(eq(entities.id, id))
-            .get();
-          return {
-            ok: false as const,
-            error: "conflict" as const,
-            modifiedAt: current?.updatedAt ?? original.updatedAt,
-          };
-        }
-
-        // Update entity count on the vocabulary term
-        if (resolvedFunctionId) {
-          const [{ count: entityCountForTerm }] = await db
-            .select({ count: sql<number>`count(*)` })
-            .from(entities)
-            .where(
-              and(
-                authorityScope(entities, tenant.federationId, tenant.id),
-                eq(entities.primaryFunctionId, resolvedFunctionId)
-              )
-            )
-            .all();
-          await db
-            .update(vocabularyTerms)
-            .set({ entityCount: entityCountForTerm, updatedAt: Date.now() })
-            .where(
-              and(
-                eq(vocabularyTerms.id, resolvedFunctionId),
-                eq(vocabularyTerms.federationId, tenant.federationId)
-              )
-            );
-        }
+        if (((results.at(-1 - counts.length) as { meta?: { changes?: number } }).meta?.changes ?? 0) === 0) return await conflict();
       } catch (e) {
+        if (isBatchGuardError(e, RECORD_MOVED)) return await conflict();
         // Residual race: the term can still vanish between the
         // existence check above and the UPDATE. Surface it on the
         // field rather than as the generic failure.
@@ -987,13 +1068,6 @@ export async function action({ params, request, context }: Route.ActionArgs) {
           };
         }
         return { ok: false as const, error: "generic" };
-      }
-
-      // The saved fields supersede the autosaved draft. A request that
-      // carried none of them saved nothing, and the draft is kept.
-      if (carriesFields) {
-        const { deleteDraft } = await import("~/lib/drafts.server");
-        await deleteDraft(db, tenant.id, id, "entity");
       }
 
       // The new version, which the form submits with its next save.
@@ -1013,6 +1087,17 @@ export async function action({ params, request, context }: Route.ActionArgs) {
 
       if (count > 0) {
         return { ok: false as const, error: "has_descriptions" };
+      }
+      // An entry in the project description editor that names the record keeps it too.
+      const { countRecordEntryLinks } = await import("~/lib/entry-links.server");
+      if ((await countRecordEntryLinks(db, "entity", id)) > 0) {
+        return { ok: false as const, error: "has_entries" };
+      }
+      // An open comment thread of any workspace keeps it, and the batch
+      // asks again; its other threads are deleted with it.
+      const { hasOpenThread, openThreadSql } = await import("~/lib/record-threads.server");
+      if (await hasOpenThread(db, "entity", id)) {
+        return { ok: false as const, error: "has_open_thread" };
       }
 
       // Snapshot the full row before deletion so the ledger row makes the
@@ -1047,21 +1132,36 @@ export async function action({ params, request, context }: Route.ActionArgs) {
       // The `delete` row of the journal, every field read, goes just
       // before the DELETE and under its condition.
       const { composeGuardedJournalEntry, deleteSnapshotDiff } = await import("~/lib/stewardship.server");
+      const { composeWithdrawForRecords } = await import("~/lib/tasks/program-withdraw");
       const deleteWhere = and(
         authorityScope(entities, tenant.federationId, tenant.id),
         eq(entities.id, id),
         eq(entities.updatedAt, original.updatedAt)
       )!;
+      const { composeBatchGuard, isBatchGuardError } = await import("~/lib/batch-guard.server");
+      const { RECORD_MOVED } = await import("~/lib/authority-update.server");
       try {
         await db.batch([
+          // The whole delete condition (id, version, federation and this
+          // workspace's ownership), so a delete that would remove nothing
+          // (the record claimed by another workspace since the read, with
+          // its version unmoved, say) stops the batch before the recount,
+          // the task withdrawals and the ledger row.
+          composeBatchGuard(db, sql`EXISTS (SELECT 1 FROM ${entities} WHERE ${deleteWhere})`, RECORD_MOVED),
           entitiesAsReadGuard(db, asRead),
           entityNotMergeSurvivorGuard(db, id),
+          composeBatchGuard(db, sql`NOT ${openThreadSql("entity", id)}`, "open_thread"),
           composeGuardedJournalEntry(
             db,
             { recordId: id, recordType: "entity", userId: user.id, kind: "delete", diff: deleteSnapshotDiff(original), now: Date.now() },
             sql`EXISTS (SELECT 1 FROM ${entities} WHERE ${deleteWhere})`
           ),
           db.delete(entities).where(deleteWhere),
+          // The term the entity named counts one fewer, read as the batch
+          // runs (function-term.server.ts).
+          ...(await import("~/lib/function-term.server")).composeTermCounts(db, tenant.federationId, [original.primaryFunctionId], Date.now()),
+          // The record's open possible-duplicate, split and query tasks go with it.
+          ...composeWithdrawForRecords(db, { recordType: "entity", ids: [id], gone: "deleted", now: Date.now() }),
           logAuthorityOperation(db, {
             federationId: tenant.federationId,
             recordType: "entity",
@@ -1073,10 +1173,13 @@ export async function action({ params, request, context }: Route.ActionArgs) {
           }),
         ] as any);
       } catch (err) {
+        if (isBatchGuardError(err, "open_thread")) {
+          return { ok: false as const, error: "has_open_thread" };
+        }
         if (await isMergeSurvivor(db, id)) {
           return { ok: false as const, error: "merge_survivor" };
         }
-        if (await entitiesStillAsRead(db, asRead)) throw err;
+        if (!isBatchGuardError(err, RECORD_MOVED) && (await entitiesStillAsRead(db, asRead))) throw err;
         const current = await db
           .select({ updatedAt: entities.updatedAt })
           .from(entities)
@@ -1271,6 +1374,7 @@ export default function EntityDetailPage({
     entity,
     holdingHandlists,
     descLinkCount,
+    entryLinkCount,
     isMergeSurvivor,
     mergeTarget,
     mergeBand,
@@ -1286,10 +1390,21 @@ export default function EntityDetailPage({
     roles,
     conflictDraft,
     functionTerm,
+    queriesEnabled,
+    proposeChange,
+    changeProposals,
+    openThreads,
+    sourcesShown,
   } = loaderData;
+  const [proposingChange, setProposingChange] = useState(false);
+  // A correction stays open only while its proposal is sent back (correction-selection.ts).
+  const [resendChange, setResendingChange] = useCorrectionSelection(changeProposals);
   const actionData = useActionData<typeof action>();
   const { t } = useTranslation("entities");
   const { t: ta } = useTranslation("authorities");
+  const { t: tr } = useTranslation(["history", "decisions"]);
+  /** The sources when they name a record the reader cannot open, in the words they may read. */
+  const guardedSources = sourcesShown && (sourcesShown.is === "parts" ? partsText(sourcesShown.parts, tr) : tr("decisions:pairTask.sourcesWithheld"));
   // The handlists namespace owns every string the picker says,
   // including the label on the control that opens it.
   const { t: th } = useTranslation("handlists");
@@ -1353,16 +1468,51 @@ export default function EntityDetailPage({
         descLinkCount={descLinkCount}
         mergeTo={`/admin/entities/${entity.id}/merge`}
         splitTo={`/admin/entities/${entity.id}/split`}
+        commentsTo={`/admin/entities/${entity.id}/comments`}
+        openThreads={openThreads}
+        historyTo={`/admin/entities/${entity.id}/history`}
         onEdit={() => setIsEditing(true)}
         onDelete={() => setShowDeleteModal(true)}
-        deleteBlockedReason={isMergeSurvivor ? t("deleteBlockedMergeSurvivor") : undefined}
+        deleteBlockedReason={
+          isMergeSurvivor ? t("deleteBlockedMergeSurvivor") : entryLinkCount > 0 ? t("deleteBlockedEntries", { count: entryLinkCount }) : undefined
+        }
         extraActions={
-          <HandlistPicker
-            recordType="entities"
-            memberIds={[entity.id]}
-            triggerLabel={th("pickerAddTitle")}
-            holdingCount={holdingHandlists}
-          />
+          <>
+            <MakeTaskMenu recordKind="entities" recordId={entity.id} enabled={queriesEnabled} />
+            {proposeChange && (
+              <button type="button" onClick={() => setProposingChange(true)} className="inline-flex h-9 items-center rounded-lg border border-stone-300 bg-white px-3 font-sans text-sm font-semibold text-indigo hover:bg-stone-50">
+                {t("proposals:proposeChange")}
+              </button>
+            )}
+            {changeProposals.length > 0 && (
+              <div className="w-full">
+                <PendingProposals
+                  items={changeProposals.map((p) => ({ taskId: p.taskId, kind: p.kind, name: p.name, state: p.state, note: p.note, mine: p.mine }))}
+                  onResend={(taskId) => setResendingChange(taskId)}
+                />
+              </div>
+            )}
+            {resendChange && resendChange.proposal.action === "change" && (
+              <ProposeChangeWindow
+                // A new task version (another correction cycle) opens a fresh draft with its token.
+                key={`${resendChange.taskId}:${resendChange.writeId}`}
+                recordType="entity"
+                record={entity as unknown as Record<string, unknown> & { updatedAt: number }}
+                onClose={() => setResendingChange(null)}
+                resend={{ taskId: resendChange.taskId, writeId: resendChange.writeId, changes: resendChange.proposal.changes as Record<string, unknown> }}
+                fixedCited={resendChange.cited ?? undefined}
+              />
+            )}
+            {proposingChange && (
+              <ProposeChangeWindow recordType="entity" record={entity as unknown as Record<string, unknown> & { updatedAt: number }} onClose={() => setProposingChange(false)} />
+            )}
+            <HandlistPicker
+              recordType="entities"
+              memberIds={[entity.id]}
+              triggerLabel={th("pickerAddTitle")}
+              holdingCount={holdingHandlists}
+            />
+          </>
         }
         t={t}
       />
@@ -1463,8 +1613,12 @@ export default function EntityDetailPage({
         <div className="mt-4 rounded-md border border-indigo bg-indigo-tint px-4 py-3 text-sm text-stone-700">
           {globalError === "has_descriptions"
             ? t("deleteBlocked", { count: descLinkCount })
+            : globalError === "has_entries"
+              ? t("deleteBlockedEntries", { count: entryLinkCount })
             : globalError === "merge_survivor"
               ? t("deleteBlockedMergeSurvivor")
+            : globalError === "has_open_thread"
+              ? t("deleteBlockedOpenThread")
               : t("errorGeneric")}
         </div>
       )}
@@ -1479,6 +1633,7 @@ export default function EntityDetailPage({
             <div className="rounded-lg border border-stone-200 bg-white p-4">
               <EditMode
                 entity={entity}
+                guardedSources={guardedSources}
                 nameVariantsList={nameVariantsList}
                 functionTerm={functionTerm}
                 errors={errors}
@@ -1490,13 +1645,16 @@ export default function EntityDetailPage({
               />
             </div>
           ) : (
+            <RaiseQueryArea record={{ type: "entity", id: entity.id }} enabled={queriesEnabled}>
             <ViewCards
               entity={entity}
+              guardedSources={guardedSources}
               nameVariantsList={nameVariantsList}
               functionTerm={functionTerm}
               isMerged={isMerged}
               t={t}
             />
+            </RaiseQueryArea>
           )
         }
         right={
@@ -1621,12 +1779,15 @@ export default function EntityDetailPage({
 
 function ViewCards({
   entity,
+  guardedSources,
   nameVariantsList,
   functionTerm,
   isMerged,
   t,
 }: {
   entity: any;
+  /** The sources to read, when the record they name is not one the reader can open; the text itself is not given then. */
+  guardedSources: string | null;
   nameVariantsList: string[];
   functionTerm: { id: string; canonical: string; status: string; category: string | null } | null;
   isMerged: boolean;
@@ -1654,18 +1815,18 @@ function ViewCards({
         <div className="space-y-2.5">
           <FieldDisplay
             label={t("field.displayName")}
-            value={entity.displayName}
+            value={entity.displayName} queryField="display_name"
           />
-          <FieldDisplay label={t("field.sortName")} value={entity.sortName} />
+          <FieldDisplay label={t("field.sortName")} value={entity.sortName} queryField="sort_name" />
           <div className="grid grid-cols-3 gap-4">
-            <FieldDisplay label={t("field.surname")} value={entity.surname} />
+            <FieldDisplay label={t("field.surname")} value={entity.surname} queryField="surname" />
             <FieldDisplay
               label={t("field.givenName")}
-              value={entity.givenName}
+              value={entity.givenName} queryField="given_name"
             />
             <FieldDisplay
               label={t("field.honorific")}
-              value={entity.honorific}
+              value={entity.honorific} queryField="honorific"
             />
           </div>
           <FieldDisplay
@@ -1690,7 +1851,7 @@ function ViewCards({
         <div className="space-y-2.5">
           <FieldDisplay
             label={t("field.datesOfExistence")}
-            value={entity.datesOfExistence}
+            value={entity.datesOfExistence} queryField="dates_of_existence"
           />
           <div className="grid grid-cols-2 gap-4">
             <FieldDisplay
@@ -1699,7 +1860,7 @@ function ViewCards({
             />
             <FieldDisplay label={t("field.dateEnd")} value={entity.dateEnd} />
           </div>
-          <FieldDisplay label={t("field.history")} value={entity.history} />
+          <FieldDisplay label={t("field.history")} value={entity.history} queryField="history" />
           <div>
             <p className="text-xs text-stone-500">
               {t("field.primaryFunction")}
@@ -1722,7 +1883,7 @@ function ViewCards({
 
       {/* Control */}
       <DetailCard title={t("sectionControl")} dimmed={isMerged}>
-        <FieldDisplay label={t("field.sources")} value={entity.sources} />
+        <FieldDisplay label={t("field.sources")} value={guardedSources ?? entity.sources} />
       </DetailCard>
 
       {/* Linked open data */}
@@ -1770,6 +1931,7 @@ function ViewCards({
 
 function EditMode({
   entity,
+  guardedSources,
   nameVariantsList,
   functionTerm,
   errors,
@@ -1780,6 +1942,8 @@ function EditMode({
   formVersion,
 }: {
   entity: any;
+  /** The sources to read, when the record they name is not one the reader can open; the text itself is not given then. */
+  guardedSources: string | null;
   nameVariantsList: string[];
   functionTerm: { id: string; canonical: string; status: string; category: string | null } | null;
   errors?: Record<string, string[]> | undefined;
@@ -1947,12 +2111,19 @@ function EditMode({
       {/* Control area */}
       <CollapsibleSection title={t("sectionControl")}>
         <div className="space-y-4">
-          <EditTextarea
-            name="sources"
-            label={t("field.sources")}
-            defaultValue={entity.sources ?? ""}
-            error={errors?.sources?.[0]}
-          />
+          {guardedSources === null ? (
+            <EditTextarea
+              name="sources"
+              label={t("field.sources")}
+              defaultValue={entity.sources ?? ""}
+              error={errors?.sources?.[0]}
+            />
+          ) : (
+            <div>
+              <FieldDisplay label={t("field.sources")} value={guardedSources} />
+              <p className="mt-1 text-xs text-stone-500">{t("sourcesNotEditable")}</p>
+            </div>
+          )}
           <LodLinkField
             label={t("field.wikidataId")}
             value={wikidataId}
@@ -2009,4 +2180,4 @@ function EditMode({
   );
 }
 
-/* @version v0.11.0 */
+/* @version v0.12.0 */

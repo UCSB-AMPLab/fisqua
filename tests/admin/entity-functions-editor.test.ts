@@ -25,8 +25,9 @@
  * included, and gets the conflict response. Creating an entity writes
  * its functions as rows too, each function once.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
+import { citedFields, placeFields, personFields, seedCitedDescription } from "../helpers/cited-description";
 import { describe, it, expect, beforeAll, beforeEach, vi } from "vitest";
 import { env } from "cloudflare:test";
 import { drizzle } from "drizzle-orm/d1";
@@ -94,6 +95,8 @@ describe("entity editor: functions as entity_functions rows", () => {
   });
   beforeEach(async () => {
     await cleanDatabase();
+    // Every new record cites a description (authority-minimum.ts).
+    await seedCitedDescription();
     admin = makeUserContext({ isAdmin: true });
     await drizzle(env.DB, { schema }).insert(schema.users).values({
       id: admin.id, tenantId: admin.tenantId, email: "admin-ef@example.test", isAdmin: true,
@@ -273,6 +276,7 @@ describe("entity editor: functions as entity_functions rows", () => {
           sortName: "Persona, Nueva",
           entityType: "person",
           nameVariants: "[]",
+          ...personFields("Persona", "Nueva"),
           functions: "Escribano\n\n Alcalde \nescribano",
         }),
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
@@ -288,4 +292,4 @@ describe("entity editor: functions as entity_functions rows", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.12.0

@@ -23,6 +23,32 @@
  *     that names none of the batch, or cuts its list short, hands back
  *     all of it;
  *   - the status the save indicator shows at each step;
+ *   - a replayed answer: its revision is taken, the page is asked to
+ *     read the volume again, and nothing more is sent until that read is
+ *     applied; the viewer's reconciliation (`conflictedOpenings`) finds
+ *     the change another reviewer overtook, and only the rest is sent;
+ *   - a retry after a fresh read: an attempt that timed out is sent again
+ *     on the revision its batch was built against, without the openings
+ *     the read found changed by someone else;
+ *   - openings a fresh read dropped while their batch was out: no path
+ *     sends them again (a partial refusal included), `outstanding` leaves
+ *     them out at once and keeps a newer change, a wholly dropped batch
+ *     ends as a success that leaves `error`, and the next batch keeps its
+ *     own conflict retry;
+ *   - a save that never answers: each attempt is aborted at its
+ *     deadline, the changes are kept, the status is `error`, and
+ *     `settle` ends;
+ *   - final refusals take the refused openings' newer waiting edits with
+ *     them; the conflict allowance is per opening and survives a failed
+ *     send, a Retry and a request id refusal; a read that releases no
+ *     stop leaves a failed queue in `error`; an entry's refusal is not
+ *     reported when nothing of its batch is left;
+ *   - a delivery-wide refusal rolls back edits of every opening of its
+ *     batch, a dropped one included; a cancelled request loses its
+ *     conflict allowance; the stop for a read is set before listeners
+ *     hear the answer;
+ *   - `request_id_conflict`: the conflicting request is handed back, the
+ *     rest of the batch is sent again, and the queue does not stop;
  *   - the revision: each request carries the set's revision the queue
  *     last knew, adopted from every 200 answer; a `revision_changed`
  *     refusal asks the page to read the volume again, holds the batch
@@ -45,11 +71,16 @@
  *   - React's development double mount (attach, detach, attach again)
  *     leaving a queue that still sends. The suite has no DOM renderer,
  *     so the double mount is driven through `attachDecisionQueue`, the
- *     function the hook's effect runs.
+ *     function the hook's effect runs;
+ *   - missing-opening requests: a request pressed twice goes once under
+ *     its id and stays pending until saved, a retry keeps the id, a
+ *     removal waiting goes out when Send settles the queue, a request
+ *     removed before it was sent sends nothing, and a refused request is
+ *     handed back with the refusal's error.
  *
  * Every value here is a test value.
  *
- * @version v0.8.0
+ * @version v0.12.0
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import {
@@ -64,7 +95,9 @@ import {
 } from "../../app/lib/capture/use-decision-queue";
 import {
   afterSaved,
+  conflictedOpenings,
   overlayEntries,
+  reconcile,
   saveOvertaken,
   staleRead,
   type DecisionEntry,
@@ -272,6 +305,22 @@ describe("refusals", () => {
     expect(h.saved).toEqual([[approve(8)], [approve(9)]]);
   });
 
+  it("hands back the openings whose new image is still to come, says which is the first, and asks for a fresh read", async () => {
+    const h = harness([
+      { status: 409, body: { error: "awaiting_retake", captua_record_ids: [9, 7], opening: 2, clearing: false } },
+      { status: 200, body: { decisionsId: "d-1" } },
+    ]);
+    let rereads = 0;
+    h.queue.subscribe({ onReread: () => (rereads += 1) });
+    h.queue.enqueue([approve(7), approve(8), approve(9)]);
+    await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS);
+    expect(h.refused).toEqual([{ entries: [approve(7), approve(9)], kind: "awaiting_retake" }]);
+    expect(rereads).toBe(1);
+    expect(h.queue.snapshot()).toMatchObject({ stopped: false, refusal: { kind: "awaiting_retake", opening: 2, clearing: false } });
+    await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS);
+    expect(h.saved).toEqual([[approve(8)]]);
+  });
+
   it("hands back only the openings a refusal names, and sends the rest again", async () => {
     const h = harness([
       { status: 400, body: { error: "invalid_request", detail: "records.1.side" } },
@@ -321,6 +370,7 @@ describe("refusals", () => {
     expect(refusalOf({ status: 413, body: { error: "too_large" } })).toEqual({ kind: "too_large" });
     expect(refusalOf({ status: 400, body: { error: "invalid_request" } })).toEqual({ kind: "refused", status: 400 });
     expect(refusalOf({ status: 403, body: null })).toEqual({ kind: "refused", status: 403 });
+    expect(refusalOf({ status: 403, body: { error: "access_changed" } })).toEqual({ kind: "access_changed" });
   });
 });
 
@@ -354,10 +404,16 @@ describe("the revision", () => {
     await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS);
     expect(g.sent[1].expectedRevision).toBe(5);
     await g.release({ status: 200, body: { decisionsId: "d-2", revision: 6 } });
+    // A revision only reported (a loader's) moves nothing; an applied read does.
     queue.knowRevision(9);
     queue.enqueue(approve(3));
     await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS);
-    expect(g.sent[2].expectedRevision).toBe(9);
+    expect(g.sent[2].expectedRevision).toBe(6);
+    await g.release({ status: 200, body: { decisionsId: "d-3", revision: 7 } });
+    queue.readApplied(9);
+    queue.enqueue(approve(4));
+    await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS);
+    expect(g.sent[3].expectedRevision).toBe(9);
   });
 
   it("sends no revision when it knows none", async () => {
@@ -377,7 +433,7 @@ describe("the revision", () => {
     await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS);
     await g.release({ status: 409, body: { error: "revision_changed", revision: 2 } });
     // The page applies its fresh read; the held batch is sent.
-    queue.readApplied();
+    queue.readApplied(2);
     await vi.advanceTimersByTimeAsync(0);
     expect(rereads).toBe(1);
     expect(g.sent).toHaveLength(2);
@@ -396,7 +452,7 @@ describe("the revision", () => {
     await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS);
     await g.release({ status: 409, body: { error: "revision_changed", revision: 2 } });
     // The page applies its fresh read; the held batch is sent.
-    queue.readApplied();
+    queue.readApplied(2);
     await vi.advanceTimersByTimeAsync(0);
     expect(rereads).toBe(1);
     // The page's read is taken now, at revision 2; the resend then lands at 3.
@@ -417,7 +473,7 @@ describe("the revision", () => {
     await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS);
     await g.release({ status: 409, body: { error: "revision_changed", revision: 2 } });
     // The page applies its fresh read; the held batch is sent.
-    queue.readApplied();
+    queue.readApplied(2);
     await vi.advanceTimersByTimeAsync(0);
     // The resend commits the approval at 3, but its answer is late: another
     // reviewer rejects the opening at 4, and the page applies that read first.
@@ -441,7 +497,7 @@ describe("the revision", () => {
     await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS);
     await g.release({ status: 409, body: { error: "revision_changed", revision: 2 } });
     // The page applies its fresh read; the held batch is sent.
-    queue.readApplied();
+    queue.readApplied(2);
     await vi.advanceTimersByTimeAsync(0);
     await g.release({ status: 409, body: { error: "revision_changed", revision: 3 } });
     expect(rereads).toBe(2);
@@ -451,12 +507,15 @@ describe("the revision", () => {
     // A rotation on the refused opening is not taken; another opening's change is.
     queue.enqueue({ captuaRecordId: 1, decision: "approved", rotations: [{ captureId: "c", role: "left", quarterTurns: 1 }] });
     queue.enqueue(approve(2));
-    await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS);
+    // Nothing is sent until a read at least as fresh as the conflict is applied.
+    await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS * 4);
+    expect(g.sent).toHaveLength(2);
+    queue.readApplied(3);
+    await vi.advanceTimersByTimeAsync(0);
     expect(g.sent).toHaveLength(3);
     expect(g.sent[2]).toEqual({ manifestId: "delivery-1", records: [approve(2)], expectedRevision: 3 });
     await g.release({ status: 200, body: { decisionsId: "d-2", revision: 4 } });
-    // The fresh read is applied; the opening takes changes again.
-    queue.readApplied();
+    // The opening takes changes again.
     expect(queue.accepts(1)).toBe(true);
     queue.enqueue(reject(1));
     await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS);
@@ -488,7 +547,7 @@ describe("the revision", () => {
     // applied as the viewer left).
     await g.release({ status: 409, body: { error: "revision_changed", revision: 2 } });
     // The page applies its fresh read; the held batch is sent.
-    first.queue.readApplied();
+    first.queue.readApplied(2);
     await vi.advanceTimersByTimeAsync(0);
     await g.release({ status: 409, body: { error: "revision_changed", revision: 3 } });
 
@@ -500,10 +559,54 @@ describe("the revision", () => {
     expect(staleRead(2, second.queue.knownRevision())).toBe(true);
     // The fresh read at 3 is applied: the opening takes changes, and the refusal can go.
     expect(staleRead(3, second.queue.knownRevision())).toBe(false);
-    second.queue.readApplied();
+    second.queue.readApplied(3);
     expect(second.queue.accepts(1)).toBe(true);
     second.queue.clearRefusal();
     expect(second.queue.snapshot().refusal).toBeNull();
+  });
+
+  it("holds what a viewer opened again on an older read sends, until a read as fresh as the newest is applied", async () => {
+    const g = gated();
+    const first = attachDecisionQueue({ volumeId: "v-1", manifestId: "delivery-1", revision: 4, send: g.send, listener: {} });
+    // A read at 5 is applied, and the viewer is left with nothing waiting.
+    first.queue.knowRevision(5);
+    first.queue.readApplied(5);
+    first.detach();
+
+    // It is opened again on a read at 4, and the reviewer approves.
+    const second = attachDecisionQueue({ volumeId: "v-1", manifestId: "delivery-1", revision: 4, send: g.send, listener: {} });
+    second.queue.enqueue(approve(1));
+    await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS * 4);
+    expect(g.sent).toEqual([]);
+    second.queue.readApplied(5);
+    await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS);
+    expect(g.sent.map((b) => [b.records[0].captuaRecordId, b.expectedRevision])).toEqual([[1, 5]]);
+
+    // A viewer opened on a read as fresh sends at once.
+    await g.release({ status: 200, body: { decisionsId: "d-x", revision: 6 } });
+    second.detach();
+    const third = attachDecisionQueue({ volumeId: "v-1", manifestId: "delivery-1", revision: 6, send: g.send, listener: {} });
+    third.queue.enqueue(approve(2));
+    await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS);
+    expect(g.sent).toHaveLength(2);
+  });
+
+  it("keeps what each waiting change was made against while no viewer is attached", async () => {
+    const g = gated();
+    const undecided: OpeningState = { decision: null, turns: {} };
+    const first = attachDecisionQueue({ volumeId: "v-1", manifestId: "delivery-1", revision: 1, send: g.send, listener: {} });
+    first.queue.bases.set(1, undecided);
+    first.queue.bases.set(2, undecided);
+    first.queue.enqueue(reject(1));
+    first.queue.enqueue(approve(2));
+    await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS);
+    first.queue.enqueue(approve(1));
+    first.detach();
+    // The save is answered with no viewer: 2 is done, and 1 is now against its saved rejection.
+    await g.release({ status: 200, body: { decisionsId: "d-x", revision: 2 } });
+    const second = attachDecisionQueue({ volumeId: "v-1", manifestId: "delivery-1", revision: 2, send: g.send, listener: {} });
+    expect([...second.queue.bases.keys()]).toEqual([1]);
+    expect(second.queue.bases.get(1)).toMatchObject({ decision: { decision: "rejected", reason: "glare" } });
   });
 
   it("holds a conflicted batch for the fresh read, and sends only what no one else changed", async () => {
@@ -552,16 +655,19 @@ describe("the revision", () => {
     await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS);
     await g.release({ status: 409, body: { error: "revision_changed", revision: 2 } });
     // The page applies its fresh read; the held batch is sent.
-    queue.readApplied();
+    queue.readApplied(2);
     await vi.advanceTimersByTimeAsync(0);
     await g.release({ status: 409, body: { error: "revision_changed", revision: 3 } });
     await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS * 4);
     expect(g.sent).toHaveLength(2);
     expect(refused).toEqual(["revision_changed"]);
     expect(queue.snapshot()).toMatchObject({ status: "saved", stopped: false, refusal: { kind: "revision_changed", revision: 3 } });
-    // The next change goes on the revision the refusal named.
+    // The next change waits for a read as fresh as the refusal, and goes on its revision.
     queue.enqueue(approve(2));
     await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS);
+    expect(g.sent).toHaveLength(2);
+    queue.readApplied(3);
+    await vi.advanceTimersByTimeAsync(0);
     expect(g.sent[2].expectedRevision).toBe(3);
   });
 });
@@ -740,4 +846,601 @@ describe("the development double mount", () => {
   });
 });
 
-// @version v0.8.0
+describe("missing-opening requests", () => {
+  const ask = (id: string) => ({ kind: "add" as const, request: { id, afterRecordId: 14, note: "Two leaves skipped" } });
+
+  function requestHarness(answers: Array<QueueAnswer | Error>) {
+    const sent: any[] = [];
+    const saved: string[][] = [];
+    const refused: Array<{ ids: string[]; error: string | null }> = [];
+    const queue = createDecisionQueue({
+      manifestId: "delivery-1",
+      send: async (body) => {
+        sent.push(JSON.parse(JSON.stringify(body)));
+        const next = answers.shift() ?? { status: 200, body: { drafts: 0, moved: false } };
+        if (next instanceof Error) throw next;
+        return next;
+      },
+      onRequestsSaved: (ops) => saved.push(ops.map((op) => (op.kind === "add" ? op.request.id : `clear:${op.id}`))),
+      onRequestsRefused: (ops, _r, error) => refused.push({ ids: ops.map((op) => (op.kind === "add" ? op.request.id : op.id)), error }),
+      retry: { maxAttempts: 3, baseMs: 100 },
+    });
+    return { queue, sent, saved, refused };
+  }
+
+  it("sends a request pressed twice once, under the id it was made with, and keeps it pending until saved", async () => {
+    const h = requestHarness([]);
+    h.queue.enqueueRequest(ask("req-00000001"));
+    h.queue.enqueueRequest(ask("req-00000001"));
+    expect(h.queue.snapshot()).toMatchObject({ status: "unsaved", requestPending: true });
+    await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS);
+    expect(h.sent).toHaveLength(1);
+    expect(h.sent[0]).toEqual({ manifestId: "delivery-1", records: [], requests: [ask("req-00000001").request] });
+    expect(h.saved).toEqual([["req-00000001"]]);
+    expect(h.queue.snapshot()).toMatchObject({ status: "saved", requestPending: false });
+  });
+
+  it("retries a request under the same id after a network failure", async () => {
+    const h = requestHarness([new Error("offline")]);
+    h.queue.enqueueRequest(ask("req-00000002"));
+    await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS + 1000);
+    expect(h.sent.map((b) => b.requests[0].id)).toEqual(["req-00000002", "req-00000002"]);
+    expect(h.saved).toEqual([["req-00000002"]]);
+  });
+
+  it("sends a removal waiting when Send settles the queue, before anything else", async () => {
+    const h = requestHarness([]);
+    h.queue.enqueueRequest({ kind: "clear", id: "req-sent-to-drafts" });
+    expect(h.queue.snapshot().status).toBe("unsaved");
+    // Send settles the queue first: the removal goes out at once, not after the window.
+    await h.queue.settle();
+    expect(h.sent).toEqual([{ manifestId: "delivery-1", records: [], clearRequests: ["req-sent-to-drafts"] }]);
+    expect(h.queue.snapshot().status).toBe("saved");
+  });
+
+  it("drops a request removed before it was sent, sending neither", async () => {
+    const h = requestHarness([]);
+    h.queue.enqueueRequest(ask("req-00000003"));
+    h.queue.enqueueRequest({ kind: "clear", id: "req-00000003" });
+    expect(h.queue.snapshot().status).toBe("saved");
+    await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS);
+    expect(h.sent).toEqual([]);
+  });
+
+  it("hands a refused request back with the refusal's error", async () => {
+    const h = requestHarness([{ status: 409, body: { error: "contract_too_old" } }]);
+    h.queue.enqueueRequest(ask("req-00000004"));
+    await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS);
+    expect(h.refused).toEqual([{ ids: ["req-00000004"], error: "contract_too_old" }]);
+    expect(h.queue.snapshot().requestPending).toBe(false);
+  });
+});
+
+describe("a replayed answer", () => {
+  it("takes the answer's revision but sends nothing more until a fresh read is applied, whose reconciliation drops the change another reviewer overtook", async () => {
+    const g = gated();
+    const rereads: number[] = [];
+    const queue = createDecisionQueue({ manifestId: "delivery-1", revision: 4, send: g.send });
+    queue.subscribe({ onReread: () => rereads.push(1) });
+    queue.enqueueRequest({ kind: "add", request: { id: "req-00000010", afterRecordId: 14, note: "Two leaves skipped" } });
+    await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS);
+    // The route answers a replay: the set as it stands, moved on by another reviewer.
+    await g.release({ status: 200, body: { decisionsId: "d-9", revision: 9, replayed: true } });
+    expect(rereads).toHaveLength(1);
+    expect(queue.knownRevision()).toBe(9);
+    // The reviewer approves openings 1 and 2, both undecided when they changed them.
+    const undecided: OpeningState = { decision: null, turns: {} };
+    const base = new Map<number, OpeningState>([[1, undecided], [2, undecided]]);
+    queue.enqueue([approve(1), approve(2)]);
+    await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS * 4);
+    expect(g.sent).toHaveLength(1);
+    // The fresh read: another reviewer rejected opening 1. The viewer's reconciliation finds it.
+    const fresh = new Map<number, OpeningState>([[1, { decision: { decision: "rejected", reason: "glare" } as any, turns: {} }], [2, undecided]]);
+    const conflicted = conflictedOpenings(queue.outstanding().map((e) => e.captuaRecordId), base, fresh);
+    expect([...conflicted]).toEqual([1]);
+    queue.readApplied(9, conflicted);
+    await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS);
+    // Only the opening nobody else changed goes out, on the read's revision.
+    expect(g.sent).toHaveLength(2);
+    expect(g.sent[1]).toMatchObject({ records: [approve(2)], expectedRevision: 9 });
+  });
+});
+
+describe("a retry after a fresh read", () => {
+  it("resends the batch on the revision it was built against, without the opening the read found changed", async () => {
+    const sent: Body[] = [];
+    const answers: Array<(a: QueueAnswer) => void> = [];
+    const queue = createDecisionQueue({
+      manifestId: "delivery-1",
+      revision: 4,
+      send: (body) => {
+        sent.push(JSON.parse(JSON.stringify(body)));
+        return new Promise<QueueAnswer>((resolve) => answers.push(resolve));
+      },
+      attemptTimeoutMs: 1000,
+      retry: { maxAttempts: 2, baseMs: 100 },
+    });
+    queue.enqueue([approve(1), approve(2)]);
+    await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS);
+    expect(sent).toHaveLength(1);
+    // While the first attempt stalls, a fresh read at revision 9 finds opening 1 rejected by another reviewer.
+    queue.readApplied(9, new Set([1]));
+    await vi.advanceTimersByTimeAsync(1000 + 100);
+    expect(sent).toEqual([
+      { manifestId: "delivery-1", records: [approve(1), approve(2)], expectedRevision: 4 },
+      { manifestId: "delivery-1", records: [approve(2)], expectedRevision: 4 },
+    ]);
+  });
+});
+
+describe("a save that never answers", () => {
+  it("aborts each attempt at its deadline, keeps the changes and shows the failed state, so settle ends", async () => {
+    const sent: Body[] = [];
+    const signals: AbortSignal[] = [];
+    const queue = createDecisionQueue({
+      manifestId: "delivery-1",
+      send: (body, signal) => {
+        sent.push(body);
+        if (signal) signals.push(signal);
+        return new Promise<QueueAnswer>(() => {});
+      },
+      attemptTimeoutMs: 1000,
+      retry: { maxAttempts: 2, baseMs: 100 },
+    });
+    queue.enqueue(approve(1));
+    let settled = false;
+    void queue.settle().then(() => {
+      settled = true;
+    });
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(sent).toHaveLength(2);
+    expect(signals).toHaveLength(2);
+    expect(signals.every((sg) => sg.aborted)).toBe(true);
+    expect(settled).toBe(true);
+    expect(queue.snapshot().status).toBe("error");
+    expect(queue.outstanding()).toEqual([approve(1)]);
+  });
+});
+
+describe("a request id saved with other details", () => {
+  it("hands back the conflicting request, sends the decisions and other requests again, and does not stop", async () => {
+    const g = gated();
+    const refused: Array<{ ids: string[]; error: string | null }> = [];
+    const queue = createDecisionQueue({
+      manifestId: "delivery-1",
+      send: g.send,
+      onRequestsRefused: (ops, _r, error) => refused.push({ ids: ops.map((op) => (op.kind === "add" ? op.request.id : op.id)), error }),
+    });
+    queue.enqueue(approve(1));
+    queue.enqueueRequest({ kind: "add", request: { id: "req-00000011", afterRecordId: 14, note: "One" } });
+    queue.enqueueRequest({ kind: "add", request: { id: "req-00000012", afterRecordId: 12, note: "Two" } });
+    await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS);
+    await g.release({ status: 409, body: { error: "request_id_conflict", request_ids: ["req-00000011"] } });
+    expect(refused).toEqual([{ ids: ["req-00000011"], error: "request_id_conflict" }]);
+    expect(queue.snapshot().stopped).toBe(false);
+    await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS);
+    expect(g.sent[1]).toMatchObject({ records: [approve(1)], requests: [{ id: "req-00000012" }] });
+    await g.release({ status: 200, body: { drafts: 1, moved: false } });
+    expect(queue.snapshot()).toMatchObject({ status: "saved", stopped: false });
+  });
+});
+
+describe("openings a fresh read dropped while their batch was out", () => {
+  const clear = (id: number): DecisionEntry => ({ captuaRecordId: id, decision: null, rotations: [] });
+  /** A sender whose answers the test gives one by one; each attempt times out after a second. */
+  function stalled(revision = 4) {
+    const sent: Body[] = [];
+    const answers: Array<(a: QueueAnswer) => void> = [];
+    const snaps: QueueSnapshot[] = [];
+    const queue = createDecisionQueue({
+      manifestId: "delivery-1",
+      revision,
+      send: (body) => {
+        sent.push(JSON.parse(JSON.stringify(body)));
+        return new Promise<QueueAnswer>((resolve) => answers.push(resolve));
+      },
+      onChange: (snap) => snaps.push(snap),
+      attemptTimeoutMs: 1000,
+      retry: { maxAttempts: 2, baseMs: 100 },
+    });
+    const answer = async (a: QueueAnswer) => {
+      answers.at(-1)!(a);
+      await vi.advanceTimersByTimeAsync(0);
+    };
+    return { queue, sent, answer, snaps };
+  }
+
+  it("never sends a dropped approval again after the batch's partial refusal", async () => {
+    const q = stalled();
+    q.queue.enqueue([approve(1), clear(2)]);
+    await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS);
+    // The first attempt times out; the retry goes out on revision 4.
+    await vi.advanceTimersByTimeAsync(1000 + 100);
+    expect(q.sent.map((b) => b.expectedRevision)).toEqual([4, 4]);
+    // During the retry, a read at revision 9 finds opening 1 rejected by another reviewer.
+    q.queue.readApplied(9, new Set([1]));
+    // The route refuses the clear of opening 2, which the unit had fetched.
+    await q.answer({ status: 409, body: { error: "decision_sent", captua_record_ids: [2] } });
+    await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS * 4);
+    expect(q.sent.map((b) => b.expectedRevision)).toEqual([4, 4]);
+    expect(q.sent.slice(2).some((b) => b.records.some((r) => r.captuaRecordId === 1))).toBe(false);
+    expect(q.queue.outstanding()).toEqual([]);
+  });
+
+  it("leaves a dropped opening out of what is outstanding at once, so a second read shows the other reviewer's rejection, and keeps a newer change", async () => {
+    const q = stalled();
+    q.queue.enqueue([approve(1), approve(2)]);
+    await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS);
+    const rejected: OpeningState = { decision: { decision: "rejected", reason: "glare" } as any, turns: {} };
+    const undecided: OpeningState = { decision: null, turns: {} };
+    q.queue.readApplied(9, new Set([1]));
+    // A second read before the timeout, laid under what the queue still holds, as the viewer installs it.
+    const second = new Map<number, OpeningState>([[1, rejected], [2, undecided]]);
+    const shown = reconcile({ loaded: second, loadedRevision: 9, saved: q.queue.saved(), outstanding: q.queue.outstanding() }).shown;
+    expect(shown.get(1)!.decision?.decision).toBe("rejected");
+    expect(shown.get(2)!.decision?.decision).toBe("approved");
+    // A newer change to opening 1, made on the read's state, stays outstanding.
+    q.queue.enqueue(reject(1));
+    expect(q.queue.outstanding()).toEqual([approve(2), reject(1)]);
+  });
+
+  it("holds for a read after a wholly dropped batch's conflict, then gives the next work its own conflict retry", async () => {
+    const q = stalled();
+    const rereads: number[] = [];
+    q.queue.subscribe({ onReread: () => rereads.push(1) });
+    q.queue.enqueue(approve(1));
+    await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS);
+    q.queue.readApplied(9, new Set([1]));
+    await q.answer({ status: 409, body: { error: "revision_changed", revision: 9 } });
+    expect(q.queue.snapshot()).toMatchObject({ status: "saved", refusal: null });
+    expect(rereads).toEqual([1]);
+    // New work waits for the read, then goes on its revision.
+    q.queue.enqueue(approve(2));
+    await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS * 2);
+    expect(q.sent).toHaveLength(1);
+    q.queue.readApplied(9, new Set());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(q.sent.at(-1)).toMatchObject({ records: [approve(2)], expectedRevision: 9 });
+    // Its first conflict is not final: it asks for a read and holds the work.
+    await q.answer({ status: 409, body: { error: "revision_changed", revision: 10 } });
+    expect(rereads).toEqual([1, 1]);
+    expect(q.queue.snapshot().refusal).toBeNull();
+    expect(q.queue.outstanding()).toEqual([approve(2)]);
+    q.queue.readApplied(10, new Set());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(q.sent.at(-1)).toMatchObject({ records: [approve(2)], expectedRevision: 10 });
+  });
+
+  it("leaves the error state when the failed batch's last opening was dropped", async () => {
+    const q = stalled();
+    q.queue.enqueue(approve(1));
+    await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS);
+    // First attempt times out; during the second, a read drops opening 1, and that attempt times out too.
+    await vi.advanceTimersByTimeAsync(1000 + 100);
+    q.queue.readApplied(9, new Set([1]));
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(q.sent).toHaveLength(2);
+    expect(q.queue.snapshot().status).toBe("saved");
+    expect(q.snaps.at(-1)?.status).toBe("saved");
+    expect(q.queue.outstanding()).toEqual([]);
+  });
+});
+
+describe("the revision rule", () => {
+  const clear = (id: number): DecisionEntry => ({ captuaRecordId: id, decision: null, rotations: [] });
+  function stalled(revision = 4) {
+    const sent: Body[] = [];
+    const answers: Array<(a: QueueAnswer) => void> = [];
+    const snaps: QueueSnapshot[] = [];
+    const rereads: number[] = [];
+    const queue = createDecisionQueue({
+      manifestId: "delivery-1",
+      revision,
+      send: (body) => {
+        sent.push(JSON.parse(JSON.stringify(body)));
+        return new Promise<QueueAnswer>((resolve) => answers.push(resolve));
+      },
+      onChange: (snap) => snaps.push(snap),
+      attemptTimeoutMs: 1000,
+      retry: { maxAttempts: 2, baseMs: 100 },
+    });
+    queue.subscribe({ onReread: () => rereads.push(1) });
+    const answer = async (a: QueueAnswer) => {
+      answers.at(-1)!(a);
+      await vi.advanceTimersByTimeAsync(0);
+    };
+    return { queue, sent, answer, snaps, rereads };
+  }
+
+  it("moves the sent revision only on an applied read: 4, 4, then nothing approving the dropped opening (rounds 4 and 5)", async () => {
+    const q = stalled();
+    q.queue.enqueue([approve(1), clear(2)]);
+    await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS);
+    await vi.advanceTimersByTimeAsync(1000 + 100);
+    q.queue.readApplied(9, new Set([1]));
+    await q.answer({ status: 409, body: { error: "decision_sent", captua_record_ids: [2] } });
+    await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS * 4);
+    expect(q.sent).toEqual([
+      { manifestId: "delivery-1", records: [approve(1), clear(2)], expectedRevision: 4 },
+      { manifestId: "delivery-1", records: [approve(1), clear(2)], expectedRevision: 4 },
+    ]);
+  });
+
+  it("stops all sending after a conflict until a read as fresh as it is applied: no post at 10 before the read", async () => {
+    const q = stalled();
+    q.queue.enqueue(approve(1));
+    await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS);
+    // A read at 9 drops opening 1; the reviewer then approves opening 2.
+    q.queue.readApplied(9, new Set([1]));
+    q.queue.enqueue(approve(2));
+    // The first batch comes back: another write took the set to 10.
+    await q.answer({ status: 409, body: { error: "revision_changed", revision: 10 } });
+    await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS * 4);
+    expect(q.sent.map((b) => b.expectedRevision)).toEqual([4]);
+    expect(q.rereads.length).toBeGreaterThan(0);
+    // A read at 9 is not fresh enough; nothing goes.
+    q.queue.readApplied(9, new Set());
+    await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS);
+    expect(q.sent).toHaveLength(1);
+    // The read at 10 shows opening 2 changed by the other reviewer: dropped, nothing sent.
+    q.queue.readApplied(10, new Set([2]));
+    await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS);
+    expect(q.sent).toHaveLength(1);
+    expect(q.queue.outstanding()).toEqual([]);
+  });
+
+  it("gives work waiting when the conflicted work was dropped its own conflict retry", async () => {
+    const q = stalled();
+    q.queue.enqueue(approve(1));
+    await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS);
+    q.queue.enqueue(approve(2));
+    await q.answer({ status: 409, body: { error: "revision_changed", revision: 9 } });
+    // The read drops opening 1, the conflicted work; opening 2 was waiting all along.
+    q.queue.readApplied(9, new Set([1]));
+    await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS);
+    expect(q.sent.at(-1)).toMatchObject({ records: [approve(2)], expectedRevision: 9 });
+    await q.answer({ status: 409, body: { error: "revision_changed", revision: 10 } });
+    // Not final: held for the read, and sent once more after it.
+    expect(q.queue.snapshot().refusal).toBeNull();
+    q.queue.readApplied(10, new Set());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(q.sent.at(-1)).toMatchObject({ records: [approve(2)], expectedRevision: 10 });
+  });
+
+  it("stops and reports a delivery-wide refusal even when every opening was dropped", async () => {
+    const q = stalled();
+    q.queue.enqueue(approve(1));
+    await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS);
+    q.queue.readApplied(9, new Set([1]));
+    await q.answer({ status: 409, body: { error: "run_started", volume_id: "v-1" } });
+    expect(q.queue.snapshot()).toMatchObject({ stopped: true, refusal: { kind: "run_started" } });
+    expect(q.snaps.at(-1)).toMatchObject({ stopped: true, refusal: { kind: "run_started" } });
+    q.queue.enqueue(approve(2));
+    await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS * 2);
+    expect(q.sent).toHaveLength(1);
+  });
+
+  it("tells the subscriber the status left error after a retry with nothing left to send", async () => {
+    const q = stalled();
+    q.queue.enqueue(approve(1));
+    await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS);
+    // Both attempts time out: the opening waits again, and the status is error.
+    await vi.advanceTimersByTimeAsync(1000 + 100 + 1000);
+    expect(q.snaps.at(-1)?.status).toBe("error");
+    // A read drops the waiting opening; the status is still error until Retry.
+    q.queue.readApplied(9, new Set([1]));
+    expect(q.queue.outstanding()).toEqual([]);
+    const before = q.snaps.length;
+    await q.queue.retry();
+    expect(q.snaps.slice(before).map((s) => s.status)).toContain("saved");
+    expect(q.snaps.at(-1)?.status).toBe("saved");
+    expect(q.sent).toHaveLength(2);
+  });
+});
+
+describe("final refusals and the per-opening conflict allowance", () => {
+  const rotated = (id: number): DecisionEntry => ({ captuaRecordId: id, decision: "approved", rotations: [{ captureId: "c", role: "left", quarterTurns: 1 }] });
+  function queued(retry = { maxAttempts: 1, baseMs: 100 }) {
+    const sent: Body[] = [];
+    const answers: Array<(a: QueueAnswer | Error) => void> = [];
+    const snaps: QueueSnapshot[] = [];
+    const refused: Array<[number[], string]> = [];
+    const queue = createDecisionQueue({
+      manifestId: "delivery-1",
+      revision: 4,
+      send: (body) => {
+        sent.push(JSON.parse(JSON.stringify(body)));
+        return new Promise<QueueAnswer>((resolve, reject) => answers.push((a) => (a instanceof Error ? reject(a) : resolve(a))));
+      },
+      onChange: (snap) => snaps.push(snap),
+      onRefused: (entries, r) => refused.push([entries.map((e) => e.captuaRecordId), r.kind]),
+      attemptTimeoutMs: 10_000,
+      retry,
+    });
+    const answer = async (a: QueueAnswer | Error) => {
+      answers.at(-1)!(a);
+      await vi.advanceTimersByTimeAsync(0);
+    };
+    const conflict = (revision: number) => answer({ status: 409, body: { error: "revision_changed", revision } });
+    return { queue, sent, answer, conflict, snaps, refused };
+  }
+
+  it("discards a newer edit of an opening refused at its second conflict: 4, 5 and nothing at 6", async () => {
+    const q = queued();
+    q.queue.enqueue(approve(1));
+    await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS);
+    await q.conflict(5);
+    q.queue.readApplied(5, new Set());
+    await vi.advanceTimersByTimeAsync(0);
+    // The approval is rotated while the resend is out; another reviewer rejects the opening at 6.
+    q.queue.enqueue(rotated(1));
+    await q.conflict(6);
+    expect(q.refused).toEqual([[[1], "revision_changed"]]);
+    expect(q.queue.outstanding()).toEqual([]);
+    q.queue.readApplied(6, new Set());
+    await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS * 2);
+    expect(q.sent.map((b) => b.expectedRevision)).toEqual([4, 5]);
+  });
+
+  it("ends a delivery-wide refusal reported with nothing outstanding, a newer edit of the refused opening included", async () => {
+    const q = queued();
+    q.queue.enqueue(approve(1));
+    await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS);
+    q.queue.enqueue(rotated(1));
+    await q.answer({ status: 409, body: { error: "run_started", volume_id: "v-1" } });
+    expect(q.queue.snapshot()).toMatchObject({ status: "saved", stopped: true, refusal: { kind: "run_started" } });
+    expect(q.queue.outstanding()).toEqual([]);
+  });
+
+  it("keeps the allowance through a failed send and a Retry: 4, 5, 5, then refused at 6", async () => {
+    const q = queued();
+    q.queue.enqueue(approve(1));
+    await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS);
+    await q.conflict(5);
+    q.queue.readApplied(5, new Set());
+    await vi.advanceTimersByTimeAsync(0);
+    // The resend fails on the network; its one attempt is spent.
+    await q.answer(new Error("offline"));
+    expect(q.queue.snapshot().status).toBe("error");
+    void q.queue.retry();
+    await vi.advanceTimersByTimeAsync(0);
+    await q.conflict(6);
+    expect(q.refused).toEqual([[[1], "revision_changed"]]);
+    q.queue.readApplied(6, new Set());
+    await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS * 2);
+    expect(q.sent.map((b) => b.expectedRevision)).toEqual([4, 5, 5]);
+  });
+
+  it("refuses the twice-conflicted opening and sends the one queued after the first conflict once more", async () => {
+    const q = queued();
+    q.queue.enqueue(approve(1));
+    await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS);
+    await q.conflict(5);
+    // B is queued while the queue waits for the read.
+    q.queue.enqueue(approve(2));
+    q.queue.readApplied(5, new Set());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(q.sent[1]).toMatchObject({ records: [approve(1), approve(2)], expectedRevision: 5 });
+    await q.conflict(6);
+    // A is refused for good; B has had its first conflict and waits for the read.
+    expect(q.refused).toEqual([[[1], "revision_changed"]]);
+    expect(q.queue.outstanding()).toEqual([approve(2)]);
+    q.queue.readApplied(6, new Set());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(q.sent[2]).toEqual({ manifestId: "delivery-1", records: [approve(2)], expectedRevision: 6 });
+    // B's second conflict is final.
+    await q.conflict(7);
+    expect(q.refused).toEqual([[[1], "revision_changed"], [[2], "revision_changed"]]);
+  });
+
+  it("leaves a failed queue in error after a read that releases no stop: nothing is posted", async () => {
+    const q = queued();
+    q.queue.enqueue(approve(1));
+    await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS);
+    await q.answer(new Error("offline"));
+    expect(q.queue.snapshot().status).toBe("error");
+    q.queue.readApplied(5, new Set());
+    await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS * 4);
+    expect(q.sent).toHaveLength(1);
+    expect(q.queue.snapshot().status).toBe("error");
+    expect(q.queue.outstanding()).toEqual([approve(1)]);
+  });
+
+  it("reports no entry's refusal when a read dropped every entry of the batch", async () => {
+    const q = queued();
+    q.queue.enqueue(approve(1));
+    await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS);
+    q.queue.readApplied(4, new Set([1]));
+    await q.answer({ status: 413, body: { error: "decisions_too_large" } });
+    expect(q.queue.snapshot()).toMatchObject({ status: "saved", refusal: null, stopped: false });
+    expect(q.refused).toEqual([]);
+  });
+});
+
+describe("the last cases before merge", () => {
+  const rotatedReject = (id: number): DecisionEntry => ({ captuaRecordId: id, decision: "rejected", reason: "glare", rotations: [{ captureId: "c", role: "left", quarterTurns: 1 }] });
+  function queued() {
+    const sent: Body[] = [];
+    const answers: Array<(a: QueueAnswer) => void> = [];
+    const refused: Array<[DecisionEntry[], string]> = [];
+    const queue = createDecisionQueue({
+      manifestId: "delivery-1",
+      revision: 4,
+      send: (body) => {
+        sent.push(JSON.parse(JSON.stringify(body)));
+        return new Promise<QueueAnswer>((resolve) => answers.push(resolve));
+      },
+      onRefused: (entries, r) => refused.push([entries, r.kind]),
+      attemptTimeoutMs: 10_000,
+      retry: { maxAttempts: 1, baseMs: 100 },
+    });
+    const answer = async (a: QueueAnswer) => {
+      answers.at(-1)!(a);
+      await vi.advanceTimersByTimeAsync(0);
+    };
+    return { queue, sent, answer, refused };
+  }
+
+  it("rolls back an edit of an opening a read dropped from the batch a delivery-wide refusal names", async () => {
+    const q = queued();
+    q.queue.enqueue(approve(1));
+    await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS);
+    // A read at 6 drops A; the reviewer rotates the rejection the read shows.
+    q.queue.readApplied(6, new Set([1]));
+    q.queue.enqueue(rotatedReject(1));
+    await q.answer({ status: 409, body: { error: "run_started", volume_id: "v-1" } });
+    expect(q.queue.snapshot()).toMatchObject({ status: "saved", stopped: true, refusal: { kind: "run_started" } });
+    expect(q.queue.outstanding()).toEqual([]);
+    expect(q.refused).toEqual([[[rotatedReject(1)], "run_started"]]);
+  });
+
+  it("gives a request added again after it was cancelled its own conflict retry", async () => {
+    const q = queued();
+    const request = { id: "req-00000020", afterRecordId: 14, note: "Two leaves skipped" };
+    q.queue.enqueueRequest({ kind: "add", request });
+    await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS);
+    await q.answer({ status: 409, body: { error: "revision_changed", revision: 5 } });
+    // Q waits for the read; the reviewer cancels it.
+    q.queue.enqueueRequest({ kind: "clear", id: request.id });
+    q.queue.readApplied(5, new Set());
+    q.queue.enqueue(approve(2));
+    await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS);
+    await q.answer({ status: 200, body: { decisionsId: "d", revision: 6 } });
+    // Q again, under the same id: its first conflict holds it for a read.
+    q.queue.enqueueRequest({ kind: "add", request });
+    await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS);
+    await q.answer({ status: 409, body: { error: "revision_changed", revision: 7 } });
+    expect(q.queue.snapshot().refusal).toBeNull();
+    q.queue.readApplied(7, new Set());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(q.sent.at(-1)).toMatchObject({ requests: [request], expectedRevision: 7 });
+  });
+
+  it("sets the stop for a read before listeners hear the answer, so a settle from onRequestsSaved posts nothing", async () => {
+    const sent: Body[] = [];
+    const answers: Array<(a: QueueAnswer) => void> = [];
+    let queue: ReturnType<typeof createDecisionQueue>;
+    queue = createDecisionQueue({
+      manifestId: "delivery-1",
+      revision: 4,
+      send: (body) => {
+        sent.push(JSON.parse(JSON.stringify(body)));
+        return new Promise<QueueAnswer>((resolve) => answers.push(resolve));
+      },
+      onRequestsSaved: () => void queue.settle(),
+    });
+    const request = { id: "req-00000021", afterRecordId: 14, note: "Two leaves skipped" };
+    queue.enqueueRequest({ kind: "add", request });
+    await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS);
+    // A waits while the replay is out.
+    queue.enqueue(approve(1));
+    answers.at(-1)!({ status: 200, body: { decisionsId: "d", revision: 9, replayed: true } });
+    await vi.advanceTimersByTimeAsync(BATCH_WINDOW_MS * 2);
+    expect(sent).toHaveLength(1);
+    queue.readApplied(9, new Set());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sent[1]).toMatchObject({ records: [approve(1)], expectedRevision: 9 });
+  });
+});
+
+// @version v0.12.0

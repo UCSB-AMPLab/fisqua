@@ -6,7 +6,7 @@
  * primary call-to-action. Places follow the Linked Places conventions
  * the rest of the entities surface uses.
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 export default {
   // Page
@@ -27,6 +27,9 @@ export default {
   deleteBody:
     "Are you sure you want to delete {{name}}? This action cannot be undone.",
   deleteBlocked: "Cannot delete — {{count}} linked descriptions",
+  deleteBlockedEntries_one: "Cannot delete — 1 linked entry",
+  deleteBlockedEntries_other: "Cannot delete — {{count}} linked entries",
+  deleteBlockedOpenThread: "This place has an open comment thread. You can delete it once the thread is resolved.",
   cascadeWarning: "This place has {{count}} linked descriptions.",
   cascadeExamples: "Examples:",
 
@@ -218,6 +221,8 @@ export default {
   // Coordinate editor (design surface 10)
   coordClickPrompt: "Click the map to set a location",
   coordDragHint: "Drag the pin to adjust",
+  // A latitude or longitude typed that is not a decimal number.
+  coordinateInvalid: "Type a decimal number, such as 4.6097 or -74.0817.",
   coordPrecisionLabel: "Precision",
   // Empty (unset) option label for the precision select.
   coordPrecisionUnset: "Not recorded",
@@ -261,3 +266,5 @@ export default {
   geocodeUnavailable:
     "Place search is unavailable right now — set the location on the map or type the coordinates.",
 } as const;
+
+// @version v0.12.0

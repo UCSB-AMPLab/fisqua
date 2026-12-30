@@ -16,25 +16,27 @@
  * that makes the repository, so a code another repository of the
  * workspace holds refuses both.
  *
- * `deleteRepository` reads the whole row and refuses, as the page always
- * has, a repository that holds descriptions and the workspace's last
- * repository. It then sends one batch: the `delete` row, the snapshot
+ * `deleteRepository` reads the whole row and refuses a repository that
+ * holds descriptions, the workspace's last repository, and one with an
+ * open comment thread (its other threads are deleted with it, by the
+ * schema's cascade). It then sends one batch: the `delete` row, the snapshot
  * of every field read (`deleteSnapshotDiff`), and the DELETE, both under
  * one condition the database checks at the write: the repository holds
- * the version read, holds no description, and is not the workspace's
- * last. A repository saved, given a description or left alone since the
+ * the version read, holds no description, has no open thread, and is not
+ * the workspace's last. A repository saved, given a description or left alone since the
  * read is not deleted, leaves no row, and the outcome is `changed`. The
  * repository's funder rows go with it by the schema's cascade; they are
  * outside the journalled tables and get no row.
  *
  * Hand edits carry no run, so `run_id` is NULL.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { and, eq, sql } from "drizzle-orm";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import type { BatchItem } from "drizzle-orm/batch";
 import { descriptions, repositories } from "../db/schema";
+import { hasOpenThread, openThreadSql } from "./record-threads.server";
 import {
   composeGuardedJournalEntry,
   composeJournalEntry,
@@ -69,7 +71,7 @@ export function composeRepositoryCreate(
 
 export type RepositoryDeleteOutcome =
   | { ok: true }
-  | { ok: false; reason: "not_found" | "has_descriptions" | "last_repository" | "changed" };
+  | { ok: false; reason: "not_found" | "has_descriptions" | "last_repository" | "has_open_thread" | "changed" };
 
 /** Delete one repository of the tenant, journalled; see the module header. */
 export async function deleteRepository(
@@ -92,11 +94,13 @@ export async function deleteRepository(
     .where(eq(repositories.tenantId, tenantId))
     .all();
   if (repositoryCount <= 1) return { ok: false, reason: "last_repository" };
+  if (await hasOpenThread(db, "repository", id)) return { ok: false, reason: "has_open_thread" };
 
   const deleteWhere = and(
     here,
     eq(repositories.updatedAt, read.updatedAt),
     sql`NOT EXISTS (SELECT 1 FROM descriptions AS held WHERE held.repository_id = ${id})`,
+    sql`NOT ${openThreadSql("repository", id)}`,
     sql`(SELECT count(*) FROM repositories AS other WHERE other.tenant_id = ${tenantId}) > 1`,
   )!;
   const [, deleted] = await db.batch([
@@ -107,9 +111,9 @@ export async function deleteRepository(
     ),
     db.delete(repositories).where(deleteWhere),
   ]);
-  return ((deleted as { meta?: { changes?: number } }).meta?.changes ?? 0) > 0
-    ? { ok: true }
-    : { ok: false, reason: "changed" };
+  if (((deleted as { meta?: { changes?: number } }).meta?.changes ?? 0) > 0) return { ok: true };
+  // A thread started since the read holds it too.
+  return { ok: false, reason: (await hasOpenThread(db, "repository", id)) ? "has_open_thread" : "changed" };
 }
 
-// @version v0.10.0
+// @version v0.12.0

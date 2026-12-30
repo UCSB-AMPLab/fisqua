@@ -24,7 +24,7 @@
  * lead dashboard's team table, so the page carries the work-system
  * capability gate the rest of that surface carries.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 
 import { useState } from "react";
@@ -36,6 +36,9 @@ import { getLocale } from "../middleware/i18next";
 import { StatusBadge } from "../components/workflow/status-badge";
 import { heading, pageMeta, titleLang } from "../lib/page-title";
 import type { Route } from "./+types/_auth.users.$userId.activity";
+import { PeoplePill } from "../components/people/people-pill";
+import type { Pronouns } from "../lib/people";
+import type { Standing } from "../lib/validation/enums";
 
 export function meta(args: Route.MetaArgs) {
   const lang = titleLang(args);
@@ -143,6 +146,7 @@ export async function loader({ params, context }: Route.LoaderArgs) {
     .select({
       id: users.id,
       name: users.name,
+      pronouns: users.pronouns,
       lastActiveAt: users.lastActiveAt,
     })
     .from(users)
@@ -183,6 +187,10 @@ export async function loader({ params, context }: Route.LoaderArgs) {
     .all();
 
   const roles = [...new Set(targetRoles.map((r) => r.role))];
+  // The header shows the person's standing in this workspace, not their
+  // project roles: this page is not project context.
+  const { loadEffectiveStandings } = await import("../lib/standings.server");
+  const standing = (await loadEffectiveStandings(db, tenant, [targetUserId])).get(targetUserId) ?? null;
 
   // --- Activity log ---
   const activityEntries = await getActivityForUser(
@@ -220,7 +228,9 @@ export async function loader({ params, context }: Route.LoaderArgs) {
     createdAt: a.createdAt,
   }));
 
-  // --- Volumes assigned to target user ---
+  // --- Volumes whose segmentation task the target user does ---
+  const { subjectIdsOf } = await import("../lib/tasks/subject-task.server");
+  const { SEGMENTATION_KIND } = await import("../lib/tasks/types");
   const assignedVolumes = await db
     .select({
       id: volumes.id,
@@ -234,12 +244,12 @@ export async function loader({ params, context }: Route.LoaderArgs) {
     .where(
       and(
         eq(volumes.tenantId, tenant.id),
-        eq(volumes.assignedTo, targetUserId)
+        inArray(volumes.id, subjectIdsOf(db, tenant.id, SEGMENTATION_KIND, { assigneeId: targetUserId }))
       )
     )
     .all();
 
-  // Also get volumes where target is reviewer
+  // Also get volumes whose segmentation task names the target as reviewer
   const reviewingVolumes = await db
     .select({
       id: volumes.id,
@@ -253,7 +263,7 @@ export async function loader({ params, context }: Route.LoaderArgs) {
     .where(
       and(
         eq(volumes.tenantId, tenant.id),
-        eq(volumes.assignedReviewer, targetUserId)
+        inArray(volumes.id, subjectIdsOf(db, tenant.id, SEGMENTATION_KIND, { reviewerId: targetUserId }))
       )
     )
     .all();
@@ -330,7 +340,9 @@ export async function loader({ params, context }: Route.LoaderArgs) {
   return {
     targetUser: {
       ...targetUser,
+      pronouns: targetUser.pronouns ?? null,
       roles,
+      standing,
     },
     activity,
     volumes: volumeData,
@@ -338,11 +350,32 @@ export async function loader({ params, context }: Route.LoaderArgs) {
   };
 }
 
-const ROLE_BADGE_STYLES: Record<string, string> = {
-  lead: "bg-saffron-tint text-saffron-deep",
-  cataloguer: "bg-indigo-tint text-indigo",
-  reviewer: "bg-verdigris-tint text-verdigris",
-};
+/** The page's heading: the person's name with pronouns and one standing pill. */
+export function ActivityHeading({
+  name,
+  pronouns,
+  standing,
+}: {
+  name: string | null;
+  pronouns: Pronouns | null;
+  standing: Standing | null;
+}) {
+  const { t } = useTranslation(["dashboard", "people"]);
+  return (
+    <div className="flex items-center gap-3">
+      <h1 className="font-sans text-4xl font-semibold text-stone-700">
+        {name || t("dashboard:activity.unnamed_user")}
+        {pronouns && (
+          <>
+            {" "}
+            <span className="text-2xl font-normal text-stone-500">{t(`people:pronouns.${pronouns}`)}</span>
+          </>
+        )}
+      </h1>
+      {standing && <PeoplePill kind={standing} pronouns={pronouns} size="table" />}
+    </div>
+  );
+}
 
 export default function UserActivity({ loaderData }: Route.ComponentProps) {
   const { targetUser, activity, volumes } = loaderData;
@@ -353,21 +386,7 @@ export default function UserActivity({ loaderData }: Route.ComponentProps) {
   return (
     <div className="mx-auto max-w-5xl px-4 py-8">
       {/* Header */}
-      <div className="flex items-center gap-3">
-        <h1 className="font-sans text-4xl font-semibold text-stone-700">
-          {targetUser.name || t("dashboard:activity.unnamed_user")}
-        </h1>
-        {targetUser.roles.map((role) => (
-          <span
-            key={role}
-            className={`inline-flex items-center rounded-full px-2.5 py-0.5 font-sans text-xs font-semibold ${
-              ROLE_BADGE_STYLES[role] ?? "bg-stone-200 text-stone-500"
-            }`}
-          >
-            {t(`workflow:role.${role}`)}
-          </span>
-        ))}
-      </div>
+      <ActivityHeading name={targetUser.name} pronouns={targetUser.pronouns} standing={targetUser.standing} />
       {targetUser.lastActiveAt && (
         <p className="mt-1 font-sans text-sm text-stone-400">
           {t("dashboard:activity.last_active", { time: relativeTime(targetUser.lastActiveAt) })}
@@ -575,3 +594,5 @@ function VolumesTab({
     </div>
   );
 }
+
+// @version v0.12.0

@@ -24,7 +24,7 @@
  *
  * Every value here is a test value.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import React from "react";
@@ -59,7 +59,7 @@ import { entityRoleLabel, placeRoleLabel, rolePickers, type RolePickers } from "
 import { EntityLinker } from "../../app/components/descriptions/entity-linker";
 import { LinkedDescriptionContextCard } from "../../app/components/admin/linked-description-context-card";
 import { LinkedDescriptionUnfold } from "../../app/components/admin/linked-description-unfold";
-import DecisionPairPage from "../../app/routes/_auth.admin.decisions.pair";
+import { PairDescriptions } from "../../app/components/work/pair-record-context";
 import { loader as entityLoader } from "../../app/routes/_auth.admin.entities.$id";
 import { LinkedDescriptionsWorklist } from "../../app/components/admin/linked-descriptions-worklist";
 import { RouterContextProvider } from "react-router";
@@ -188,7 +188,7 @@ describe("relation-side labels", () => {
     expect(count(out, DOC)).toBe(1);
   });
 
-  it("the pair page lists a record's relation-side roles apart, under the relation role's label", async () => {
+  it("a possible duplicate's comparison lists a record's relation-side roles apart, under the relation role's label", async () => {
     const seed = (id: string) => ({ id, createdAt: Date.now(), legacyIds: null });
     const ctx = await loadPairContext(db(), {
       kind: "entities",
@@ -199,24 +199,18 @@ describe("relation-side labels", () => {
     expect(ctx[world.wife].descriptions[0]).toMatchObject({ roles: [], relationRoles: ["spouse"] });
     expect(ctx[world.other].descriptions[0]).toMatchObject({ roles: ["spouse"], relationRoles: [] });
 
-    const side = (id: string, name: string) => ({
-      id, name, code: id, entityType: "person", dates: null, nameVariants: "[]", sources: null,
-      wikidataId: null, viafId: null, dbeId: null, tgnId: null, descriptionCount: 1, context: ctx[id],
-    });
+    // The labels the task's page gives each description: the document roles, then the relation sides.
+    const labelled = (id: string) =>
+      ctx[id].descriptions.map((d) => ({
+        ...d,
+        roleLabels: [...d.roles.map((x) => entityRoleLabel(roles.labels, x)), ...d.relationRoles.map((x) => entityRoleLabel(roles.labels, x, true))],
+      }));
     const out = await html(
-      React.createElement(DecisionPairPage as any, {
-        loaderData: {
-          kind: "entities",
-          left: side(world.wife, "Ana Esposa"),
-          right: side(world.other, "Juan Otro"),
-          comments: [],
-          viewer: { userId: "u1", isAdmin: true },
-          roles,
-        },
-        actionData: undefined,
-        params: {},
-        matches: [],
-      }),
+      React.createElement(
+        "div",
+        null,
+        ...[world.wife, world.other].map((id) => React.createElement(PairDescriptions, { key: id, items: labelled(id), total: 1 })),
+      ),
     );
     expect(count(out, SIDE)).toBe(1);
     expect(count(out, DOC)).toBe(1);
@@ -275,4 +269,4 @@ describe("relation-side labels", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.12.0

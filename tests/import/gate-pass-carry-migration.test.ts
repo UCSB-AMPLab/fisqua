@@ -12,26 +12,31 @@
  *     `passed_by` and `passed_at`, the approved note, and `carried_from`
  *     the original's id; a declaration that already has a v1.1.0 pass
  *     keeps it;
- *   - the shared statement (`CARRY_GATE_PASSES_SQL`) copies nothing more
+ *   - the shared statement (`carryGatePassesSql`) copies nothing more
  *     when run again, and copies a v1.0.0 pass recorded after the
  *     migration;
- *   - the command counts on a dry run and writes nothing, copies on
- *     `--apply`, copies nothing on a second run, and needs
+ *   - the command copies v1.7.0 passes to v1.8.0 with its own note, and
+ *     leaves the others: it counts on a dry run and writes nothing,
+ *     copies on `--apply`, copies nothing on a second run, and needs
  *     `--confirm-production` to apply to production.
  *
  * Every value here is a test value.
  *
- * @version v0.8.0
+ * @version v0.12.0
  */
 import { describe, it, expect } from "vitest";
 import { readFileSync, readdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
-import { CARRY_GATE_PASSES_SQL, GATE_PASS_CARRY_NOTE } from "../../scripts/lib/gate-pass-carry";
+import { CARRY_FROM_VERSION, CARRY_TO_VERSION, carryGatePassesSql, GATE_PASS_CARRY_NOTE } from "../../scripts/lib/gate-pass-carry";
 import { parseArgs, runCarryGatePasses } from "../../scripts/commands/carry-gate-passes";
 
 const DRIZZLE = fileURLToPath(new URL("../../drizzle/", import.meta.url));
 const TENANT = "tenant-1";
+/** The note migration 0105 gave the passes it copied. */
+const NOTE_0105 =
+  "Carried forward from v1.0.0. Unrotated pages are processed unchanged; a rotated page is turned upright before the recipe's first stage.";
+const CARRY_0105 = carryGatePassesSql("v1.0.0", "v1.1.0", NOTE_0105);
 
 function apply(db: DatabaseSync, name: string): void {
   for (const statement of readFileSync(`${DRIZZLE}${name}`, "utf8").split("--> statement-breakpoint")) {
@@ -121,7 +126,7 @@ describe("migration 0105", () => {
       sample_run_id: "run-pass-1",
       passed_by: "user-1",
       passed_at: 100,
-      note: GATE_PASS_CARRY_NOTE,
+      note: NOTE_0105,
       carried_from: "pass-1",
     });
     expect(carried[0].id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
@@ -137,14 +142,14 @@ describe("migration 0105", () => {
     const db = seeded();
     apply(db, "0105_gate_pass_carry_forward.sql");
     const after = rows(db);
-    db.exec(CARRY_GATE_PASSES_SQL);
-    db.exec(CARRY_GATE_PASSES_SQL);
+    db.exec(CARRY_0105);
+    db.exec(CARRY_0105);
     expect(rows(db)).toEqual(after);
 
     pass(db, "pass-5", "decl-4", "v1.0.0", 500);
-    db.exec(CARRY_GATE_PASSES_SQL);
+    db.exec(CARRY_0105);
     expect(rows(db, "declaration_id = 'decl-4' AND script_version = 'v1.1.0'")).toEqual([
-      expect.objectContaining({ passed_at: 500, carried_from: "pass-5", note: GATE_PASS_CARRY_NOTE }),
+      expect.objectContaining({ passed_at: 500, carried_from: "pass-5", note: NOTE_0105 }),
     ]);
   });
 });
@@ -160,7 +165,7 @@ describe("the carry-gate-passes command", () => {
   it("counts on a dry run, copies on --apply, and copies nothing a second time", async () => {
     const db = seeded();
     apply(db, "0105_gate_pass_carry_forward.sql");
-    pass(db, "pass-5", "decl-4", "v1.0.0", 500);
+    pass(db, "pass-5", "decl-4", CARRY_FROM_VERSION, 500);
     const lines: string[] = [];
     const before = rows(db);
 
@@ -177,7 +182,12 @@ describe("the carry-gate-passes command", () => {
       pending: 0,
       carried: 0,
     });
-    expect(rows(db, "carried_from = 'pass-5'")).toHaveLength(1);
+    expect(rows(db, "carried_from = 'pass-5'")).toEqual([
+      expect.objectContaining({ script_version: CARRY_TO_VERSION, note: GATE_PASS_CARRY_NOTE, passed_by: "user-1", passed_at: 500 }),
+    ]);
+    expect([CARRY_FROM_VERSION, CARRY_TO_VERSION]).toEqual(["v1.7.0", "v1.8.0"]);
+    expect(rows(db, "script_version = 'v1.8.0'")).toHaveLength(1);
+    expect(lines[0]).toBe("1 gate pass on v1.7.0 with no v1.8.0 pass (staging).");
   });
 
   it("needs a target, and --confirm-production to apply to production", () => {
@@ -191,4 +201,4 @@ describe("the carry-gate-passes command", () => {
   });
 });
 
-// @version v0.8.0
+// @version v0.12.0

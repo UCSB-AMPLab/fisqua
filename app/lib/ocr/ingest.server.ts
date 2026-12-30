@@ -17,8 +17,8 @@
  * orders runs. The publish step decides, from the volume's own state,
  * and calls this only for that run.
  *
- * WHY A STAGING TABLE. A volume can run to hundreds of pages, more text
- * than one D1 statement may carry. The pages are written first to
+ * WHY A STAGING TABLE. A volume can run to hundreds of pages, more
+ * rows than one D1 statement may bind. The pages are written first to
  * `ocr_pages_staging` under an attempt id this call mints, in as many
  * small statements as they need; then a single batch, which D1 runs as
  * one transaction, moves the description's version, deletes its old
@@ -34,7 +34,8 @@
  * description once they are older than STAGING_ABANDON_MS.
  *
  * WHAT ONE CALL COSTS. One object read per page, one staging INSERT per
- * eleven pages of ordinary size, and six further statements. A volume
+ * eleven pages, whatever their density up to 90 KB of text a page, and
+ * six further statements. A volume
  * of 734 pages is 734 reads and 73 D1 queries, inside the
  * per-invocation limits for subrequests and D1 queries. The call takes
  * the whole volume; there is no page cap.
@@ -62,6 +63,20 @@
  * already asserted one text per page, so a gap here means storage and
  * the run report disagree, and the previous rows are kept.
  *
+ * A PUBLISHED VOLUME'S PAGES CHANGE WITH ITS PUBLICATION. A volume
+ * published again already shows a manifest and page text, so its text
+ * must not change before the new manifest is in place. For it the publish
+ * step calls `stageOcrPages`, which does everything but the swap, with
+ * the publication's id as the attempt id, and puts `swapStagedStatements`
+ * in the batch that finishes the publication. The staged rows wait there
+ * however long that takes, so the scheduled sweep can finish the same
+ * publication from them: rows staged for a publication in flight, or for
+ * one the sweep may still finish, are never cleared as abandoned. A run
+ * that made no OCR has no text to stage; `restagePagesStatement` then
+ * stages the stored text at the pages' new positions, with empty text for
+ * the pages replaced or inserted. `discardStagedPages` clears a
+ * publication's rows when it fails.
+ *
  * The object store is reached only through `MediaObjectReader`, which
  * the pipeline module implements over its storage adapter. Text is
  * stored as the object holds it; the pipeline writes it as NFC.
@@ -72,13 +87,17 @@
  * the same condition; a call that leaves the pages as they are, or
  * commits nothing, leaves it as it was.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 import type { DrizzleD1Database } from "drizzle-orm/d1";
+import type { BatchItem } from "drizzle-orm/batch";
 import { and, eq, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
 import * as schema from "~/db/schema";
 import { descriptions, ocrPages, ocrPagesStaging } from "~/db/schema";
+import { composeBatchGuard } from "~/lib/batch-guard.server";
+import { rawBatchItem } from "~/lib/pipeline/callback.server";
 import { nextVersionSql } from "~/lib/record-version.server";
+import { UUID_V4_SQL } from "~/lib/stewardship.server";
 
 export interface MediaObjectReader {
   /** UTF-8 text of the object, or null if it does not exist. */
@@ -111,8 +130,14 @@ type Db = DrizzleD1Database<typeof schema>;
 export const READ_CONCURRENCY = 6;
 /** D1 allows 100 bound parameters; a staging row binds 9. */
 export const STAGING_ROWS_PER_STATEMENT = 11;
-/** Text bytes per staging INSERT, kept below D1's 100 KB statement cap. */
-export const STAGING_BYTES_PER_STATEMENT = 80_000;
+/**
+ * Text bytes per staging INSERT. The page text is bound, never written
+ * into the SQL, so it is outside D1's limit of 100 KB on a statement's
+ * text; the limit it meets is 2 MB on one string or row. This figure
+ * bounds what one request to D1 carries: eleven pages of up to 90 KB
+ * each still go in one statement.
+ */
+export const STAGING_BYTES_PER_STATEMENT = 1_000_000;
 /** Staging rows older than this belong to an attempt that died. */
 export const STAGING_ABANDON_MS = 60 * 60 * 1000;
 
@@ -309,23 +334,26 @@ async function commitAttempt(
   }
 }
 
-export async function ingestOcrPages(
+export interface OcrIngestInput {
+  tenantId: string;
+  descriptionId: string;
+  runId: string;
+  bucket: string;
+  pages: OcrPageInput[];
+  /** Set only by the publish step, after it has kept the row's text. */
+  replaceMigrated?: ReplaceMigrated;
+}
+
+/** Checks the pages, reads their text and stages it under `attemptId`; the stored pages do not change. */
+export async function stageOcrPages(
   db: Db,
   reader: MediaObjectReader,
-  input: {
-    tenantId: string;
-    descriptionId: string;
-    runId: string;
-    bucket: string;
-    pages: OcrPageInput[];
-    /** Set only by the publish step, after it has kept the row's text. */
-    replaceMigrated?: ReplaceMigrated;
-  },
+  input: OcrIngestInput & { attemptId: string },
 ): Promise<{ pagesWritten: number; bytesRead: number }> {
-  const { tenantId, descriptionId, runId, bucket, replaceMigrated } = input;
+  const { tenantId, descriptionId, runId, bucket, attemptId } = input;
   checkPages(input.pages);
   await assertOwned(db, tenantId, descriptionId);
-  await assertNoBackfilled(db, tenantId, descriptionId, replaceMigrated);
+  await assertNoBackfilled(db, tenantId, descriptionId, input.replaceMigrated);
 
   const ordered = [...input.pages].sort((a, b) => a.seq - b.seq);
   const texts = await readAll(reader, bucket, ordered);
@@ -333,7 +361,6 @@ export async function ingestOcrPages(
   const staged = ordered.map((p, i) => ({ page: p, text: texts[i], bytes: encoder.encode(texts[i]).length }));
   const bytesRead = staged.reduce((sum, r) => sum + r.bytes, 0);
 
-  const attemptId = crypto.randomUUID();
   const now = Date.now();
   try {
     await db.delete(ocrPagesStaging).where(
@@ -341,6 +368,9 @@ export async function ingestOcrPages(
         eq(ocrPagesStaging.tenantId, tenantId),
         eq(ocrPagesStaging.descriptionId, descriptionId),
         lt(ocrPagesStaging.createdAt, now - STAGING_ABANDON_MS),
+        // A publication in flight, or whose copy the sweep looks at again, may still need its rows.
+        sql`NOT EXISTS (SELECT 1 FROM pipeline_publications p WHERE p.id = ${ocrPagesStaging.attemptId} AND p.tenant_id = ${tenantId}
+          AND (p.status IN ('claimed', 'copying') OR (p.status = 'failed' AND json_extract(p.error, '$.class') = 'copy_not_made')))`,
       ),
     );
     for (const group of planStagingChunks(staged, (r) => r.bytes)) {
@@ -351,14 +381,94 @@ export async function ingestOcrPages(
         })),
       );
     }
-    await commitAttempt(db, { tenantId, descriptionId, runId, attemptId, pageCount: ordered.length, replaceMigrated });
     return { pagesWritten: ordered.length, bytesRead };
   } catch (e) {
-    await db.delete(ocrPagesStaging).where(
-      and(eq(ocrPagesStaging.tenantId, tenantId), eq(ocrPagesStaging.attemptId, attemptId)),
-    );
+    await discardStagedPages(db, tenantId, attemptId);
     throw e;
   }
 }
 
-// @version v0.9.0
+/** Clears the rows staged under an attempt. */
+export async function discardStagedPages(db: DrizzleD1Database<any>, tenantId: string, attemptId: string): Promise<void> {
+  await db.delete(ocrPagesStaging).where(and(eq(ocrPagesStaging.tenantId, tenantId), eq(ocrPagesStaging.attemptId, attemptId)));
+}
+
+/**
+ * Stages the description's stored text under a publication's id, at the
+ * pages' new positions: `kept` pairs the old and new position of each
+ * page whose image is the same, and every other position up to
+ * `pageCount` gets empty text.
+ */
+export function restagePagesStatement(
+  db: DrizzleD1Database<any>,
+  a: { tenantId: string; descriptionId: string; publicationId: string; runId: string; pageCount: number; kept: Array<[from: number, to: number]>; now: number },
+): BatchItem<"sqlite"> {
+  const from = new Map(a.kept.map(([old, to]) => [to, old]));
+  const places = Array.from({ length: a.pageCount }, (_, i) => from.get(i + 1) ?? null);
+  return rawBatchItem(
+    db,
+    sql`INSERT INTO ocr_pages_staging (attempt_id, run_id, description_id, page_seq, tenant_id, text, source_key, alto_key, created_at)
+      SELECT ${a.publicationId}, COALESCE(o.run_id, ${a.runId}), ${a.descriptionId}, j.key + 1, ${a.tenantId}, COALESCE(o.text, ''), o.source_key, o.alto_key, ${a.now}
+      FROM json_each(${JSON.stringify(places)}) j
+      LEFT JOIN ocr_pages o ON o.tenant_id = ${a.tenantId} AND o.description_id = ${a.descriptionId} AND o.page_seq = j.value`,
+  );
+}
+
+/** The code of the guard that stops a batch whose staged pages are not whole. */
+export const STAGED_PAGES_MISSING = "staged_pages_missing";
+
+/**
+ * The statements that put a publication's staged pages in the place of
+ * the description's own, for the batch that finishes the publication.
+ * They stop the batch when the staged rows are not pages 1..`pageCount`,
+ * or when the description holds text with no run id other than the
+ * migrated page 1 whose text the publication kept. Every other row
+ * staged for the volume's publications is cleared with them.
+ */
+export function swapStagedStatements(
+  db: DrizzleD1Database<any>,
+  a: { tenantId: string; descriptionId: string; pipelineVolumeId: string; publicationId: string; pageCount: number; now: number },
+): BatchItem<"sqlite">[] {
+  const { tenantId: t, descriptionId: d, publicationId: p } = a;
+  return [
+    composeBatchGuard(
+      db,
+      sql`(SELECT COUNT(*) = ${a.pageCount} AND MIN(page_seq) = 1 AND MAX(page_seq) = ${a.pageCount} FROM ocr_pages_staging WHERE attempt_id = ${p} AND tenant_id = ${t} AND description_id = ${d})
+        AND NOT EXISTS (SELECT 1 FROM ocr_pages WHERE tenant_id = ${t} AND description_id = ${d} AND run_id IS NULL
+          AND NOT (page_seq = 1 AND source_key IS NULL AND alto_key IS NULL
+            AND EXISTS (SELECT 1 FROM pipeline_publications k WHERE k.tenant_id = ${t} AND k.id = ${p} AND k.previous_ocr_copy_key IS NOT NULL)))`,
+      STAGED_PAGES_MISSING,
+    ),
+    db
+      .update(descriptions)
+      .set({ updatedAt: nextVersionSql(descriptions.updatedAt, a.now) })
+      .where(and(eq(descriptions.tenantId, t), eq(descriptions.id, d))),
+    rawBatchItem(db, sql`DELETE FROM ocr_pages WHERE tenant_id = ${t} AND description_id = ${d}`),
+    rawBatchItem(
+      db,
+      sql`INSERT INTO ocr_pages (id, tenant_id, description_id, page_seq, text, source_key, alto_key, run_id, created_at)
+        SELECT ${UUID_V4_SQL}, tenant_id, description_id, page_seq, text, source_key, alto_key, run_id, ${a.now}
+        FROM ocr_pages_staging WHERE attempt_id = ${p} AND tenant_id = ${t} AND description_id = ${d} ORDER BY page_seq`,
+    ),
+    rawBatchItem(
+      db,
+      sql`DELETE FROM ocr_pages_staging WHERE tenant_id = ${t} AND description_id = ${d} AND attempt_id IN
+        (SELECT k.id FROM pipeline_publications k WHERE k.tenant_id = ${t} AND k.pipeline_volume_id = ${a.pipelineVolumeId})`,
+    ),
+  ];
+}
+
+export async function ingestOcrPages(db: Db, reader: MediaObjectReader, input: OcrIngestInput): Promise<{ pagesWritten: number; bytesRead: number }> {
+  const { tenantId, descriptionId, runId, replaceMigrated } = input;
+  const attemptId = crypto.randomUUID();
+  const staged = await stageOcrPages(db, reader, { ...input, attemptId });
+  try {
+    await commitAttempt(db, { tenantId, descriptionId, runId, attemptId, pageCount: staged.pagesWritten, replaceMigrated });
+    return staged;
+  } catch (e) {
+    await discardStagedPages(db, tenantId, attemptId);
+    throw e;
+  }
+}
+
+// @version v0.12.0

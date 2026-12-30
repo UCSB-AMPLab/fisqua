@@ -14,7 +14,9 @@
  * Structural edits validate before they mutate. The minimum y-gap
  * (`MIN_Y_GAP`, 2% of page height) keeps two boundaries from landing
  * on top of each other; child entries are kept inside their parent's
- * (page, y) range; the very first top-level entry is protected from
+ * (page, y) range, whose last page is the one every part of Fisqua
+ * takes (`pages/entry-ends.ts`); an entry with an end of its own cannot
+ * be moved past it; the very first top-level entry is protected from
  * deletion. When a validation rejects an edit, the reducer returns
  * the same state reference, which the undoable wrapper reads as a
  * no-op and skips pushing onto the history stack. ID generation for
@@ -22,13 +24,14 @@
  * falls back to `crypto.randomUUID()` — that seam lets tests pin
  * deterministic IDs.
  *
- * No side effects: this module imports nothing but its own types
+ * No side effects: this module imports its own types and that rule,
  * and does no I/O. It pairs with `boundary-types.ts` (type
  * vocabulary) and `use-undoable-reducer.ts` (history wrapper).
  *
- * @version v0.4.0
+ * @version v0.12.0
  */
 
+import { END_OF_VOLUME, endsBeforeStart, lastPages } from "./pages/entry-ends";
 import type { Entry, BoundaryAction, BoundaryState } from "./boundary-types";
 
 /** Minimum gap between boundaries on the same page (2% of page height). */
@@ -124,28 +127,7 @@ export function boundaryReducer(
       const newStartPage = action.startPage;
       const newStartY = action.toY ?? 0;
 
-      // Minimum gap check at target position (exclude the entry being moved)
-      if (hasTooCloseEntry(state.entries, newStartPage, newStartY, entry.id)) {
-        return state;
-      }
-
-      // Validate containment for child entries (y-aware)
-      if (entry.parentId !== null) {
-        const parent = state.entries.find((e) => e.id === entry.parentId);
-        if (parent) {
-          const parentEnd = getEffectiveEndPage(parent, state.entries);
-
-          // Y-aware containment: child's (page, y) must be >= parent's (page, y)
-          if (comparePageY(newStartPage, newStartY, parent.startPage, parent.startY) < 0) {
-            return state; // no-op: would move above parent
-          }
-
-          // Also check page-level upper bound
-          if (newStartPage > parentEnd) {
-            return state; // no-op: would violate containment
-          }
-        }
-      }
+      if (!canStartAt(state.entries, entry, newStartPage, newStartY)) return state;
 
       const entries = state.entries.map((e) =>
         e.id === action.entryId
@@ -407,6 +389,25 @@ function comparePageY(pageA: number, yA: number, pageB: number, yB: number): num
 }
 
 /**
+ * Whether an entry of the outline can be moved to start at a place:
+ * no other entry starts too close to it, the entry still starts before
+ * an end of its own, and a child stays inside its parent. The viewer
+ * asks it too, to draw where a marker cannot be dropped.
+ */
+export function canStartAt(entries: Entry[], entry: Entry, startPage: number, startY: number): boolean {
+  if (hasTooCloseEntry(entries, startPage, startY, entry.id)) return false;
+  if (endsBeforeStart({ ...entry, startPage, startY })) return false;
+
+  const parent = entry.parentId === null ? undefined : entries.find((e) => e.id === entry.parentId);
+  if (!parent) return true;
+  if (comparePageY(startPage, startY, parent.startPage, parent.startY) < 0) return false;
+  if (startPage > (lastPages(entries, END_OF_VOLUME).get(parent.id) as number)) return false;
+  // The parent can end partway down a page that the next entry starts on
+  const next = nextBoundary(parent, entries);
+  return !next || comparePageY(startPage, startY, next.startPage, next.startY) < 0;
+}
+
+/**
  * Check if any entry on the same page is too close to the given y-position.
  * excludeId allows excluding a specific entry (e.g., the one being moved).
  */
@@ -470,23 +471,20 @@ function collectDescendants(
 }
 
 /**
- * Get the effective end page for an entry.
- * For entries with an explicit endPage, return that.
- * For top-level entries, the end is the next sibling's startPage - 1.
+ * The boundary that ends an entry with no end of its own: the next one
+ * beside it, or beside the entry it is in. Null where an entry has its
+ * own end or runs to the end of the volume.
  */
-function getEffectiveEndPage(entry: Entry, entries: Entry[]): number {
-  if (entry.endPage !== null) return entry.endPage;
-
-  // Find next sibling
-  const siblings = entries
-    .filter((e) => e.parentId === entry.parentId && e.id !== entry.id)
-    .sort((a, b) => comparePageY(a.startPage, a.startY, b.startPage, b.startY));
-
-  const nextSibling = siblings.find(
-    (s) => comparePageY(s.startPage, s.startY, entry.startPage, entry.startY) > 0
-  );
-  if (nextSibling) return nextSibling.startPage - 1;
-
-  // No next sibling -- return a very large number (effectively end of volume)
-  return Number.MAX_SAFE_INTEGER;
+function nextBoundary(entry: Entry, entries: Entry[]): Entry | null {
+  for (let at: Entry | undefined = entry; at && at.endPage === null; ) {
+    const from: Entry = at;
+    const next = entries
+      .filter((e) => e.parentId === from.parentId && comparePageY(e.startPage, e.startY, from.startPage, from.startY) > 0)
+      .sort((a, b) => comparePageY(a.startPage, a.startY, b.startPage, b.startY))[0];
+    if (next) return next;
+    at = entries.find((e) => e.id === from.parentId);
+  }
+  return null;
 }
+
+// @version v0.12.0

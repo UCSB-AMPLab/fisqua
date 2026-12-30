@@ -13,15 +13,27 @@
  * A rename moves, in the same batch, the version of every entity whose
  * primary function is the term (`nextVersionSql`, milliseconds), since
  * each publishes the term's name; the term's own `updated_at` stays in
- * seconds. The rename runs only while the term holds the name and
- * version it read; one that another save or rename landed before writes
- * nothing and answers `conflict`.
+ * seconds. The inline rename carries the name it was opened on
+ * (`canonicalAsRead`) and runs only while the term still holds it,
+ * unmerged and not deprecated, checked before the batch and by the guard
+ * that opens it; a rename from a row read before another save, rename,
+ * merge or rejection writes nothing and answers `conflict`. The merge
+ * search returns each term's status, which the merge dialog carries back
+ * as the target's status as shown.
  *
- * @version v0.9.0
+ * A deprecation from the list runs only while the term is unmerged, not
+ * yet deprecated, and in the status the list showed; a list read before
+ * a merge or ruling on the term writes nothing and answers `conflict`.
+ * The deprecation submits as a route form, and its row menu closes once
+ * the form is submitted. One failure banner above
+ * the list follows the latest submission of any form on it (deprecate,
+ * add, rename), so a success clears an earlier failure.
+ *
+ * @version v0.12.0
  */
 
-import { useState, useEffect, useMemo } from "react";
-import { Link, useSearchParams, useFetcher } from "react-router";
+import { useState, useEffect, useMemo, useRef } from "react";
+import { Form, Link, useSearchParams, useFetcher } from "react-router";
 import { useTranslation } from "react-i18next";
 import { Search, Plus, MoreVertical } from "lucide-react";
 import { tenantContext, userContext } from "../context";
@@ -29,6 +41,8 @@ import { requireCapability } from "../lib/tenant";
 import { FUNCTION_CATEGORIES } from "~/lib/validation/enums";
 import { CategoryFilterChips } from "~/components/admin/category-filter-chips";
 import { VocabularyStatusBadge } from "~/components/admin/vocabulary-status-badge";
+import { SaveFeedbackBanner } from "~/components/admin/save-feedback";
+import { useLatestSubmission } from "~/lib/latest-submission";
 import { escapeLike } from "~/lib/sql-utils";
 import type { Route } from "./+types/_auth.admin.vocabularies.functions";
 import { pageMeta, heading } from "../lib/page-title";
@@ -102,6 +116,8 @@ export async function loader({ request, context }: Route.LoaderArgs) {
         id: vocabularyTerms.id,
         displayName: vocabularyTerms.canonical,
         code: vocabularyTerms.category,
+        // Carried back by the merge dialog as the target's status as shown.
+        status: vocabularyTerms.status,
       })
       .from(vocabularyTerms)
       .where(and(...conditions))
@@ -246,7 +262,11 @@ export async function action({ request, context }: Route.ActionArgs) {
     if (!parsed.success) return { error: "Invalid name" };
 
     const existing = await db
-      .select({ canonical: vocabularyTerms.canonical, updatedAt: vocabularyTerms.updatedAt })
+      .select({
+        canonical: vocabularyTerms.canonical,
+        status: vocabularyTerms.status,
+        mergedInto: vocabularyTerms.mergedInto,
+      })
       .from(vocabularyTerms)
       .where(
         and(
@@ -256,18 +276,26 @@ export async function action({ request, context }: Route.ActionArgs) {
       )
       .get();
     if (!existing) return { error: "Term not found" };
+    // The inline form carries the name it was opened on
+    // (`canonicalAsRead`). A term renamed since, merged or deprecated
+    // answers `conflict` and is not renamed.
+    const canonicalAsRead = formData.get("canonicalAsRead");
+    if (existing.canonical !== canonicalAsRead || existing.mergedInto !== null || existing.status === "deprecated") {
+      return { error: "conflict" };
+    }
 
     // The new name is every entity's published `primary_function` that
     // names this term, so their versions move in the same batch, in
     // milliseconds (`nextVersionSql`), while the term keeps its seconds.
     const { nextVersionSql } = await import("~/lib/record-version.server");
-    // The batch opens with a guard that the term still holds the name and
-    // version read: a save or rename that landed in between fails the
-    // batch whole (`json()` of text that is not JSON raises), and this
-    // rename answers with the conflict.
+    // The batch opens with a guard that the term still holds the name the
+    // form was opened on, unmerged and not deprecated: a save, rename,
+    // merge or rejection that landed in between, in whatever second,
+    // fails the batch whole (`json()` of text that is not JSON raises),
+    // and this rename answers with the conflict.
     const termAsRead = db
       .select({
-        asRead: sql<number>`CASE WHEN EXISTS (SELECT 1 FROM vocabulary_terms t WHERE t.id = ${termId} AND t.canonical = ${existing.canonical} AND t.updated_at = ${existing.updatedAt}) THEN 1 ELSE json('the term changed since it was read') END`,
+        asRead: sql<number>`CASE WHEN EXISTS (SELECT 1 FROM vocabulary_terms t WHERE t.id = ${termId} AND t.federation_id = ${tenant.federationId} AND t.canonical = ${existing.canonical} AND t.merged_into IS NULL AND t.status <> 'deprecated') THEN 1 ELSE json('the term changed since it was read') END`,
       })
       .from(sql`(SELECT 1)`);
     try {
@@ -294,11 +322,11 @@ export async function action({ request, context }: Route.ActionArgs) {
       ] as any);
     } catch (err) {
       const current = await db
-        .select({ canonical: vocabularyTerms.canonical, updatedAt: vocabularyTerms.updatedAt })
+        .select({ canonical: vocabularyTerms.canonical, status: vocabularyTerms.status, mergedInto: vocabularyTerms.mergedInto })
         .from(vocabularyTerms)
         .where(and(eq(vocabularyTerms.id, termId), eq(vocabularyTerms.federationId, tenant.federationId)))
         .get();
-      if (current && current.canonical === existing.canonical && current.updatedAt === existing.updatedAt) throw err;
+      if (current && current.canonical === existing.canonical && current.mergedInto === null && current.status !== "deprecated") throw err;
       return { error: "conflict" };
     }
 
@@ -332,15 +360,18 @@ export async function action({ request, context }: Route.ActionArgs) {
       .get();
     if (!existing) return { error: "Term not found" };
 
-    await db
+    // Only a term unmerged, not yet deprecated, and in the status the
+    // list showed is deprecated (`deprecationWhere`); otherwise the list
+    // was read before a merge or ruling on the term, and nothing is
+    // written.
+    const { deprecationWhere, rowsChanged } = await import("~/lib/vocabulary-merge.server");
+    const statusAsShown = formData.get("statusAsRead");
+    if (typeof statusAsShown !== "string" || statusAsShown !== existing.status) return { error: "conflict" };
+    const deprecated = await db
       .update(vocabularyTerms)
       .set({ status: "deprecated", updatedAt: now })
-      .where(
-        and(
-          eq(vocabularyTerms.id, termId),
-          eq(vocabularyTerms.federationId, tenant.federationId)
-        )
-      );
+      .where(deprecationWhere(tenant.federationId, termId, statusAsShown));
+    if (rowsChanged(deprecated) === 0) return { error: "conflict" };
 
     await db.insert(changelog).values({
       id: crypto.randomUUID(),
@@ -363,13 +394,35 @@ export async function action({ request, context }: Route.ActionArgs) {
 // Component
 // ---------------------------------------------------------------------------
 
+/** The banner's source for a failed deprecation, one object so the banner keeps its state across renders. */
+const FAILED = { ok: false } as const;
+
 export default function AdminVocabularyFunctionsPage({
   loaderData,
+  actionData,
 }: Route.ComponentProps) {
   const data = loaderData;
   const { t } = useTranslation("vocabularies");
   const [searchParams, setSearchParams] = useSearchParams();
   const fetcher = useFetcher();
+
+  // Every form on the list reaches one failure banner: adding and
+  // renaming through `fetcher`, deprecating through the route's form
+  // (`actionData`). The banner follows the latest submission of any of
+  // them (`useLatestSubmission`), so a success clears an earlier failure
+  // and an earlier submission finishing later never replaces it.
+  const answered = (result: unknown) => !(result && typeof result === "object" && "error" in result);
+  const submissions = useLatestSubmission(actionData !== undefined && !answered(actionData));
+  const { settle } = submissions;
+  const fetcherSeq = useRef(0);
+  const deprecateSeq = useRef(0);
+  useEffect(() => {
+    if (fetcher.state !== "idle" || fetcher.data === undefined) return;
+    settle(fetcherSeq.current, answered(fetcher.data));
+  }, [fetcher.state, fetcher.data, settle]);
+  useEffect(() => {
+    if (actionData !== undefined) settle(deprecateSeq.current, answered(actionData));
+  }, [actionData, settle]);
 
   // Search input with debounce
   const [searchInput, setSearchInput] = useState(data.q || "");
@@ -401,6 +454,8 @@ export default function AdminVocabularyFunctionsPage({
   const [openMenu, setOpenMenu] = useState<string | null>(null);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState("");
+  // The name the inline rename was opened on, carried as `canonicalAsRead`.
+  const [renameAsRead, setRenameAsRead] = useState("");
 
   function handleCategoryChange(cat: string | null) {
     const params = new URLSearchParams(searchParams);
@@ -473,9 +528,20 @@ export default function AdminVocabularyFunctionsPage({
         </button>
       </div>
 
+      {/* The latest submission on the list failed (a deprecation of a
+          term merged or ruled on since the list was read, say). */}
+      {submissions.failed && (
+        <SaveFeedbackBanner
+          source={FAILED}
+          pending={false}
+          labels={{ success: "", error: t("common:save.failed") }}
+          className="mt-4"
+        />
+      )}
+
       {/* Add function inline form */}
       {showAddForm && (
-        <fetcher.Form method="post" className="mt-4 flex items-center gap-2">
+        <fetcher.Form method="post" className="mt-4 flex items-center gap-2" onSubmit={() => { fetcherSeq.current = submissions.begin(); }}>
           <input type="hidden" name="intent" value="add-function" />
           <input
             type="text"
@@ -601,10 +667,14 @@ export default function AdminVocabularyFunctionsPage({
                         <fetcher.Form
                           method="post"
                           className="flex items-center gap-2"
-                          onSubmit={() => setRenamingId(null)}
+                          onSubmit={() => {
+                            fetcherSeq.current = submissions.begin();
+                            setRenamingId(null);
+                          }}
                         >
                           <input type="hidden" name="intent" value="rename" />
                           <input type="hidden" name="termId" value={term.id} />
+                          <input type="hidden" name="canonicalAsRead" value={renameAsRead} />
                           <input
                             type="text"
                             name="canonical"
@@ -666,6 +736,7 @@ export default function AdminVocabularyFunctionsPage({
                               onClick={() => {
                                 setRenamingId(term.id);
                                 setRenameValue(term.canonical);
+                                setRenameAsRead(term.canonical);
                                 setOpenMenu(null);
                               }}
                               className="w-full px-4 py-2 text-left text-sm text-stone-700 hover:bg-stone-50"
@@ -679,17 +750,26 @@ export default function AdminVocabularyFunctionsPage({
                             >
                               {t("merge_into")}
                             </Link>
-                            <fetcher.Form method="post">
+                            {/* A route form, so a failure reaches the banner above. */}
+                            {/* The menu closes once the form is submitted, not on the
+                                button's click, which could remove the form first. */}
+                            <Form
+                              method="post"
+                              onSubmit={() => {
+                                deprecateSeq.current = submissions.begin();
+                                setOpenMenu(null);
+                              }}
+                            >
                               <input type="hidden" name="intent" value="deprecate" />
                               <input type="hidden" name="termId" value={term.id} />
+                              <input type="hidden" name="statusAsRead" value={term.status} />
                               <button
                                 type="submit"
                                 className="w-full px-4 py-2 text-left text-sm text-madder-deep hover:bg-stone-50"
-                                onClick={() => setOpenMenu(null)}
                               >
                                 {t("deprecate_term")}
                               </button>
-                            </fetcher.Form>
+                            </Form>
                           </div>
                         )}
                       </div>
@@ -754,4 +834,4 @@ function SortIndicator({
   );
 }
 
-// @version v0.9.0
+// @version v0.12.0

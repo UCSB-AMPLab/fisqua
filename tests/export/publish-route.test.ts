@@ -18,7 +18,8 @@
  *
  * The run's step count (`countPublishSteps`, stored as `total_steps`)
  * must match what the workflow runs: with the authorities capability
- * off, entities, places and their two link files are not counted.
+ * off, entities, places and their two link files are not counted; the
+ * description links file is counted whenever descriptions are selected.
  *
  * The action allows one publish in flight per tenant: a second POST
  * while a run of the same tenant is pending or running, and has
@@ -32,7 +33,7 @@
  * file whatever its recorded fingerprint; a `force` that is not a
  * boolean is refused.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { z } from "zod";
@@ -156,17 +157,17 @@ describe("countPublishSteps", () => {
   const selectedFonds = ["co-ahr-gob", "co-ahr-not"];
   const allTypes = [...VALID_TYPES];
 
-  it("counts entities, places and both link files with authorities on", () => {
-    // 2 fonds x 4 + index, repositories, entities, places, two link files.
+  it("counts entities, places and the three link files with authorities on", () => {
+    // 2 fonds x 4 + index, repositories, entities, places, three link files.
     expect(
       countPublishSteps({ selectedFonds, selectedTypes: allTypes, authoritiesEnabled: true })
-    ).toBe(9 + 1 + 2 + 2);
+    ).toBe(9 + 1 + 2 + 3);
   });
 
-  it("leaves out entities, places and both link files with authorities off", () => {
+  it("leaves out entities, places and their link files with authorities off, and keeps the description links file", () => {
     expect(
       countPublishSteps({ selectedFonds, selectedTypes: allTypes, authoritiesEnabled: false })
-    ).toBe(9 + 1);
+    ).toBe(9 + 1 + 1);
   });
 
   it("counts nothing for authority types alone with authorities off", () => {
@@ -520,4 +521,4 @@ describe("POST and GET /api/publish: the publishing capability", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.12.0

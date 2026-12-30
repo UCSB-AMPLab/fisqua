@@ -80,13 +80,38 @@
  * before the UPDATE and under the UPDATE's own condition, so a refused
  * save leaves no row.
  *
+ * A record that an entry in the project description editor names is not
+ * deleted (`has_entries`): the delete counts every workspace's entry
+ * links first, and the page disables Delete while any exist.
+ *
  * A hard delete writes the `delete` row of the stewardship journal,
  * every field the record had, beside the ledger row, in the batch of
  * the delete and under its condition, so a refused delete leaves none.
  *
- * @version v0.11.0
+ * Read, not edited, a passage selected in one of the place's name or
+ * note fields raises a query (`RaiseQueryArea`) when the workspace has
+ * the work system and authorities on.
+ *
+ * With the work system on, "Make a task" in the header actions files a
+ * split task on the record, or a possible-duplicate task on it and the
+ * record whose code is given (`MakeTaskMenu`). A delete withdraws the
+ * record's open possible-duplicate, split and query tasks in its batch,
+ * with the note "Record deleted".
+ *
+ * A shared record that the person cannot change offers "Propose a change"
+ * (`ProposeChangeWindow`, intent `propose_change`), which files a
+ * record proposal for the federation's stewards. A save goes through
+ * `composeAuthorityUpdate`. The Geography edit uses the map's centre
+ * pin and records the radius of uncertainty and the written location.
+ *
+ * @version v0.12.0
  */
 
+import { PendingProposals } from "~/components/authorities/pending-proposals";
+import { ProposeChangeWindow } from "~/components/authorities/propose-change-window";
+import { useCorrectionSelection } from "~/components/authorities/correction-selection";
+import { MakeTaskMenu } from "~/components/admin/make-task-menu";
+import { RaiseQueryArea } from "~/components/queries/raise-query";
 import { useState, useEffect } from "react";
 import { Form, useActionData, redirect } from "react-router";
 import { useTranslation } from "react-i18next";
@@ -122,6 +147,10 @@ import {
 } from "~/components/admin/authority-detail-layout";
 import { LinkedDescriptionsWorklist } from "~/components/admin/linked-descriptions-worklist";
 import { GeocodeSearch } from "~/components/admin/geocode-search";
+import { precisionAfterRadius, radiusAfterPrecision } from "~/components/admin/map-centre";
+import { RadiusKmInput } from "~/components/authorities/radius-km-input";
+import { CoordinateInput } from "~/components/authorities/coordinate-input";
+import { parseDecimal, parseRadiusMetres } from "~/lib/radius";
 import { parseWorklistParams } from "~/lib/worklist-params";
 import {
   PLACE_TYPES,
@@ -221,6 +250,10 @@ export async function loader({ params, request, context }: Route.LoaderArgs) {
     .innerJoin(descriptions, eq(descriptionPlaces.descriptionId, descriptions.id))
     .where(and(eq(descriptionPlaces.placeId, id), eq(descriptions.tenantId, tenant.id)))
     .all();
+
+  // Entry links in every workspace: the record is not deleted while an entry names it.
+  const { countRecordEntryLinks } = await import("~/lib/entry-links.server");
+  const entryLinkCount = await countRecordEntryLinks(db, "place", id);
 
   // ---- Linked-descriptions worklist (spec §5 redesign; round-3 filters) ----
   const sp = new URL(request.url).searchParams;
@@ -498,11 +531,31 @@ export async function loader({ params, request, context }: Route.LoaderArgs) {
   const { countHoldingHandlists } = await import("~/lib/handlists.server");
   const holdingHandlists = await countHoldingHandlists(db, tenant, user, id);
 
+  // A shared record that this person cannot change takes a proposed
+  // change instead, for the federation's stewards to review.
+  const { isFederationSteward } = await import("~/lib/federation.server");
+  const proposeChange = place.tenantId === null && !(await isFederationSteward(db, user, tenant));
+
+  // The change proposals of this workspace's people on the record that
+  // wait: in review, or sent back with the steward's note, which their
+  // proposer corrects and resends here.
+  const { pendingChangesFor } = await import("~/lib/proposal-form.server");
+  const changeProposals = (await pendingChangesFor(db, tenant.id, "place", id)).map((p) => ({ ...p, mine: p.proposerId === user.id }));
+
+  const { threadCount } = await import("~/lib/record-threads.server");
+  const openThreads = await threadCount(db, user, tenant, { type: "place", id });
+
   return {
+    openThreads,
+    proposeChange,
+    changeProposals,
+    // A passage of a field can raise a query when the work system and authorities are on.
+    queriesEnabled: tenant.workSystemEnabled && tenant.authoritiesEnabled,
     place,
     // How many handlists this person can reach already hold it.
     holdingHandlists,
     descLinkCount,
+    entryLinkCount,
     mergeTarget,
     mergeBand,
     splitIntoBand,
@@ -537,6 +590,7 @@ type PlaceLoaderData = Exclude<Awaited<ReturnType<typeof loader>>, Response>;
 // ---------------------------------------------------------------------------
 
 export async function action({ params, request, context }: Route.ActionArgs) {
+  const receivedAt = Date.now();
   const { authorityScope, requireAuthorityMutation } = await import(
     "~/lib/authority-ownership.server"
   );
@@ -602,11 +656,49 @@ export async function action({ params, request, context }: Route.ActionArgs) {
   }
 
   switch (intent) {
+    case "propose_change": {
+      // A change to a shared record, proposed for the stewards' review
+      // (proposal-form.server.ts); the record must be one this
+      // workspace sees.
+      const { changeProposalFromForm, fileProposalFromRequest, recordForChange } = await import("~/lib/proposal-form.server");
+      const visible = await db
+        .select({ id: places.id })
+        .from(places)
+        .where(and(eq(places.id, id), authorityScope(places, tenant.federationId, tenant.id)))
+        .get();
+      if (!visible) throw notFound();
+      const record = await recordForChange(db, "place", id);
+      if (!record) throw notFound();
+      const raw = await changeProposalFromForm(db, tenant.id, "place", record, formData);
+      const out = await fileProposalFromRequest(db, tenant, user, raw, ((formData.get("note") as string) ?? "").trim());
+      return out.ok ? { ok: true as const, message: "proposal_filed" as const } : { ok: false as const, reason: out.reason };
+    }
+
+    case "resubmit_change": {
+      // A change sent back to its proposer, corrected and resent from the record's page.
+      const { changeProposalFromForm, resubmitProposalFromRequest, recordForChange } = await import("~/lib/proposal-form.server");
+      const { proposalTasks } = await import("~/db/schema");
+      const taskId = ((formData.get("taskId") as string) ?? "").trim();
+      const row = await db
+        .select({ taskId: proposalTasks.taskId })
+        .from(proposalTasks)
+        .where(and(eq(proposalTasks.taskId, taskId), eq(proposalTasks.proposerTenantId, tenant.id), eq(proposalTasks.recordType, "place"), eq(proposalTasks.recordId, id)))
+        .get();
+      if (!row) throw notFound();
+      const record = await recordForChange(db, "place", id);
+      if (!record) throw notFound();
+      const raw = await changeProposalFromForm(db, tenant.id, "place", record, formData);
+      const out = await resubmitProposalFromRequest(db, tenant, user, taskId, ((formData.get("writeId") as string) ?? "").trim(), raw, ((formData.get("note") as string) ?? "").trim());
+      return out.ok ? { ok: true as const, message: "proposal_resent" as const } : { ok: false as const, reason: out.reason };
+    }
+
     case "autosave": {
-      const { saveDraft } = await import("~/lib/drafts.server");
+      const { formOpenedAtOf, saveDraft } = await import("~/lib/drafts.server");
       const snapshot = formData.get("snapshot") as string;
       if (snapshot) {
-        await saveDraft(db, tenant.id, id, "place", user.id, snapshot);
+        const saved = await saveDraft(db, tenant.id, id, "place", user.id, snapshot, formOpenedAtOf(formData));
+        // A tab opened later holds the draft: the page does not say this one was saved.
+        if (!saved) return { ok: true as const };
       }
       return { ok: true as const, autosaved: true };
     }
@@ -635,6 +727,7 @@ export async function action({ params, request, context }: Route.ActionArgs) {
         "whgId",
         "notes",
         "internalNotes",
+        "locationText",
       ] as const) {
         if (has(name)) input[name] = trimmed(name) || null;
       }
@@ -651,11 +744,15 @@ export async function action({ params, request, context }: Route.ActionArgs) {
       for (const [name, message] of [
         ["latitude", "Latitude must be a number"],
         ["longitude", "Longitude must be a number"],
+        // Shown through `proposals:radiusInvalid`, whatever the text here.
+        ["uncertaintyM", "radius_invalid"],
       ] as const) {
         if (!has(name)) continue;
         const str = trimmed(name);
-        const value = str ? parseFloat(str) : null;
-        if (str && isNaN(value!)) coordErrors[name] = [message];
+        // A plain decimal only: `12abc` is an error, never 12 (`lib/radius.ts`).
+        const radius = name === "uncertaintyM" && str ? parseRadiusMetres(str) : null;
+        const value = !str ? null : radius ? (radius.kind === "ok" ? radius.metres : null) : parseDecimal(str);
+        if (str && value === null) coordErrors[name] = [message];
         input[name] = value;
       }
       if (Object.keys(coordErrors).length > 0) {
@@ -720,44 +817,26 @@ export async function action({ params, request, context }: Route.ActionArgs) {
       // batch, just before the write and under the write's own
       // condition, so a refused save leaves no row.
       const { nextVersion } = await import("~/lib/record-version.server");
-      const { computeDiff, composeGuardedJournalEntry } = await import("~/lib/stewardship.server");
+      const { composeAuthorityUpdate } = await import("~/lib/authority-update.server");
       const savedVersion = nextVersion(original.updatedAt);
-      const saveWhere = and(
-        authorityScope(places, tenant.federationId, tenant.id),
-        eq(places.id, id),
-        eq(places.updatedAt, original.updatedAt)
-      )!;
-      const diff = computeDiff(
-        original as unknown as Record<string, unknown>,
-        updatedFields as unknown as Record<string, unknown>
-      );
       try {
+        const { composeDraftDelete, formOpenedAtOf } = await import("~/lib/drafts.server");
+        // The update's own condition, the workspace's scope included.
+        const saveApplies = sql`EXISTS (SELECT 1 FROM ${places} WHERE ${and(authorityScope(places, tenant.federationId, tenant.id), eq(places.id, id), eq(places.updatedAt, original.updatedAt))})`;
         const results = await db.batch([
-          ...(diff
-            ? [
-                composeGuardedJournalEntry(
-                  db,
-                  {
-                    recordId: id,
-                    recordType: "place",
-                    userId: user.id,
-                    kind: "update",
-                    diff,
-                    note: (formData.get("commitNote") as string)?.trim() || null,
-                    now: savedVersion,
-                  },
-                  sql`EXISTS (SELECT 1 FROM ${places} WHERE ${saveWhere})`
-                ),
-              ]
-            : []),
-          db
-            .update(places)
-            .set({
-              ...updatedFields,
-              updatedBy: user.id,
-              updatedAt: savedVersion,
-            })
-            .where(saveWhere),
+          // The saved fields supersede the person's own autosaved draft. A
+          // request that carried none of them saved nothing, and it is kept.
+          composeDraftDelete(db, { tenantId: tenant.id, recordId: id, recordType: "place", userId: user.id, upTo: receivedAt, formOpenedAt: formOpenedAtOf(formData), when: carriesFields ? saveApplies : sql`0` }),
+          ...composeAuthorityUpdate(db, {
+            recordType: "place",
+            federationId: tenant.federationId,
+            tenantId: tenant.id,
+            id,
+            readUpdatedAt: original.updatedAt,
+            before: original as unknown as Record<string, unknown>,
+            fields: updatedFields as Record<string, unknown>,
+            journal: { userId: user.id, note: (formData.get("commitNote") as string)?.trim() || null, now: savedVersion },
+          }),
         ] as unknown as [BatchItem<"sqlite">, ...BatchItem<"sqlite">[]]);
         const result = results.at(-1) as { meta?: { changes?: number } };
         if ((result.meta?.changes ?? 0) === 0) {
@@ -779,13 +858,6 @@ export async function action({ params, request, context }: Route.ActionArgs) {
         return { ok: false as const, error: "generic" };
       }
 
-      // The saved fields supersede the autosaved draft. A request that
-      // carried none of them saved nothing, and the draft is kept.
-      if (carriesFields) {
-        const { deleteDraft } = await import("~/lib/drafts.server");
-        await deleteDraft(db, tenant.id, id, "place");
-      }
-
       // The new version, which the form submits with its next save.
       return { ok: true as const, message: "updated", updatedAt: savedVersion };
     }
@@ -803,6 +875,17 @@ export async function action({ params, request, context }: Route.ActionArgs) {
 
       if (count > 0) {
         return { ok: false as const, error: "has_descriptions" };
+      }
+      // An entry in the project description editor that names the record keeps it too.
+      const { countRecordEntryLinks } = await import("~/lib/entry-links.server");
+      if ((await countRecordEntryLinks(db, "place", id)) > 0) {
+        return { ok: false as const, error: "has_entries" };
+      }
+      // An open comment thread of any workspace keeps it, and the batch
+      // asks again; its other threads are deleted with it.
+      const { hasOpenThread, openThreadSql } = await import("~/lib/record-threads.server");
+      if (await hasOpenThread(db, "place", id)) {
+        return { ok: false as const, error: "has_open_thread" };
       }
 
       // Snapshot the full row before deletion so the ledger row makes the
@@ -841,20 +924,25 @@ export async function action({ params, request, context }: Route.ActionArgs) {
       // The `delete` row of the journal, every field read, goes just
       // before the DELETE and under its condition.
       const { composeGuardedJournalEntry, deleteSnapshotDiff } = await import("~/lib/stewardship.server");
+      const { composeWithdrawForRecords } = await import("~/lib/tasks/program-withdraw");
       const deleteWhere = and(
         authorityScope(places, tenant.federationId, tenant.id),
         eq(places.id, id),
         eq(places.updatedAt, original.updatedAt)
       )!;
+      const { composeBatchGuard, isBatchGuardError } = await import("~/lib/batch-guard.server");
       try {
         await db.batch([
           asRead,
+          composeBatchGuard(db, sql`NOT ${openThreadSql("place", id)}`, "open_thread"),
           composeGuardedJournalEntry(
             db,
             { recordId: id, recordType: "place", userId: user.id, kind: "delete", diff: deleteSnapshotDiff(original), now: Date.now() },
             sql`EXISTS (SELECT 1 FROM ${places} WHERE ${deleteWhere})`
           ),
           db.delete(places).where(deleteWhere),
+          // The record's open possible-duplicate, split and query tasks go with it.
+          ...composeWithdrawForRecords(db, { recordType: "place", ids: [id], gone: "deleted", now: Date.now() }),
           logAuthorityOperation(db, {
             federationId: tenant.federationId,
             recordType: "place",
@@ -866,6 +954,9 @@ export async function action({ params, request, context }: Route.ActionArgs) {
           }),
         ] as any);
       } catch (err) {
+        if (isBatchGuardError(err, "open_thread")) {
+          return { ok: false as const, error: "has_open_thread" };
+        }
         if (await isMergeSurvivor()) {
           return { ok: false as const, error: "merge_survivor" };
         }
@@ -1020,6 +1111,7 @@ export default function PlaceDetailPage({
     place,
     holdingHandlists,
     descLinkCount,
+    entryLinkCount,
     mergeTarget,
     mergeBand,
     splitIntoBand,
@@ -1034,7 +1126,14 @@ export default function PlaceDetailPage({
     roles,
     conflictDraft,
     maptilerKey,
+    queriesEnabled,
+    proposeChange,
+    changeProposals,
+    openThreads,
   } = loaderData;
+  const [proposingChange, setProposingChange] = useState(false);
+  // A correction stays open only while its proposal is sent back (correction-selection.ts).
+  const [resendChange, setResendingChange] = useCorrectionSelection(changeProposals);
   const actionData = useActionData<typeof action>();
   const { t } = useTranslation("places");
   const { t: ta } = useTranslation("authorities");
@@ -1102,15 +1201,49 @@ export default function PlaceDetailPage({
             descLinkCount={descLinkCount}
             mergeTo={`/admin/places/${place.id}/merge`}
             splitTo={`/admin/places/${place.id}/split`}
+            commentsTo={`/admin/places/${place.id}/comments`}
+            openThreads={openThreads}
+            historyTo={`/admin/places/${place.id}/history`}
             onEdit={() => setIsEditing(true)}
             onDelete={() => setShowDeleteModal(true)}
+            deleteBlockedReason={entryLinkCount > 0 ? t("deleteBlockedEntries", { count: entryLinkCount }) : undefined}
             extraActions={
-              <HandlistPicker
-                recordType="places"
-                memberIds={[place.id]}
-                triggerLabel={th("pickerAddTitle")}
-            holdingCount={holdingHandlists}
+              <>
+                <MakeTaskMenu recordKind="places" recordId={place.id} enabled={queriesEnabled} />
+            {proposeChange && (
+              <button type="button" onClick={() => setProposingChange(true)} className="inline-flex h-9 items-center rounded-lg border border-stone-300 bg-white px-3 font-sans text-sm font-semibold text-indigo hover:bg-stone-50">
+                {t("proposals:proposeChange")}
+              </button>
+            )}
+            {changeProposals.length > 0 && (
+              <div className="w-full">
+                <PendingProposals
+                  items={changeProposals.map((p) => ({ taskId: p.taskId, kind: p.kind, name: p.name, state: p.state, note: p.note, mine: p.mine }))}
+                  onResend={(taskId) => setResendingChange(taskId)}
+                />
+              </div>
+            )}
+            {resendChange && resendChange.proposal.action === "change" && (
+              <ProposeChangeWindow
+                // A new task version (another correction cycle) opens a fresh draft with its token.
+                key={`${resendChange.taskId}:${resendChange.writeId}`}
+                recordType="place"
+                record={place as unknown as Record<string, unknown> & { updatedAt: number }}
+                onClose={() => setResendingChange(null)}
+                resend={{ taskId: resendChange.taskId, writeId: resendChange.writeId, changes: resendChange.proposal.changes as Record<string, unknown> }}
+                fixedCited={resendChange.cited ?? undefined}
               />
+            )}
+            {proposingChange && (
+              <ProposeChangeWindow recordType="place" record={place as unknown as Record<string, unknown> & { updatedAt: number }} onClose={() => setProposingChange(false)} />
+            )}
+                <HandlistPicker
+                  recordType="places"
+                  memberIds={[place.id]}
+                  triggerLabel={th("pickerAddTitle")}
+                  holdingCount={holdingHandlists}
+                />
+              </>
             }
             t={t}
           />
@@ -1208,7 +1341,11 @@ export default function PlaceDetailPage({
             ? t("errorDuplicateCode")
             : globalError === "has_descriptions"
               ? t("deleteBlocked", { count: descLinkCount })
-              : t("errorGeneric")}
+              : globalError === "has_entries"
+                ? t("deleteBlockedEntries", { count: entryLinkCount })
+              : globalError === "has_open_thread"
+                ? t("deleteBlockedOpenThread")
+                : t("errorGeneric")}
         </div>
       )}
 
@@ -1233,6 +1370,7 @@ export default function PlaceDetailPage({
               />
             </div>
           ) : (
+            <RaiseQueryArea record={{ type: "place", id: place.id }} enabled={queriesEnabled}>
             <ViewCards
               place={place}
               nameVariantsList={nameVariantsList}
@@ -1241,6 +1379,7 @@ export default function PlaceDetailPage({
               onSetCoords={() => setIsEditing(true)}
               t={t}
             />
+            </RaiseQueryArea>
           )
         }
         right={
@@ -1372,10 +1511,10 @@ function ViewCards({
       {/* Identity */}
       <DetailCard title={t("sectionIdentity")} dimmed={isMerged}>
         <div className="space-y-2.5">
-          <FieldDisplay label={t("field.label")} value={place.label} />
+          <FieldDisplay label={t("field.label")} value={place.label} queryField="label" />
           <FieldDisplay
             label={t("field.displayName")}
-            value={place.displayName}
+            value={place.displayName} queryField="display_name"
           />
           <FieldDisplay
             label={t("field.placeType")}
@@ -1515,6 +1654,7 @@ function EditMode({
   const [latitude, setLatitude] = useState<number | null>(place.latitude);
   const [longitude, setLongitude] = useState<number | null>(place.longitude);
   const [precision, setPrecision] = useState(place.coordinatePrecision || "");
+  const [radius, setRadius] = useState<number | null>(place.uncertaintyM ?? null);
   const [tgnId, setTgnId] = useState(place.tgnId || "");
   const [hgisId, setHgisId] = useState(place.hgisId || "");
   const [whgId, setWhgId] = useState(place.whgId || "");
@@ -1547,16 +1687,7 @@ function EditMode({
         name="nameVariants"
         value={JSON.stringify(nameVariants)}
       />
-      <input
-        type="hidden"
-        name="latitude"
-        value={latitude != null ? String(latitude) : ""}
-      />
-      <input
-        type="hidden"
-        name="longitude"
-        value={longitude != null ? String(longitude) : ""}
-      />
+      {/* The coordinates and the radius post from their inputs: plain decimals, or `invalid` for what does not read (`CoordinateInput`, `RadiusKmInput`). */}
       <input
         type="hidden"
         name="coordinatePrecision"
@@ -1676,6 +1807,8 @@ function EditMode({
           maptilerKey={maptilerKey}
           flyTo={flyTo}
           t={t}
+          mode="centre"
+          radiusM={radius}
         />
         <div className="grid grid-cols-2 gap-4">
           <div>
@@ -1685,20 +1818,14 @@ function EditMode({
             >
               {t("field.latitude")}
             </label>
-            <input
+            <CoordinateInput
               id="coord-lat"
-              type="text"
-              inputMode="decimal"
-              placeholder={"—"}
-              value={latitude != null ? String(latitude) : ""}
-              onChange={(e) => {
-                const v = e.target.value.trim();
-                if (v === "") return setLatitude(null);
-                const num = parseFloat(v);
-                if (!isNaN(num)) {
-                  setLatitude(num);
-                  defaultPrecisionOnCoordSet();
-                }
+              name="latitude"
+              value={latitude}
+              invalidMessage={t("coordinateInvalid")}
+              onChange={(next) => {
+                setLatitude(next);
+                if (next !== null) defaultPrecisionOnCoordSet();
               }}
               className="w-full rounded-lg border border-stone-200 px-3 py-2 font-mono text-13 nums text-stone-700 focus:border-indigo focus:outline-none focus:ring-1 focus:ring-indigo"
             />
@@ -1715,20 +1842,14 @@ function EditMode({
             >
               {t("field.longitude")}
             </label>
-            <input
+            <CoordinateInput
               id="coord-lng"
-              type="text"
-              inputMode="decimal"
-              placeholder={"—"}
-              value={longitude != null ? String(longitude) : ""}
-              onChange={(e) => {
-                const v = e.target.value.trim();
-                if (v === "") return setLongitude(null);
-                const num = parseFloat(v);
-                if (!isNaN(num)) {
-                  setLongitude(num);
-                  defaultPrecisionOnCoordSet();
-                }
+              name="longitude"
+              value={longitude}
+              invalidMessage={t("coordinateInvalid")}
+              onChange={(next) => {
+                setLongitude(next);
+                if (next !== null) defaultPrecisionOnCoordSet();
               }}
               className="w-full rounded-lg border border-stone-200 px-3 py-2 font-mono text-13 nums text-stone-700 focus:border-indigo focus:outline-none focus:ring-1 focus:ring-indigo"
             />
@@ -1749,7 +1870,10 @@ function EditMode({
           <select
             id="coord-precision"
             value={precision}
-            onChange={(e) => setPrecision(e.target.value)}
+            onChange={(e) => {
+              setPrecision(e.target.value);
+              setRadius((r) => radiusAfterPrecision(e.target.value || null, r));
+            }}
             className="w-full rounded-lg border border-stone-200 px-3 py-2 font-sans text-sm text-stone-700 focus:border-indigo focus:outline-none focus:ring-1 focus:ring-indigo"
           >
             <option value="">{t("coordPrecisionUnset")}</option>
@@ -1759,6 +1883,35 @@ function EditMode({
               </option>
             ))}
           </select>
+        </div>
+        <div>
+          <label htmlFor="coord-radius" className="mb-1 block text-11 font-semibold uppercase tracking-wide text-indigo">
+            {t("proposals:radius")}
+          </label>
+          <RadiusKmInput
+            id="coord-radius"
+            name="uncertaintyM"
+            metres={radius}
+            disabled={precision === "exact"}
+            onChange={(next) => {
+              setRadius(next);
+              setPrecision((p) => precisionAfterRadius(next, p || null) ?? "");
+            }}
+            className="w-full rounded-lg border border-stone-200 px-3 py-2 font-mono text-13 nums text-stone-700 focus:border-indigo focus:outline-none focus:ring-1 focus:ring-indigo disabled:bg-stone-50"
+          />
+          {errors?.uncertaintyM?.[0] && <p className="mt-1 text-11 text-madder-deep">{t("proposals:radiusInvalid")}</p>}
+        </div>
+        <div>
+          <label htmlFor="location-text" className="mb-1 block text-11 font-semibold uppercase tracking-wide text-indigo">
+            {t("proposals:locationText")}
+          </label>
+          <textarea
+            id="location-text"
+            name="locationText"
+            rows={2}
+            defaultValue={place.locationText ?? ""}
+            className="w-full rounded-lg border border-stone-200 px-3 py-2 text-sm text-stone-700 focus:border-indigo focus:outline-none focus:ring-1 focus:ring-indigo"
+          />
         </div>
       </div>
 
@@ -1828,4 +1981,4 @@ function EditMode({
   );
 }
 
-/* @version v0.11.0 */
+/* @version v0.12.0 */

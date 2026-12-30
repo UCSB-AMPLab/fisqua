@@ -6,16 +6,24 @@
  * selected, surfaces comments, and — when a reviewer triggers a
  * resegmentation flag — surfaces the `ResegmentationCard` inline.
  *
- * @version v0.3.0
+ * The footer moves the volume's segmentation task through
+ * `/api/workflow`: the doer submits it (and reads the reviewer's note
+ * after a send-back), and whoever reviews it approves or sends it back.
+ *
+ * @version v0.12.0
  */
 import { useState, useEffect, useRef, useMemo, useCallback } from "react";
 import { useFetcher, useSearchParams } from "react-router";
+import { ChangeReviewer } from "../work/change-reviewer";
+import type { ReviewerChange } from "../../lib/tasks/cards";
+import { accessRefusalKey } from "../../lib/access-refusal";
 import { useTranslation } from "react-i18next";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import type { Entry, EntryType, BoundaryAction } from "../../lib/boundary-types";
 import type { CommentWithAuthor } from "../../lib/description-types";
 import { computeAllRefCodes } from "../../lib/reference-codes";
 import { findCurrentEntry } from "../../lib/entry-ownership";
+import { outlineEnds } from "../../lib/pages/entry-ends";
 import { parseCommentsParam } from "../../lib/comments-panel-url";
 import {
   buildOutlineItems,
@@ -44,7 +52,10 @@ type OutlinePanelProps = {
   volumeId?: string;
   volumeName?: string;
   projectId?: string;
-  reviewComment?: string | null;
+  /** The note of the send-back, while the volume's task is sent back to its doer. */
+  sendBackNote?: string | null;
+  /** For whoever may change who reviews the volume's segmentation, while it waits for review. */
+  reviewerChange?: ReviewerChange | null;
   viewportYFraction?: number;
   commentsMap?: Record<string, CommentWithAuthor[]>;
   onCommentAdded?: () => void;
@@ -200,45 +211,14 @@ function flattenTree(
   return result;
 }
 
-function computePageRanges(entries: Entry[], totalPages: number): Map<string, string> {
-  const ranges = new Map<string, string>();
-  if (entries.length === 0) return ranges;
-
-  // Group by parentId
-  const childrenByParent = new Map<string | null, Entry[]>();
-  for (const entry of entries) {
- const key = entry.parentId;
- if (!childrenByParent.has(key)) childrenByParent.set(key, []);
- childrenByParent.get(key)!.push(entry);
-  }
-  for (const children of childrenByParent.values()) {
- children.sort((a, b) => a.position - b.position);
-  }
-
-  for (const [, siblings] of childrenByParent) {
- for (let i = 0; i < siblings.length; i++) {
- const entry = siblings[i];
- const start = entry.startPage;
- let end: number;
-
- if (entry.endPage != null) {
- end = entry.endPage;
- } else if (i + 1 < siblings.length) {
- end = siblings[i + 1].startPage - 1;
- } else {
- // Last sibling: extends to parent's end or totalPages
- end = totalPages;
- }
-
- if (start === end) {
- ranges.set(entry.id, `img\u00A0${start}`);
- } else {
- ranges.set(entry.id, `img\u00A0${start}\u2013${end}`);
- }
- }
-  }
-
-  return ranges;
+/** The pages each entry covers, as its row shows them, by id. */
+export function computePageRanges(entries: Entry[], totalPages: number): Map<string, string> {
+  return new Map(
+    outlineEnds(entries, totalPages).map(({ row, end }) => [
+      row.id,
+      row.startPage === end ? `img\u00A0${end}` : `img\u00A0${row.startPage}\u2013${end}`,
+    ]),
+  );
 }
 
 export function OutlinePanel({
@@ -254,7 +234,8 @@ export function OutlinePanel({
   volumeId,
   volumeName,
   projectId,
-  reviewComment,
+  sendBackNote = null,
+  reviewerChange,
   viewportYFraction: viewportYFractionProp,
   commentsMap = {},
   onCommentAdded,
@@ -287,8 +268,8 @@ export function OutlinePanel({
   );
   const [showSubmitDialog, setShowSubmitDialog] = useState(false);
   const [showSendBackDialog, setShowSendBackDialog] = useState(false);
-  const workflowFetcher = useFetcher();
-  const acceptFetcher = useFetcher();
+  const workflowFetcher = useFetcher<{ ok: boolean; reason?: string }>();
+  const workflowRefused = workflowFetcher.state === "idle" ? accessRefusalKey(workflowFetcher.data?.reason) : null;
   const isUserScrollingRef = useRef(false);
   const userScrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
@@ -685,7 +666,15 @@ export function OutlinePanel({
  {/* Footer actions */}
  {volumeId && projectId && (
  <div className="shrink-0 border-t border-stone-200 px-3 py-3">
- {/* Cataloguer: submit for review */}
+ {/* Doer: the reviewer's note after a send-back */}
+ {accessLevel === "edit" && sendBackNote && (
+ <div className="mb-3 rounded border-l-2 border-madder bg-madder-tint p-3">
+ <p className="text-xs font-medium text-madder-deep">{t("viewer:outline.reviewer_comment_label")}</p>
+ <p className="mt-1 text-sm text-madder-deep">{sendBackNote}</p>
+ </div>
+ )}
+
+ {/* Doer: submit for review */}
  {accessLevel === "edit" && volumeStatus === "in_progress" && (
  <button
  onClick={() => setShowSubmitDialog(true)}
@@ -695,39 +684,13 @@ export function OutlinePanel({
  </button>
  )}
 
- {/* Cataloguer: sent back -- show reviewer comment and accept corrections */}
- {accessLevel === "edit" && volumeStatus === "sent_back" && (
- <div className="space-y-3">
- {reviewComment && (
- <div className="rounded border-l-2 border-madder bg-madder-tint p-3">
- <p className="text-xs font-medium text-madder-deep">{t("viewer:outline.reviewer_comment_label")}</p>
- <p className="mt-1 text-sm text-madder-deep">{reviewComment}</p>
- </div>
- )}
- <button
- onClick={() => {
- if (volumeId) {
- acceptFetcher.submit(
- { volumeId, _action: "accept-corrections" },
- { method: "post", action: "/api/entries/save" }
- );
- }
- }}
- disabled={acceptFetcher.state !== "idle"}
- className="w-full rounded bg-indigo px-3 py-2 text-sm font-medium text-parchment hover:bg-indigo-deep disabled:opacity-50"
- >
- {acceptFetcher.state !== "idle" ? t("viewer:outline.accepting") : t("workflow:action.accept_corrections")}
- </button>
- </div>
- )}
-
  {/* Reviewer: approve and send back */}
  {accessLevel === "review" && (
  <div className="flex gap-2">
  <button
  onClick={() => {
  workflowFetcher.submit(
- { volumeId, projectId, targetStatus: "approved" },
+ { volumeId, projectId, intent: "approve" },
  { method: "post", action: "/api/workflow" }
  );
  }}
@@ -745,6 +708,14 @@ export function OutlinePanel({
  </button>
  </div>
  )}
+
+ {workflowRefused && (
+ <p role="alert" className="mt-2 text-xs text-madder-deep">
+ {t(workflowRefused)}
+ </p>
+ )}
+
+ <ChangeReviewer change={reviewerChange} showReviewer className="mb-1 mt-2" />
 
  {/* Read-only status message */}
  {accessLevel === "readonly" && (
@@ -770,7 +741,7 @@ export function OutlinePanel({
  {
  volumeId,
  projectId,
- targetStatus: "segmented",
+ intent: "submit",
  },
  { method: "post", action: "/api/workflow" }
  );
@@ -790,8 +761,8 @@ export function OutlinePanel({
  {
  volumeId,
  projectId,
- targetStatus: "sent_back",
- comment,
+ intent: "send_back",
+ note: comment,
  },
  { method: "post", action: "/api/workflow" }
  );
@@ -804,3 +775,5 @@ export function OutlinePanel({
 }
 
 
+
+// @version v0.12.0

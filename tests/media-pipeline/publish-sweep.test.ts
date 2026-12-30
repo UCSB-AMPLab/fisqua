@@ -29,7 +29,7 @@
  * own tenant; a row whose tenant has no storage destination is left as
  * it is and counts an attempt.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -63,6 +63,8 @@ import {
 import { runPipelineSweep } from "../../app/lib/pipeline/sweep.server";
 
 const E = env as any;
+/** The final batch's statements when the description changes: two publications, the volume, its page list, the description and its journal row. */
+const FINAL_BATCH = 6;
 const MIN = 60_000;
 
 function deps(over: Partial<PublishDeps> = {}): PublishDeps {
@@ -171,12 +173,9 @@ async function lostClaim(seed: ReadyVolume): Promise<{ a: Record<string, any>; b
 /** The state a publish leaves when its final batch fails after the put. */
 async function stalledAfterCopy(seed: ReadyVolume): Promise<Record<string, any>> {
   let failed = false;
-  let fours = 0;
   const d1 = wrapD1(env.DB, {
     batch(n) {
-      // The first batch of four is the OCR page batch; the second is the
-      // final batch.
-      if (!failed && n === 4 && ++fours === 2) {
+      if (!failed && n === FINAL_BATCH) {
         failed = true;
         throw new Error("D1 unavailable");
       }
@@ -483,12 +482,9 @@ describe("stalled publications", () => {
       },
     };
     let failed = false;
-    let fours = 0;
     const d1 = wrapD1(env.DB, {
       batch(n) {
-        // The first batch of four is the OCR page batch; the second is
-        // the final batch.
-        if (!failed && n === 4 && ++fours === 2) {
+        if (!failed && n === FINAL_BATCH) {
           failed = true;
           throw new Error("D1 unavailable");
         }
@@ -528,3 +524,5 @@ describe("stalled publications", () => {
     expect((await one("SELECT state FROM pipeline_volumes WHERE id = ?", seed.volumeId)).state).toBe("published");
   });
 });
+
+// @version v0.12.0

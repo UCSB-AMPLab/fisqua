@@ -35,7 +35,8 @@
  *   - add-former-code: appended under `former-reference-code`, the text
  *     kept; done and same; its refusals;
  *   - delete-description: deleted as the editor deletes, journaled with
- *     every value held; done only on this file's delete row; its
+ *     every value held, each link to a related description journaled
+ *     against it and gone with it, not moved to the survivor; done only on this file's delete row; its
  *     refusals; a survivor whose former code is added by the same file;
  *   - the columns of one operation on another's row;
  *   - an `update-field` row on the digital flag of a record the file
@@ -43,9 +44,11 @@
  *
  * Every value here is a test value.
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 import { describe, it, expect } from "vitest";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { parseDescriptionChangeFile } from "../../scripts/lib/descriptions-cli/change-file";
 import {
@@ -57,6 +60,9 @@ import {
 import { resolveManifestInputs } from "../../app/lib/pipeline/manifest-inputs";
 import { descriptionsDdl } from "./descriptions-cli-schema";
 import { d1Read } from "./d1-limits";
+import { commentsDdl } from "./task-tables";
+
+const migration = (name: string) => readFileSync(fileURLToPath(new URL(`../../drizzle/${name}`, import.meta.url)), "utf8");
 
 const D1_LIMITS = { limits: { exprDepth: 100 } } as unknown as ConstructorParameters<typeof DatabaseSync>[1];
 
@@ -85,16 +91,24 @@ ${descriptionsDdl()}
 CREATE TABLE drafts (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, record_id TEXT NOT NULL, record_type TEXT NOT NULL, user_id TEXT NOT NULL,
   snapshot TEXT NOT NULL, updated_at INTEGER NOT NULL);
 CREATE TABLE changelog (id TEXT PRIMARY KEY, record_id TEXT NOT NULL, record_type TEXT NOT NULL, user_id TEXT NOT NULL, note TEXT,
-  diff TEXT NOT NULL, run_id TEXT, kind TEXT NOT NULL DEFAULT 'update', created_at INTEGER NOT NULL, acted_as TEXT, decision_id TEXT, task_id TEXT, reviewed_by TEXT);
+  diff TEXT NOT NULL, run_id TEXT, kind TEXT NOT NULL DEFAULT 'update', created_at INTEGER NOT NULL, acted_as TEXT, decision_id TEXT, task_id TEXT, reviewed_by TEXT, cited_task_id TEXT);
 CREATE TABLE description_entities (id TEXT PRIMARY KEY, description_id TEXT NOT NULL REFERENCES descriptions(id) ON DELETE CASCADE, entity_id TEXT,
   role TEXT NOT NULL DEFAULT 'creator', role_note TEXT, role_raw TEXT, sequence INTEGER NOT NULL DEFAULT 0, honorific TEXT, name_as_recorded TEXT,
   created_at INTEGER NOT NULL DEFAULT 0, related_to TEXT, relation_certainty TEXT, attributes TEXT NOT NULL DEFAULT '{}', attribution_certainty TEXT CHECK (attribution_certainty IS NULL OR attribution_certainty IN ('probable','possible')));
 CREATE TABLE description_places (id TEXT PRIMARY KEY, description_id TEXT NOT NULL REFERENCES descriptions(id) ON DELETE CASCADE, place_id TEXT,
   role TEXT NOT NULL DEFAULT 'mentioned', role_note TEXT, role_raw TEXT, created_at INTEGER NOT NULL DEFAULT 0, attribution_certainty TEXT CHECK (attribution_certainty IS NULL OR attribution_certainty IN ('probable','possible')));
+CREATE TABLE description_links (id TEXT PRIMARY KEY NOT NULL, tenant_id TEXT NOT NULL, description_a_id TEXT NOT NULL REFERENCES descriptions(id) ON DELETE CASCADE,
+  description_b_id TEXT NOT NULL REFERENCES descriptions(id) ON DELETE CASCADE, created_by TEXT, created_at INTEGER NOT NULL, CHECK (description_a_id < description_b_id));
+CREATE UNIQUE INDEX description_links_pair_idx ON description_links(description_a_id, description_b_id);
 CREATE TABLE pipeline_volumes (id TEXT PRIMARY KEY, description_id TEXT REFERENCES descriptions(id) ON DELETE RESTRICT,
   recipe_scope_description_id TEXT REFERENCES descriptions(id) ON DELETE RESTRICT);
 CREATE TABLE pipeline_recipe_declarations (id TEXT PRIMARY KEY, scope_description_id TEXT REFERENCES descriptions(id) ON DELETE RESTRICT);
+CREATE TABLE tasks (id TEXT PRIMARY KEY, tenant_id TEXT, state TEXT, volume_description_id TEXT REFERENCES descriptions(id) ON DELETE RESTRICT);
+CREATE TABLE task_records (task_id TEXT, record_type TEXT, record_id TEXT, access TEXT, description_id TEXT);
+CREATE TABLE query_tasks (task_id TEXT PRIMARY KEY);
+${commentsDdl(["descriptions"])}
 CREATE TABLE volumes (id TEXT PRIMARY KEY, description_id TEXT REFERENCES descriptions(id) ON DELETE RESTRICT);
+CREATE TABLE preservation_objects (id TEXT PRIMARY KEY, description_id TEXT REFERENCES descriptions(id) ON DELETE SET NULL);
 CREATE TABLE entries (id TEXT PRIMARY KEY, promoted_description_id TEXT REFERENCES descriptions(id));
 CREATE VIRTUAL TABLE descriptions_fts USING fts5(reference_code, title, scope_content, notes, legacy_ids, tokenize='unicode61');
 CREATE TRIGGER descriptions_fts_ai AFTER INSERT ON descriptions BEGIN
@@ -115,6 +129,8 @@ END;
 // The tree: a fonds, legajo 023 (published, with its manifest) and its items
 // ---------------------------------------------------------------------------
 
+const comment = (id: string, descriptionId: string) =>
+  `INSERT INTO comments (id, tenant_id, description_id, author_label, text, created_at, updated_at) VALUES ('${id}', '${TENANT}', '${descriptionId}', 'Test', 'A comment', 1, 1);`;
 const uuid = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
 interface Seed { [column: string]: string | number | null }
 const urlOf = (code: string) => `${BASE}/iiif/${code}/manifest.json`;
@@ -677,11 +693,35 @@ describe("add-former-code", () => {
 // ---------------------------------------------------------------------------
 
 describe("delete-description", () => {
+  it("counts only the tenant's own related-description links of the record to delete", async () => {
+    const db = database([F, L, item(1, { legacy_ids: `[{"provider":"former-reference-code","id":"${D2.reference_code}"}]` }), D2, D3]);
+    const pair = (id: string, tenant: string, x: string, y: string) => {
+      const [a, b] = [x, y].sort();
+      return `INSERT INTO description_links (id, tenant_id, description_a_id, description_b_id, created_at) VALUES ('${id}', '${tenant}', '${a}', '${b}', 1);`;
+    };
+    // Another tenant's links on each side of the record: D2 as the a side
+    // of one and the b side of the other.
+    db.exec(
+      pair("dl-own", TENANT, String(D2.id), String(D1.id)) +
+        pair("dl-other-a", "t-other", String(D2.id), String(D3.id)) +
+        pair("dl-other-b", "t-other", String(L.id), String(D2.id))
+    );
+    const { report } = await run(db, storeWith(), [remove(String(D2.reference_code), String(D1.reference_code))]);
+    expect(reasons(report)).toBe("");
+    expect(report.deletes.map((d) => d.links.descriptions)).toEqual([1]);
+  });
+
   it("joins one record into another: images from both, the extent, the former code, then the delete, as one file", async () => {
     // The former code holder of d002 elsewhere follows the delete, as the editor's delete moves it.
     const holder = item(4, { legacy_ids: `[{"provider":"former-reference-code","id":"${D2.reference_code}"}]` });
     const db = database([F, L, D1, D2, D3, holder]);
     db.exec(`INSERT INTO description_entities (id, description_id, entity_id) VALUES ('de-1', '${D2.id}', 'e-1'); INSERT INTO description_places (id, description_id, place_id) VALUES ('dp-1', '${D2.id}', 'p-1');`);
+    // Related descriptions: D2 on both sides of a pair, the links not moved to the survivor.
+    const pair = (id: string, x: string, y: string) => {
+      const [a, b] = [x, y].sort();
+      return `INSERT INTO description_links (id, tenant_id, description_a_id, description_b_id, created_at) VALUES ('${id}', '${TENANT}', '${a}', '${b}', 1);`;
+    };
+    db.exec(pair("dl-1", String(D2.id), String(D1.id)) + pair("dl-2", String(D2.id), String(D3.id)) + pair("dl-3", String(D1.id), String(D3.id)));
     const store = storeWith(legajo());
     const code = String(D1.reference_code);
     const rows = [
@@ -695,11 +735,13 @@ describe("delete-description", () => {
     expect(reasons(report)).toBe("");
     expect(report.problems).toEqual([]);
     expect(report.outcome).toBe("verified");
-    expect(report.deletes).toEqual([{ line: 5, code: D2.reference_code, id: D2.id, mergedInto: code, links: { entities: 1, places: 1 } }]);
+    expect(report.deletes).toEqual([{ line: 5, code: D2.reference_code, id: D2.id, mergedInto: code, links: { entities: 1, places: 1, descriptions: 2 } }]);
 
     expect(byCode(db, String(D2.reference_code))).toBeUndefined();
     expect(count(db, "SELECT count(*) AS n FROM description_entities")).toBe(0);
     expect(count(db, "SELECT count(*) AS n FROM description_places")).toBe(0);
+    expect(all(db, "SELECT id FROM description_links").map((r) => r.id)).toEqual(["dl-3"]);
+    expect(count(db, `SELECT count(*) AS n FROM changelog WHERE kind = 'unlink' AND record_id = '${D2.id}' AND json_extract(diff, '$.descriptionAId') IS NOT NULL`)).toBe(2);
     const parent = byCode(db, String(L.reference_code));
     expect(parent).toMatchObject({ child_count: 3 });
     expect(parent.updated_at).toBeGreaterThan(OLD);
@@ -725,18 +767,45 @@ describe("delete-description", () => {
     expect(snapshot(db)).toBe(before);
   });
 
-  it("delete-description writes an unlink row for each link of the record, before its delete", async () => {
+  it("delete-description deletes the volume of closed tasks, which keep the rest", async () => {
+    const db = database([F, L, item(1, { legacy_ids: `[{"provider":"former-reference-code","id":"${D2.reference_code}"}]` }), D2, D3, D4]);
+    // The table and its rules, from the files that made them.
+    const envelope = migration("0140_task_envelope.sql").split("--> statement-breakpoint").filter((s) => /^CREATE (TABLE tasks |TRIGGER tasks_)/m.test(s));
+    expect(envelope).toHaveLength(4);
+    db.exec(`DROP TABLE tasks; CREATE TABLE projects (id TEXT PRIMARY KEY); INSERT INTO projects VALUES ('pr-1'); ${envelope.join("\n")}\n${migration("0166_closed_tasks_release_volume.sql")}`);
+    const user = String(all(db, "SELECT id FROM users LIMIT 1")[0].id);
+    db.exec(
+      "INSERT INTO tasks (id, tenant_id, project_id, kind, subject_type, subject_id, volume_description_id, origin_kind, origin_user_id, assignee_id, assigned_by, assigned_at, review_required, state, write_id, created_at, updated_at, closed_at) VALUES " +
+        `('t-1', '${TENANT}', 'pr-1', 'records.reading', 'description', '${D2.id}', '${D2.id}', 'person', '${user}', '${user}', '${user}', 1, 0, 'done', 'w-1', 1, 2, 2), ` +
+        `('t-2', '${TENANT}', 'pr-1', 'records.reading', 'description', '${D2.id}', '${D2.id}', 'person', '${user}', NULL, NULL, NULL, NULL, 'withdrawn', 'w-2', 1, 2, 2);`,
+    );
+    const before = all(db, "SELECT * FROM tasks ORDER BY id");
+    const { report } = await run(db, storeWith(), [remove(String(D2.reference_code), String(D1.reference_code))], { apply: true });
+    expect(reasons(report)).toBe("");
+    expect(report.outcome).toBe("verified");
+    expect(count(db, `SELECT count(*) AS n FROM descriptions WHERE id = '${D2.id}'`)).toBe(0);
+    expect(all(db, "SELECT * FROM tasks ORDER BY id")).toEqual(before.map((t) => ({ ...t, volume_description_id: null })));
+  });
+
+  it("delete-description writes an unlink row for each link of the record, before its delete, and clears it from its tasks", async () => {
     const db = database([F, L, item(1, { legacy_ids: `[{"provider":"former-reference-code","id":"${D2.reference_code}"}]` }), D2, D3, D4]);
     db.exec(
       `INSERT INTO description_entities (id, description_id, entity_id, role, sequence, attributes, created_at) ` +
         `VALUES ('de-1', '${D2.id}', 'e-1', 'witness', 2, '{"office":"Alcalde"}', 5); ` +
-        `INSERT INTO description_places (id, description_id, place_id, role, created_at) VALUES ('dp-1', '${D2.id}', 'p-1', 'venue', 6);`,
+        `INSERT INTO description_places (id, description_id, place_id, role, created_at) VALUES ('dp-1', '${D2.id}', 'p-1', 'venue', 6); ` +
+        `INSERT INTO description_links (id, tenant_id, description_a_id, description_b_id, created_by, created_at) ` +
+        `VALUES ('dl-1', '${TENANT}', '${[String(D2.id), String(D3.id)].sort()[0]}', '${[String(D2.id), String(D3.id)].sort()[1]}', NULL, 7); ` +
+        `INSERT INTO tasks VALUES ('t-1', '${TENANT}', 'done', '${D2.id}'), ('t-2', '${TENANT}', 'done', '${D3.id}');`,
     );
     const { report } = await run(db, storeWith(), [remove(String(D2.reference_code), String(D1.reference_code))], { apply: true });
     expect(reasons(report)).toBe("");
     expect(report.outcome).toBe("verified");
+    expect(all(db, "SELECT id, volume_description_id AS v FROM tasks ORDER BY id")).toEqual([{ id: "t-1", v: null }, { id: "t-2", v: D3.id }]);
     const rows = all(db, `SELECT * FROM changelog WHERE record_id = '${D2.id}' ORDER BY rowid`);
-    expect(rows.map((r) => r.kind)).toEqual(["unlink", "unlink", "delete"]);
+    expect(rows.map((r) => r.kind)).toEqual(["unlink", "unlink", "unlink", "delete"]);
+    const [a, b] = [String(D2.id), String(D3.id)].sort();
+    expect(JSON.parse(rows[2].diff)).toEqual({ id: "dl-1", tenantId: TENANT, descriptionAId: a, descriptionBId: b, createdBy: null, createdAt: 7 });
+    rows.splice(2, 1);
     expect(JSON.parse(rows[0].diff)).toEqual({
       id: "de-1", descriptionId: D2.id, entityId: "e-1", role: "witness", roleNote: null, roleRaw: null, sequence: 2, honorific: null,
       nameAsRecorded: null, createdAt: 5, relatedTo: null, relationCertainty: null, attributes: '{"office":"Alcalde"}',
@@ -748,7 +817,8 @@ describe("delete-description", () => {
     // Run again: the record is gone, so no link is read and no row is written.
     const again = await run(db, storeWith(), [remove(String(D2.reference_code), String(D1.reference_code))], { apply: true });
     expect(again.report.outcome).toBe("nothing to write");
-    expect(count(db, `SELECT count(*) AS n FROM changelog WHERE record_id = '${D2.id}'`)).toBe(3);
+    expect(count(db, `SELECT count(*) AS n FROM changelog WHERE record_id = '${D2.id}'`)).toBe(4);
+    expect(count(db, "SELECT count(*) AS n FROM description_links")).toBe(0);
   });
 
   it("deletes when the survivor already records the code, and refuses a code no description holds without this file's delete row", async () => {
@@ -790,6 +860,29 @@ describe("delete-description", () => {
       await refusedDelete([remove(String(D2.reference_code), into)],
         new RegExp(`${D2.reference_code} is a volume in cataloguing: remove the volume from its projects before deleting the description`),
         [F, L, recorded(String(D2.reference_code)), D2, D3, D4], (db) => db.exec(`INSERT INTO volumes VALUES ('vol-1', '${D2.id}')`));
+    });
+    it("a record with an open comment thread", async () => {
+      await refusedDelete([remove(String(D2.reference_code), into)],
+        new RegExp(`${D2.reference_code} has an open comment thread: resolve it before deleting the description`),
+        [F, L, recorded(String(D2.reference_code)), D2, D3, D4], (db) => db.exec(comment("c-1", String(D2.id))));
+    });
+    it("a record with an open query, or whose link to a person has one", async () => {
+      const query = (type: string, id: string) =>
+        `INSERT INTO tasks (id, tenant_id, state) VALUES ('t-q', '${TENANT}', 'in_review'); INSERT INTO query_tasks VALUES ('t-q'); INSERT INTO task_records (task_id, record_type, record_id, access) VALUES ('t-q', '${type}', '${id}', 'work');`;
+      const seeds = [F, L, recorded(String(D2.reference_code)), D2, D3, D4];
+      const why = new RegExp(`${D2.reference_code} has an open query: close it before deleting the description`);
+      await refusedDelete([remove(String(D2.reference_code), into)], why, seeds, (db) => db.exec(query("description", String(D2.id))));
+      await refusedDelete([remove(String(D2.reference_code), into)], why, seeds, (db) =>
+        db.exec(`INSERT INTO description_entities (id, description_id, entity_id) VALUES ('de-q', '${D2.id}', 'e-1'); ${query("entity-link", "de-q")}`));
+    });
+    it("a record with a linked preservation object, at the plan and when one is linked after it", async () => {
+      const seeds = [F, L, recorded(String(D2.reference_code)), D2, D3, D4];
+      const link = `INSERT INTO preservation_objects VALUES ('po-1', '${D2.id}')`;
+      await refusedDelete([remove(String(D2.reference_code), into)], new RegExp(`${D2.reference_code} has a linked preservation object, which would lose its link`), seeds, (db) => db.exec(link));
+      const db = database(seeds);
+      await expect(run(db, storeWith(), [remove(String(D2.reference_code), into)], { apply: true, beforeApply: (x) => x.exec(link) })).rejects.toThrow(/malformed JSON/);
+      expect(all(db, "SELECT description_id FROM preservation_objects")).toEqual([{ description_id: D2.id }]);
+      expect(all(db, `SELECT id FROM descriptions WHERE id = '${D2.id}'`)).toHaveLength(1);
     });
     it("a survivor that does not exist, is the record itself, is deleted in the same file, or is blank", async () => {
       const seeds = [F, L, recorded(String(D2.reference_code)), D2, D3, D4];
@@ -875,6 +968,18 @@ describe("the guards a review asked for", () => {
     })).rejects.toThrow(/malformed JSON|ABORT/);
     later.exec(`DELETE FROM descriptions WHERE id = '${uuid(51)}'`);
     expect(snapshot(later)).toBe(before);
+  });
+
+  it("deletes a record's resolved threads with it, and refuses at apply one with a thread started after the plan", async () => {
+    const recorded = item(1, { legacy_ids: `[{"provider":"former-reference-code","id":"${D2.reference_code}"}]` });
+    const rows = [remove(String(D2.reference_code), String(D1.reference_code))];
+    const later = database([F, L, recorded, D2, D3, D4]);
+    const before = snapshot(later);
+    await expect(run(later, storeWith(), rows, { apply: true, beforeApply: (x) => x.exec(comment("c-late", String(D2.id))) })).rejects.toThrow(/malformed JSON|ABORT/);
+    expect(snapshot(later)).toBe(before);
+    later.exec("UPDATE comments SET resolved_at = 5");
+    expect((await run(later, storeWith(), rows, { apply: true })).report.outcome).toBe("verified");
+    expect(all(later, "SELECT id FROM comments")).toEqual([]);
   });
 
   it("refuses at apply a delete of a record that became a volume in cataloguing after the plan, and the foreign key backs it", async () => {
@@ -1011,4 +1116,4 @@ describe("the guards a second review asked for", () => {
   });
 });
 
-// @version v0.11.0
+// @version v0.12.0

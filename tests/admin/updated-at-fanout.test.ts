@@ -24,7 +24,7 @@
  * Each watched record starts at a version ten seconds ahead of the
  * clock and must end strictly past it. Every value here is a test value.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -55,6 +55,7 @@ import { formerCodeHoldersFollow } from "../../app/lib/export/former-codes.serve
 import { action as repositoryAction } from "../../app/routes/_auth.admin.repositories.$id";
 import { action as termAction } from "../../app/routes/_auth.admin.vocabularies.functions.$id";
 import { action as termsAction } from "../../app/routes/_auth.admin.vocabularies.functions";
+import { asShown } from "../helpers/vocabulary-shown";
 import { action as operatorAction } from "../../app/routes/_operator.tenants.$slug";
 import { action as createDescription } from "../../app/routes/_auth.admin.descriptions.new";
 import { action as descriptionPage } from "../../app/routes/_auth.admin.descriptions.$id";
@@ -84,7 +85,8 @@ async function post(
   fields: Record<string, string>,
   ctx: any = context(admin),
 ) {
-  const body = new URLSearchParams(fields);
+  // The name the list showed, read just now (`asShown`).
+  const body = new URLSearchParams(action === termsAction ? await asShown(env.DB, "function-list", undefined, fields) : fields);
   try {
     return await action({
       request: new Request("http://neogranadina.fisqua.test/admin/x", {
@@ -205,7 +207,7 @@ describe("a function term's canonical name", () => {
 
   it("changed on the term's page moves every entity whose primary function it is", async () => {
     const { linked, unlinked } = await seedTermWithEntity("fan-t1");
-    await post(termAction, { id: "fan-t1" }, { intent: "save", canonical: "Escribano", status: "approved" });
+    await post(termAction, { id: "fan-t1" }, { intent: "save", canonical: "Escribano", status: "approved", asRead: "{\"canonical\": \"Notario\", \"category\": null, \"status\": \"approved\", \"notes\": null}" });
     expect((await db().select().from(schema.vocabularyTerms).where(eq(schema.vocabularyTerms.id, "fan-t1")).get())!.canonical).toBe("Escribano");
     expect(await entityVersion(linked)).toBeGreaterThan(ahead);
     expect(await entityVersion(unlinked)).toBe(ahead);
@@ -213,7 +215,7 @@ describe("a function term's canonical name", () => {
 
   it("kept on the term's page leaves the entities", async () => {
     const { linked } = await seedTermWithEntity("fan-t2");
-    await post(termAction, { id: "fan-t2" }, { intent: "save", canonical: "Notario", status: "approved", notes: "Nota" });
+    await post(termAction, { id: "fan-t2" }, { intent: "save", canonical: "Notario", status: "approved", notes: "Nota", asRead: "{\"canonical\": \"Notario\", \"category\": null, \"status\": \"approved\", \"notes\": null}" });
     expect(await entityVersion(linked)).toBe(ahead);
   });
 
@@ -221,7 +223,7 @@ describe("a function term's canonical name", () => {
     const { linked } = await seedTermWithEntity("fan-t4");
     const raced = racedDb((d) => d.prepare("UPDATE vocabulary_terms SET canonical = 'Alcalde' WHERE id = 'fan-t4'").run());
     const out: any = await post(termAction, { id: "fan-t4" },
-      { intent: "save", canonical: "Escribano", status: "approved" }, withDb(context(admin), raced));
+      { intent: "save", canonical: "Escribano", status: "approved", asRead: "{\"canonical\": \"Notario\", \"category\": null, \"status\": \"approved\", \"notes\": null}" }, withDb(context(admin), raced));
     expect(out).toMatchObject({ error: "conflict" });
     expect((await db().select().from(schema.vocabularyTerms).where(eq(schema.vocabularyTerms.id, "fan-t4")).get())!.canonical).toBe("Alcalde");
     expect(await entityVersion(linked)).toBe(ahead);
@@ -378,4 +380,4 @@ describe("a reference code that starts or stops being live", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.12.0

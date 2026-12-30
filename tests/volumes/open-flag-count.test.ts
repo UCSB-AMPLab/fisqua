@@ -15,7 +15,7 @@
  * is computed by a SQL JOIN, and a missing project-scope predicate
  * would silently surface every other tenant's open work.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -121,14 +121,14 @@ describe("getProjectVolumes openQcFlagCount", () => {
       volumeId: v1.id,
       pageId: v1page,
       reportedBy: reporterId,
-      problemType: "damaged",
+      problem: "damaged",
       description: "torn",
     });
     await createQcFlag(db, {
       volumeId: v1.id,
       pageId: v1page,
       reportedBy: reporterId,
-      problemType: "blank",
+      problem: "blank",
       description: "unexpected blank",
     });
 
@@ -137,14 +137,14 @@ describe("getProjectVolumes openQcFlagCount", () => {
       volumeId: v2.id,
       pageId: v2page,
       reportedBy: reporterId,
-      problemType: "missing",
+      problem: "missing",
       description: "page 7 absent",
     });
     const { id: resolvedFlagId } = await createQcFlag(db, {
       volumeId: v2.id,
       pageId: v2page,
       reportedBy: reporterId,
-      problemType: "repeated",
+      problem: "repeated",
       description: "duplicate of p3",
     });
     await resolveQcFlag(
@@ -157,7 +157,7 @@ describe("getProjectVolumes openQcFlagCount", () => {
     );
 
     // V3: no flags at all
-    const volumes = await getProjectVolumes(db, projectId);
+    const volumes = await getProjectVolumes(db, projectId, DEFAULT_TEST_TENANT_ID);
     const byId = new Map(volumes.map((v) => [v.id, v]));
 
     expect(byId.get(v1.id)?.openQcFlagCount).toBe(2);
@@ -174,18 +174,18 @@ describe("getProjectVolumes openQcFlagCount", () => {
       volumeId: v.id,
       pageId: page,
       reportedBy: reporterId,
-      problemType: "damaged",
+      problem: "damaged",
       description: "torn",
     });
     await createQcFlag(db, {
       volumeId: v.id,
       pageId: page,
       reportedBy: reporterId,
-      problemType: "out_of_order",
+      problem: "out_of_order",
       description: "page 3 between 5 and 6",
     });
 
-    let volumes = await getProjectVolumes(db, projectId);
+    let volumes = await getProjectVolumes(db, projectId, DEFAULT_TEST_TENANT_ID);
     expect(volumes[0].openQcFlagCount).toBe(2);
 
     await resolveQcFlag(
@@ -197,7 +197,7 @@ describe("getProjectVolumes openQcFlagCount", () => {
       null
     );
 
-    volumes = await getProjectVolumes(db, projectId);
+    volumes = await getProjectVolumes(db, projectId, DEFAULT_TEST_TENANT_ID);
     expect(volumes[0].openQcFlagCount).toBe(1);
   });
 
@@ -218,7 +218,7 @@ describe("getProjectVolumes openQcFlagCount", () => {
         volumeId: otherV.id,
         pageId: otherPage,
         reportedBy: reporterId,
-        problemType: "damaged",
+        problem: "damaged",
         description: `other project flag ${i}`,
       });
     }
@@ -228,20 +228,20 @@ describe("getProjectVolumes openQcFlagCount", () => {
       volumeId: v.id,
       pageId: vPage,
       reportedBy: reporterId,
-      problemType: "damaged",
+      problem: "damaged",
       description: "my project flag",
     });
 
-    const volumes = await getProjectVolumes(db, projectId);
+    const volumes = await getProjectVolumes(db, projectId, DEFAULT_TEST_TENANT_ID);
     expect(volumes).toHaveLength(1);
     expect(volumes[0].id).toBe(v.id);
     expect(volumes[0].openQcFlagCount).toBe(1);
 
-    const otherVolumes = await getProjectVolumes(db, otherProjectId);
+    const otherVolumes = await getProjectVolumes(db, otherProjectId, DEFAULT_TEST_TENANT_ID);
     expect(otherVolumes).toHaveLength(1);
     expect(otherVolumes[0].id).toBe(otherV.id);
     expect(otherVolumes[0].openQcFlagCount).toBe(3);
   });
 });
 
-// @version v0.10.0
+// @version v0.12.0

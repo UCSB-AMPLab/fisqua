@@ -3,8 +3,7 @@
  *
  * This module deals with the shape of a cataloguing query: what its
  * filer gives (the payload) and what its ruler decides (the ruling
- * payload), for the three kinds of query the decisions queue holds
- * besides authority proposals and duplicate pairs. It is pure: no D1,
+ * payload), for the three kinds of query. It is pure: no D1,
  * no clock, no request. The app's ruling forms, the command line that
  * files queries and the change files that cite rulings all read the
  * same definitions from here.
@@ -73,7 +72,7 @@
  * from the query's targets with their codes, or, for `keep`, not all of
  * them.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 
 import { z } from "zod";
@@ -479,4 +478,4 @@ export function nameFormTargets(payload: Pick<QueryPayload, "targets">, ruling: 
   return payload.targets.filter((t) => wanted.has(targetKey(t)));
 }
 
-// @version v0.10.0
+// @version v0.12.0

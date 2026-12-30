@@ -19,9 +19,10 @@
  * that an earlier merge's function rows were moved to the survivor
  * afterwards (`scripts/commands/carry-merged-functions.ts`); it is not
  * the merge, and neither the band nor the history reads it
- * (`notFunctionCarry`).
+ * (`notFunctionCarry`). `getOperationHistory` gives a record's
+ * operations for its history page, a page at a time.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
 import type { DrizzleD1Database } from "drizzle-orm/d1";
@@ -137,22 +138,19 @@ export interface OperationHistoryRow {
   movedLinks: number | null;
   droppedLinks: number | null;
   leftBehind: number | null;
+  /** The task the operation carried out, when the detail names one. */
+  taskId: string | null;
 }
 
-/** Rows the history page renders; older operations stay in the ledger. */
-export const OPERATION_HISTORY_LIMIT = 100;
-
 /**
- * The latest ledger operations touching a record — as source OR
- * target — newest first, capped at `OPERATION_HISTORY_LIMIT`, with the
- * actor's name resolved and the `detail` JSON unpacked into the fields
- * the history page renders (reason, link counts). `total` carries the
- * uncapped count so the page can say "showing latest 100 of {n}"
- * (production backfill volume: a record can carry one resolve row plus
- * dozens of separate rows). Federation-scoped; the read-only history
- * route builds its direction-aware human titles from `operation` +
- * `direction` + the counterpart's name. Function-carry rows are not
- * operations on the record and are left out of the rows and the total.
+ * The ledger operations touching a record, as source OR target, newest
+ * first and by id within one moment, at most `limit` of them and only
+ * those before the cursor when one is given, with the actor's name
+ * resolved and the `detail` JSON unpacked into the fields the history
+ * page renders (reason, link counts). Federation-scoped; the page builds
+ * its direction-aware titles from `operation` + `direction` + the
+ * counterpart's name. Function-carry rows are not operations on the
+ * record and are left out.
  */
 export async function getOperationHistory(
   db: DrizzleD1Database<any>,
@@ -160,27 +158,14 @@ export async function getOperationHistory(
     federationId: string;
     recordType: "entity" | "place";
     recordId: string;
+    before?: { at: number; id: string } | null;
+    limit: number;
   },
-): Promise<{ rows: OperationHistoryRow[]; total: number }> {
+): Promise<OperationHistoryRow[]> {
   const { and, eq, or, desc, sql } = await import("drizzle-orm");
   const { authorityOperations, users } = await import("../db/schema");
   const { notFunctionCarry } = await import("./authority-operations.server");
-
-  const scope = and(
-    notFunctionCarry(authorityOperations.detail),
-    eq(authorityOperations.federationId, args.federationId),
-    eq(authorityOperations.recordType, args.recordType),
-    or(
-      eq(authorityOperations.sourceId, args.recordId),
-      eq(authorityOperations.targetId, args.recordId),
-    ),
-  );
-
-  const [{ count: total }] = await db
-    .select({ count: sql<number>`count(*)` })
-    .from(authorityOperations)
-    .where(scope)
-    .all();
+  const { before } = args;
 
   const rows = await db
     .select({
@@ -194,12 +179,27 @@ export async function getOperationHistory(
     })
     .from(authorityOperations)
     .leftJoin(users, eq(users.id, authorityOperations.userId))
-    .where(scope)
-    .orderBy(desc(authorityOperations.createdAt))
-    .limit(OPERATION_HISTORY_LIMIT)
+    .where(
+      and(
+        notFunctionCarry(authorityOperations.detail),
+        // Kept from the indexes (`+`), so that the record's own are used whether or not
+        // statistics were ever collected, and never the whole federation's ledger.
+        sql`+${authorityOperations.federationId} = ${args.federationId}`,
+        eq(authorityOperations.recordType, args.recordType),
+        or(
+          eq(authorityOperations.sourceId, args.recordId),
+          eq(authorityOperations.targetId, args.recordId),
+        ),
+        before
+          ? sql`(${authorityOperations.createdAt} < ${before.at} OR (${authorityOperations.createdAt} = ${before.at} AND ${authorityOperations.id} < ${before.id}))`
+          : undefined,
+      ),
+    )
+    .orderBy(desc(authorityOperations.createdAt), desc(authorityOperations.id))
+    .limit(args.limit)
     .all();
 
-  const mapped = rows.map((r) => {
+  return rows.map((r) => {
     let detail: Record<string, unknown> = {};
     try {
       detail = r.detail ? JSON.parse(r.detail) : {};
@@ -225,9 +225,9 @@ export async function getOperationHistory(
         : null,
       leftBehind:
         typeof detail.leftBehind === "number" ? detail.leftBehind : null,
+      taskId: typeof detail.taskId === "string" ? detail.taskId : null,
     };
   });
-  return { rows: mapped, total };
 }
 
-/* @version v0.9.0 */
+/* @version v0.12.0 */

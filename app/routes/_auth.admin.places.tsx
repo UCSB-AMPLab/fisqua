@@ -55,7 +55,12 @@
  * ownership arm (shared records, or this tenant's own), spelt out at
  * each query site. Nothing changes while every record is shared.
  *
- * @version v0.9.0
+ * The JSON search (`_search=true`) also answers whoever works in the
+ * records area (the catalogue editor's users), so the description
+ * editor's picker can offer a record proposal when nothing matches; the rest of the page is the
+ * authorities area's.
+ *
+ * @version v0.12.0
  */
 
 import { useState, useEffect, useRef } from "react";
@@ -143,12 +148,35 @@ export async function loader({ request, context }: Route.LoaderArgs) {
   const { and, eq, like, or, gt, asc, isNull, sql } = await import(
     "drizzle-orm"
   );
-  const { places, descriptionPlaces, descriptions } = await import("~/db/schema");
+  const { places, descriptionPlaces, descriptions, entryPlaces } = await import("~/db/schema");
 
   const user = context.get(userContext);
-  requireAreaWork(user, "authorities");
   const tenant = context.get(tenantContext);
   requireCapability(tenant, "authorities");
+  // The picker's search also answers whoever works in the records
+  // area, who opens the description editor, so the editor can offer
+  // "Propose a new record…" when nothing matches, and, for a search
+  // naming an entry (`entryId`), whoever may edit that entry's links in
+  // the project description editor; everything else here is the
+  // authorities area's.
+  const { canWorkInArea } = await import("~/lib/user-access.server");
+  const searchParams = new URL(request.url).searchParams;
+  const searchOnly = searchParams.get("_search") === "true";
+  let searchAllowed = searchOnly && canWorkInArea(user, "records");
+  const searchEntryId = searchParams.get("entryId");
+  if (!searchAllowed && searchOnly && searchEntryId) {
+    const { canEditEntryLinks } = await import("~/lib/entry-links.server");
+    searchAllowed = await canEditEntryLinks(context as any, searchEntryId);
+  }
+  // A search naming a task (`taskId`) also answers whoever may answer that heading of a subject index, or change its
+  // answer and approve it. They search as the picker does: two characters or more, taken as they are written.
+  let byTask = false;
+  const searchTaskId = searchParams.get("taskId");
+  if (!searchAllowed && searchOnly && searchTaskId) {
+    const { answersHeadingTask } = await import("~/lib/tasks/heading-page.server");
+    searchAllowed = byTask = await answersHeadingTask(context as any, searchTaskId);
+  }
+  if (!searchAllowed) requireAreaWork(user, "authorities");
 
   const env = context.cloudflare.env;
   const db = drizzle(env.DB);
@@ -160,10 +188,13 @@ export async function loader({ request, context }: Route.LoaderArgs) {
   if (sp.get("_search") === "true") {
     const searchQ = sp.get("q")?.trim() || "";
     const excludeId = sp.get("exclude") || "";
+    if (byTask && searchQ.length < 2) return Response.json([]);
     const likePattern = `%${searchQ}%`;
     const conditions = [
       authorityScope(places, tenant.federationId, tenant.id),
-      like(places.label, likePattern),
+      byTask
+        ? sql`${places.label} LIKE ${`%${searchQ.replace(/[\\%_]/g, (c) => `\\${c}`)}%`} ESCAPE '\\'`
+        : like(places.label, likePattern),
     ];
     if (excludeId) {
       conditions.push(sql`${places.id} != ${excludeId}`);
@@ -346,8 +377,9 @@ export async function loader({ request, context }: Route.LoaderArgs) {
   }
 
   // Link counts for the federation's places, over this tenant's
-  // descriptions, in one grouped query (no per-row N+1). Reused for both
-  // the list rows and the map points.
+  // descriptions and its entries, in one grouped query each (no per-row
+  // N+1). An entry's link counts too, since it keeps the place from being
+  // deleted. Reused for both the list rows and the map points.
   const countRows = await db
     .select({
       placeId: descriptionPlaces.placeId,
@@ -364,7 +396,14 @@ export async function loader({ request, context }: Route.LoaderArgs) {
     )
     .groupBy(descriptionPlaces.placeId)
     .all();
+  const entryCountRows = await db
+    .select({ placeId: entryPlaces.placeId, count: sql<number>`count(*)` })
+    .from(entryPlaces)
+    .where(eq(entryPlaces.tenantId, tenant.id))
+    .groupBy(entryPlaces.placeId)
+    .all();
   const countMap = new Map(countRows.map((r) => [r.placeId, r.count]));
+  for (const r of entryCountRows) countMap.set(r.placeId, (countMap.get(r.placeId) ?? 0) + r.count);
 
   // One keyset page (label, id) of the filtered list. When the
   // missing-coordinates chip is on, the list becomes the geocoding
@@ -1476,4 +1515,4 @@ export default function AdminPlacesPage({
   );
 }
 
-// @version v0.9.0
+// @version v0.12.0

@@ -35,9 +35,10 @@
  * entirely — no greyed-out, no "coming soon", no tooltip — matching
  * the platform's immutable-capability posture.
  *
- * The first, unlabelled section carries Home, Handlists and global
- * search, all of which sit above the module sections because they
- * read across all of them, and none of which carries a gate here.
+ * The first, unlabelled section carries Home, My work (on a workspace
+ * with the work system, for everyone the Collaborative cataloguing
+ * section shows to), Handlists and global search, all of which sit
+ * above the module sections because they read across all of them.
  * Search is member-level (ruled 2026-08-16) with the authorities area
  * gate kept only on its authority reach, inside the surface; a handlist
  * belongs to a person rather than to a module, and the area gate that
@@ -55,9 +56,14 @@
  * renders in the browser. Items that are administration keep their own
  * gate inside a section: Publish, in Import and export, needs a super
  * admin.
- * Pending decisions belongs to Authorities; someone who can open only
- * its vocabulary tab (the records area, without the authority tabs)
- * finds it in Records management instead, leading to that tab.
+ * Duplicates and Vocabulary, the review of proposed terms, belong to
+ * Authorities. Vocabulary needs the records area and the vocabulary hub;
+ * someone who may open it but has no Authorities section finds it in
+ * Records management.
+ *
+ * A volunteer with nothing else (`isVolunteerOnly`) gets one section
+ * holding My work, and none with the workspace's volunteers switch off;
+ * My settings stays below.
  *
  * A Reader with no other role (`user.access === "reader"`) gets one
  * section holding Records (`/records`) and nothing else; a member with
@@ -67,14 +73,18 @@
  *
  * The capability gate map is:
  *
- *   - `workSystemEnabled` → entire `Collaborative Cataloguing`
- *     section (My projects, All projects, Team, Promote)
- *   - `vocabularyHubEnabled` → `/admin/vocabularies`
+ *   - `workSystemEnabled` → My work in the first section, and the
+ *     entire `Collaborative Cataloguing` section (Work board, Volume
+ *     board, To review, Open threads (for whoever works in records or
+ *     authorities, whose pages the threads are on), My projects,
+ *     All projects, Team, Create descriptions)
+ *   - `vocabularyHubEnabled` → `/admin/vocabularies`, and Vocabulary
+ *     (`/admin/decisions/vocabulary`)
  *   - `publishPipelineEnabled` → `/admin/publish`, the last item of
  *     the `Import and export` group, after Exports, for a super admin
  *   - `multiRepositoryEnabled` → `/admin/repositories`
  *   - `authoritiesEnabled` → the entire `Authorities` section
- *     (`/admin/entities`, `/admin/places`, and `/admin/decisions`),
+ *     (`/admin/entities`, `/admin/places`, Duplicates and Vocabulary),
  *     its own grouped section as of the 2026-07-10 module-section
  *     ruling
  *   - `digitizationEnabled` → the `Digitization` section (Volumes,
@@ -113,7 +123,7 @@
  * the stateless rail; `readFoldedSections`, `writeFoldedSections` and
  * `sectionHoldsPath` are exported for testing.
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 
 import { useEffect, useState } from "react";
@@ -132,6 +142,7 @@ import {
   Import,
   Download,
   ArrowUpFromLine,
+  BookCheck,
   BookOpen,
   ClipboardCheck,
   Repeat,
@@ -147,9 +158,17 @@ import {
   ChevronLeft,
   ChevronRight,
   Archive,
+  ListTodo,
+  SquareKanban,
+  Table2,
+  Inbox,
+  MessagesSquare,
+  SlidersHorizontal,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { PartnerLogos, VersionLink } from "./footer";
+import type { Standing } from "../../lib/validation/enums";
+import { isVolunteerOnly } from "../../lib/volunteer";
 
 export interface NavItem {
   path: string;
@@ -171,7 +190,8 @@ export interface SidebarUser {
   isCollabAdmin: boolean;
   isArchiveUser: boolean;
   isUserManager: boolean;
-  isCataloguer: boolean;
+  /** The standing in this workspace; null for none. */
+  standing: Standing | null;
   isRecordsAdmin: boolean;
   isAuthoritiesAdmin: boolean;
   isImportsAdmin: boolean;
@@ -199,6 +219,67 @@ export interface SidebarUser {
    * member with no access sees no sections. Omitted means staff.
    */
   access?: "staff" | "reader" | "none";
+  /** Flags and facts `isVolunteerOnly` reads beyond those above. */
+  isDigitizationAdmin?: boolean;
+  hasFederationMembership?: boolean;
+  isPlatformAdmin?: boolean;
+  /** Reaches this workspace through a federation grant. */
+  hasGrant?: boolean;
+}
+
+/**
+ * The sidebar's user, built from the layout loader's data the same way
+ * for both of the layout's sidebars: every flag, and the facts the
+ * volunteer rule reads (`isVolunteerOnly`), which the confinement
+ * middleware reads alike.
+ */
+export function sidebarUserFrom(data: {
+  user: {
+    isAdmin: boolean;
+    isSuperAdmin: boolean;
+    isCollabAdmin: boolean;
+    isArchiveUser: boolean;
+    isUserManager: boolean;
+    standing: Standing | null;
+    isRecordsAdmin: boolean;
+    isAuthoritiesAdmin: boolean;
+    isImportsAdmin: boolean;
+    isDigitizationAdmin: boolean;
+    worksInEveryArea?: boolean;
+  };
+  hasAnyProjectMembership: boolean;
+  access: "staff" | "reader" | "none";
+  capture: { worker: boolean; reviewer: boolean };
+  preservation: boolean;
+  volunteerFacts: { hasFederationMembership: boolean; isPlatformAdmin: boolean };
+  hasGrant: boolean;
+}): SidebarUser {
+  return {
+    isAdmin: data.user.isAdmin,
+    isSuperAdmin: data.user.isSuperAdmin,
+    isCollabAdmin: data.user.isCollabAdmin,
+    isArchiveUser: data.user.isArchiveUser,
+    isUserManager: data.user.isUserManager,
+    standing: data.user.standing,
+    isRecordsAdmin: data.user.isRecordsAdmin,
+    isAuthoritiesAdmin: data.user.isAuthoritiesAdmin,
+    isImportsAdmin: data.user.isImportsAdmin,
+    isDigitizationAdmin: data.user.isDigitizationAdmin,
+    worksInEveryArea: data.user.worksInEveryArea,
+    hasAnyProjectMembership: data.hasAnyProjectMembership,
+    access: data.access,
+    isCaptureWorker: data.capture.worker,
+    isCaptureReviewer: data.capture.reviewer,
+    canOpenPreservation: data.preservation,
+    hasFederationMembership: data.volunteerFacts.hasFederationMembership,
+    isPlatformAdmin: data.volunteerFacts.isPlatformAdmin,
+    hasGrant: data.hasGrant,
+  };
+}
+
+/** The volunteer rule as the sidebar applies it: a grant is never a volunteer. */
+export function sidebarIsVolunteerOnly(user: SidebarUser): boolean {
+  return !user.hasGrant && isVolunteerOnly(user);
 }
 
 /**
@@ -216,6 +297,8 @@ export interface SidebarTenant {
   authoritiesEnabled: boolean;
   importsEnabled: boolean;
   digitizationEnabled: boolean;
+  /** The workspace's volunteers switch. */
+  volunteersEnabled?: boolean;
 }
 
 /**
@@ -242,6 +325,13 @@ export function getSidebarSections(
   };
   if (user.access === "reader") return [{ items: [recordsItem] }];
   if (user.access === "none") return [];
+  // A volunteer sees My work alone (the layout keeps them to it, the
+  // subjects of their tasks and their settings), and nothing with the
+  // workspace's volunteers switch off.
+  if (sidebarIsVolunteerOnly(user)) {
+    if (!tenant.workSystemEnabled || tenant.volunteersEnabled === false) return [];
+    return [{ items: [{ path: "/mi-trabajo", icon: ListTodo, labelKey: "sidebar:my_work" }] }];
+  }
 
   const sections: NavSection[] = [
     {
@@ -281,23 +371,46 @@ export function getSidebarSections(
     sections[0].items.push(recordsItem);
   }
 
-  // Collaborative cataloguing — visible if member OR any collab/admin
-  // flag, AND the tenant has the work system on. When
-  // `workSystemEnabled` is false the entire section (including
-  // /proyectos) is omitted; dormant role flags on the user
-  // (`isCataloguer`, `isCollabAdmin` set from before the work system
-  // was turned off) become no-ops because the section that would
-  // surface them is gone and the route-level capability gate 404s
-  // any direct hit.
+  // Who works in each area (see the file header).
+  const anyArea = user.isAdmin || user.isSuperAdmin || !!user.worksInEveryArea;
+  const recordsArea = anyArea || user.isRecordsAdmin;
+  const authoritiesArea = anyArea || user.isAuthoritiesAdmin;
+  const importsArea = anyArea || user.isImportsAdmin;
+  const hasAuthorities = authoritiesArea && tenant.authoritiesEnabled;
+
+  // The common home: My work sits at the top, beside Home and Search,
+  // for everyone the Collaborative cataloguing section shows to; the
+  // Work board, the Volume board and To review open that section.
+  const inWorkSystem =
+    tenant.workSystemEnabled &&
+    (user.hasAnyProjectMembership ||
+      user.isCollabAdmin ||
+      user.isSuperAdmin ||
+      user.isAdmin ||
+      user.standing !== null);
+  if (inWorkSystem) {
+    sections[0].items.splice(1, 0, { path: "/mi-trabajo", icon: ListTodo, labelKey: "sidebar:my_work" });
+  }
+
+  // Collaborative cataloguing — visible to a project member, a person
+  // with a standing, or a collab/admin flag, AND only while the tenant
+  // has the work system on. When `workSystemEnabled` is false the
+  // entire section (including /proyectos) is omitted: a standing or an
+  // `isCollabAdmin` flag held from before has nothing to surface, and
+  // the route-level capability gate 404s any direct hit.
   if (
     tenant.workSystemEnabled &&
     (user.hasAnyProjectMembership ||
       user.isCollabAdmin ||
       user.isSuperAdmin ||
       user.isAdmin ||
-      user.isCataloguer)
+      user.standing !== null)
   ) {
     const collabItems: NavItem[] = [
+      { path: "/tablero", icon: SquareKanban, labelKey: "sidebar:work_board" },
+      { path: "/volumenes", icon: Table2, labelKey: "sidebar:volume_board" },
+      { path: "/por-revisar", icon: Inbox, labelKey: "sidebar:to_review" },
+      ...(recordsArea || hasAuthorities ? [{ path: "/comentarios", icon: MessagesSquare, labelKey: "sidebar:open_threads" }] : []),
       { path: "/proyectos", icon: FolderOpen, labelKey: "sidebar:my_projects" },
     ];
     // Same rule as `requireCollabAdmin`, which gates both pages.
@@ -315,10 +428,12 @@ export function getSidebarSections(
         },
       );
     }
-    // Promote is a cataloguing feature: the outer work-system branch
-    // is its capability gate, and the page itself is super-admin-only.
-    // The publish pipeline has no part in it.
-    if (user.isSuperAdmin) {
+    // Create descriptions is a cataloguing feature: the outer work-system
+    // branch is its capability gate. Its page without a task opens to
+    // records admins and workspace admins, who create descriptions; a
+    // task's doer reaches it from the task. The publish pipeline has no
+    // part in it.
+    if (user.isSuperAdmin || user.isRecordsAdmin || user.isAdmin) {
       collabItems.push(
         {
           path: "/admin/cataloguing/promote",
@@ -333,14 +448,12 @@ export function getSidebarSections(
     });
   }
 
-  // Who works in each area (see the file header).
-  const anyArea = user.isAdmin || user.isSuperAdmin || !!user.worksInEveryArea;
-  const recordsArea = anyArea || user.isRecordsAdmin;
-  const authoritiesArea = anyArea || user.isAuthoritiesAdmin;
-  const importsArea = anyArea || user.isImportsAdmin;
-  const authorityDecisions = authoritiesArea && tenant.authoritiesEnabled;
-  const vocabularyDecisionsOnly =
-    recordsArea && tenant.vocabularyHubEnabled && !authorityDecisions;
+  // The review of proposed terms: under Authorities for whoever has that
+  // section, else under Records management.
+  const vocabularyItem: NavItem[] =
+    recordsArea && tenant.vocabularyHubEnabled
+      ? [{ path: "/admin/decisions/vocabulary", icon: BookCheck, labelKey: "sidebar:vocabulary" }]
+      : [];
 
   // Records management — archive admin side, for the records area.
   // Per-item gating for the capability-bound entries (repositories,
@@ -367,37 +480,27 @@ export function getSidebarSections(
         labelKey: "sidebar:vocabularies",
       });
     }
-    // Pending decisions sits with Authorities. When this person can open
-    // only its vocabulary tab (the records area without the authority
-    // tabs), the entry sits here instead and leads straight to that tab.
-    if (vocabularyDecisionsOnly) {
-      items.push({
-        path: "/admin/decisions/vocabulary",
-        icon: GitCompare,
-        labelKey: "sidebar:pending_decisions",
-      });
-    }
+    if (!hasAuthorities) items.push(...vocabularyItem);
     sections.push({ labelKey: "sidebar:records_management", items });
   }
 
   // Authorities — the module's own section, for the authorities area
   // and gated on the authorities capability. When off the whole
-  // section is omitted (the route-level gate 404s any direct hit). The
-  // Pending decisions entry replaced the standalone Possible duplicates
-  // link when the worklist became one tab of that surface; it keeps the
-  // candidate-count badge computed by the layout loader.
-  if (authorityDecisions) {
+  // section is omitted (the route-level gate 404s any direct hit).
+  // Duplicates carries the candidate count the layout loader computes.
+  if (hasAuthorities) {
     sections.push({
       labelKey: "sidebar:authorities",
       items: [
         { path: "/admin/entities", icon: Users, labelKey: "sidebar:entities" },
         { path: "/admin/places", icon: MapPin, labelKey: "sidebar:places" },
         {
-          path: "/admin/decisions",
+          path: "/admin/decisions/duplicates",
           icon: GitCompare,
-          labelKey: "sidebar:pending_decisions",
+          labelKey: "sidebar:duplicates",
           badge: counts?.duplicates,
         },
+        ...vocabularyItem,
       ],
     });
   }
@@ -418,6 +521,11 @@ export function getSidebarSections(
         path: "/admin/capture/volumes",
         icon: BookOpen,
         labelKey: "sidebar:capture_volumes",
+      });
+      digitizationItems.push({
+        path: "/admin/capture/collections",
+        icon: SlidersHorizontal,
+        labelKey: "sidebar:capture_collections",
       });
     }
     if (user.isCaptureWorker || user.isCaptureReviewer) {
@@ -563,7 +671,7 @@ export function writeFoldedSections(
  * be absent for a given role, so the families name the whole area.
  */
 const SECTION_ROUTE_FAMILIES: Record<string, string[]> = {
-  "sidebar:collaborative_cataloguing": ["/proyectos", "/projects", "/admin/cataloguing"],
+  "sidebar:collaborative_cataloguing": ["/proyectos", "/projects", "/admin/cataloguing", "/tablero", "/volumenes", "/por-revisar", "/comentarios"],
   "sidebar:records_management": [
     "/admin/descriptions",
     "/admin/repositories",
@@ -797,4 +905,4 @@ function SidebarNavItem({
   );
 }
 
-// @version v0.11.0
+// @version v0.12.0

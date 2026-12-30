@@ -31,7 +31,7 @@
  *   guard is strict less-than: at exactly `BEACON_MAX_BYTES`,
  *   `shouldSendBeacon` returns `false`.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 
 /**
@@ -67,7 +67,8 @@ export function buildDescriptionBeaconBody(
 /**
  * Build the request body for a segmentation-viewer beacon flush.
  * The endpoint `/api/entries/save` expects FormData (volumeId +
- * entries-as-JSON-string), which is a first-class sendBeacon body
+ * entries-as-JSON-string, and the revision of the volume's pages the
+ * outline was drawn on), which is a first-class sendBeacon body
  * type — no Blob wrapping needed. The content-type is set
  * automatically by the browser to `multipart/form-data` with a
  * boundary, matching what the route's loader already parses.
@@ -75,11 +76,13 @@ export function buildDescriptionBeaconBody(
 export function buildEntriesBeaconBody(
   volumeId: string,
   entries: unknown,
+  pagesRevision: number,
 ): FormData {
   const fd = new FormData();
   fd.set("volumeId", volumeId);
+  fd.set("pagesRevision", String(pagesRevision));
   fd.set("entries", JSON.stringify(entries));
   return fd;
 }
 
-/* @version v0.10.0 */
+/* @version v0.12.0 */

@@ -6,7 +6,7 @@
  * the general-settings form (name, manifest URL, contact email, role,
  * description, conventions) and the surrounding section labels.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 export default {
   settings: {
@@ -24,6 +24,9 @@ export default {
     save: "Save settings",
     saved: "Settings saved.",
     restored: "Project restored.",
+    standing_note: "This is the workspace's standing project for authority work. Possible duplicates and splits are filed here, so it cannot be renamed, archived or deleted.",
+    standing_note_capture: "This is the workspace's standing project for capture QC. Capture QC tasks are filed here, so it cannot be renamed, archived or deleted.",
+    standing_note_headings: "This is the workspace's permanent project for the headings of its subject index: every heading task is kept here. It cannot be renamed, archived or deleted.",
     danger_zone: "Danger zone",
     archive_title: "Archive this project",
     archive_description: "Archived projects are hidden from team members but can be restored.",
@@ -61,7 +64,7 @@ export default {
     members: "Members",
     users: "Users",
     volumes: "Volumes",
-    assignments: "Assignments",
+    backlog: "Backlog",
     open_project: "Open project",
   },
   nav: {
@@ -70,8 +73,6 @@ export default {
   table: {
     volume: "Volume",
     images: "Images",
-    cataloguer: "Cataloguer",
-    reviewer: "Reviewer",
     status: "Status",
     last_updated: "Last updated",
     entries: "Entries",
@@ -80,12 +81,6 @@ export default {
     actions: "Actions",
     project: "Project",
     last_worked: "Last worked",
-  },
-  team: {
-    heading: "Team progress",
-    empty: "No team members assigned yet.",
-    completed_of: "{{completed}} / {{total}} completed",
-    entries: "entries",
   },
   empty: {
     no_volumes: "No volumes in this project yet.",
@@ -105,7 +100,6 @@ export default {
     create_project: "Create new project",
     back_to_dashboard: "Back to dashboard",
     volumes: "Volumes",
-    assignments: "Assignments",
     members: "Members",
     pending_invitations: "Pending invitations",
     results: "Results",
@@ -146,19 +140,31 @@ export default {
     member_added: "{{email}} has been added to the project.",
     roles_updated: "Roles updated.",
     role_required: "At least one role is required.",
-    cannot_remove_lead: "Cannot remove a project lead.",
     member_removed: "Member removed.",
     unknown_action: "Unknown action.",
     at_least_one_url: "Please enter at least one manifest URL.",
     volume_id_required: "Volume ID is required.",
     process_manifest_failed: "Failed to process manifest.",
     delete_failed: "Failed to delete volume.",
+    entry_cited:
+      "An entry of this volume is cited by a record proposal ({{names}}), so the volume cannot be deleted until a steward rules on the proposal.",
+    entry_cited_project:
+      "An entry of one of this project's volumes is cited by a record proposal, so the project cannot be deleted until a steward rules on the proposal.",
+    volume_has_open_tasks: "This volume, or one of its entries, has an open task, so it cannot be removed.",
     delete_requires_unstarted:
       "Only volumes still marked 'not started' can be deleted",
   },
   invite: {
     placeholder: "colleague@example.com",
   },
+  members: {
+    lead_col: "Lead",
+    make_lead: "Make lead",
+    remove_lead: "Remove as lead",
+    add_as_lead: "Add as lead",
+    standing_note: "A person's standing is set by a Cataloguing admin, on the Team page or the person's user page.",
+    picker_note: "Only people with a standing can be added. Standings are set on the <1>Team page</1>.",
+  },
 } as const;
 
-// @version v0.10.0
+// @version v0.12.0

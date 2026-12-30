@@ -17,8 +17,9 @@
  * early return writes nothing except the expiry close in step 6:
  *
  *   1. Methods other than POST get 405 before the body is read.
- *   2. A body over 1 MB, declared or streamed, is refused.
- *   3. The run is read by the id in the path, from any tenant.
+ *   2. The run is read by the id in the path, from any tenant, and for a
+ *      preservation run the preservation hold.
+ *   3. A body over 1 MB, declared or streamed, is refused.
  *   4. The bearer token is checked against the run's stored hash in
  *      constant time; an unknown run costs the same work as a wrong
  *      token and gets the same 401.
@@ -51,8 +52,9 @@
  *  13. The row is read back: the winner returns the response the batch
  *      stored; a concurrent identical request returns the same stored
  *      response; anything else gets 409.
- *  14. When the flag list was truncated, the rest of the flags are read
- *      from the run report in the background.
+ *  14. In the background, the rest of a truncated flag list is read from
+ *      the run report, and the check of a captured volume's pages is
+ *      opened once every flag is stored (`page-check.server.ts`).
  *
  * A per-volume callback never closes a run; the chunk-complete report
  * and token expiry do.
@@ -64,6 +66,10 @@
  * prefix it names its result (`capture_review_runs.purge_status`):
  * `failed` when the report names the prefix among its failures, `purged`
  * with the time otherwise. A row already purged stays purged.
+ *
+ * A run id the ledger does not have may be that of a run that deletes
+ * capture previews; both endpoints hand it to
+ * `preview-cleanup.server.ts`, which also refuses an id nobody has.
  *
  * A review run (kind `review_run`) reports on the same route. After the
  * token check (step 4) its report goes to `handleReviewCallback`, which
@@ -113,9 +119,21 @@
  * writes nothing to the run, the chunk or the intake row, and is answered
  * 409 `not_current_holder`.
  *
+ * While the preservation hold is set (`app/lib/preservation/hold.server.ts`),
+ * both routes answer a preservation run's report 503 right after the
+ * token check, and read and write nothing more; the runner retries a
+ * 503 with the same key and body. The hold is read before the body, so
+ * one set and lifted while the body arrives is met too. The chunk's claim is guarded on the
+ * hold being off at the generation the request read, and the batch's
+ * first statement reads the same condition, so a hold set after the
+ * check, or set and lifted again, makes the batch write nothing and the
+ * report is answered 503 from the batch's own result, never a 409. An
+ * expired token met after the check closes the run in a batch of the same
+ * form, so a hold set meanwhile closes nothing and is answered 503.
+ *
  * Nothing here logs the `Authorization` header or the token.
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 
 import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
@@ -140,9 +158,11 @@ import {
   type VolumeCallbackBody,
 } from "./callback-body";
 import { ingestTruncatedFlags } from "./flags-ingest.server";
-import { closeRunIfChunksDone, expireRun } from "./run-state.server";
+import { closeRunIfChunksDone, expirePreservationRuns, expireRun } from "./run-state.server";
+import { capturedSql } from "./settings-sql";
 import { pipelineKey, type MediaObjectReader } from "./store.server";
 import { parseBearer, verifyRunToken } from "./token.server";
+import { heldInBatch, holdOffAt, holdReadAt, preservationHeldResponse, readHold } from "../preservation/hold.server";
 
 /** The largest callback body Fisqua reads, in bytes. */
 export const MAX_CALLBACK_BODY_BYTES = 1_048_576;
@@ -363,6 +383,7 @@ export function buildCallbackStatements(
         error: body.error === null ? null : JSON.stringify(body.error),
         reportedAt: now,
         reviewPurge: body.review_purge === undefined ? null : JSON.stringify(body.review_purge),
+        pageDigests: body.page_digests === undefined ? null : JSON.stringify(body.page_digests),
       })
       .where(and(...claimConditions)),
   );
@@ -435,12 +456,13 @@ export function buildCallbackStatements(
   }
 
   if (moves) {
-    // d. The open review count, from the items themselves.
+    // d. The open review count, from this run's items: those of a run
+    // before it are about pages that no longer exist.
     statements.push(
       db
         .update(pipelineVolumes)
         .set({
-          openReviewCount: sql`(SELECT COUNT(*) FROM pipeline_review_items WHERE pipeline_volume_id = ${row.pipelineVolumeId} AND tenant_id = ${tenantId} AND verdict IS NULL)`,
+          openReviewCount: sql`(SELECT COUNT(*) FROM pipeline_review_items WHERE pipeline_volume_id = ${row.pipelineVolumeId} AND tenant_id = ${tenantId} AND run_id = ${run.id} AND verdict IS NULL)`,
         })
         .where(
           and(
@@ -455,7 +477,8 @@ export function buildCallbackStatements(
   if (outcome === "prepared") {
     // e. Prepared to Ready, when nothing is open and the exact
     // declaration row the run applied has passed its gate with the
-    // run's script version.
+    // run's script version. A volume with a capture delivery waits for
+    // its page check instead (`becomeReadyStatement`).
     statements.push(
       db
         .update(pipelineVolumes)
@@ -467,6 +490,7 @@ export function buildCallbackStatements(
             eq(pipelineVolumes.state, "prepared"),
             eq(pipelineVolumes.openReviewCount, 0),
             sql`EXISTS (SELECT 1 FROM pipeline_gate_passes WHERE tenant_id = ${tenantId} AND declaration_id = ${row.declarationId} AND script_version = ${run.scriptVersion})`,
+            sql`NOT ${capturedSql(tenantId, sql`${row.pipelineVolumeId}`)}`,
             claimed(),
           ),
         ),
@@ -615,6 +639,33 @@ async function readRunVolume(
   return row ?? null;
 }
 
+/** Step 14: what a volume's report leaves to do once it is answered. The sweep does it again if this fails. */
+async function afterVolumeReport(
+  deps: CallbackDeps,
+  run: Pick<RunRow, "id" | "tenantId">,
+  row: { id: string; pipelineVolumeId: string },
+  after: { truncated: boolean; moves: boolean },
+): Promise<void> {
+  if (after.truncated) {
+    const flags = await ingestTruncatedFlags(
+      { db: deps.db, reader: deps.reader, now: deps.now, workingBucket: deps.env.PIPELINE_WORKING_BUCKET ?? "" },
+      { tenantId: run.tenantId, runVolumeId: row.id },
+    );
+    if (!flags.complete) return;
+  }
+  if (!after.moves) return;
+  const { openPageCheck } = await import("./page-check.server");
+  await openPageCheck(deps, { tenantId: run.tenantId, runId: run.id, volumeId: row.pipelineVolumeId });
+}
+
+/**
+ * The preservation hold as it is when a preservation run's report starts
+ * to arrive, or null for any other run. It is read before the body, which
+ * can take long to arrive, so a hold set and lifted meanwhile is met by
+ * the batch's fence, which compares the generation.
+ */
+const holdOfRun = async (db: DrizzleD1Database<any>, run: RunRow | null) => (run?.kind === "preserve_volume" ? readHold(db) : null);
+
 export async function handleVolumeCallback(
   deps: CallbackDeps,
   request: Request,
@@ -626,20 +677,31 @@ export async function handleVolumeCallback(
   if (!isPipelineOrigin(request, deps.env)) return bareNotFound();
   if (request.method !== "POST") return methodNotAllowed();
 
-  // 2. Size.
+  // 2. The run, and for a preservation run the hold, read before the body.
+  const run = await loadRunById(db, params.runId);
+  const hold = await holdOfRun(db, run);
+
+  // 3. Size.
   const raw = await readCappedBody(request);
   if (raw === null) return invalidBody("body_too_large");
   const bodySha256 = await sha256Hex(raw);
   const now = deps.now();
 
-  // 3 and 4. The run and the token.
-  const run = await loadRunById(db, params.runId);
+  // 4. The token.
+  // A run that deletes capture previews is recorded apart from the ledger.
+  if (run === null) return (await import("./preview-cleanup.server")).handleCleanupCallback(deps, request, params, { raw, now });
   const check = await verifyRunToken(
-    run ? { hash: run.callbackTokenHash, expiresAt: run.tokenExpiresAt } : null,
+    { hash: run.callbackTokenHash, expiresAt: run.tokenExpiresAt },
     parseBearer(request.headers.get("Authorization")),
     now,
   );
-  if (check === "invalid" || run === null) return invalidToken();
+  if (check === "invalid") return invalidToken();
+
+  // While the preservation hold is set, a preservation run's report is
+  // refused before anything is read or written, an expired token's
+  // included; the runner retries a 503. Otherwise the request's writes
+  // are fenced to the hold's generation as read before the body.
+  if (hold?.held) return preservationHeldResponse();
 
   // A review run's volumes are recorded in their own table, and so is a
   // preservation run's one volume.
@@ -648,7 +710,7 @@ export async function handleVolumeCallback(
   }
   if (run.kind === "preserve_volume") {
     const { handleIntakeCallback } = await import("../preservation/intake.server");
-    return handleIntakeCallback(deps, request, { run, params, raw, bodySha256, check, now });
+    return handleIntakeCallback(deps, request, { run, params, raw, bodySha256, check, now, holdGeneration: hold?.generation ?? 0 });
   }
 
   // 5. Row and exact replay.
@@ -754,19 +816,12 @@ export async function handleVolumeCallback(
     .where(and(eq(pipelineRunVolumes.id, row.id), eq(pipelineRunVolumes.tenantId, run.tenantId)))
     .get();
   if (after && after.claimId === newClaim && after.storedResponse !== null) {
-    // 14. The rest of a truncated flag list, in the background.
-    if (body.flags_truncated) {
+    // 14. In the background: the rest of a truncated flag list, then the
+    // check of the volume's pages, which waits for every flag.
+    if (body.flags_truncated || moves) {
       deps.waitUntil(
-        ingestTruncatedFlags(
-          {
-            db,
-            reader: deps.reader,
-            now: deps.now,
-            workingBucket: deps.env.PIPELINE_WORKING_BUCKET ?? "",
-          },
-          { tenantId: run.tenantId, runVolumeId: row.id },
-        ).catch(() => {
-          console.warn(`pipeline flags ingest failed (run ${run.id}, volume ${row.pipelineVolumeId})`);
+        afterVolumeReport(deps, run, row, { truncated: body.flags_truncated, moves }).catch(() => {
+          console.warn(`pipeline volume follow-up failed (run ${run.id}, volume ${row.pipelineVolumeId})`);
         }),
       );
     }
@@ -1068,6 +1123,8 @@ export interface ChunkCompleteWrite {
   idempotencyKey: string;
   bodySha256: string;
   now: number;
+  /** A preservation run's: the hold's generation its request read, which its claim is fenced to. */
+  holdGeneration?: number;
 }
 
 /**
@@ -1119,8 +1176,9 @@ export function buildChunkCompleteStatements(
           eq(pipelineRunChunks.tenantId, tenantId),
           sql`${pipelineRunChunks.idempotencyKey} IS ${w.observedKey}`,
           sql`EXISTS (SELECT 1 FROM pipeline_runs WHERE id = ${run.id} AND tenant_id = ${tenantId} AND token_revoked_at IS NULL)`,
-          // A preservation run reports only while it holds its volume.
-          run.kind === "preserve_volume" ? preserveHoldsSql(run.id, tenantId) : sql`1`,
+          // A preservation run reports only while it holds its volume and
+          // the preservation hold is off.
+          run.kind === "preserve_volume" ? sql`${preserveHoldsSql(run.id, tenantId)} AND ${holdOffAt(w.holdGeneration ?? 0)}` : sql`1`,
         ),
       ),
   );
@@ -1337,20 +1395,27 @@ export async function handleChunkComplete(
 ): Promise<Response> {
   const { db } = deps;
 
-  // 1. Host, method, size, run and token, as for a volume callback.
+  // 1. Host, method, run, hold, size and token, as for a volume callback.
   if (!isPipelineOrigin(request, deps.env)) return bareNotFound();
   if (request.method !== "POST") return methodNotAllowed();
+  const run = await loadRunById(db, params.runId);
+  const hold = await holdOfRun(db, run);
   const raw = await readCappedBody(request);
   if (raw === null) return invalidBody("body_too_large");
   const bodySha256 = await sha256Hex(raw);
   const now = deps.now();
-  const run = await loadRunById(db, params.runId);
+  if (run === null) return (await import("./preview-cleanup.server")).handleCleanupComplete(deps, request, params, { raw, now });
   const check = await verifyRunToken(
-    run ? { hash: run.callbackTokenHash, expiresAt: run.tokenExpiresAt } : null,
+    { hash: run.callbackTokenHash, expiresAt: run.tokenExpiresAt },
     parseBearer(request.headers.get("Authorization")),
     now,
   );
-  if (check === "invalid" || run === null) return invalidToken();
+  if (check === "invalid") return invalidToken();
+  // While the preservation hold is set, a preservation run's chunk report
+  // is refused before anything is read or written; otherwise its writes
+  // are fenced to the hold's generation as read before the body.
+  if (hold?.held) return preservationHeldResponse();
+  const holdGeneration = hold?.generation ?? 0;
 
   // 2. Exact replay.
   const key = request.headers.get("Idempotency-Key");
@@ -1371,8 +1436,17 @@ export async function handleChunkComplete(
     }
   }
 
-  // 3. Expiry closes the run.
+  // 3. Expiry closes the run. A preservation run's closure is guarded on
+  // the preservation hold in a batch that also reads it, so a hold set
+  // after the check above closes nothing and is answered 503.
   if (check === "expired") {
+    if (run.kind === "preserve_volume") {
+      const [held] = await db.batch([
+        rawBatchItem(db, holdReadAt(holdGeneration)),
+        expirePreservationRuns(db, { runId: run.id, tenantId: run.tenantId }, now, holdOffAt(holdGeneration)),
+      ]);
+      return heldInBatch(held) ? preservationHeldResponse() : tokenExpired();
+    }
     await expireRun(db, { runId: run.id, tenantId: run.tenantId }, now);
     return tokenExpired();
   }
@@ -1448,8 +1522,16 @@ export async function handleChunkComplete(
     idempotencyKey: expectedKey,
     bodySha256,
     now,
+    holdGeneration,
   });
-  await db.batch(statements as [BatchItem<"sqlite">, ...BatchItem<"sqlite">[]]);
+  // A preservation run's batch starts with a read of the preservation
+  // hold, which its claim is guarded on: a batch the hold suppressed is
+  // answered 503 from its own result.
+  const preserve = run.kind === "preserve_volume";
+  const results = await db.batch(
+    (preserve ? [rawBatchItem(db, holdReadAt(holdGeneration)), ...statements] : statements) as [BatchItem<"sqlite">, ...BatchItem<"sqlite">[]],
+  );
+  if (preserve && heldInBatch(results[0])) return preservationHeldResponse();
 
   // 9. Read back.
   const after = await db
@@ -1478,4 +1560,4 @@ export async function handleChunkComplete(
   return conflict("concurrent_report");
 }
 
-// @version v0.11.0
+// @version v0.12.0

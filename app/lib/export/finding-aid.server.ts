@@ -100,7 +100,7 @@
  * in Chrome but not in Firefox, which would double the running head on
  * the first sheet everywhere that margin boxes do work.
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 
 import { and, eq, inArray } from "drizzle-orm";
@@ -111,6 +111,7 @@ import type { Standard } from "../standards/types";
 import type { Tenant } from "../../context";
 import enDescriptions from "../../locales/en/descriptions";
 import esDescriptions from "../../locales/es/descriptions";
+import { isEmptyList } from "../validation/update-schema";
 import { ID_CHUNK } from "./scopes.server";
 import type { ExportScopeDescriptor } from "./scopes.server";
 import { isDescriptiveStandardForm } from "./matrix";
@@ -537,10 +538,8 @@ interface ProfileSplit {
 
 /**
  * The tenant's standard, split into the two shapes the document draws.
- * Deduplicated by column and first-occurrence-wins, because a profile
- * may legitimately name one column twice — DACS declares
- * `accessConditions` under both Conditions of Access and its Rights
- * Statements pseudo-section, and a finding aid must print it once.
+ * Deduplicated by column, first occurrence wins: a finding aid prints an
+ * element once, however often a profile names its column.
  */
 function profileSplit(standard: Standard, locale: FindingAidLocale): ProfileSplit {
   const config = getStandardConfig(standard);
@@ -994,6 +993,8 @@ function singleRootLedger(input: IdentityInput, root: DescriptionRow): string {
   for (const field of split.ledger) {
     const value = text((root as unknown as Record<string, unknown>)[field.column]);
     if (value === "") continue;
+    // `genre` holds a list as JSON text, and an empty list is no value.
+    if (field.column === "genre" && isEmptyList(value)) continue;
     rowsOut.push([field.label, value, false]);
   }
 
@@ -1380,4 +1381,4 @@ html,body{margin:0;padding:0;background:#e9e7e3;color:var(--ink)}
 }`;
 }
 
-/* @version v0.11.0 */
+/* @version v0.12.0 */

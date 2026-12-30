@@ -3,12 +3,14 @@
  *
  * This suite pins the pure rules of `app/lib/tasks/policy.ts`: review
  * by standing and scope, who may assign, that a volunteer never takes
- * from a backlog, when a volunteer may be given a kind, who may review,
- * and who may file. It reads no database, so it runs in the Node pool.
+ * from a backlog, when a volunteer may be given a kind, who may review
+ * (a project's Lead among them, for unnamed work in their project, and
+ * whoever a kind names besides, `mayReviewKind`), and
+ * who may file. It reads no database, so it runs in the Node pool.
  *
  * Every value here is a test value.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { describe, it, expect } from "vitest";
 import { decideReview, mayAssign, mayFile, mayGiveTo, mayReview, mayTake } from "../../app/lib/tasks/policy";
@@ -33,7 +35,7 @@ function actor(over: Partial<TaskActor> = {}): TaskActor {
 const tenantWith = (over: { workSystemEnabled: boolean; volunteersEnabled: boolean }) => over as unknown as Tenant;
 
 const facts: SubjectFacts = { ref: { type: "description", id: "d-1" }, scope: "workspace", volumeDescriptionId: null, records: [], label: "D" };
-const task = { assigneeId: "u-doer", reviewerId: null, reviewerPool: null } as const;
+const task = { assigneeId: "u-doer", reviewerId: null, reviewerPool: null, projectId: "p-1" } as const;
 
 describe("task policy", () => {
   it("a volunteer's and a cataloguer's work go to review", () => {
@@ -97,6 +99,30 @@ describe("task policy", () => {
     expect(mayReview(actor({ standing: "reviewer", isSteward: true }), { ...task, reviewerId: "u-r" })).toBe(false);
   });
 
+  it("a project's Lead reviews unnamed work in their project, as a Reviewer does", () => {
+    const lead = actor({ userId: "u-lead", standing: "cataloguer", leadOf: new Set(["p-1"]) });
+    expect(mayReview(lead, task)).toBe(true);
+    // Not in another project, not work naming someone else, not their own.
+    expect(mayReview(lead, { ...task, projectId: "p-2" })).toBe(false);
+    expect(mayReview(lead, { ...task, reviewerId: "u-r" })).toBe(false);
+    expect(mayReview(lead, { ...task, assigneeId: "u-lead" })).toBe(false);
+    // The steward pool stays the stewards'.
+    expect(mayReview(lead, { ...task, reviewerPool: "federation_stewards" })).toBe(false);
+    // Their own work still goes to review unless they hold the Reviewer standing.
+    expect(decideReview(lead, "workspace")).toEqual({ required: true, pool: null });
+  });
+
+  it("a kind that names further reviewers lets them review whoever is named, outside the stewards' pool, never the doer", () => {
+    const kind = { mayReviewKind: (a: TaskActor) => a.areaAdmin.has("records") };
+    const recordsAdmin = actor({ userId: "u-ra", standing: "cataloguer", areaAdmin: new Set(["records"]) });
+    expect(mayReview(recordsAdmin, task)).toBe(false);
+    expect(mayReview(recordsAdmin, task, kind)).toBe(true);
+    expect(mayReview(recordsAdmin, { ...task, reviewerId: "u-r" }, kind)).toBe(true);
+    expect(mayReview(recordsAdmin, { ...task, reviewerPool: "federation_stewards" }, kind)).toBe(false);
+    expect(mayReview(recordsAdmin, { ...task, assigneeId: "u-ra" }, kind)).toBe(false);
+    expect(mayReview(actor({ standing: "cataloguer" }), task, kind)).toBe(false);
+  });
+
   it("a program files anything; a person files where they may assign, unless the kind says otherwise", () => {
     expect(mayFile(null, fixtureKind(), facts, { projectId: "p-1" })).toBe(true);
     expect(mayFile(actor(), fixtureKind(), facts, { projectId: "p-1" })).toBe(false);
@@ -105,4 +131,4 @@ describe("task policy", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.12.0

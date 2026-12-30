@@ -17,7 +17,7 @@
  * those it keeps, interleaved by id: linked only to an unpublished
  * description, linked only to a non-member tenant's description,
  * merged into another (whose retired code and current code the survivor
- * inherits), owned
+ * inherits), without a code, owned
  * by a tenant outside the members, and of another federation; and
  * entities linked several times, which must appear once. A batch that
  * ends exactly at the last entity is followed by one that finds none.
@@ -39,13 +39,13 @@
  * `de_entity_role_idx`; the functions query searches `ef_entity_idx`
  * for each of the batch's ids, passed as one JSON parameter.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
 import { drizzle, type DrizzleD1Database } from "drizzle-orm/d1";
-import { and, asc, eq, inArray, isNull, isNotNull } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, isNotNull, ne } from "drizzle-orm";
 import * as schema from "../../app/db/schema";
 import { descriptions, descriptionEntities, entities } from "../../app/db/schema";
 import {
@@ -100,7 +100,8 @@ async function reference(db: Db, tenantIds: string[]): Promise<string> {
         authorityScope(entities, TENANT.federationId, tenantIds),
         inArray(descriptions.tenantId, tenantIds),
         eq(descriptions.isPublished, true),
-        isNull(entities.mergedInto)
+        isNull(entities.mergedInto),
+        ne(entities.entityCode, "")
       )
     )
     .orderBy(asc(entities.id))
@@ -191,6 +192,13 @@ async function seed(db: Db): Promise<string[]> {
       if (kind !== 9 && kind !== 10) kept.push(id);
     }
   }
+  // Records with no code: left out.
+  for (const [id, entityCode] of [[uuid(1002), null], [uuid(1004), ""]] as const) {
+    await db.insert(schema.entities).values({
+      id, federationId: TENANT.federationId, entityCode, displayName: "Sin código", sortName: "Sin código", entityType: "person", createdAt: now, updatedAt: now,
+    });
+    await linkTo(id, uuid(10));
+  }
   // Merged records: left out, their retired codes and current code
   // carried by the survivor.
   const survivor = kept[0];
@@ -226,6 +234,7 @@ describe("exportEntities writes entities.json in batches", () => {
     expect(r.count).toBe(kept.length);
     expect(JSON.parse(expected)).toHaveLength(kept.length);
     expect(expected).toContain("ne-dup-1");
+    expect(expected).not.toContain("Sin código");
     expect(storage.partSizes.length).toBeGreaterThan(2);
     expect(storage.contentTypes.get(KEY)).toBe("application/json; charset=utf-8");
   });
@@ -359,6 +368,19 @@ describe("exportEntities writes entities.json in batches", () => {
     expect(detail.some((d) => d.startsWith("SCAN entity_functions"))).toBe(false);
   });
 
+  it("binds the workspaces of a federation as one value, however many they are", async () => {
+    const members = [TENANT.id, ...Array.from({ length: 150 }, (_, i) => uuid(5000 + i))];
+    for (const after of [null, uuid(1)]) {
+      const { params } = entityBatchQuery(db, TENANT, members, after, 1000).toSQL();
+      expect(params.length).toBeLessThan(20);
+    }
+    const [some, all] = [await entityBatchQuery(db, TENANT, [TENANT.id], null, 1000).all(), await entityBatchQuery(db, TENANT, members, null, 1000).all()];
+    expect(all.map((e) => e.id)).toEqual(some.map((e) => e.id));
+    const { authorityScope } = await import("../../app/lib/authority-ownership.server");
+    const { places } = await import("../../app/db/schema");
+    expect(db.select({ id: places.id }).from(places).where(authorityScope(places, TENANT.federationId, members)).toSQL().params).toHaveLength(2);
+  });
+
   it("walks the primary key in id order, with no sort and without statistics", async () => {
     const stat = await env.DB.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name = 'sqlite_stat1'").first<{ n: number }>();
     expect(stat!.n).toBe(0);
@@ -376,4 +398,4 @@ describe("exportEntities writes entities.json in batches", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.12.0

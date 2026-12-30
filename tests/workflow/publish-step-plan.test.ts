@@ -8,17 +8,20 @@
  * The plan's order and ids, written out literally for a run of two
  * fonds and every data type: descriptions per fonds, the descriptions
  * index, children, EAD3 and Dublin Core per fonds, then
- * repositories, entities, places and the two link files. Entities,
- * places and their link files drop out without the authorities
- * capability, and `countPublishSteps` is the plan's length: four steps
- * per fonds and the index when descriptions are selected.
+ * repositories, entities, places, the entity and place link files and
+ * the description links file. Entities, places and their link files
+ * drop out without the authorities capability; the description links
+ * file stays, because descriptions bring it. `countPublishSteps` is the
+ * plan's length: four steps per fonds, the index and the description
+ * links file when descriptions are selected.
  *
  * `planStepIdOf`, which maps a workflow step name to its plan step:
  * every link-file step (`entity_links:<n>`) to the link file, every
  * METS batch of a run created with the earlier plan
  * (`mets:<fonds>:<n>`) to `mets:<fonds>`, and every other name to
  * itself. `planLegacyPublishSteps` is that earlier plan: the current
- * one with a METS step per fonds between children and EAD3.
+ * one with a METS step per fonds between children and EAD3, and without
+ * the description links file.
  *
  * And the workflow itself: its `run` is driven with a stand-in for the
  * Workflow step that records each step name and runs the step's body,
@@ -35,7 +38,7 @@
  * would be started over. No step is a METS step, and the workflow never
  * reads a METS bucket from its environment.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach, vi } from "vitest";
 import { env } from "cloudflare:test";
@@ -97,6 +100,7 @@ vi.mock("../../app/lib/export/link-files.server", async (importOriginal) => ({
   ...(await importOriginal<object>()),
   exportEntityLinks: spies.spy("exportEntityLinks", () => spies.batch("entity_links", "entity", { count: 1 })),
   exportPlaceLinks: spies.spy("exportPlaceLinks", () => spies.batch("place_links", "place", { count: 1 })),
+  exportDescriptionLinks: spies.spy("exportDescriptionLinks", () => spies.batch("description_links", "description", { count: 1 })),
   abandonLinkExports: spies.spy("abandonLinkExports", () => undefined),
 }));
 
@@ -124,6 +128,7 @@ describe("planPublishSteps", () => {
       "places",
       "entity_links",
       "place_links",
+      "description_links",
     ]);
     expect(plan.find((s) => s.id === "ead:co-b")).toEqual({
       id: "ead:co-b",
@@ -134,7 +139,7 @@ describe("planPublishSteps", () => {
     expect(plan.find((s) => s.id === "descriptions:index")?.kind).toBe("index");
   });
 
-  it("leaves out entities, places and their link files without the authorities capability", () => {
+  it("leaves out entities, places and their link files without the authorities capability, and keeps the description links file", () => {
     const plan = planPublishSteps({
       selectedFonds: ["co-a"],
       selectedTypes: ALL_TYPES,
@@ -147,20 +152,25 @@ describe("planPublishSteps", () => {
       "ead:co-a",
       "dc:co-a",
       "repositories",
+      "description_links",
     ]);
   });
 
-  it("counts four steps per fonds and the index when descriptions are selected", () => {
+  it("counts four steps per fonds, the index and the description links file when descriptions are selected", () => {
     for (const fonds of [["co-a"], ["co-a", "co-b", "co-c"]]) {
-      expect(countPublishSteps({ selectedFonds: fonds, selectedTypes: ["descriptions"], authoritiesEnabled: true }))
-        .toBe(4 * fonds.length + 1);
+      for (const authoritiesEnabled of [true, false]) {
+        expect(countPublishSteps({ selectedFonds: fonds, selectedTypes: ["descriptions"], authoritiesEnabled }))
+          .toBe(4 * fonds.length + 2);
+      }
     }
+    expect(planPublishSteps({ selectedFonds: ["co-a"], selectedTypes: ["repositories"], authoritiesEnabled: true }).map((s) => s.id))
+      .toEqual(["repositories"]);
   });
 
-  it("has a legacy form with a METS step per fonds between children and EAD3", () => {
+  it("has a legacy form with a METS step per fonds between children and EAD3, and no description links file", () => {
     for (const authoritiesEnabled of [true, false]) {
       const options = { selectedFonds: ["co-a", "co-b"], selectedTypes: ALL_TYPES, authoritiesEnabled };
-      const current = planPublishSteps(options).map((s) => s.id);
+      const current = planPublishSteps(options).map((s) => s.id).filter((id) => id !== "description_links");
       const legacy = planLegacyPublishSteps(options).map((s) => s.id);
       const at = current.indexOf("ead:co-a");
       expect(legacy).toEqual([...current.slice(0, at), "mets:co-a", "mets:co-b", ...current.slice(at)]);
@@ -188,6 +198,7 @@ describe("planStepIdOf", () => {
   it("maps every link-file step to its link file", () => {
     expect(planStepIdOf("entity_links:0")).toBe("entity_links");
     expect(planStepIdOf("place_links:4")).toBe("place_links");
+    expect(planStepIdOf("description_links:2")).toBe("description_links");
   });
 
   it("leaves every other step name as it is", () => {
@@ -301,9 +312,10 @@ describe("the workflow runs the plan", () => {
       for (const [fn, file, token] of [
         ["exportEntityLinks", "entity_links", "entity"],
         ["exportPlaceLinks", "place_links", "place"],
+        ["exportDescriptionLinks", "description_links", "description"],
       ] as const) {
         const links = callsOf(fn);
-        if (!authoritiesEnabled) {
+        if (!authoritiesEnabled && fn !== "exportDescriptionLinks") {
           expect(links).toEqual([]);
           continue;
         }
@@ -318,4 +330,4 @@ describe("the workflow runs the plan", () => {
   }
 });
 
-// @version v0.9.0
+// @version v0.12.0

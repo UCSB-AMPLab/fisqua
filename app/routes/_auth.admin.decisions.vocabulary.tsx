@@ -1,28 +1,24 @@
 /**
- * Pending Decisions — Vocabulary tab
+ * Vocabulary — the review of proposed terms
  *
- * This route holds the reviewer-only backlog of draft vocabulary terms
- * awaiting approval, moved here from `/admin/vocabularies/review`
- * (which now redirects) so that every question a workspace has to
- * answer lives on one surface. It shows each draft with its proposed
- * label, any linked descriptions, and inline approve / reject actions.
- * Rejections surface the inline panel so the reviewer can capture a
- * reason without leaving the queue.
+ * This route holds the reviewer-only list of draft vocabulary terms
+ * awaiting approval, an entry of the Authorities section
+ * (`/admin/vocabularies/review` redirects here). It shows each draft with
+ * its proposed label, any linked descriptions, and inline approve /
+ * reject actions. A rejection opens the inline panel, where the reviewer
+ * gives a reason without leaving the list.
  *
- * The move is a move, not a rewrite. The loader, the action, and the
- * `vocabulary_terms` status machine they drive — proposed → approved,
+ * It drives the `vocabulary_terms` status machine: proposed → approved,
  * proposed → deprecated on rejection (never deleted, never with the
- * entity foreign keys nulled), merge into a surviving term — are
- * exactly what the page carried before. Two things follow from the new
- * address rather than from any change of behaviour: the
- * `vocabulary_hub` capability gate that the vocabularies hub layout
- * used to supply is now stated here, because this route no longer
- * nests inside it; and the page renders an `h2`, since the surface
- * layout owns the `h1`.
+ * entity foreign keys nulled), merge into a surviving term. The route
+ * does not nest inside the vocabularies hub layout, so it checks the
+ * `vocabulary_hub` capability and the records area itself.
  *
  * Authority scope is the federation (migrations 0045-0048). The merge
- * action's primaryFunctionId reassignment and post-merge entity-count
- * subqueries are scoped to `tenant.federationId`, and every vocab
+ * action's primaryFunctionId reassignment is scoped to
+ * `tenant.federationId`; both terms' stored entity counts are recounted
+ * in the merge's batch over every entity of the federation naming them
+ * (`composeTermCounts`), and every vocab
  * mutation (approve/reject/merge) carries a federation predicate. The
  * queue is federation-scoped: a proposal surfaces in its federation via
  * vocabulary_terms.federation_id, which replaces the former
@@ -55,6 +51,23 @@
  * between the read and the batch fails it whole, and the merge answers
  * `conflict`.
  *
+ * A merge takes the pair its card shows, one proposed term and one
+ * approved, in either direction, neither merged; any other pair, or a
+ * term missing from the federation, answers `conflict`, and the batch
+ * opens with a guard that both terms still hold the state read
+ * (`vocabulary-merge.server.ts`, shared with the function page's merge).
+ * Approval and rejection write only a term still proposed and unmerged,
+ * and answer `conflict` otherwise; an approval also carries the name the
+ * reviewer saw (`canonicalAsRead`) and writes only a term still under
+ * it. A reason given with either is appended to the notes in the update
+ * itself, to the notes the row holds when it writes, so notes saved
+ * since the page was read are kept. Every way of ruling on the page (a
+ * card's keep or merge, a row's approval, a row's rejection) reaches the
+ * same banner when it fails, and a card's dialog closes on any result,
+ * so the banner is not hidden behind it. The banner shows only the
+ * result of the latest submission, so an earlier ruling finishing later
+ * never replaces it, and moving to another page of the queue clears it.
+ *
  * Every update this page makes for a person stamps `updatedBy` with that
  * person (migration 0137); the stamp is attribution, not content, and is
  * left out of the journal diff.
@@ -64,16 +77,17 @@
  * new, in the batch of the remap and under the remap's own condition
  * (`composeEntityFunctionRemap`).
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link, useFetcher } from "react-router";
 import { useTranslation } from "react-i18next";
 import { ChevronRight, ChevronLeft, Check, X } from "lucide-react";
 import { tenantContext, userContext } from "../context";
 import { requireCapability } from "../lib/tenant";
 import { RejectInlinePanel } from "~/components/admin/reject-inline-panel";
+import { useLatestSubmission } from "~/lib/latest-submission";
 import { VocabularyTermCard } from "~/components/admin/vocabulary-term-card";
 import { DismissDialog } from "~/components/admin/dismiss-dialog";
 import { PairMergeDialog } from "~/components/admin/pair-merge-dialog";
@@ -113,8 +127,7 @@ type VocabActionResult =
 export function meta(args: Route.MetaArgs) {
   return pageMeta(
     args,
-    heading("decisions:tabVocabulary"),
-    heading("decisions:surfaceName"),
+    heading("sidebar:vocabulary"),
   );
 }
 
@@ -130,8 +143,7 @@ export async function loader({ request, context }: Route.LoaderArgs) {
   const user = context.get(userContext);
   requireAreaWork(user, "records");
   const tenant = context.get(tenantContext);
-  // Stated here because the route no longer nests inside the
-  // vocabularies hub layout, which used to supply this gate.
+  // The route does not nest inside the vocabularies hub layout.
   requireCapability(tenant, "vocabulary_hub");
 
   const env = context.cloudflare.env;
@@ -260,7 +272,7 @@ export async function action({ request, context }: Route.ActionArgs) {
   const { authorityScope } = await import("~/lib/authority-ownership.server");
   const { requireAreaWork } = await import("~/lib/user-access.server");
   const { drizzle } = await import("drizzle-orm/d1");
-  const { and, eq, sql } = await import("drizzle-orm");
+  const { and, eq, isNull, sql } = await import("drizzle-orm");
   const { vocabularyTerms, entities, changelog } = await import(
     "~/db/schema"
   );
@@ -274,6 +286,9 @@ export async function action({ request, context }: Route.ActionArgs) {
 
   const env = context.cloudflare.env;
   const db = drizzle(env.DB);
+  /** `line` appended, on a new line, to the notes the row holds when the update writes. */
+  const appendedNote = (line: string) =>
+    sql`CASE WHEN ${vocabularyTerms.notes} IS NULL OR ${vocabularyTerms.notes} = '' THEN ${line} ELSE ${vocabularyTerms.notes} || char(10) || ${line} END`;
 
   // Authority mutation gate (ruled 2026-07-08): approving, rejecting, or
   // merging proposed terms is a canonical vocabulary mutation subject to
@@ -297,7 +312,11 @@ export async function action({ request, context }: Route.ActionArgs) {
       // and reads this as empty. A given reason is never dropped — it
       // rides into the term's notes, same append shape as rejection.
       const reason = ((formData.get("reason") as string) || "").trim();
+      // The name the reviewer saw (`canonicalAsRead`): a proposal renamed
+      // since is not approved under its new name unseen.
+      const canonicalAsRead = formData.get("canonicalAsRead");
       if (!termId) return { ok: false as const, error: "missing_id" };
+      if (typeof canonicalAsRead !== "string") return { ok: false as const, error: "conflict" };
 
       const now = Math.floor(Date.now() / 1000);
       const updates: Record<string, unknown> = {
@@ -310,29 +329,29 @@ export async function action({ request, context }: Route.ActionArgs) {
         updates.category = category;
       }
       if (reason) {
-        const term = await db
-          .select({ notes: vocabularyTerms.notes })
-          .from(vocabularyTerms)
-          .where(
-            and(
-              eq(vocabularyTerms.id, termId),
-              eq(vocabularyTerms.federationId, tenant.federationId),
-            ),
-          )
-          .get();
-        const existingNotes = term?.notes || "";
-        updates.notes = existingNotes ? `${existingNotes}\n${reason}` : reason;
+        // Appended to the notes the row holds when the update writes,
+        // so notes saved in the meantime are kept.
+        updates.notes = appendedNote(reason);
       }
 
-      await db
+      // Only a term still proposed, unmerged and under the name the
+      // reviewer saw is approved: a page read before another ruling on
+      // it (a merge, say) or a rename answers `conflict`.
+      const approved = await db
         .update(vocabularyTerms)
         .set(updates)
         .where(
           and(
             eq(vocabularyTerms.id, termId),
-            eq(vocabularyTerms.federationId, tenant.federationId)
+            eq(vocabularyTerms.federationId, tenant.federationId),
+            eq(vocabularyTerms.status, "proposed"),
+            eq(vocabularyTerms.canonical, canonicalAsRead),
+            isNull(vocabularyTerms.mergedInto),
           )
         );
+      if (((approved as { meta?: { changes?: number } }).meta?.changes ?? 0) === 0) {
+        return { ok: false as const, error: "conflict" };
+      }
 
       // Changelog entry
       await db.insert(changelog).values({
@@ -355,28 +374,16 @@ export async function action({ request, context }: Route.ActionArgs) {
 
       const now = Math.floor(Date.now() / 1000);
 
-      // Fetch current term for notes append
-      const term = await db
-        .select({ notes: vocabularyTerms.notes })
-        .from(vocabularyTerms)
-        .where(
-          and(
-            eq(vocabularyTerms.id, termId),
-            eq(vocabularyTerms.federationId, tenant.federationId)
-          )
-        )
-        .get();
-
-      const existingNotes = term?.notes || "";
+      // Appended in the update itself, to the notes the row holds when
+      // it writes, so notes saved since the page was read are kept.
       const rejectNote = reason
         ? `Rejected: ${reason}`
         : "Rejected (no reason given)";
-      const updatedNotes = existingNotes
-        ? `${existingNotes}\n${rejectNote}`
-        : rejectNote;
+      const updatedNotes = appendedNote(rejectNote);
 
-      // Deprecate -- do NOT delete, do NOT null entity FKs
-      await db
+      // Deprecate -- do NOT delete, do NOT null entity FKs. Only a term
+      // still proposed and unmerged is rejected, as with an approval.
+      const rejected = await db
         .update(vocabularyTerms)
         .set({
           status: "deprecated",
@@ -388,9 +395,14 @@ export async function action({ request, context }: Route.ActionArgs) {
         .where(
           and(
             eq(vocabularyTerms.id, termId),
-            eq(vocabularyTerms.federationId, tenant.federationId)
+            eq(vocabularyTerms.federationId, tenant.federationId),
+            eq(vocabularyTerms.status, "proposed"),
+            isNull(vocabularyTerms.mergedInto),
           )
         );
+      if (((rejected as { meta?: { changes?: number } }).meta?.changes ?? 0) === 0) {
+        return { ok: false as const, error: "conflict" };
+      }
 
       // Changelog entry
       await db.insert(changelog).values({
@@ -424,6 +436,26 @@ export async function action({ request, context }: Route.ActionArgs) {
 
       const now = Math.floor(Date.now() / 1000);
 
+      // Both terms as read in this federation. A merge takes two distinct
+      // terms, neither merged nor deprecated, one proposed and one
+      // approved as the review card pairs them (vocabulary-merge.server.ts):
+      // a term missing here (unknown, or another federation's) or in any
+      // other state answers `conflict` on the page's banner, since the
+      // card was read before another ruling on the pair. The batch opens
+      // with a guard that both still hold the state read.
+      const { mergeRefusal, composeTermsAsReadGuard, isTermsMovedError } = await import("~/lib/vocabulary-merge.server");
+      const inFederation = await db
+        .select({ id: vocabularyTerms.id, status: vocabularyTerms.status, mergedInto: vocabularyTerms.mergedInto })
+        .from(vocabularyTerms)
+        .where(and(sql`${vocabularyTerms.id} IN (${sourceId}, ${targetId})`, eq(vocabularyTerms.federationId, tenant.federationId)))
+        .all();
+      const sourceTerm = inFederation.find((t) => t.id === sourceId);
+      const targetTerm = inFederation.find((t) => t.id === targetId);
+      if (mergeRefusal(sourceTerm, targetTerm, { reviewPairing: true }) || !sourceTerm || !targetTerm) {
+        return { ok: false as const, error: "conflict" };
+      }
+      const termsGuard = composeTermsAsReadGuard(db, tenant.federationId, [sourceTerm, targetTerm]);
+
       // Read the entities the reassignment below will move, with their
       // versions, BEFORE the batch. The ledger's movedLinks counts them,
       // and the batch opens with the guard that they are still exactly
@@ -447,17 +479,7 @@ export async function action({ request, context }: Route.ActionArgs) {
       // so when the target is proposed, the same batch approves it.
       // Read before the batch, since the batch's own statements do not
       // see each other's writes.
-      const targetTerm = await db
-        .select({ status: vocabularyTerms.status })
-        .from(vocabularyTerms)
-        .where(
-          and(
-            eq(vocabularyTerms.id, targetId),
-            eq(vocabularyTerms.federationId, tenant.federationId),
-          ),
-        )
-        .get();
-      const targetNeedsApproval = targetTerm?.status === "proposed";
+      const targetNeedsApproval = targetTerm.status === "proposed";
 
       // Entity reassignment with its journal rows, source deprecation,
       // the target approval (when the survivor was still proposed), and
@@ -472,6 +494,7 @@ export async function action({ request, context }: Route.ActionArgs) {
       // epoch ms (Date.now()), not this route's second-precision `now`,
       // which only vocabulary_terms and changelog take.
       const batchStatements = [
+        termsGuard,
         ...entitiesOnTermAsReadGuards(db, sourceId, moved, scope),
         // One `update` row of the journal per entity remapped, under the
         // remap's own condition (`composeEntityFunctionRemap`).
@@ -486,7 +509,6 @@ export async function action({ request, context }: Route.ActionArgs) {
           .set({
             status: "deprecated",
             mergedInto: targetId,
-            entityCount: 0,
             reviewedBy: user.id,
             reviewedAt: now,
             updatedAt: now,
@@ -526,33 +548,15 @@ export async function action({ request, context }: Route.ActionArgs) {
             ),
         );
       }
+      // Both terms' counts, read as the batch runs (function-term.server.ts).
+      batchStatements.push(...(await import("~/lib/function-term.server")).composeTermCounts(db, tenant.federationId, [targetId, sourceId], now));
       try {
         await db.batch(batchStatements as any);
       } catch (err) {
+        if (isTermsMovedError(err)) return { ok: false as const, error: "conflict" };
         if (await entitiesOnTermStillAsRead(db, sourceId, moved, scope)) throw err;
         return { ok: false as const, error: "conflict" };
       }
-
-      // Update target entity count (federation-scoped).
-      const [{ count }] = await db
-        .select({ count: sql<number>`count(*)` })
-        .from(entities)
-        .where(
-          and(
-            authorityScope(entities, tenant.federationId, tenant.id),
-            eq(entities.primaryFunctionId, targetId)
-          )
-        )
-        .all();
-      await db
-        .update(vocabularyTerms)
-        .set({ entityCount: count, updatedAt: now })
-        .where(
-          and(
-            eq(vocabularyTerms.id, targetId),
-            eq(vocabularyTerms.federationId, tenant.federationId)
-          )
-        );
 
       // Changelog
       await db.insert(changelog).values({
@@ -562,7 +566,7 @@ export async function action({ request, context }: Route.ActionArgs) {
         userId: user.id,
         note: `Merged into ${targetId}`,
         diff: JSON.stringify({
-          status: { old: "proposed", new: "deprecated" },
+          status: { old: sourceTerm.status, new: "deprecated" },
           mergedInto: { old: null, new: targetId },
         }),
         createdAt: now,
@@ -582,6 +586,7 @@ export async function action({ request, context }: Route.ActionArgs) {
 
 export default function ReviewQueuePage({
   loaderData,
+  actionData,
 }: Route.ComponentProps) {
   const { terms, total, page, totalPages, vocabMatches } = loaderData;
   const { t } = useTranslation("vocabularies");
@@ -590,9 +595,9 @@ export default function ReviewQueuePage({
   const { t: td } = useTranslation("decisions");
   const { formatNumber, formatIsoDateTime } = useFormatters();
   const [rejectingTermId, setRejectingTermId] = useState<string | null>(null);
-  const approveFetcher = useFetcher();
+  const approveFetcher = useFetcher<VocabActionResult>();
 
-  // One dialog open at a time, mirroring the proposals tab's idiom.
+  // One dialog open at a time.
   const [vocabDialog, setVocabDialog] = useState<{
     kind: "keep" | "merge";
     match: VocabularyNearMatch;
@@ -600,11 +605,39 @@ export default function ReviewQueuePage({
   const vocabFetcher = useFetcher<VocabActionResult>();
   const vocabPending = vocabFetcher.state !== "idle";
 
+  // Every ruling on this page reaches one banner, whichever way it was
+  // submitted: a card's keep or merge (`vocabFetcher`), a table row's
+  // approval (`approveFetcher`), or a row's rejection (the inline
+  // panel's form, whose result is `actionData`). Each submission takes
+  // the next number on the page and the banner shows only the latest
+  // one's result (`useLatestSubmission`), so an earlier ruling that
+  // finishes later, or in the same render, never replaces it. A card's
+  // dialog closes on any result, so a failure shows on the banner,
+  // outside the dialog's overlay. Moving to another page of the queue
+  // clears the banner.
+  const rulings = useLatestSubmission(actionData?.ok === false);
+  const { settle, clear } = rulings;
+  const vocabSeq = useRef(0);
+  const approveSeq = useRef(0);
+  const rejectSeq = useRef(0);
   useEffect(() => {
-    if (vocabFetcher.state === "idle" && vocabFetcher.data?.ok) {
-      setVocabDialog(null);
-    }
-  }, [vocabFetcher.state, vocabFetcher.data]);
+    if (vocabFetcher.state !== "idle" || !vocabFetcher.data) return;
+    settle(vocabSeq.current, vocabFetcher.data.ok);
+    setVocabDialog(null);
+  }, [vocabFetcher.state, vocabFetcher.data, settle]);
+  useEffect(() => {
+    if (approveFetcher.state !== "idle" || !approveFetcher.data) return;
+    settle(approveSeq.current, approveFetcher.data.ok);
+  }, [approveFetcher.state, approveFetcher.data, settle]);
+  useEffect(() => {
+    if (actionData) settle(rejectSeq.current, actionData.ok !== false);
+  }, [actionData, settle]);
+  const shownPage = useRef(page);
+  useEffect(() => {
+    if (shownPage.current === page) return;
+    shownPage.current = page;
+    clear();
+  }, [page, clear]);
 
   function vocabLoadLine(count: number) {
     return count > 0
@@ -613,8 +646,9 @@ export default function ReviewQueuePage({
   }
 
   function submitKeep(match: VocabularyNearMatch, reason: string) {
+    vocabSeq.current = rulings.begin();
     vocabFetcher.submit(
-      { _action: "approve", termId: match.proposed.id, reason },
+      { _action: "approve", termId: match.proposed.id, canonicalAsRead: match.proposed.canonical, reason },
       { method: "post" },
     );
   }
@@ -625,6 +659,7 @@ export default function ReviewQueuePage({
     reason: string,
   ) {
     const survivorIsProposed = survivorCode === match.proposed.canonical;
+    vocabSeq.current = rulings.begin();
     vocabFetcher.submit(
       {
         _action: "merge",
@@ -639,12 +674,14 @@ export default function ReviewQueuePage({
   const formatDate = (ts: number) => formatIsoDateTime(ts).slice(0, 10);
 
   return (
-    <div>
-      {/* Tab heading — the surface layout owns the page `h1`. */}
-      <h2 className="mt-6 font-serif text-lg font-semibold text-stone-700">
-        {t("review_queue")}
-      </h2>
-      <p className="mt-1 text-sm text-stone-500">
+    <div className="mx-auto max-w-[1200px] px-6 py-7">
+      <h1 className="font-serif text-[2rem] font-semibold leading-[1.2] tracking-[-0.005em] text-indigo">
+        {t("sidebar:vocabulary")}
+      </h1>
+      <p className="mt-2 max-w-[60ch] font-serif text-base leading-[1.6] text-indigo-soft">
+        {td("vocabularyIntro")}
+      </p>
+      <p className="mt-6 text-sm text-stone-500">
         {t("n_proposed", { count: total })}
       </p>
 
@@ -678,11 +715,11 @@ export default function ReviewQueuePage({
         </div>
       )}
 
-      {vocabFetcher.data?.ok === false && (
+      {rulings.failed && (
         <div className="mt-4">
           <SaveFeedbackBanner
             source={{ ok: false, error: td("errorGeneric") }}
-            pending={vocabPending}
+            pending={vocabPending || approveFetcher.state !== "idle"}
             labels={{ success: "", error: td("errorGeneric") }}
           />
         </div>
@@ -750,7 +787,7 @@ export default function ReviewQueuePage({
                     <td className="px-4 py-3">
                       <div className="flex items-center justify-end gap-2">
                         {/* Approve */}
-                        <approveFetcher.Form method="post">
+                        <approveFetcher.Form method="post" onSubmit={() => { approveSeq.current = rulings.begin(); }}>
                           <input
                             type="hidden"
                             name="_action"
@@ -760,6 +797,11 @@ export default function ReviewQueuePage({
                             type="hidden"
                             name="termId"
                             value={term.id}
+                          />
+                          <input
+                            type="hidden"
+                            name="canonicalAsRead"
+                            value={term.canonical}
                           />
                           <button
                             type="submit"
@@ -795,6 +837,7 @@ export default function ReviewQueuePage({
                             termName={term.canonical}
                             isOpen={true}
                             onClose={() => setRejectingTermId(null)}
+                            onSubmit={() => { rejectSeq.current = rulings.begin(); }}
                           />
                         </div>
                       )}
@@ -881,4 +924,4 @@ export default function ReviewQueuePage({
   );
 }
 
-/* @version v0.10.0 */
+/* @version v0.12.0 */

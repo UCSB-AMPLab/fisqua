@@ -35,7 +35,7 @@
  *   - a vocabulary value or a description changed between plan and
  *     apply aborts the file whole.
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -44,6 +44,7 @@ import { DatabaseSync } from "node:sqlite";
 import { parseChangeFile } from "../../scripts/lib/authorities-cli/change-file";
 import { runAuthorities, type AuthoritiesReport } from "../../scripts/lib/authorities-cli/run";
 import { d1Read } from "./d1-limits";
+import { TASK_TABLES_DDL } from "./task-tables";
 
 const D1_LIMITS = { limits: { exprDepth: 100 } } as unknown as ConstructorParameters<typeof DatabaseSync>[1];
 
@@ -52,7 +53,8 @@ const TENANT = "t-1";
 const FILE = "relations-test.csv";
 const NOW = 1_763_500_000_000;
 
-const DDL = `
+const DDL = `${TASK_TABLES_DDL}
+
 PRAGMA foreign_keys = ON;
 CREATE TABLE federations (id TEXT PRIMARY KEY, slug TEXT, status TEXT, lead_tenant_id TEXT, shared_authorities_enabled INTEGER,
   entity_code_prefix TEXT, place_code_prefix TEXT);
@@ -92,7 +94,7 @@ CREATE TABLE entity_functions (id TEXT PRIMARY KEY, entity_id TEXT NOT NULL, hon
   date_end TEXT, date_note TEXT, certainty TEXT DEFAULT 'probable', source TEXT, notes TEXT, created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL);
 CREATE TABLE changelog (id TEXT PRIMARY KEY, record_id TEXT NOT NULL, record_type TEXT NOT NULL, user_id TEXT NOT NULL, note TEXT,
-  diff TEXT NOT NULL, run_id TEXT, kind TEXT NOT NULL DEFAULT 'update', created_at INTEGER NOT NULL, acted_as TEXT, decision_id TEXT, task_id TEXT, reviewed_by TEXT);
+  diff TEXT NOT NULL, run_id TEXT, kind TEXT NOT NULL DEFAULT 'update', created_at INTEGER NOT NULL, acted_as TEXT, decision_id TEXT, task_id TEXT, reviewed_by TEXT, cited_task_id TEXT);
 CREATE TABLE authority_operations (id TEXT PRIMARY KEY, federation_id TEXT NOT NULL, record_type TEXT NOT NULL, operation TEXT NOT NULL,
   source_id TEXT NOT NULL, target_id TEXT, user_id TEXT NOT NULL, detail TEXT, created_at INTEGER NOT NULL);
 `;
@@ -1016,4 +1018,4 @@ describe("what was read, as read", () => {
   });
 });
 
-// @version v0.11.0
+// @version v0.12.0

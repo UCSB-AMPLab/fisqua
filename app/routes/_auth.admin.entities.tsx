@@ -38,7 +38,12 @@
  * `<Link>` navigation, same mounted route); a filter change reloads the
  * document and clears it, as it always has.
  *
- * @version v0.9.0
+ * The JSON search (`_search=true`) also answers whoever works in the
+ * records area (the catalogue editor's users), so the description
+ * editor's picker can offer a record proposal when nothing matches; the rest of the page is the
+ * authorities area's.
+ *
+ * @version v0.12.0
  */
 
 import { useState, useEffect, useMemo, useRef } from "react";
@@ -125,13 +130,36 @@ export async function loader({ request, context }: Route.LoaderArgs) {
   const { drizzle } = await import("drizzle-orm/d1");
   const { and, gt, asc, desc, isNull, eq, like, or, inArray, sql } =
     await import("drizzle-orm");
-  const { entities, descriptionEntities, descriptions } = await import("~/db/schema");
+  const { entities, descriptionEntities, descriptions, entryEntities } = await import("~/db/schema");
   const { normaliseName } = await import("~/lib/authority-duplicates.server");
 
   const user = context.get(userContext);
-  requireAreaWork(user, "authorities");
   const tenant = context.get(tenantContext);
   requireCapability(tenant, "authorities");
+  // The picker's search also answers whoever works in the records
+  // area, who opens the description editor, so the editor can offer
+  // "Propose a new record…" when nothing matches, and, for a search
+  // naming an entry (`entryId`), whoever may edit that entry's links in
+  // the project description editor; everything else here is the
+  // authorities area's.
+  const { canWorkInArea } = await import("~/lib/user-access.server");
+  const searchParams = new URL(request.url).searchParams;
+  const searchOnly = searchParams.get("_search") === "true";
+  let searchAllowed = searchOnly && canWorkInArea(user, "records");
+  const searchEntryId = searchParams.get("entryId");
+  if (!searchAllowed && searchOnly && searchEntryId) {
+    const { canEditEntryLinks } = await import("~/lib/entry-links.server");
+    searchAllowed = await canEditEntryLinks(context as any, searchEntryId);
+  }
+  // A search naming a task (`taskId`) also answers whoever may answer that heading of a subject index, or change its
+  // answer and approve it. They search as the picker does: two characters or more, taken as they are written.
+  let byTask = false;
+  const searchTaskId = searchParams.get("taskId");
+  if (!searchAllowed && searchOnly && searchTaskId) {
+    const { answersHeadingTask } = await import("~/lib/tasks/heading-page.server");
+    searchAllowed = byTask = await answersHeadingTask(context as any, searchTaskId);
+  }
+  if (!searchAllowed) requireAreaWork(user, "authorities");
 
   const env = context.cloudflare.env;
   const db = drizzle(env.DB);
@@ -142,10 +170,13 @@ export async function loader({ request, context }: Route.LoaderArgs) {
   if (sp.get("_search") === "true") {
     const q = sp.get("q")?.trim() || "";
     const excludeId = sp.get("exclude") || "";
+    if (byTask && q.length < 2) return Response.json([]);
     const likePattern = `%${q}%`;
     const conditions = [
       authorityScope(entities, tenant.federationId, tenant.id),
-      like(entities.displayName, likePattern),
+      byTask
+        ? sql`${entities.displayName} LIKE ${`%${q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`} ESCAPE '\\'`
+        : like(entities.displayName, likePattern),
     ];
     if (excludeId) {
       conditions.push(sql`${entities.id} != ${excludeId}`);
@@ -378,10 +409,11 @@ export async function loader({ request, context }: Route.LoaderArgs) {
     };
   }
 
-  // Attach the real linked-description count to each visible row with a
-  // single per-page grouped query over the page's ids (cheap — the page
-  // is at most 50 rows). Federation-scoped through the entities join, and
-  // counting only this tenant's descriptions.
+  // Attach the real link count to each visible row: links from this
+  // tenant's descriptions and from its entries, in one grouped query each
+  // over the page's ids (cheap — the page is at most 50 rows).
+  // Federation-scoped through the entities join. An entry's link counts
+  // too, since it keeps the record from being deleted.
   async function attachLinkCounts(rows: Entity[]): Promise<Entity[]> {
     if (rows.length === 0) return rows;
     const ids = rows.map((r) => r.id);
@@ -402,7 +434,14 @@ export async function loader({ request, context }: Route.LoaderArgs) {
       )
       .groupBy(descriptionEntities.entityId)
       .all();
+    const entryRows = await db
+      .select({ entityId: entryEntities.entityId, count: sql<number>`count(*)` })
+      .from(entryEntities)
+      .where(and(inArray(entryEntities.entityId, ids), eq(entryEntities.tenantId, tenant.id)))
+      .groupBy(entryEntities.entityId)
+      .all();
     const linkMap = new Map(linkRows.map((r) => [r.entityId, r.count]));
+    for (const r of entryRows) linkMap.set(r.entityId, (linkMap.get(r.entityId) ?? 0) + r.count);
     return rows.map((r) => ({ ...r, linkCount: linkMap.get(r.id) ?? 0 }));
   }
 
@@ -1342,4 +1381,4 @@ export default function AdminEntitiesPage({
   );
 }
 
-// @version v0.9.0
+// @version v0.12.0

@@ -54,7 +54,7 @@
  *      confined, and `canReadRecords` admits a Reader and whoever passes
  *      the records area (workspace, super and records admins) only.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -370,7 +370,7 @@ describe("Reader", () => {
         recordLoader({
           params: { id: tree.fonds },
           request: recordRequest(tree.fonds),
-          context: buildContext({ user: makeUserContext({ isCataloguer: true }) }),
+          context: buildContext({ user: makeUserContext({ standing: "cataloguer" }) }),
         } as any),
       );
       expect(statusOf(result)).toBe(403);
@@ -744,7 +744,7 @@ describe("Reader", () => {
     });
 
     it("lets a Reader who is also staff go anywhere", async () => {
-      const user = reader({ isCataloguer: true });
+      const user = reader({ standing: "cataloguer" });
       expect(await confine(user, "/dashboard")).toBeUndefined();
       expect(await confine(user, "/admin/exports")).toBeUndefined();
     });
@@ -770,7 +770,7 @@ describe("Reader", () => {
         id: crypto.randomUUID(),
         projectId,
         userId: member.id,
-        role: "cataloguer",
+        role: "member",
         createdAt: now,
       });
       const user = reader({ id: member.id });
@@ -1114,7 +1114,7 @@ describe("Reader", () => {
       isCollabAdmin: false,
       isArchiveUser: false,
       isUserManager: false,
-      isCataloguer: false,
+      standing: null,
       isRecordsAdmin: false,
       isAuthoritiesAdmin: false,
       isImportsAdmin: false,
@@ -1140,7 +1140,7 @@ describe("Reader", () => {
     it("keeps a Reader who is also a cataloguer's sections and adds Records", () => {
       const all = paths(
         getSidebarSections(
-          { ...base, isArchiveUser: true, isCataloguer: true, access: "staff" },
+          { ...base, isArchiveUser: true, standing: "cataloguer", access: "staff" },
           tenant,
         ),
       );
@@ -1167,6 +1167,13 @@ describe("area admins and the Reader rules", () => {
     expect(memberAccessFrom(makeUserContext({}), none)).toBe("none");
   });
 
+  it("a member with a standing is staff; with none and only isArchiveUser, a reader", () => {
+    for (const standing of ["volunteer", "cataloguer", "reviewer"] as const) {
+      expect(memberAccessFrom(makeUserContext({ standing, isArchiveUser: true }), none)).toBe("staff");
+    }
+    expect(memberAccessFrom(makeUserContext({ standing: null, isArchiveUser: true }), none)).toBe("reader");
+  });
+
   it("lets a Reader and whoever passes the records area read records", () => {
     expect(canReadRecords(makeUserContext({ isArchiveUser: true }))).toBe(true);
     expect(canReadRecords(makeUserContext({ isRecordsAdmin: true }))).toBe(true);
@@ -1178,4 +1185,4 @@ describe("area admins and the Reader rules", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.12.0

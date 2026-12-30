@@ -7,9 +7,15 @@
  * follows the existing `entities`/`places` namespaces: fusionar (merge),
  * dividir (split), vínculos (links).
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 export default {
+  // «Crear una tarea» en la página de una persona o un lugar.
+  makeATaskMerge: "Fusionar con otro registro…",
+  makeATaskSplit: "Dividir este registro…",
+  makeATaskOtherCode: "Código del otro registro",
+  makeATaskNoRecord: "Ningún otro registro tiene ese código.",
+  makeATaskHasTask: "Este registro ya tiene una tarea abierta de este tipo.",
   // Merge workbench — page head
   mergeEyebrowEntities: "Autoridades · Entidades",
   mergeEyebrowPlaces: "Autoridades · Lugares",
@@ -71,6 +77,23 @@ export default {
   mergeErrorRelationCollision:
     "No se fusionó nada. Si se hiciera la fusión, {{entity}} tendría dos vínculos con {{description}} como {{role}}, y los dos apuntarían al mismo lado de una relación.",
 
+  // Fusión rechazada porque cambia más vínculos de los que se pueden guardar en un solo paso
+  mergeTooLarge: "No se fusionó nada. La fusión cambia demasiados vínculos y Fisqua no puede guardarlos en un solo paso.",
+
+  // Fusión rechazada por las entradas vinculadas a los registros
+  entryLinkMergeSelf: "No se fusionó nada. Un registro no se puede fusionar consigo mismo.",
+  entryLinkMergeNotVisible_one:
+    "No se fusionó nada. Una entrada de otro espacio de trabajo está vinculada al registro que se fusiona, y el registro que se conserva no está disponible en ese espacio de trabajo.",
+  entryLinkMergeNotVisible_other:
+    "No se fusionó nada. {{count}} entradas de otros espacios de trabajo están vinculadas al registro que se fusiona, y el registro que se conserva no está disponible en esos espacios de trabajo.",
+  entryLinkMergeCollision:
+    "No se fusionó nada. La entrada “{{title}}” está vinculada a los dos registros como {{role}}, y los dos vínculos tienen datos distintos. Corrige los vínculos en la entrada para que coincidan, o quita uno, y vuelve a fusionar.",
+  entryLinkMergeCollisionHidden_one:
+    "No se fusionó nada. Una entrada que no puedes abrir está vinculada a los dos registros con el mismo rol, y los dos vínculos tienen datos distintos. Antes de fusionar, alguien con acceso a esa entrada tiene que corregir los vínculos para que coincidan, o quitar uno.",
+  entryLinkMergeCollisionHidden_other:
+    "No se fusionó nada. {{count}} entradas que no puedes abrir están vinculadas a los dos registros con el mismo rol, y en cada una los dos vínculos tienen datos distintos. Antes de fusionar, alguien con acceso a esas entradas tiene que corregir los vínculos para que coincidan, o quitar uno.",
+  entryLinkMergeChanged: "No se fusionó nada. Las entradas vinculadas a estos registros cambiaron después de que abriste la página. Vuelve a cargar la página e intenta de nuevo.",
+
   // Merge — conflict state
   conflictTitle: "Este registro cambió desde que lo abriste",
   conflictBody:
@@ -103,6 +126,11 @@ export default {
   // Split — divide descriptions
   splitDivideHeading: "Repartir las descripciones vinculadas",
   splitDivideNote: "Las descripciones marcadas pasan al registro nuevo",
+  splitEntriesHeading: "Repartir las entradas vinculadas",
+  splitEntryHidden: "Una entrada que no puedes abrir",
+  splitEntriesNote: "Las entradas marcadas pasan al registro nuevo",
+  splitEntriesMore_one: "Mostrar 1 entrada más",
+  splitEntriesMore_other: "Mostrar {{count}} entradas más",
   splitDestNew: "Registro nuevo",
   splitDestOriginal: "Original",
 
@@ -155,6 +183,7 @@ export default {
   errorNamesIdentical: "Los dos registros necesitan nombres distintos.",
   errorUnassigned: "Debes asignar cada campo antes de dividir.",
   errorGeneric: "Algo salió mal. Inténtalo de nuevo.",
+  noCodePrefix: "Este espacio de trabajo todavía no tiene un prefijo para los códigos de los registros nuevos. Pídele a un operador de Fisqua que lo defina.",
   // Possible-duplicates worklist
   dupHeading: "Posibles duplicados",
   dupIntro:
@@ -182,9 +211,6 @@ export default {
   dupLinksMeta: "{{count}} vínculos",
 
   // Operation history
-  histHeading: "Historial de operaciones",
-  histBackToRecord: "Volver al registro",
-  histEmpty: "No hay operaciones registradas para este registro.",
   histMergedInto: "Fusionado con {{name}}",
   histMergedFrom: "Se fusionó {{name}} con este registro",
   histSplitInto: "Dividido en {{name}}",
@@ -192,14 +218,12 @@ export default {
   histSeparate: "Marcado como no duplicado de {{name}}",
   histDeleted: "Registro eliminado",
   histResolved: "Procedencia de creación registrada",
-  histUnknownRecord: "un registro desconocido",
   histDetailMoved: "{{count}} vínculos reasignados",
   histDetailDropped: "{{count}} vínculos en conflicto registrados",
   histDetailLeft: "{{count}} vínculos se quedaron",
   dupShowing: "Se muestran {{shown}} de {{total}}",
   dupTabEntities: "Entidades",
   dupTabPlaces: "Lugares",
-  histShowingLatest: "Se muestran las {{shown}} operaciones más recientes de {{total}}",
 
   // Lista de trabajo de descripciones vinculadas (rediseño de la página de detalle)
   wlSearchPlaceholder: "Buscar títulos y códigos…",
@@ -241,7 +265,7 @@ export default {
   // Evidencia para fusionar dos registros de entidad: un hecho y las
   // descripciones que lo muestran. Un nombre compartido nunca es evidencia.
   merge_evidence: {
-    // By record type, as the pair page asks its question.
+    // By record type, as the page of the pair's task asks its question.
     facts_heading: {
       person: "¿Qué muestra que son la misma persona?",
       family: "¿Qué muestra que son la misma familia?",
@@ -319,4 +343,4 @@ export default {
   },
 } as const;
 
-// @version v0.9.0
+// @version v0.12.0

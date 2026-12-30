@@ -89,21 +89,22 @@
  * (`./ledger.ts`) come between the link moves and the deletes, in each
  * of the three parts.
  *
- * A row that cites a decision (`./decisions.ts`) writes it into the
- * `decision_id` of every changelog row it writes, here and in each part
- * above; the merges, composed together, write the decision every merge
+ * A row that cites a query task (`./decisions.ts`) writes it into the
+ * `cited_task_id` of every changelog row it writes, here and in each
+ * part above; the merges, composed together, write the task every merge
  * row cites; the ledger rows of the merges and the link moves carry it
  * in their `detail`. Each record an earlier file made for a split this
  * file's moves go to still has a create changelog row citing the split.
- * No row can cite a decision now (`../cli/decision-citations.ts`), so
- * every changelog row this module writes reads `decision_id` NULL.
+ * Only reading and name-form tasks can be cited
+ * (`../cli/task-citations.ts`), and only value updates carry them out,
+ * so no merge or split row cites one yet.
  *
  * Every record the file writes takes the actor as `updated_by`
  * (migration 0137): one whose fields it sets, and one whose function
  * rows it moves, copies, renames or deletes, which the journal records as
  * an update of that record.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 
 import { and, eq } from "drizzle-orm";
@@ -133,7 +134,7 @@ import {
 } from "./plan";
 import { appendAll, maxOf } from "../arrays";
 import { escapeSql } from "../sql";
-import { citing, citingComposer } from "../cli/decision-citations";
+import { citing, citingComposer } from "../cli/task-citations";
 import type { ChangeRow } from "./change-file";
 
 export interface BuildOptions {
@@ -199,14 +200,14 @@ export function buildAuthorityStatements(
 ): BuildResult {
   const F = opts.federationId;
   const scope = eq(entities.federationId, F);
-  // The decision a row cites, which every changelog row it writes carries.
+  // The task a row cites, which every changelog row it writes carries.
   const cites = (row: ChangeRow) => plan.citations.decisionOf.get(row) ?? null;
   const before: string[] = [];
   // A record an earlier file made for a split this file's moves carry on: its creation row still cites the split.
   for (const m of plan.citations.madeEarlier) {
     before.push(guard(
       `EXISTS (SELECT 1 FROM changelog WHERE record_id = ${escapeSql(m.entityId)} AND record_type = 'entity' AND kind = 'create' ` +
-        `AND decision_id = ${escapeSql(m.decisionId)})`,
+        `AND cited_task_id = ${escapeSql(m.decisionId)})`,
       "a record a split's moves go to was not made citing the split",
     ));
   }
@@ -418,7 +419,7 @@ export function buildAuthorityStatements(
   for (const [id, v] of versions) {
     writes.push(db.update(entities).set({ ...(fieldSets.get(id) ?? {}), updatedBy: opts.userId, updatedAt: v.to }).where(and(scope, eq(entities.id, id))));
   }
-  for (const t of terms) raw.push(recountStatement(t, F, opts.tenantId, opts.now));
+  for (const t of terms) raw.push(recountStatement(t, F, opts.now));
 
   // Merges, as the reviewed merge builds them.
   let mergeSql: string[] = [];
@@ -438,7 +439,7 @@ export function buildAuthorityStatements(
         reason: (row) => noteOf(row.ref),
         detail: (row) => ({
           file: opts.file, line: lineOf(row.ref), evidence: plan.mergeEvidence.get(row.ref),
-          ...(plan.citations.mergeDecision ? { decision: plan.citations.mergeDecision } : {}),
+          ...(plan.citations.mergeDecision ? { task: plan.citations.mergeDecision } : {}),
         }),
         labelNote: (rows) => [...new Set(rows.map((r) => noteOf(r.ref)))].join("\n"),
       },
@@ -579,4 +580,4 @@ export function buildAuthorityStatements(
   };
 }
 
-// @version v0.10.0
+// @version v0.12.0

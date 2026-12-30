@@ -22,7 +22,8 @@
  * description recording a deleted or re-created code as a former
  * reference code keeps its version through both reverts. Any version
  * past the run's is an edit: a row given a column the import left out,
- * or new OCR pages, is kept. Two rows created by one import, one
+ * or new OCR pages, is kept, and so is one a change file gave another
+ * reference code, whose changelog row has no run. Two rows created by one import, one
  * recording the other's code as a former one, are both deleted, in one
  * batch or across batches. A re-inserted row takes a version past its
  * deleted one and the clock. A restore batch or a container
@@ -30,12 +31,16 @@
  * nothing and throws, and the retry keeps the edit. Restoring a child's
  * level moves its parent's version, and a child listed before its
  * parent in one batch leaves both restored, each with its journal row.
+ * A link between related descriptions, added by hand to a description
+ * the import created, is journalled as one `unlink` row under the revert
+ * run before the delete, one row per pair even when both descriptions
+ * are deleted in the same batch.
  *
  * Fixtures are REAL SBMAL rows over the verbatim DACS headers; hierarchy
  * fixtures add placeholder container codes only — never invented archival
  * metadata.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach, vi } from "vitest";
 import { env } from "cloudflare:test";
@@ -46,7 +51,7 @@ import { createTestUser } from "../helpers/auth";
 import { createTestRepository } from "../helpers/repositories";
 import { createTestDescription } from "../helpers/descriptions";
 import { seedPage } from "../helpers/ocr-fixtures";
-import { changelog, descriptions, stewardshipRuns } from "../../app/db/schema";
+import { changelog, descriptionLinks, descriptions, stewardshipRuns } from "../../app/db/schema";
 import { createProfile } from "../../app/lib/import/profiles.server";
 import { createUpload } from "../../app/lib/import/uploads.server";
 import { runDryRun } from "../../app/lib/import/dry-run.server";
@@ -238,6 +243,7 @@ async function driveRevert(opts: {
     reinserted: 0,
     skippedEdited: 0,
     skippedForeignChildren: 0,
+    skippedOpenThread: 0,
     skippedConflict: 0,
   };
   const BS = REVERT_BATCH_SIZE;
@@ -403,6 +409,27 @@ describe("import revert — update round-trip (restore before-images)", () => {
     expect(JSON.parse(updateRow.diff)).toMatchObject({
       title: { old: "Mexico. 1521-1605.", new: "Old title" },
     });
+  });
+
+  it("keeps a row a change file recoded after the import, and reads nothing from that file's changelog row", async () => {
+    const store = memStore();
+    const tenantId = DEFAULT_TEST_TENANT_ID;
+    const repo = await createTestRepository({ tenantId });
+    const seeded = await createTestDescription({ tenantId, repositoryId: repo.id, referenceCode: "CMD 1", title: "Old title", descriptionLevel: "item" });
+    const s = await setupImport({ csv: makeSbmalCsv(SBMAL_REAL_ROWS), bindings: SBMAL_DACS_BINDINGS, updateExisting: true, store });
+    await driveCommit({ ...s, store }, true);
+    const row = async () => (await db().select().from(descriptions).where(eq(descriptions.id, seeded.id)).get())!;
+    // As `fisqua descriptions apply` writes a recode-description row.
+    const version = (await row()).updatedAt + 1;
+    await db().update(descriptions).set({ referenceCode: "co-test-1", updatedAt: version }).where(eq(descriptions.id, seeded.id));
+    await db().insert(changelog).values({
+      id: "recode-row", recordId: seeded.id, recordType: "description", userId: s.userId, kind: "update", createdAt: version, runId: null,
+      diff: JSON.stringify({ referenceCode: { old: "CMD 1", new: "co-test-1" } }),
+    });
+    const before = await row();
+    const result = (await driveRevert({ ...s, store, targetRunId: s.importRunId }))!;
+    expect(result.counts).toMatchObject({ restored: 0, skippedEdited: 1 });
+    expect(await row()).toEqual(before);
   });
 
   // A version ahead of the clock, as a save that moved it past the clock
@@ -1025,4 +1052,52 @@ describe("import revert — writes made from a stale read", () => {
   });
 });
 
-// @version v0.10.0
+describe("import revert — links between related descriptions", () => {
+  beforeAll(async () => {
+    await applyMigrations();
+  });
+  beforeEach(async () => {
+    await cleanDatabase();
+  });
+
+  it("journals an unlink row per pair before deleting, one per pair when both ends go in the same batch", async () => {
+    const store = memStore();
+    const s = await setupImport({ csv: makeSbmalCsv(SBMAL_REAL_ROWS), bindings: SBMAL_DACS_BINDINGS, updateExisting: false, store });
+    await driveCommit({ ...s, store }, false);
+    const imported = (await db()
+      .select({ id: descriptions.id, referenceCode: descriptions.referenceCode })
+      .from(descriptions)
+      .where(eq(descriptions.tenantId, s.tenantId))
+      .orderBy(descriptions.referenceCode)
+      .all()) as { id: string; referenceCode: string }[];
+    const kept = await createTestDescription({ tenantId: s.tenantId, repositoryId: s.repositoryId, referenceCode: "kept-by-hand", title: "Test kept" });
+    const [x, y] = [imported[0].id, imported[1].id];
+    const pair = (p: string, q: string, id: string) => {
+      const [a, b] = [p, q].sort();
+      return { id, tenantId: s.tenantId, descriptionAId: a, descriptionBId: b, createdBy: s.userId, createdAt: 5 };
+    };
+    // Links leave both descriptions' versions where they were.
+    await db().insert(descriptionLinks).values([pair(x, y, "dl-both"), pair(x, kept.id, "dl-one")]);
+
+    const result = (await driveRevert({ ...s, store, targetRunId: s.importRunId }))!;
+    expect(result.counts.deleted).toBe(imported.length);
+
+    expect(await db().select().from(descriptionLinks).all()).toEqual([]);
+    const unlinks = (await db()
+      .select()
+      .from(changelog)
+      .where(eq(changelog.kind, "unlink"))
+      .all()) as { recordId: string; runId: string | null; diff: string }[];
+    expect(unlinks).toHaveLength(2);
+    expect(unlinks.map((u) => JSON.parse(u.diff).id).sort()).toEqual(["dl-both", "dl-one"]);
+    for (const u of unlinks) {
+      expect(u.runId).toBe(result.revertRunId);
+      expect([x, y]).toContain(u.recordId);
+    }
+    expect(JSON.parse(unlinks.find((u) => JSON.parse(u.diff).id === "dl-one")!.diff)).toMatchObject({
+      tenantId: s.tenantId, createdBy: s.userId, createdAt: 5,
+    });
+  });
+});
+
+// @version v0.12.0

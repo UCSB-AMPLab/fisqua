@@ -20,6 +20,9 @@
  * step, record counts or step log name a METS step was recorded by the
  * code that ran METS steps, and is listed against that code's plan
  * (`planLegacyPublishSteps`), chosen the same way, METS steps included.
+ * A run recorded before the description links file has one step fewer
+ * than either plan and names no description links step; it is listed
+ * against the plan without that step.
  *
  * Each step's state comes from the heartbeat. The workflow runs the
  * plan in order, one step at a time, so the steps before the current
@@ -50,7 +53,7 @@
  * module loads under the workers vitest pool (which does not alias
  * `~/`).
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
 import { useState, useEffect, useRef, type ReactNode } from "react";
@@ -160,7 +163,24 @@ function planForRun(data: ExportProgressData): PublishPlanStep[] {
   const build = namesMetsStep(data) ? planLegacyPublishSteps : planPublishSteps;
   const withAuthorities = build({ selectedFonds, selectedTypes, authoritiesEnabled: true });
   if (withAuthorities.length === data.totalSteps) return withAuthorities;
-  return build({ selectedFonds, selectedTypes, authoritiesEnabled: false });
+  const withoutAuthorities = build({ selectedFonds, selectedTypes, authoritiesEnabled: false });
+  if (withoutAuthorities.length === data.totalSteps) return withoutAuthorities;
+  // A run recorded before the description links file: one step fewer,
+  // and no description links step named.
+  if (!namesDescriptionLinksStep(data)) {
+    for (const plan of [withAuthorities, withoutAuthorities]) {
+      const before = plan.filter((s) => s.kind !== "description_links");
+      if (before.length < plan.length && before.length === data.totalSteps) return before;
+    }
+  }
+  return withoutAuthorities;
+}
+
+/** True when the run's current step, record counts or step log name the description links file. */
+function namesDescriptionLinksStep(data: ExportProgressData): boolean {
+  const isIt = (name: string) => planStepIdOf(name) === "description_links";
+  const keys = (text: string | null) => Object.keys(parseJson<Record<string, unknown> | null>(text, {}) ?? {});
+  return (!!data.currentStep && isIt(data.currentStep)) || keys(data.recordCounts).some(isIt) || keys(data.stepLog).some(isIt);
 }
 
 /** Every step of the run's plan with its state, grouped by artefact. */
@@ -254,6 +274,7 @@ function kindLabel(kind: PublishStepKind, t: TFunction): string {
     case "places": return t("progress.stepLabels.places");
     case "entity_links": return t("progress.stepLabels.entity_links");
     case "place_links": return t("progress.stepLabels.place_links");
+    case "description_links": return t("progress.stepLabels.description_links");
   }
 }
 
@@ -626,4 +647,4 @@ export function ExportProgress({ exportId }: ExportProgressProps) {
   return <ExportProgressView data={data} now={Date.now()} />;
 }
 
-/* @version v0.9.0 */
+/* @version v0.12.0 */

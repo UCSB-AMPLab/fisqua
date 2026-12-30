@@ -20,6 +20,10 @@
  * automatically because `useBlocker` covers all client-side RR
  * navigations.
  *
+ * A save that moves the work (the doer's first save starts the volume
+ * and the task) reloads the route's data, so the outline panel shows
+ * the volume in progress and offers "Submit for review" at once.
+ *
  * The blocker's confirmation is a Tailwind-styled, i18n-driven
  * `<UnsavedChangesDialog>` from
  * `app/components/viewer/unsaved-changes-dialog.tsx` rendered at the
@@ -45,7 +49,7 @@
  * MARK_SAVING / MARK_SAVED / MARK_ERROR transitions inside the
  * hook itself.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { useRevalidator, useBlocker } from "react-router";
@@ -67,6 +71,10 @@ import { computeAllRefCodes } from "../lib/reference-codes";
 import { boundaryReducer, createInitialState } from "../lib/boundary-reducer";
 import { useUndoableReducer, type UndoRedoAction } from "../lib/use-undoable-reducer";
 import { useAutosave } from "../lib/use-autosave";
+import { EntryCitedBanner } from "../components/viewer/entry-cited-banner";
+import { PagesChangedBanner } from "../components/viewer/pages-changed-banner";
+import { CommentRefusedBanner } from "../components/viewer/comment-refused-banner";
+import { useCommentWrites } from "../lib/use-comment-writes";
 import { shouldBlockNavigation } from "../lib/blocker-condition";
 import {
   shouldSendBeacon,
@@ -78,6 +86,7 @@ import { partitionComments } from "../lib/comment-partition";
 import type { BoundaryAction } from "../lib/boundary-types";
 import type { Route } from "./+types/_auth.viewer.$projectId.$volumeId";
 import { PROJECT_ROLES } from "../lib/validation/enums";
+import { heldWorkflowRoles } from "../lib/people";
 import { pageMeta } from "../lib/page-title";
 
 export function meta(args: Route.MetaArgs) {
@@ -92,7 +101,8 @@ export async function loader({ params, context }: Route.LoaderArgs) {
   const { drizzle } = await import("drizzle-orm/d1");
   const { eq, and } = await import("drizzle-orm");
   const { inArray } = await import("drizzle-orm");
-  const { requireProjectRole, requireVolumeAccess, highestProjectRole } = await import("../lib/permissions.server");
+  const { requireProjectRole, loadSubjectAccess, highestProjectRole } = await import("../lib/permissions.server");
+  const { SEGMENTATION_KIND } = await import("../lib/tasks/kinds/segmentation.server");
   const { loadEntries } = await import("../lib/entries.server");
   const { getCommentsForVolume } = await import("../lib/comments.server");
   const { getOpenQcFlags } = await import("../lib/qc-flags.server");
@@ -116,6 +126,11 @@ export async function loader({ params, context }: Route.LoaderArgs) {
  [...PROJECT_ROLES],
  user.isAdmin
   );
+
+  // A volunteer opens only a volume one of their tasks covers, checked
+  // before the volume or its pages are read.
+  const { requireVolunteerTaskAccess } = await import("../lib/volunteer.server");
+  await requireVolunteerTaskAccess(db, context, [{ type: "volume", id: params.volumeId, needed: "read" }]);
 
   // Fetch volume, verify it belongs to this project
   const volume = await db
@@ -151,10 +166,19 @@ export async function loader({ params, context }: Route.LoaderArgs) {
   const { memberships: volumeMemberships } = await requireVolumeRole(
     db, tenant, user.id, volume.id, [...PROJECT_ROLES], user.isAdmin
   );
-  const userRole = highestProjectRole(volumeMemberships) ?? "cataloguer";
+  // The workflow roles held: a lead row, and the standing for any
+  // membership. The highest names the page's view; access comes from all.
+  const heldRoles = heldWorkflowRoles(volumeMemberships, user.standing);
+  const userRole = highestProjectRole(heldRoles) ?? "cataloguer";
 
-  // Determine access level (edit, review, readonly)
-  const accessLevel = requireVolumeAccess(user.id, volume, userRole, user.isAdmin);
+  // Access (edit, review, readonly) follows the volume's open
+  // segmentation task; an admin or a lead edits.
+  const { accessLevel, actor, task, sendBackNote } = await loadSubjectAccess(
+ db, tenant, user, SEGMENTATION_KIND, { type: "volume", id: volume.id }, heldRoles.includes("lead"),
+  );
+  // The doer whose work the reviewer's edit markers are set against.
+  const doerId = task?.assigneeId ?? null;
+  const { reviewerChange } = await import("../lib/tasks/reviewer-change.server");
 
   // Fetch pages with dimensions for virtualised viewer. we
   // additionally select `id` because per-page QC flag badges and the
@@ -237,6 +261,7 @@ export async function loader({ params, context }: Route.LoaderArgs) {
  id: f.id,
  pageId: f.pageId,
  problemType: f.problemType,
+ problem: f.problem,
  description: f.description,
  status: "open",
  resolutionAction: null,
@@ -310,6 +335,9 @@ export async function loader({ params, context }: Route.LoaderArgs) {
  openResegFlagsByEntry,
  projectId: params.projectId,
  accessLevel,
+ doerId,
+ sendBackNote,
+ reviewerChange: await reviewerChange(db, tenant, actor, task),
  userRole,
  userId: user.id,
  documentSubtypes,
@@ -328,6 +356,7 @@ type QcFlagCardDataForViewer = {
  | "missing"
  | "blank"
  | "other";
+  problem: import("../lib/qc-problems").QcProblem;
   description: string;
   status: "open" | "resolved" | "wontfix";
   resolutionAction: null;
@@ -364,6 +393,9 @@ export default function ViewerRoute({ loaderData }: Route.ComponentProps) {
  openResegFlagsByEntry,
  projectId,
  accessLevel,
+ doerId,
+ sendBackNote,
+ reviewerChange,
  userRole,
  userId,
  documentSubtypes,
@@ -490,7 +522,15 @@ export default function ViewerRoute({ loaderData }: Route.ComponentProps) {
  [rawDispatch, accessLevel, userId]
   );
 
-  const { saveStatus, flush } = useAutosave(state, rawDispatch, volume.id);
+  // A save that moved the work (the first save starts the volume and the
+  // task) reloads the loader, so the outline panel offers "Submit for
+  // review" without a manual reload.
+  const movedRevalidator = useRevalidator();
+  // The outline is the one loaded when the screen was opened, whatever the loader answers later.
+  const [pagesRevision] = useState(volume.pagesRevision);
+  const { saveStatus, flush } = useAutosave(state, rawDispatch, volume.id, pagesRevision, {
+    onMoved: () => movedRevalidator.revalidate(),
+  });
   const revalidator = useRevalidator();
   const handleCommentAdded = useCallback(() => {
  revalidator.revalidate();
@@ -531,7 +571,7 @@ export default function ViewerRoute({ loaderData }: Route.ComponentProps) {
       typeof navigator !== "undefined" &&
       typeof navigator.sendBeacon === "function"
     ) {
-      const body = buildEntriesBeaconBody(volume.id, state.entries);
+      const body = buildEntriesBeaconBody(volume.id, state.entries, pagesRevision);
       // FormData size is not directly observable in all runtimes;
       // conservatively estimate via the serialised JSON length (a
       // reasonable upper bound on the payload's entries field, which
@@ -542,7 +582,7 @@ export default function ViewerRoute({ loaderData }: Route.ComponentProps) {
       }
     }
     blocker.proceed();
-  }, [blocker, volume.id, state.entries]);
+  }, [blocker, volume.id, state.entries, pagesRevision]);
 
   // clear draftRegion once the revalidator settles
   // after a successful comment POST (best-effort: a draft that fails
@@ -563,12 +603,12 @@ export default function ViewerRoute({ loaderData }: Route.ComponentProps) {
   const reviewerModifiedIds = useMemo(() => {
  const ids = new Set<string>();
  for (const entry of state.entries) {
- if (entry.modifiedBy !== null && entry.modifiedBy !== volume.assignedTo) {
+ if (entry.modifiedBy !== null && entry.modifiedBy !== doerId) {
  ids.add(entry.id);
  }
  }
  return ids;
-  }, [state.entries, volume.assignedTo]);
+  }, [state.entries, doerId]);
 
   // Undo/redo keyboard shortcuts
   useEffect(() => {
@@ -795,110 +835,31 @@ export default function ViewerRoute({ loaderData }: Route.ComponentProps) {
  };
   }, []);
 
-  // On drag-release, PATCH the comment's region coords
-  // and revalidate so the pin settles at the server-confirmed position.
-  // The overlay clamps coords in-bounds; the server re-validates and
-  // enforces the author-only gate. Errors surface via a console warn
-  // for now (toast wiring is a known follow-up) — the revalidator
-  // still runs so the pin snaps back to its previous position if the
-  // PATCH is rejected.
+  // A comment is edited, deleted, resolved or its pin moved through one
+  // hook, which reads the comments again whatever the answer and keeps
+  // the reason of a failure for the banner. The overlay keeps a moved pin
+  // in bounds; the server validates it again and lets only its author
+  // move it.
+  const { refused: commentRefused, send: changeComment } = useCommentWrites(revalidator.revalidate);
   const handlePinMove = useCallback(
- async (
- commentId: string,
- region: { x: number; y: number; w: number; h: number },
- ) => {
+ (commentId: string, region: { x: number; y: number; w: number; h: number }) => {
  const isBox = region.w > 0 && region.h > 0;
- const body = isBox
- ? {
- regionX: region.x,
- regionY: region.y,
- regionW: region.w,
- regionH: region.h,
- }
- : { regionX: region.x, regionY: region.y };
- try {
- const res = await fetch(`/api/comments/${commentId}`, {
- method: "PATCH",
- headers: { "Content-Type": "application/json" },
- body: JSON.stringify(body),
- });
- if (!res.ok) {
- const err = (await res.json().catch(() => ({}))) as { error?: string };
- console.warn("[pin-move] PATCH failed", res.status, err.error);
- }
- } catch (err) {
- console.warn("[pin-move] network error", err);
- } finally {
- revalidator.revalidate();
- }
+ const body = { regionX: region.x, regionY: region.y, ...(isBox ? { regionW: region.w, regionH: region.h } : {}) };
+ void changeComment(commentId, "PATCH", body, "viewer:move_tool.error_server");
  },
- [revalidator],
+ [changeComment],
   );
-
-  // edit, delete, resolve handlers wired to
-  // the new endpoints. All three use the same pattern as handlePinMove:
-  // fetch with JSON body, log a console.warn on failure (toast wiring
-  // is not done yet), revalidate in finally
-  // so the outline reflects server truth on both success and failure.
   const handleCommentEdit = useCallback(
- async (commentId: string, newText: string) => {
- try {
- const res = await fetch(`/api/comments/${commentId}`, {
- method: "PATCH",
- headers: { "Content-Type": "application/json" },
- body: JSON.stringify({ body: newText }),
- });
- if (!res.ok) {
- const err = (await res.json().catch(() => ({}))) as { error?: string };
- console.warn("[comment-edit] PATCH failed", res.status, err.error);
- }
- } catch (err) {
- console.warn("[comment-edit] network error", err);
- } finally {
- revalidator.revalidate();
- }
- },
- [revalidator],
+ (commentId: string, newText: string) => void changeComment(commentId, "PATCH", { body: newText }, "comments:comments.error.edit_failed"),
+ [changeComment],
   );
-
   const handleCommentDelete = useCallback(
- async (commentId: string) => {
- try {
- const res = await fetch(`/api/comments/${commentId}`, {
- method: "DELETE",
- });
- if (!res.ok) {
- const err = (await res.json().catch(() => ({}))) as { error?: string };
- console.warn("[comment-delete] DELETE failed", res.status, err.error);
- }
- } catch (err) {
- console.warn("[comment-delete] network error", err);
- } finally {
- revalidator.revalidate();
- }
- },
- [revalidator],
+ (commentId: string) => void changeComment(commentId, "DELETE", undefined, "comments:comments.error.delete_failed"),
+ [changeComment],
   );
-
   const handleCommentResolve = useCallback(
- async (commentId: string, resolved: boolean) => {
- try {
- const res = await fetch(`/api/comments/${commentId}/resolve`, {
- method: "POST",
- headers: { "Content-Type": "application/json" },
- body: JSON.stringify({ resolved }),
- });
- if (!res.ok) {
- const err = (await res.json().catch(() => ({}))) as { error?: string };
- console.warn("[comment-resolve] POST failed", res.status, err.error);
- }
- } catch (err) {
- console.warn("[comment-resolve] network error", err);
- } finally {
- revalidator.revalidate();
- }
- },
- [revalidator],
+ (commentId: string, resolved: boolean) => void changeComment(`${commentId}/resolve`, "POST", { resolved }, "comments:comments.error.resolve_failed"),
+ [changeComment],
   );
 
   return (
@@ -914,6 +875,9 @@ export default function ViewerRoute({ loaderData }: Route.ComponentProps) {
  onRedo={handleRedo}
  onSaveNow={handleSaveNow}
  />
+ <EntryCitedBanner saveStatus={saveStatus} lastError={state.lastError} />
+ <PagesChangedBanner lastError={state.lastError} />
+ <CommentRefusedBanner refused={commentRefused} />
  <div className="flex flex-1 overflow-hidden">
  {/* Viewer panel */}
  <div className="relative flex flex-1 flex-col overflow-hidden">
@@ -981,12 +945,13 @@ export default function ViewerRoute({ loaderData }: Route.ComponentProps) {
  onScrollToEntry={(pageIndex, yFraction) => viewerRef.current?.scrollToPosition(pageIndex, yFraction)}
  dispatch={dispatch}
  accessLevel={accessLevel}
- assignedTo={volume.assignedTo}
+ assignedTo={doerId}
  volumeStatus={volume.status}
  volumeId={volume.id}
  volumeName={volume.name}
  projectId={projectId}
- reviewComment={volume.reviewComment}
+ sendBackNote={sendBackNote}
+ reviewerChange={reviewerChange}
  viewportYFraction={viewportYFraction}
  commentsMap={commentsMap}
  onCommentAdded={handleCommentAdded}
@@ -1203,4 +1168,4 @@ export default function ViewerRoute({ loaderData }: Route.ComponentProps) {
   );
 }
 
-// @version v0.10.0
+// @version v0.12.0

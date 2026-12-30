@@ -6,7 +6,7 @@
  * post and surfaces the inline region-pin affordance when the thread is
  * anchored to a region on the page.
  *
- * @version v0.4.2
+ * @version v0.12.0
  */
 import { useState, useCallback, useMemo, useEffect, useRef } from "react";
 import { useFetcher } from "react-router";
@@ -117,6 +117,7 @@ function ChevronIcon({ open }: { open: boolean }) {
 
 function RenderTree({
   nodes,
+  firstId,
   depth,
   replyingTo,
   onReply,
@@ -127,6 +128,8 @@ function RenderTree({
   pageNumberByCommentId,
 }: {
   nodes: CommentTree[];
+  /** The first comment of the thread the nodes are in; null at the top, where each node is one. */
+  firstId: string | null;
   depth: number;
   replyingTo: string | null;
   onReply: (commentId: string) => void;
@@ -155,7 +158,7 @@ function RenderTree({
  <div style={{ marginLeft: `${(depth + 1) * 1.5}rem` }} className="mt-2">
  <CommentInput
  target={target}
- parentId={node.id}
+ parentId={firstId ?? node.id}
  onSubmit={onSubmitReply}
  onCancel={onCancelReply}
  />
@@ -165,6 +168,7 @@ function RenderTree({
  <div className="mt-2">
  <RenderTree
  nodes={node.children}
+ firstId={firstId ?? node.id}
  depth={depth + 1}
  replyingTo={replyingTo}
  onReply={onReply}
@@ -333,6 +337,7 @@ export function CommentThread(props: CommentThreadProps) {
  <div className="mt-4 space-y-2">
  <RenderTree
  nodes={tree}
+ firstId={null}
  depth={0}
  replyingTo={replyingTo}
  onReply={handleReply}
@@ -379,3 +384,4 @@ export function CommentThread(props: CommentThreadProps) {
   );
 }
 
+// @version v0.12.0

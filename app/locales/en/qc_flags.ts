@@ -4,9 +4,11 @@
  * This locale namespace carries the English strings for the QC-flag
  * dialog cataloguers open from the viewer to report a problem with a
  * scanned image — the problem-type radio group (damaged, illegible,
- * misordered, out-of-scope, other) plus their explanatory subtitles.
+ * misordered, out-of-scope, other) plus their explanatory subtitles, and
+ * the headings of the dialog that closes a flag (`resolve`), and
+ * `pageFlag`, the dialog's eyebrow naming a flag raised while splitting.
  *
- * @version v0.4.0
+ * @version v0.12.0
  */
 export default {
   dialog: {
@@ -67,10 +69,15 @@ export default {
     },
     resolve_button: "Resolve",
   },
+  resolve: {
+    outcome: "Outcome",
+    action: "What was done",
+  },
   feed: {
     raised: "reported a QC issue on img {{pageLabel}}",
     resolved: "resolved a QC flag on img {{pageLabel}}",
   },
+  pageFlag: "Page flag",
 } as const;
 
-// Version: v0.3.1 (2026-04-18) — cleanup
+// @version v0.12.0

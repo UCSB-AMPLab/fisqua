@@ -16,12 +16,13 @@
  * never its message, and swallowed. The intake step
  * (`runPreservationIntakeTick`) starts the preservation run of each
  * capture volume whose capture QC hold has lifted and retries failed
- * second copies, a few each tick, with one log line of counts; a failure
- * is logged by its error name only and swallowed. The
+ * second copies, a few each tick, with one log line of counts, or one
+ * that says the tick was held while the preservation hold is set; a
+ * failure is logged by its error name only and swallowed. The
  * fifteen-minute cron runs
- * the sweeps and not the recheck, and runs three steps in turn:
- * the media pipeline sweep, the review run sweep and the notification
- * sweep. The media pipeline sweep goes first and always runs: it closes runs
+ * the sweeps and not the recheck, and runs four steps in turn:
+ * the media pipeline sweep, the review run sweep, the capture QC sweep
+ * and the notification sweep. The media pipeline sweep goes first and always runs: it closes runs
  * whose callback token has expired, finishes review-flag ingests a
  * request could not complete, and finishes or fails publications that
  * stalled, checking each against its own tenant's manifest bucket. It runs
@@ -30,10 +31,16 @@
  * sweep follows in a `try` of its own: in production it starts the review
  * run of each registered capture delivery that has none, such as one
  * registered from a file (`startPendingReviewRuns`), within a fixed
- * number of attempts per tick. The notification sweep comes last and
+ * number of attempts per tick. The capture QC sweep, in its own `try`,
+ * files the capture QC review of each delivery that can be reviewed and
+ * has never had one, such as one registered from a file
+ * (`sweepQcTasks`), at most `SWEEP_MAX` a tick. The notification sweep comes last and
  * turns pending outbox rows into one digest
  * email per due recipient, and is skipped where no mail credential is
- * set. Everything the sweeps need that would normally come off a
+ * set. The four steps read and write through one D1 binding whose
+ * statements are counted (`countInvocationQueries`), since D1 allows
+ * one invocation 1,000 queries in all; the notification sweep takes as
+ * its budget what the steps before it left. Everything the sweeps need that would normally come off a
  * request (the app identity, the host suffix tenant subdomains hang off,
  * a mail transport, the media object reader) is assembled here from
  * `env` and handed in, so the sweeps themselves stay free of Worker
@@ -59,7 +66,7 @@
  * loaders and actions can read `context.get(cloudflareContext).env.DB` to
  * reach D1, or `.MANIFESTS_BUCKET` to reach R2. Second, it re-exports the
  * workflow classes (`PublishExportWorkflow`, the import commit and revert
- * workflows, and `ManifestRefreshWorkflow`) so Cloudflare's Workflows
+ * workflows, `BulkApplyWorkflow` and `ManifestRefreshWorkflow`) so Cloudflare's Workflows
  * runtime can find and instantiate each when its job is started.
  *
  * The `virtual:react-router/server-build` import is a build-time virtual
@@ -67,7 +74,7 @@
  * server build for the app and is resolved during the bundle step, not at
  * runtime.
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 
 import { createRequestHandler, RouterContextProvider } from "react-router";
@@ -76,12 +83,14 @@ import { Resend } from "resend";
 import { getAppConfig } from "../app/lib/config.server";
 import { formatRecheckResult, recheckFailureLine, runDuplicateRecheck } from "../app/lib/duplicate-recheck.server";
 import { scheduledJobs } from "../app/lib/scheduled-dispatch";
+import { countInvocationQueries, type InvocationCounter } from "../app/lib/invocation-queries.server";
 import { DUMP_CRON, runRegistryDump } from "../app/lib/preservation/dump.server";
-import { runNotificationSweep } from "../app/lib/notification-sweep.server";
+import { DigestRejected, runNotificationSweep } from "../app/lib/notification-sweep.server";
 import { runPipelineSweep } from "../app/lib/pipeline/sweep.server";
 import { getMediaObjectReader } from "../app/lib/pipeline/store.server";
-import { canonicalStoreForTenant } from "../app/lib/pipeline/publish.server";
+import { canonicalStoreForTenant, manifestDestinationForTenant } from "../app/lib/pipeline/publish.server";
 import { reviewRunDepsFor, startPendingReviewRuns } from "../app/lib/capture/review-run.server";
+import { sweepQcTasks } from "../app/lib/capture/qc-tasks.server";
 import {
   isCrossOriginLoginPost,
   isCrossOriginSessionWrite,
@@ -108,11 +117,12 @@ const requestHandler = createRequestHandler(
 );
 
 // Re-export the workflow classes so the wrangler `workflows` bindings
-// (PUBLISH_EXPORT / IMPORT_COMMIT / IMPORT_REVERT / MANIFEST_REFRESH)
-// can resolve them by class_name.
+// (PUBLISH_EXPORT / IMPORT_COMMIT / IMPORT_REVERT / BULK_APPLY /
+// MANIFEST_REFRESH) can resolve them by class_name.
 export { PublishExportWorkflow } from "../app/workflows/publish-export";
 export { ImportCommitWorkflow } from "../app/workflows/import-commit";
 export { ImportRevertWorkflow } from "../app/workflows/import-revert";
+export { BulkApplyWorkflow } from "../app/workflows/bulk-apply";
 export { ManifestRefreshWorkflow } from "../app/workflows/manifest-refresh";
 
 // The public documentation site is a separate Jekyll build hosted on GitHub
@@ -207,15 +217,13 @@ async function runDuplicateRecheckTick(env: Env): Promise<void> {
 
 // The preservation intake step, on the five-minute cron after the
 // recheck: preservation runs for capture volumes whose hold has lifted,
-// and second-copy retries. A failure is logged by its error name only.
+// and second-copy retries. The log line gives the counts, or says the
+// tick was held while the preservation hold is set (`intakeTickLine`).
+// A failure is logged by its error name only.
 async function runPreservationIntakeStep(env: Env): Promise<void> {
   try {
-    const { intakeDepsFor, runPreservationIntakeTick } = await import("../app/lib/preservation/intake.server");
-    const counts = await runPreservationIntakeTick(intakeDepsFor(env as any));
-    console.log(
-      `preservation intake: started=${counts.started} copy_retries=${counts.copyRetries} ` +
-        `considered=${counts.considered} declined=${counts.declined}`,
-    );
+    const { intakeDepsFor, intakeTickLine, runPreservationIntakeTick } = await import("../app/lib/preservation/intake.server");
+    console.log(intakeTickLine(await runPreservationIntakeTick(intakeDepsFor(env as any))));
   } catch (err) {
     console.error(`preservation intake failed: ${err instanceof Error ? err.name : "error"}`);
   }
@@ -233,8 +241,18 @@ async function runRegistryDumpTick(env: Env): Promise<void> {
   }
 }
 
-// The sweeps, on the fifteen-minute cron.
-async function runSweeps(env: Env): Promise<void> {
+// D1 queries one tick may spend on rebuilding manifests after a page change.
+const PAGE_CHANGE_QUERIES = 600;
+
+// The sweeps, on the fifteen-minute cron, through one counted D1
+// binding; the notification sweep takes what the steps before it left.
+// A test passes its own counter and mail transport.
+export async function runSweeps(
+  rawEnv: Env,
+  opts: { counter?: InvocationCounter; sendEmail?: (to: string, subject: string, html: string) => Promise<void> } = {},
+): Promise<void> {
+  const counter = opts.counter ?? countInvocationQueries(rawEnv.DB);
+  const env = { ...rawEnv, DB: counter.d1 } as Env;
   // The pipeline sweep runs first and whatever the mail settings; a
   // failure is logged and does not stop the notification sweep. The
   // reader is built only when the sweep first reads through it.
@@ -245,10 +263,18 @@ async function runSweeps(env: Env): Promise<void> {
       now: Date.now(),
       workingBucket: env.PIPELINE_WORKING_BUCKET ?? "",
       canonicalFor: (tenantId) => canonicalStoreForTenant(env, tenantId),
+      queriesLeft: () => counter.left(),
+      // The steps after this one keep the rest of the count.
+      pageChanges: {
+        destinationFor: (tenantId) => manifestDestinationForTenant(env, tenantId),
+        budget: () => Math.min(PAGE_CHANGE_QUERIES, counter.left()),
+      },
+      previewCleanups: reviewRunDepsFor(env),
     });
     console.log(
       `pipeline sweep: expired=${counts.expired} flags=${counts.flagsCompleted}/${counts.flagsAttempted} ` +
-        `publications=${counts.publicationsResolved} resolved, ${counts.publicationsUnresolved} unresolved`,
+        `publications=${counts.publicationsResolved} resolved, ${counts.publicationsUnresolved} unresolved ` +
+        `page changes=${counts.pageChangesDone} done, ${counts.pageChangesLeft} left retakes=${counts.retakesSent} page checks=${counts.checksOpened} clean-ups=${counts.cleanupsStarted}`,
     );
   } catch (err) {
     console.error(`pipeline sweep failed: ${err instanceof Error ? err.name : "error"}`);
@@ -262,40 +288,63 @@ async function runSweeps(env: Env): Promise<void> {
     console.error(`review run sweep failed: ${err instanceof Error ? err.name : "error"}`);
   }
 
+  // Capture QC reviews for deliveries that have never had one, such as
+  // those registered from a file.
+  try {
+    // It stops before a filing that could pass what is left of the count.
+    const qc = await sweepQcTasks(drizzle(env.DB), Date.now(), undefined, () => counter.left());
+    console.log(`capture QC sweep: filed=${qc.filed} skipped=${qc.skipped}${qc.stopped ? " (stopped at the query budget)" : ""}`);
+  } catch (err) {
+    console.error(`capture QC sweep failed: ${err instanceof Error ? err.name : "error"}`);
+  }
+
   // No key, no mail. Local and preview deploys run without a Resend
   // credential; the sweep would then mark nothing and log a failure per
   // recipient on every tick, so it does not start at all.
-  if (!env.RESEND_API_KEY) {
+  if (!env.RESEND_API_KEY && !opts.sendEmail) {
     console.warn("notification sweep skipped: RESEND_API_KEY unset");
+    return;
+  }
+  const queryBudget = counter.left();
+  if (queryBudget <= 1) {
+    console.warn(`notification sweep skipped: ${counter.used()} queries used`);
     return;
   }
   const db = drizzle(env.DB);
   const appConfig = getAppConfig(env);
   const hostSuffix = env.PUBLIC_HOST_SUFFIX ?? ".fisqua.org";
-  const resend = new Resend(env.RESEND_API_KEY);
+  const resend = opts.sendEmail ? null : new Resend(env.RESEND_API_KEY);
 
   const counts = await runNotificationSweep(db, {
     now: Date.now(),
     hostSuffix,
     appConfig,
-    sendEmail: async (to, subject, html) => {
+    queryBudget,
+    sendEmail: opts.sendEmail ?? (async (to, subject, html, options) => {
       // Resend's SDK resolves with { data, error } instead of throwing
-      // on API failures. The sweep's send-then-mark contract needs a
-      // throw here, or a rejected send would be marked as delivered.
-      const { error } = await resend.emails.send({
-        from: `${appConfig.appName} <${appConfig.senderEmail}>`,
-        to,
-        subject,
-        html,
-      });
+      // on API failures. A 4xx answer other than an idempotency conflict
+      // is a rejection for good (`DigestRejected`), and the sweep puts
+      // the digest back; any other failure has an unknown outcome, and
+      // the sweep keeps it claimed.
+      const { error } = await resend!.emails.send(
+        {
+          from: `${appConfig.appName} <${appConfig.senderEmail}>`,
+          to,
+          subject,
+          html,
+        },
+        options ? { idempotencyKey: options.idempotencyKey } : undefined,
+      );
       if (error) {
+        const status = error.statusCode ?? 0;
+        if (status >= 400 && status < 500 && status !== 409) throw new DigestRejected(`resend ${error.name}: ${error.message}`);
         throw new Error(`resend ${error.name}: ${error.message}`);
       }
-    },
+    }),
   });
   console.log(
-    `notification sweep: due=${counts.due} sent=${counts.sent} failed=${counts.failed}`,
+    `notification sweep: due=${counts.due} sent=${counts.sent} failed=${counts.failed} deferred=${counts.deferred ?? 0} queries=${counter.used()}`,
   );
 }
 
-// @version v0.11.0
+// @version v0.12.0

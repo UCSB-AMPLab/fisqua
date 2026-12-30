@@ -12,7 +12,7 @@
  * list page's Language section, the workspace's default interface
  * language.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 export default {
   people_count_one: "{{count}} person in this workspace",
@@ -73,11 +73,9 @@ export default {
     "Manage descriptions, repositories, and vocabularies",
   archive_user_description: "Read-only access to this workspace's published records",
   authorities_admin_description:
-    "Manage entities, places, and pending decisions",
+    "Manage entities, places, and duplicates",
   cataloguing_admin_description:
-    "Manage projects, team members, and promote entries to descriptions",
-  cataloguer_description:
-    "Can be assigned to cataloguing projects and access the cataloguing area",
+    "Manage projects and team members, and give out description creation tasks",
   digitization_admin_description:
     "Manage capture volumes, the scanner, and reviewer assignment",
   imports_admin_description:
@@ -99,10 +97,6 @@ export default {
   history_invited: "Invited as {{role}} by {{actor}}",
   history_invited_no_role: "Invited by {{actor}}",
   history_empty: "No changes to this person's access are recorded yet.",
-  projects_heading: "Projects",
-  col_project_role: "Project role",
-  col_actions: "Actions",
-  project_role_for: "Project role in {{project}}",
   col_volume_reviewed: "Volume reviewed",
   col_status: "Status",
   no_reviewed_volumes: "Not reviewing any volumes.",
@@ -127,25 +121,12 @@ export default {
   never: "Never",
   save_profile: "Save profile",
   save_roles: "Save roles",
-  assign_to_project: "+ Assign to project",
-  cancel: "Cancel",
-  project_label: "Project",
-  role_label: "Role",
-  select_project: "Select project...",
-  select_role: "Select role...",
-  role_lead: "Lead",
-  role_reviewer: "Reviewer",
-  assign: "Assign",
-  remove: "Remove",
-  remove_confirm: "Remove from {{project}}?",
-  no_memberships: "Not a member of any project",
   error_email_required: "Email is required",
   error_email_duplicate: "Another user already has this email",
   error_invalid_request: "Invalid request",
   error_cannot_change_own_roles: "You cannot change your own roles",
   error_role_not_assignable:
     "That request included a role you cannot grant. No roles were changed.",
-  error_already_member: "Already a member of this project",
   error_roles_changed:
     "Someone changed this person's access after you opened the page. Reload the page and try again.",
   error_last_workspace_admin:
@@ -154,9 +135,6 @@ export default {
   error_forbidden: "Forbidden",
   success_profile_updated: "Profile updated",
   success_roles_updated: "Roles updated",
-  success_assigned: "Assigned to project",
-  success_role_updated: "Role updated",
-  success_removed: "Removed from project",
   language_heading: "Language",
   language_label: "Default interface language",
   language_browser: "Follow the browser",
@@ -166,6 +144,23 @@ export default {
     "Visitors who have not chosen a language see this workspace in the one selected here. A language chosen with the EN / ES links or saved in a person's own settings takes precedence.",
   language_submit: "Save default language",
   language_saved: "Default language saved.",
+  pronouns_label: "Pronouns",
+  pronouns_readonly: "Only this person can set their pronouns, in their own settings.",
+  standing_field: "Standing in this workspace",
+  standing_hint: "Set by a Cataloguing admin. Fisqua records each change in the access history.",
+  standing_readonly_tooltip: "Only a Cataloguing admin sets a person's standing.",
+  coordinates_one: "Lead on {{count}} project",
+  coordinates_other: "Lead on {{count}} projects",
+  lead_on: "Lead on",
+  history_standing_set: "Standing set to {{standing}} by {{actor}}",
+  history_standing_removed: "Standing removed by {{actor}}",
+  history_standing_migrated: "Given the {{standing}} standing when standings replaced project roles",
+  history_project_added_member: "Added to {{project}} by {{actor}}",
+  history_lead_given: "Made lead of {{project}} by {{actor}}",
+  history_lead_removed: "Removed as lead of {{project}} by {{actor}}",
+  error_standing_changed: "Someone changed this standing while you had the page open.",
+  error_volunteers_off: "Volunteers are off in this workspace.",
+  error_own_standing: "Nobody sets their own standing.",
 } as const;
 
-// @version v0.9.0
+// @version v0.12.0

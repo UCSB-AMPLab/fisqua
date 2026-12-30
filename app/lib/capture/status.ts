@@ -31,6 +31,11 @@
  *       - the job reported `prepared` or `review_pending` while the
  *         volume is still `received` (the two writes are made together,
  *         so this is a race read mid-batch): `review_pending`;
+ *     A published volume reopened for a retake (`reopen.server.ts`) is
+ *     `received` again, and only a run created since counts as one that
+ *     named it, so it follows the next rule until it is processed again;
+ *     with every opening approved it is `retakes_requested`, not
+ *     `approved`, while it waits for a missing opening it was asked for;
  *   - one still `received` with no run: `preparing_review` while the
  *     holding delivery's review run is open, whatever its decisions (a
  *     retake's carried approvals included); otherwise
@@ -78,7 +83,7 @@
  * refusing it, such as an object in the bucket the manifest does not
  * name) in every state, and the pipeline's error when it failed.
  *
- * @version v0.8.0
+ * @version v0.12.0
  */
 
 import type { CaptureDeliveryState, CaptureLinkState, CaptureQcState } from "../validation/enums";
@@ -117,7 +122,7 @@ export interface StatusVolume {
   heldByRunId: string | null;
 }
 
-/** The latest run that named the volume, with this volume's row in it. */
+/** The latest run that named the volume since it was last opened to capture, with this volume's row in it. */
 export interface StatusRun {
   runId: string;
   /** Whether the run still holds volumes: open and its token unexpired. */
@@ -143,6 +148,8 @@ export interface StatusRun {
 export interface StatusCaptureQc {
   state: CaptureQcState;
   enteredAt: number;
+  /** The volume is reopened and waits for a missing opening asked for on this delivery (`openingAskedSql`). */
+  openingAsked?: boolean;
 }
 
 /** The holding delivery's latest review run, as `readLatestReviewRuns` weighs it. */
@@ -221,6 +228,9 @@ export function captureLinkState(input: StatusInput): LinkState {
     const since = input.captureQc?.state === "approved" ? input.captureQc.enteredAt : delivery.receivedAt;
     return { state: "retakes_requested", enteredAt: since, problems: notes };
   }
+  if (input.captureQc?.openingAsked) {
+    return { state: "retakes_requested", enteredAt: volume.updatedAt, problems: notes };
+  }
   if (input.captureQc) return { state: input.captureQc.state, enteredAt: input.captureQc.enteredAt, problems: notes };
   if (input.review?.state === "ready") {
     return { state: "in_capture_qc", enteredAt: input.review.enteredAt, problems: notes };
@@ -241,4 +251,4 @@ function pipelineProblem(errorClass: string | null): CaptureProblem {
   };
 }
 
-// @version v0.8.0
+// @version v0.12.0

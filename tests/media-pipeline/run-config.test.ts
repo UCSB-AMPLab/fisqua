@@ -17,7 +17,7 @@
  * start accepts inside a presigned URL's seven days, one page more being
  * outside them, so the start refuses it.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 import { describe, it, expect } from "vitest";
 import { DEFAULT_RUN_CONFIG } from "../../app/lib/pipeline/dispatch.server";
@@ -43,11 +43,13 @@ const RUNNER_CHOICES: Record<"preprocess" | "render", Record<string, readonly st
     autolevel_mode: ["uniform", "per-channel", "off"],
     interp: ["linear", "cubic"],
     format: ["jpeg", "png"],
+    surround: ["extend", "black"],
+    brighten: ["on", "off"],
   },
   render: {
     binarise: ["none", "sauvola"],
     trim: ["on", "off"],
-    mask: ["require", "optional"],
+    mask: ["require", "optional", "off"],
     format: ["png", "jpeg"],
   },
 };
@@ -190,4 +192,4 @@ describe("run configuration", () => {
   );
 });
 
-// @version v0.9.0
+// @version v0.12.0

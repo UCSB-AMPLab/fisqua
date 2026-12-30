@@ -15,7 +15,7 @@
  * refactor that splits the composer per target shape can't drift
  * the wire format silently.
  *
- * @version v0.3.0
+ * @version v0.12.0
  */
 import { describe, expect, it } from "vitest";
 import {
@@ -76,6 +76,11 @@ describe("buildCommentSubmitPayload", () => {
     });
     expect(payload).not.toHaveProperty("pageId");
     expect(payload).not.toHaveProperty("region");
+  });
+
+  it("puts a reply to a comment on a page on that page, without a region", () => {
+    const payload = buildCommentSubmitPayload({ volumeId: "v1", text: "reply", entryId: "e1", region: null, parentId: "c-parent", parentPageId: "p1" });
+    expect(payload).toEqual({ volumeId: "v1", text: "reply", pageId: "p1", parentId: "c-parent" });
   });
 
   it("includes parentId for reply submissions (entry-level)", () => {

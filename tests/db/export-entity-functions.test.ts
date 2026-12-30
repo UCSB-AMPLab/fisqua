@@ -7,7 +7,7 @@
  * column. The fixture gives one linked entity two rows and a value in
  * the column, so an export that read the column would show it.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll } from "vitest";
 import { env } from "cloudflare:test";
@@ -33,7 +33,7 @@ const db = () => drizzle(env.DB, { schema });
 
 const owner: User = {
   id: OWNER_ID, tenantId: TENANT, email: "owner@test.local", name: null, isAdmin: false, isSuperAdmin: false,
-  isCollabAdmin: false, isArchiveUser: false, isUserManager: false, isCataloguer: false, isRecordsAdmin: false,
+  isCollabAdmin: false, isArchiveUser: false, isUserManager: false, standing: null, standingSource: "workspace", pronouns: null, isRecordsAdmin: false,
   isAuthoritiesAdmin: false, isImportsAdmin: false, isDigitizationAdmin: false, lastActiveAt: null, githubId: null,
 };
 
@@ -98,4 +98,4 @@ describe("entity functions in the canonical CSV and the workspace JSON", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.12.0

@@ -4,7 +4,10 @@
  * This page is the administrative surface for one person of the
  * request tenant. A header names them, with their email, when they
  * were last active and when they joined; the Profile section edits
- * name and email; then one section per area of the workspace —
+ * name and email and shows the person's pronouns read-only (only the
+ * person sets them, in their settings, and an `updateProfile` post that
+ * names them is refused with 400); then one section per area of the
+ * workspace —
  * Platform, Federation, Records management, Authorities, Cataloguing,
  * Digitization, Imports and exports — lists that area's roles as
  * checkboxes with a description each; and an Access history section
@@ -17,10 +20,26 @@
  * the workspace areas for workspace admins and super admins, and
  * Cataloguing also for user managers, who assign people to projects
  * there. An area the workspace does not have (its capability off) has
- * no section. Cataloguing carries the person's project memberships,
- * with the assign, change and remove controls; Digitization lists the
+ * no section. Cataloguing carries the Cataloguing admin checkbox, the
+ * person's standing in the workspace (Volunteer, Cataloguer, Reviewer
+ * or none), and the projects the person leads ("Lead on N projects",
+ * with a link to each); project membership itself is managed on the
+ * Team page and each project's members page. Digitization lists the
  * volumes they review with each one's state, and says that reviewers
- * are assigned on the Capture QC screen.
+ * are assigned on the Capture QC screen. Every role label names the
+ * person in their form (i18next context from their pronouns).
+ *
+ * The standing is set with its own form (`setStanding`), by whoever
+ * `requireCollabAdmin` admits, never on oneself and never during an
+ * operator session: `applySetStanding` writes it with its `set_standing`
+ * audit row only while the stored standing is still the one the page
+ * showed (`error_standing_changed`), and refuses Volunteer while the
+ * workspace's volunteers switch is off (`error_volunteers_off`). A
+ * person of another workspace who reaches this one through a grant of
+ * its federation has a narrow page here: read-only profile, the
+ * standing (Cataloguer, marked "Default from the federation", until one
+ * is saved for them) and the access history; the action accepts
+ * `setStanding` alone for them and 404s every other intent.
  *
  * Every role checkbox belongs to one form, `user-roles`, through its
  * `form` attribute, wherever its section puts it; every section holding
@@ -29,9 +48,9 @@
  * and read twice, by the loader for the page and by the action for the
  * write:
  *
- *   - the ten role flags through `assignableRoleFlags`: a workspace
+ *   - the nine role flags through `assignableRoleFlags`: a workspace
  *     admin (a federation steward's effective flags included) or a
- *     super admin changes the eight workspace roles, and only a super
+ *     super admin changes the seven workspace roles, and only a super
  *     admin changes super admin and user manager. A flag of an area the
  *     workspace does not have (`writableRoleFlags`) is neither offered
  *     nor written, so a flag left from before the capability was
@@ -48,8 +67,8 @@
  * (`canReachUsersArea`), for the Federation section alone: the loader
  * shows them no profile form, and the action admits them to
  * `updateRoles` only, where they have no role flag to give, so the
- * profile, the workspace roles and the project memberships stay with
- * those `canManageTenantUsers` admits.
+ * profile and the workspace roles stay with those
+ * `canManageTenantUsers` admits.
  *
  * A checkbox the viewer may not change is disabled, with a tooltip that
  * says who may. What a checkbox shows and the baseline the page posts
@@ -66,11 +85,7 @@
  * lands with its `audit_log` row only if everything the page showed
  * still holds, and nothing lands otherwise (`error_roles_changed`).
  * Removing the last workspace admin of the workspace is refused the
- * same way (`error_last_workspace_admin`). The project membership
- * intents record their changes in `audit_log` too
- * (`setProjectMembership`); a role change or a removal posts the role
- * the page showed (`shown_role`) and lands only while the membership
- * still holds it.
+ * same way (`error_last_workspace_admin`).
  *
  * The action treats the form body as hostile. It does not ask what the
  * form said about `isSuperAdmin`; it asks what the caller is allowed to
@@ -87,10 +102,7 @@
  * writes cannot reattribute users between tenants. The action resolves
  * the target inside the request tenant ONCE, before any intent runs,
  * and 404s if it is not there, so a cross-tenant id never gets so much
- * as a "you are not allowed" out of the surface. The project intents
- * do the same for the ids THEY take from the body: `project_members`
- * carries no tenant column, so a membership is resolved through its
- * owning project, the way `requireProjectRole` does it.
+ * as a "you are not allowed" out of the surface.
  *
  * A platform admin (`users.is_platform_admin`) is not the workspace's
  * to manage, even when their row is stored in it: the loader and the
@@ -105,18 +117,17 @@
  * never reaches the server code it imports, and so the tests can drive
  * the write on its own, without the surrounding request.
  *
- * Every form on the page — profile, role flags, project assignment,
- * per-row role change and removal — shares ONE fetcher, so there is one
+ * Every form on the page — profile, role flags, standing — shares ONE
+ * fetcher, so there is one
  * page-level `SaveFeedbackBanner` rather than one per form: a second
  * banner fed by the same fetcher would announce every result twice.
  * Each submit button keys its own pending state off the `_action` value
  * carried by the in-flight submission, so clicking "Save profile" does
  * not grey out "Save roles".
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 
-import { useState } from "react";
 import { Link, useFetcher } from "react-router";
 import { useTranslation } from "react-i18next";
 import {
@@ -134,7 +145,11 @@ import {
   isPendingSubmission,
 } from "~/components/admin/save-feedback";
 import type { Route } from "./+types/_auth.admin.users.$id";
-import { PROJECT_ROLES, type ProjectRole } from "../lib/validation/enums";
+import { STANDINGS, type Standing } from "../lib/validation/enums";
+import { pronounContext, type Pronouns, type StandingSource } from "../lib/people";
+import { standingFormKey, useShownChoice, useShownValue } from "../lib/shown-value";
+import type { StandingShown } from "../lib/standings";
+import { PeoplePill } from "~/components/people/people-pill";
 // Type-only: erased at build time, so the server module is not pulled
 // into the client bundle.
 import type { RoleFlag } from "../lib/permissions.server";
@@ -165,7 +180,7 @@ export function meta(args: Route.MetaArgs) {
 export async function loader({ params, context }: Route.LoaderArgs) {
   const { drizzle } = await import("drizzle-orm/d1");
   const { and, eq, isNull } = await import("drizzle-orm");
-  const { users, projectMembers, projects } = await import("../db/schema");
+  const { users, projectMembers, projects, federationMemberships } = await import("../db/schema");
   const {
     assignableRoleFlags,
     canGrantStaff,
@@ -173,7 +188,10 @@ export async function loader({ params, context }: Route.LoaderArgs) {
     canManageTenantUsers,
     canReachUsersArea,
   } = await import("../lib/permissions.server");
-  const { loadUserDetailAccess } = await import("../lib/users-area.server");
+  const { loadUserDetailAccess, loadAccessHistory, visibleDetailSections, detailSections } = await import(
+    "../lib/users-area.server"
+  );
+  const { loadStandings, effectiveStanding } = await import("../lib/standings.server");
   const { writableRoleFlags } = await import("./_auth.admin.users.$id.roles.server");
 
   const currentUser = context.get(userContext);
@@ -184,79 +202,114 @@ export async function loader({ params, context }: Route.LoaderArgs) {
   const db = drizzle(env.DB);
 
   // A federation steward with no workspace flag reaches the page for
-  // its Federation section only (`canReachUsersArea`).
-  if (!(await canReachUsersArea(db, currentUser, tenant))) {
+  // its Federation section only (`canReachUsersArea`), and a Cataloguing
+  // admin with no other admin flag for its Cataloguing section only.
+  if (!currentUser.isCollabAdmin && !(await canReachUsersArea(db, currentUser, tenant))) {
     throw new Response("Forbidden", { status: 403 });
   }
   const manager = canManageTenantUsers(currentUser);
 
-  const [targetUser] = await db
+  const [homeTarget] = await db
     .select()
     .from(users)
     .where(and(eq(users.tenantId, tenant.id), eq(users.id, params.id), eq(users.isPlatformAdmin, false)))
     .limit(1)
     .all();
 
+  // A person of another workspace who reaches this one through a grant
+  // of its federation gets a narrow page: read-only profile, their
+  // standing here, and their access history here.
+  let grantTarget: typeof homeTarget | undefined;
+  if (!homeTarget) {
+    [grantTarget] = await db
+      .select({ user: users })
+      .from(federationMemberships)
+      .innerJoin(users, eq(users.id, federationMemberships.userId))
+      .where(
+        and(
+          eq(federationMemberships.userId, params.id),
+          eq(federationMemberships.federationId, tenant.federationId),
+          eq(users.isPlatformAdmin, false),
+        ),
+      )
+      .limit(1)
+      .all()
+      .then((rows) => rows.map((r) => r.user));
+  }
+  const targetUser = homeTarget ?? grantTarget;
   if (!targetUser) {
     throw new Response("User not found", { status: 404 });
   }
+  const grantHolder = !homeTarget;
+  const isSelf = currentUser.id === params.id;
 
-  const access = await loadUserDetailAccess(
-    db,
-    tenant,
-    currentUser,
-    targetUser,
-    Date.now(),
-  );
+  const access = grantHolder
+    ? await (async () => {
+        // The viewer sees of a grant-holder what they would see of a
+        // person of the workspace, within the Cataloguing section: the
+        // rest of the person belongs to their own workspace.
+        const sections = detailSections(await visibleDetailSections(db, currentUser, tenant), tenant).filter(
+          (area): area is UsersArea => area === "cataloguing",
+        );
+        return {
+          sections,
+          roles: {} as Partial<Record<UsersArea, RoleView[]>>,
+          federation: null,
+          reviewedVolumes: null,
+          history: await loadAccessHistory(db, tenant.id, targetUser, sections),
+        };
+      })()
+    : await loadUserDetailAccess(db, tenant, currentUser, targetUser, Date.now());
 
-  // Project memberships in the request tenant's projects only, read
-  // only when the Cataloguing section is shown. `project_members` has
-  // no tenant column, so the scope comes through `projects`: a
-  // steward's memberships in their home tenant's projects are not this
-  // tenant's to show, and the actions below would refuse to change
-  // them anyway.
-  let memberships: Array<{
-    id: string;
-    projectId: string;
-    projectName: string;
-    role: ProjectRole;
-    createdAt: number;
-  }> = [];
-  let assignableProjects: Array<{ id: string; name: string }> = [];
+  // The standing, and the projects the person leads, read only when the
+  // Cataloguing section is shown. `project_members` has no tenant
+  // column, so the scope comes through `projects`.
+  let standing: {
+    value: Standing | null;
+    source: StandingSource;
+    shown: StandingShown;
+    canSet: boolean;
+    volunteersOn: boolean;
+  } | null = null;
+  let ledProjects: Array<{ id: string; name: string }> = [];
   if (access.sections.includes("cataloguing")) {
-    memberships = await db
-      .select({
-        id: projectMembers.id,
-        projectId: projectMembers.projectId,
-        projectName: projects.name,
-        role: projectMembers.role,
-        createdAt: projectMembers.createdAt,
-      })
+    const stored = await loadStandings(db, tenant.id, [targetUser.id]);
+    const shown: StandingShown = stored.has(targetUser.id)
+      ? stored.get(targetUser.id) ?? "none"
+      : grantHolder
+        ? "federation_default"
+        : "unset";
+    const effective = effectiveStanding(stored.get(targetUser.id), grantHolder);
+    standing = {
+      value: effective.standing,
+      source: effective.source,
+      shown,
+      // Whoever `requireCollabAdmin` admits sets a standing, never their
+      // own and never during an operator session.
+      canSet:
+        (currentUser.isCollabAdmin || currentUser.isAdmin || currentUser.isSuperAdmin) && !isSelf && !operatorSession,
+      volunteersOn: tenant.volunteersEnabled && tenant.workSystemEnabled,
+    };
+    ledProjects = await db
+      .select({ id: projects.id, name: projects.name })
       .from(projectMembers)
       .innerJoin(projects, eq(projectMembers.projectId, projects.id))
       .where(
         and(
-          eq(projectMembers.userId, params.id),
+          eq(projectMembers.userId, targetUser.id),
+          eq(projectMembers.role, "lead"),
           eq(projects.tenantId, tenant.id),
+          isNull(projects.archivedAt),
         ),
       )
+      .orderBy(projects.name)
       .all();
-
-    // The request tenant's live projects the person is not yet in.
-    const memberProjectIds = new Set(memberships.map((m) => m.projectId));
-    assignableProjects = (
-      await db
-        .select({ id: projects.id, name: projects.name })
-        .from(projects)
-        .where(and(eq(projects.tenantId, tenant.id), isNull(projects.archivedAt)))
-        .all()
-    ).filter((p) => !memberProjectIds.has(p.id));
   }
 
   // The exact set of role flags this caller may hand out in this
   // workspace. The JSX enables precisely these checkboxes and disables
   // the rest, so the form can never offer what the action would refuse.
-  const editableRoles = writableRoleFlags(assignableRoleFlags(currentUser), tenant);
+  const editableRoles = grantHolder ? [] : writableRoleFlags(assignableRoleFlags(currentUser), tenant);
 
   // The federation roles this caller may change, read only when the
   // Federation section is shown.
@@ -274,17 +327,20 @@ export async function loader({ params, context }: Route.LoaderArgs) {
       id: targetUser.id,
       name: targetUser.name,
       email: targetUser.email,
+      pronouns: targetUser.pronouns ?? null,
       lastActiveAt: targetUser.lastActiveAt,
       createdAt: targetUser.createdAt,
     },
     ...access,
-    memberships,
-    assignableProjects,
-    isSelf: currentUser.id === params.id,
+    standing,
+    ledProjects,
+    grantHolder,
+    isSelf,
     operatorSession,
     // The profile form, and the notice about who changes roles, belong
-    // to those who manage the workspace's users.
-    canManageUser: manager,
+    // to those who manage the workspace's users; a grant-holder's
+    // profile belongs to their own workspace.
+    canManageUser: manager && !grantHolder,
     editableRoles,
     federationEditable,
     canEditRoles: editableRoles.length > 0,
@@ -302,7 +358,7 @@ export async function loader({ params, context }: Route.LoaderArgs) {
 export async function action({ request, params, context }: Route.ActionArgs) {
   const { drizzle } = await import("drizzle-orm/d1");
   const { eq, and } = await import("drizzle-orm");
-  const { users, projectMembers, projects } = await import("../db/schema");
+  const { users, federationMemberships } = await import("../db/schema");
 
   const { getInstance } = await import("~/middleware/i18next");
   const {
@@ -332,8 +388,15 @@ export async function action({ request, params, context }: Route.ActionArgs) {
   // Whoever manages the workspace's users reaches every intent. A
   // federation steward with no workspace flag reaches `updateRoles`
   // alone, where `assignableRoleFlags` gives them no flag, so all they
-  // can change is the federation role.
-  if (
+  // can change is the federation role. `setStanding` is the Cataloguing
+  // admin's: whoever `requireCollabAdmin` admits, on this page.
+  const setsStanding = intent === "setStanding";
+  const collabAdmin = currentUser.isCollabAdmin || currentUser.isAdmin || currentUser.isSuperAdmin;
+  if (setsStanding) {
+    if (!collabAdmin) {
+      throw new Response(i18n.t("user_admin:error_forbidden"), { status: 403 });
+    }
+  } else if (
     !canManageTenantUsers(currentUser) &&
     !(intent === "updateRoles" && (await canReachUsersArea(db, currentUser, tenant)))
   ) {
@@ -354,11 +417,78 @@ export async function action({ request, params, context }: Route.ActionArgs) {
     .where(and(eq(users.tenantId, tenant.id), eq(users.id, params.id), eq(users.isPlatformAdmin, false)))
     .limit(1)
     .all();
-  if (!targetUser) {
+  // A grant-holder's page accepts `setStanding` alone: their standing in
+  // this workspace is this workspace's to set; everything else about
+  // them belongs to their own workspace.
+  let grantHolder = false;
+  if (!targetUser && setsStanding) {
+    const [membership] = await db
+      .select({ userId: federationMemberships.userId })
+      .from(federationMemberships)
+      .innerJoin(users, eq(users.id, federationMemberships.userId))
+      .where(
+        and(
+          eq(federationMemberships.userId, params.id),
+          eq(federationMemberships.federationId, tenant.federationId),
+          eq(users.isPlatformAdmin, false),
+        ),
+      )
+      .limit(1)
+      .all();
+    grantHolder = !!membership;
+  }
+  if (!targetUser && !grantHolder) {
     throw new Response("User not found", { status: 404 });
   }
 
+  if (setsStanding) {
+    const { requireWorkSystem } = await import("../lib/tenant");
+    requireWorkSystem(tenant);
+    // Operators in an impersonation session set nothing, and nobody
+    // sets their own standing.
+    if (impersonation) {
+      return { ok: false, error: i18n.t("user_admin:error_operator_no_grants") };
+    }
+    if (currentUser.id === params.id) {
+      return { ok: false, error: i18n.t("user_admin:error_own_standing") };
+    }
+    const standingRaw = formData.get("standing") as string;
+    const shownRaw = formData.get("standingShown") as string;
+    const to =
+      standingRaw === "none"
+        ? null
+        : (STANDINGS as readonly string[]).includes(standingRaw)
+          ? (standingRaw as Standing)
+          : undefined;
+    const shownOk =
+      ["none", "unset", "federation_default"].includes(shownRaw) || (STANDINGS as readonly string[]).includes(shownRaw);
+    if (to === undefined || !shownOk) {
+      return { ok: false, error: i18n.t("user_admin:error_invalid_request") };
+    }
+    const { applySetStanding } = await import("../lib/standings.server");
+    const result = await applySetStanding({
+      d1: env.DB,
+      tenant,
+      targetUserId: params.id,
+      shown: shownRaw as StandingShown,
+      to,
+      actor,
+      now: Date.now(),
+      newId,
+    });
+    if (!result.ok) {
+      if (result.error === "work_system_off") throw new Response("Not Found", { status: 404 });
+      return { ok: false, error: i18n.t(`user_admin:error_${result.error}`) };
+    }
+    return { ok: true, message: i18n.t("user_admin:success_roles_updated") };
+  }
+
   if (intent === "updateProfile") {
+    // Pronouns are the person's own to set, in their settings; a post
+    // that names them here is refused whole.
+    if (formData.has("pronouns")) {
+      return Response.json({ ok: false, error: i18n.t("user_admin:error_invalid_request") }, { status: 400 });
+    }
     const name = (formData.get("name") as string)?.trim() || null;
     const email = (formData.get("email") as string)?.trim();
 
@@ -430,160 +560,6 @@ export async function action({ request, params, context }: Route.ActionArgs) {
     return { ok: true, message: i18n.t("user_admin:success_roles_updated") };
   }
 
-  // Project memberships belong to the work system. The loader only
-  // hides their section when it is off; the intents check it here.
-  if (intent === "assignToProject" || intent === "changeRole" || intent === "removeFromProject") {
-    const { requireWorkSystem } = await import("../lib/tenant");
-    requireWorkSystem(tenant);
-  }
-
-  const { setProjectMembership } = await import("../lib/access-changes.server");
-
-  if (intent === "assignToProject") {
-    const projectId = formData.get("projectId") as string;
-    const role = formData.get("role") as ProjectRole;
-
-    if (!projectId || !(PROJECT_ROLES as readonly string[]).includes(role)) {
-      return { ok: false, error: i18n.t("user_admin:error_invalid_request") };
-    }
-
-    // The loader only offers projects of the request tenant, but the
-    // id arrives in the body and the body is not the loader. Resolve it
-    // inside the tenant before writing a membership row: `project_members`
-    // carries no tenant of its own, so nothing downstream can catch a
-    // foreign projectId later.
-    const [project] = await db
-      .select({ id: projects.id })
-      .from(projects)
-      .where(and(eq(projects.tenantId, tenant.id), eq(projects.id, projectId)))
-      .limit(1)
-      .all();
-    if (!project) {
-      throw new Response("Project not found", { status: 404 });
-    }
-
-    const added = await setProjectMembership({
-      d1: env.DB,
-      tenantId: tenant.id,
-      targetUserId: params.id,
-      change: { step: "added", projectId, role },
-      actor,
-      now: Date.now(),
-      newId,
-    });
-    if (!added) {
-      return { ok: false, error: i18n.t("user_admin:error_already_member") };
-    }
-
-    return { ok: true, message: i18n.t("user_admin:success_assigned") };
-  }
-
-  /**
-   * Resolve a membership id from the form back to a row that belongs
-   * to THIS user AND to a project of the request tenant.
-   * `project_members` carries no tenant column, so the owning
-   * `projects` row is the only thing that can answer the tenant
-   * question — the same reasoning `requireProjectRole` uses. Returns
-   * the membership, or 404s.
-   */
-  async function resolveMembership(
-    membershipId: string,
-  ): Promise<{ id: string; projectId: string; role: ProjectRole }> {
-    const [membership] = await db
-      .select({
-        id: projectMembers.id,
-        projectId: projectMembers.projectId,
-        role: projectMembers.role,
-      })
-      .from(projectMembers)
-      .innerJoin(projects, eq(projectMembers.projectId, projects.id))
-      .where(
-        and(
-          eq(projectMembers.id, membershipId),
-          eq(projectMembers.userId, params.id),
-          eq(projects.tenantId, tenant.id)
-        )
-      )
-      .limit(1)
-      .all();
-    if (!membership) {
-      throw new Response("Membership not found", { status: 404 });
-    }
-    return membership;
-  }
-
-  if (intent === "changeRole") {
-    const membershipId = formData.get("membershipId") as string;
-    const role = formData.get("role") as ProjectRole;
-    // The role the page showed: the change lands only while the
-    // membership still holds it.
-    const shownRole = formData.get("shown_role") as ProjectRole;
-
-    if (!membershipId || !(PROJECT_ROLES as readonly string[]).includes(role)) {
-      return { ok: false, error: i18n.t("user_admin:error_invalid_request") };
-    }
-
-    const membership = await resolveMembership(membershipId);
-    if (!(PROJECT_ROLES as readonly string[]).includes(shownRole)) {
-      return { ok: false, error: i18n.t("user_admin:error_invalid_request") };
-    }
-    if (shownRole !== role) {
-      const changed = await setProjectMembership({
-        d1: env.DB,
-        tenantId: tenant.id,
-        targetUserId: params.id,
-        change: {
-          step: "changed",
-          membershipId: membership.id,
-          projectId: membership.projectId,
-          shown: shownRole,
-          role,
-        },
-        actor,
-        now: Date.now(),
-        newId,
-      });
-      if (!changed) {
-        return { ok: false, error: i18n.t("user_admin:error_roles_changed") };
-      }
-    }
-
-    return { ok: true, message: i18n.t("user_admin:success_role_updated") };
-  }
-
-  if (intent === "removeFromProject") {
-    const membershipId = formData.get("membershipId") as string;
-    // The role the page showed for the membership: the removal lands
-    // only while the membership still holds it, so the audit row
-    // records the role that was removed.
-    const shownRole = formData.get("shown_role") as ProjectRole;
-    if (!membershipId) return { ok: false, error: i18n.t("user_admin:error_invalid_request") };
-
-    const membership = await resolveMembership(membershipId);
-    if (!(PROJECT_ROLES as readonly string[]).includes(shownRole)) {
-      return { ok: false, error: i18n.t("user_admin:error_invalid_request") };
-    }
-    const removed = await setProjectMembership({
-      d1: env.DB,
-      tenantId: tenant.id,
-      targetUserId: params.id,
-      change: {
-        step: "removed",
-        membershipId: membership.id,
-        projectId: membership.projectId,
-        role: shownRole,
-      },
-      actor,
-      now: Date.now(),
-      newId,
-    });
-    if (!removed) {
-      return { ok: false, error: i18n.t("user_admin:error_roles_changed") };
-    }
-
-    return { ok: true, message: i18n.t("user_admin:success_removed") };
-  }
-
   return { ok: false, error: i18n.t("user_admin:error_invalid_request") };
 }
 
@@ -594,36 +570,9 @@ export async function action({ request, params, context }: Route.ActionArgs) {
 /** The id of the one form every role checkbox belongs to. */
 const ROLES_FORM_ID = "user-roles";
 
-/**
- * A role control's state: `shown`, the value the loader gave, which the
- * form posts as the baseline the action checks; and `value`, what the
- * control shows. Both come from the same render.
- */
-export interface ShownState<T> {
-  shown: T;
-  value: T;
-}
-
-/**
- * The state to render with `shown` from the loader. While the loader
- * gives the same value, the viewer's unsaved choice stands. When it
- * gives another (the page revalidated after someone changed the role),
- * the choice is dropped and the control shows the new value, so a save
- * never posts a fresh baseline beside a stale choice.
- */
-export function reconcileShown<T>(state: ShownState<T>, shown: T): ShownState<T> {
-  return Object.is(state.shown, shown) ? state : { shown, value: shown };
-}
-
-/** `reconcileShown` as component state: the value shown, the baseline, and a setter. */
-function useShownValue<T>(shown: T): [T, T, (value: T) => void] {
-  const [state, setState] = useState<ShownState<T>>({ shown, value: shown });
-  const current = reconcileShown(state, shown);
-  // Adjusting state while rendering: React renders again at once with
-  // the reconciled state, before anything reaches the screen.
-  if (current !== state) setState(current);
-  return [current.value, current.shown, (value) => setState({ shown: current.shown, value })];
-}
+// The role controls and the standing choice reconcile their value with
+// the loader's (`app/lib/shown-value.ts`); re-exported for the tests.
+export { reconcileShown, type ShownState } from "../lib/shown-value";
 
 /**
  * One role toggle. `disabled` carries a `tooltip` with it: a checkbox
@@ -692,6 +641,117 @@ function RoleCheckbox({
 
 const TH = "px-4 py-2.5 text-left font-sans text-xs font-semibold text-stone-600";
 
+/**
+ * The person's standing in the workspace, with its own form. The choice
+ * shown and the baseline posted (`standingShown`) come from the same
+ * loader value (`useShownChoice`), reconciled on the person and the
+ * baseline together (`standingFormKey`), and the form is keyed by both:
+ * a revalidation that brings a new baseline, or a move to another
+ * person, drops the viewer's unsaved choice, so a save never posts a
+ * baseline beside a choice made against another.
+ */
+function StandingForm({
+  personId,
+  standing,
+  pronouns,
+  isSelf,
+  operatorSession,
+  fetcher,
+  saving,
+}: {
+  personId: string;
+  standing: {
+    value: Standing | null;
+    source: StandingSource;
+    shown: StandingShown;
+    canSet: boolean;
+    volunteersOn: boolean;
+  };
+  pronouns: Pronouns | null;
+  isSelf: boolean;
+  operatorSession: boolean;
+  fetcher: ReturnType<typeof useFetcher>;
+  saving: boolean;
+}) {
+  const { t } = useTranslation(["user_admin", "people", "team"]);
+  const context = pronounContext(pronouns);
+  // Reconciled on the person and the baseline together.
+  const [choice, , setChoice] = useShownChoice<string, Standing | "none">(
+    standingFormKey(personId, standing.shown),
+    standing.value ?? "none",
+  );
+  return (
+    <fetcher.Form method="post" className="space-y-2">
+      <input type="hidden" name="_action" value="setStanding" />
+      <input type="hidden" name="standingShown" value={standing.shown} />
+      <fieldset className="space-y-2">
+        <legend className="font-sans text-sm font-semibold text-indigo">{t("standing_field")}</legend>
+        <div className="flex flex-wrap gap-3">
+          {[...STANDINGS, "none" as const].map((option) => {
+            const off = option === "volunteer" && !standing.volunteersOn;
+            const disabled = !standing.canSet || off;
+            return (
+              <label
+                key={option}
+                title={
+                  !standing.canSet
+                    ? isSelf
+                      ? t("error_own_standing")
+                      : operatorSession
+                        ? t("error_operator_no_grants")
+                        : t("standing_readonly_tooltip")
+                    : off
+                      ? t("people:volunteer_off")
+                      : undefined
+                }
+                className={`flex items-center gap-1.5 font-sans text-sm text-stone-700 ${disabled ? "opacity-60" : ""}`}
+              >
+                <input
+                  type="radio"
+                  name="standing"
+                  value={option}
+                  checked={choice === option}
+                  onChange={() => setChoice(option)}
+                  disabled={disabled}
+                  className="h-4 w-4 border-stone-200 text-indigo"
+                />
+                {t(`people:standing.${option}`, { context })}
+              </label>
+            );
+          })}
+        </div>
+        {!standing.volunteersOn && <p className="font-sans text-xs text-stone-500">{t("people:volunteer_off")}</p>}
+        {standing.source === "federation_default" && (
+          <p className="font-sans text-xs text-stone-500">{t("people:federation_default")}</p>
+        )}
+        <p className="font-sans text-xs text-stone-500">{t("standing_hint")}</p>
+      </fieldset>
+      {standing.value && (
+        <p className="font-sans text-xs text-stone-600">
+          <PeoplePill kind={standing.value} pronouns={pronouns} size="table" />
+        </p>
+      )}
+      {standing.canSet && (
+        <SaveButton pending={saving} label={t("team:save_standing")} pendingLabel={t("common:save.saving")} />
+      )}
+    </fetcher.Form>
+  );
+}
+
+/** The person's pronouns, read-only: only they set them, in their settings. */
+function PronounsReadOnly({ pronouns }: { pronouns: Pronouns | null }) {
+  const { t } = useTranslation(["user_admin", "people"]);
+  return (
+    <div className="flex flex-col gap-1">
+      <span className="font-sans text-sm font-medium text-indigo">{t("pronouns_label")}</span>
+      <span className="font-sans text-sm text-stone-700">
+        {pronouns ? t(`people:pronouns.${pronouns}`) : t("people:pronouns.not_set")}
+      </span>
+      <span className="font-sans text-xs text-stone-500">{t("pronouns_readonly")}</span>
+    </div>
+  );
+}
+
 export default function UserDetailPage({
   loaderData,
 }: Route.ComponentProps) {
@@ -702,8 +762,9 @@ export default function UserDetailPage({
     federation,
     reviewedVolumes,
     history,
-    memberships,
-    assignableProjects,
+    standing,
+    ledProjects,
+    grantHolder,
     isSelf,
     operatorSession,
     canManageUser,
@@ -712,10 +773,11 @@ export default function UserDetailPage({
     canEditRoles,
     canEditAllRoles,
   } = loaderData;
-  const { t } = useTranslation(["user_admin", "capture"]);
+  const { t } = useTranslation(["user_admin", "capture", "people"]);
   const { formatDate } = useFormatters();
   const fetcher = useFetcher();
-  const [showAssignForm, setShowAssignForm] = useState(false);
+  // Every label naming this person takes their form (i18next context).
+  const context = pronounContext(u.pronouns);
   // The federation role the checkboxes show: one of none, staff and
   // steward, as `federation_memberships` holds one role per person.
   const [federationRole, shownFederationRole, setFederationRole] =
@@ -728,11 +790,7 @@ export default function UserDetailPage({
     "updateProfile",
   );
   const savingRoles = isPendingSubmission(fetcher.state, formData, "updateRoles");
-  const assigning = isPendingSubmission(
-    fetcher.state,
-    formData,
-    "assignToProject",
-  );
+  const savingStanding = isPendingSubmission(fetcher.state, formData, "setStanding");
   // Any in-flight submission clears the previous result, so a stale
   // error never sits under a retry that is already running.
   const submitting = fetcher.state !== "idle";
@@ -791,11 +849,24 @@ export default function UserDetailPage({
 
   const name = u.name || u.email;
 
-  // One access-history entry as a sentence. Every role named in an
-  // entry has its label under `role_<key>`.
+  // One access-history entry as a sentence, every role in this person's
+  // form. A role flag has its label under `role_<key>`; a project role
+  // and a standing under the `people` namespace.
+  const roleLabel = (entry: AccessHistoryEntry): string | undefined => {
+    if (!("role" in entry)) return undefined;
+    if (entry.kind === "project_added" || entry.kind === "project_changed") {
+      return entry.role === "lead"
+        ? t("people:lead", { context })
+        : entry.role === "member"
+          ? t("people:standing.none")
+          : t(`people:standing.${entry.role}`, { context });
+    }
+    return t(`role_${entry.role}`, { context });
+  };
   const historyLine = (entry: AccessHistoryEntry) =>
     t(`history_${entry.kind}`, {
-      role: "role" in entry ? t(`role_${entry.role}`) : undefined,
+      role: roleLabel(entry),
+      standing: "standing" in entry ? t(`people:standing.${entry.standing}`, { context }) : undefined,
       actor: "actor" in entry ? entry.actor : undefined,
       project: "project" in entry ? entry.project : undefined,
     });
@@ -879,12 +950,34 @@ export default function UserDetailPage({
                 />
               </div>
             </div>
+            <PronounsReadOnly pronouns={u.pronouns} />
             <SaveButton
               pending={savingProfile}
               label={t("save_profile")}
               pendingLabel={t("common:save.saving")}
             />
           </fetcher.Form>
+        </section>
+      )}
+      {grantHolder && (
+        <section
+          aria-labelledby="section-profile"
+          className="space-y-4 rounded-lg border border-stone-200 p-6"
+        >
+          <h2 id="section-profile" className="font-serif text-xl font-medium text-indigo">
+            {t("section_profile")}
+          </h2>
+          <dl className="grid gap-4 font-sans text-sm sm:grid-cols-2">
+            <div>
+              <dt className="font-medium text-indigo">{t("name_label")}</dt>
+              <dd className="mt-1 text-stone-700">{u.name || "\u2014"}</dd>
+            </div>
+            <div>
+              <dt className="font-medium text-indigo">{t("email_label")}</dt>
+              <dd className="mt-1 text-stone-700">{u.email}</dd>
+            </div>
+          </dl>
+          <PronounsReadOnly pronouns={u.pronouns} />
         </section>
       )}
 
@@ -952,7 +1045,7 @@ export default function UserDetailPage({
                 area === "federation" ? (
                   <RoleCheckbox
                     key={role.key}
-                    label={t(`role_${role.key}`)}
+                    label={t(`role_${role.key}`, { context })}
                     description={t(`${role.key}_description`)}
                     checked={federationRole === role.key}
                     onChange={(on) =>
@@ -965,7 +1058,7 @@ export default function UserDetailPage({
                 ) : (
                   <RoleCheckbox
                     key={role.key}
-                    label={t(`role_${role.key}`)}
+                    label={t(`role_${role.key}`, { context })}
                     description={t(`${role.key}_description`)}
                     name={role.field ?? undefined}
                     checked={role.checked}
@@ -984,147 +1077,36 @@ export default function UserDetailPage({
               />
             )}
 
-            {area === "cataloguing" && (
-              <div className="space-y-3">
-                <div className="flex items-center justify-between">
-                  <h3 className="font-sans text-sm font-semibold text-indigo">
-                    {t("projects_heading")}
-                  </h3>
-                  {assignableProjects.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setShowAssignForm(!showAssignForm)}
-                      className="font-sans text-sm font-semibold text-indigo hover:underline"
-                    >
-                      {showAssignForm ? t("cancel") : t("assign_to_project")}
-                    </button>
-                  )}
-                </div>
-                {showAssignForm && (
-                  <fetcher.Form
-                    method="post"
-                    className="flex flex-wrap items-end gap-2 rounded-lg border border-stone-200 bg-stone-50 p-3"
-                    onSubmit={() => setTimeout(() => setShowAssignForm(false), 100)}
-                  >
-                    <input type="hidden" name="_action" value="assignToProject" />
-                    <div className="flex min-w-0 flex-1 flex-col gap-1.5">
-                      <label
-                        htmlFor="assign-project"
-                        className="font-sans text-sm font-medium text-indigo"
-                      >
-                        {t("project_label")}
-                      </label>
-                      <select
-                        id="assign-project"
-                        name="projectId"
-                        required
-                        className="rounded-md border border-stone-200 bg-white px-3 py-2 font-sans text-sm text-indigo focus:border-indigo focus:outline-none focus:ring-1 focus:ring-indigo"
-                      >
-                        <option value="">{t("select_project")}</option>
-                        {assignableProjects.map((p) => (
-                          <option key={p.id} value={p.id}>
-                            {p.name}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                    <div className="flex flex-col gap-1.5">
-                      <label
-                        htmlFor="assign-role"
-                        className="font-sans text-sm font-medium text-indigo"
-                      >
-                        {t("role_label")}
-                      </label>
-                      <select
-                        id="assign-role"
-                        name="role"
-                        required
-                        className="rounded-md border border-stone-200 bg-white px-3 py-2 font-sans text-sm text-indigo focus:border-indigo focus:outline-none focus:ring-1 focus:ring-indigo"
-                      >
-                        <option value="">{t("select_role")}</option>
-                        <option value="lead">{t("role_lead")}</option>
-                        <option value="cataloguer">{t("role_cataloguer")}</option>
-                        <option value="reviewer">{t("role_reviewer")}</option>
-                      </select>
-                    </div>
-                    <SaveButton
-                      pending={assigning}
-                      label={t("assign")}
-                      pendingLabel={t("common:save.saving")}
-                    />
-                  </fetcher.Form>
-                )}
+            {area === "cataloguing" && standing && (
+              <StandingForm
+                key={standingFormKey(u.id, standing.shown)}
+                personId={u.id}
+                standing={standing}
+                pronouns={u.pronouns}
+                isSelf={isSelf}
+                operatorSession={operatorSession}
+                fetcher={fetcher}
+                saving={savingStanding}
+              />
+            )}
 
-                {memberships.length === 0 ? (
-                  <p className="font-sans text-sm text-stone-500">
-                    {t("no_memberships")}
-                  </p>
-                ) : (
-                  <div className="overflow-x-auto rounded-md border border-stone-200">
-                    <table className="w-full min-w-[480px] border-collapse">
-                      <thead className="bg-stone-50">
-                        <tr className="border-b border-stone-200">
-                          <th scope="col" className={TH}>
-                            {t("project_label")}
-                          </th>
-                          <th scope="col" className={TH}>
-                            {t("col_project_role")}
-                          </th>
-                          <th scope="col" className={`${TH} text-right`}>
-                            <span className="sr-only">{t("col_actions")}</span>
-                          </th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-stone-100">
-                        {memberships.map((m) => (
-                          <tr key={m.id}>
-                            <td className="px-4 py-2.5 font-sans text-sm font-semibold text-indigo">
-                              {m.projectName}
-                            </td>
-                            <td className="px-4 py-2.5">
-                              <fetcher.Form method="post" className="inline">
-                                <input type="hidden" name="_action" value="changeRole" />
-                                <input type="hidden" name="membershipId" value={m.id} />
-                                <input type="hidden" name="shown_role" value={m.role} />
-                                {/* Keyed on the role, so a revalidation that
-                                    brings another role shows it beside the
-                                    baseline it posts. */}
-                                <select
-                                  key={m.role}
-                                  name="role"
-                                  aria-label={t("project_role_for", { project: m.projectName })}
-                                  defaultValue={m.role}
-                                  onChange={(e) => e.target.form?.requestSubmit()}
-                                  className="rounded-md border border-stone-200 bg-white px-2 py-1 font-sans text-sm text-indigo focus:border-indigo focus:outline-none focus:ring-1 focus:ring-indigo"
-                                >
-                                  <option value="lead">{t("role_lead")}</option>
-                                  <option value="cataloguer">{t("role_cataloguer")}</option>
-                                  <option value="reviewer">{t("role_reviewer")}</option>
-                                </select>
-                              </fetcher.Form>
-                            </td>
-                            <td className="px-4 py-2.5 text-right">
-                              <fetcher.Form method="post" className="inline">
-                                <input type="hidden" name="_action" value="removeFromProject" />
-                                <input type="hidden" name="membershipId" value={m.id} />
-                                <input type="hidden" name="shown_role" value={m.role} />
-                                <button
-                                  type="submit"
-                                  className="font-sans text-sm text-indigo hover:underline"
-                                  onClick={(e) => {
-                                    if (!confirm(t("remove_confirm", { project: m.projectName }))) {
-                                      e.preventDefault();
-                                    }
-                                  }}
-                                >
-                                  {t("remove")}
-                                </button>
-                              </fetcher.Form>
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
+            {area === "cataloguing" && !grantHolder && (
+              <div className="space-y-2">
+                <h3 className="font-sans text-sm font-semibold text-indigo">
+                  {t("coordinates", { count: ledProjects.length })}
+                </h3>
+                {ledProjects.length > 0 && (
+                  <div className="space-y-1">
+                    <p className="font-sans text-xs text-stone-500">{t("lead_on")}</p>
+                    <ul className="flex flex-wrap gap-x-3 gap-y-1">
+                      {ledProjects.map((p) => (
+                        <li key={p.id}>
+                          <Link to={`/projects/${p.id}`} className="font-sans text-sm text-indigo hover:underline">
+                            {p.name}
+                          </Link>
+                        </li>
+                      ))}
+                    </ul>
                   </div>
                 )}
               </div>
@@ -1204,4 +1186,4 @@ export default function UserDetailPage({
   );
 }
 
-// @version v0.10.0
+// @version v0.12.0

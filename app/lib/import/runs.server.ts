@@ -6,23 +6,28 @@
  * spec §5 stage 1). Every query is tenant-scoped: a run row carries a
  * first-class `tenant_id`, so the list and detail filter on it directly —
  * one tenant can never read another's runs even by guessing a run id (the
- * detail returns null, the route 404s).
+ * detail returns null, the route 404s). Which of a workspace's runs a
+ * person opens is the routes' question, by the kind of the task each row
+ * gives (`./ruling-runs.server.ts`).
  *
  * These are pure reads; they mutate nothing and journal nothing. The write
  * path (mint + Workflow steps) lives in `commit.server.ts`.
  *
- * @version v0.6.0
+ * @version v0.12.0
  */
 
 import { and, desc, eq } from "drizzle-orm";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
-import { importProfiles, importUploads, stewardshipRuns, tenants } from "../../db/schema";
+import { importProfiles, importUploads, stewardshipRuns, tasks, tenants } from "../../db/schema";
 import { federationLeadTenantId } from "./profiles.server";
 
 /** The list-row projection — no `users.*` / artefact bodies leak in. */
 export interface RunListRow {
   id: string;
-  kind: "import" | "revert";
+  kind: "import" | "revert" | "bulk";
+  /** The task whose ruling the run applies or reverts, and its kind, which settles who opens the run (`ruling-runs.server.ts`); null for an import and its revert. */
+  taskId: string | null;
+  taskKind: string | null;
   message: string;
   status: "pending" | "running" | "complete" | "error";
   userId: string;
@@ -31,12 +36,13 @@ export interface RunListRow {
   totalSteps: number;
   createdAt: number;
   completedAt: number | null;
+  lastHeartbeatAt: number | null;
 }
 
 /** A minimal reference to a run linked by revert (either direction). */
 export interface LinkedRun {
   id: string;
-  kind: "import" | "revert";
+  kind: "import" | "revert" | "bulk";
   message: string;
   status: "pending" | "running" | "complete" | "error";
 }
@@ -76,7 +82,7 @@ export async function listRuns(
   db: DrizzleD1Database<any>,
   tenantId: string,
 ): Promise<RunListRow[]> {
-  return db
+  return (await db
     .select({
       id: stewardshipRuns.id,
       kind: stewardshipRuns.kind,
@@ -88,11 +94,15 @@ export async function listRuns(
       totalSteps: stewardshipRuns.totalSteps,
       createdAt: stewardshipRuns.createdAt,
       completedAt: stewardshipRuns.completedAt,
+      lastHeartbeatAt: stewardshipRuns.lastHeartbeatAt,
+      taskId: stewardshipRuns.taskId,
+      taskKind: tasks.kind,
     })
     .from(stewardshipRuns)
+    .leftJoin(tasks, eq(tasks.id, stewardshipRuns.taskId))
     .where(eq(stewardshipRuns.tenantId, tenantId))
     .orderBy(desc(stewardshipRuns.createdAt))
-    .all() as Promise<RunListRow[]>;
+    .all()) as RunListRow[];
 }
 
 /**
@@ -112,6 +122,8 @@ export async function getRun(
     .where(and(eq(stewardshipRuns.id, runId), eq(stewardshipRuns.tenantId, tenantId)))
     .get();
   if (!run) return null;
+
+  const task = run.taskId ? await db.select({ kind: tasks.kind }).from(tasks).where(eq(tasks.id, run.taskId)).get() : undefined;
 
   let profileName: string | null = null;
   if (run.profileId) {
@@ -162,6 +174,10 @@ export async function getRun(
     totalSteps: run.totalSteps,
     createdAt: run.createdAt,
     completedAt: run.completedAt,
+    lastHeartbeatAt: run.lastHeartbeatAt,
+    taskId: run.taskId,
+    // A task's row is never deleted, so a run with one is never taken for an import.
+    taskKind: run.taskId ? (task?.kind ?? "") : null,
     justification: run.justification,
     profileId: run.profileId,
     profileVersion: run.profileVersion,
@@ -223,3 +239,5 @@ export async function getProfileById(
   const leadTenantId = await federationLeadTenantId(db, tenant);
   return leadTenantId !== null && leadTenantId === row.tenantId ? projected : null;
 }
+
+// @version v0.12.0

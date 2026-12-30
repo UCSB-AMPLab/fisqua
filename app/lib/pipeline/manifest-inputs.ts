@@ -62,7 +62,8 @@
  * that carry the record itself, `label`, `summary` and the homepage's
  * label, with the homepage's address; `resolveManifestInputs` builds
  * them with it, and the catalogue publish compares a stored manifest
- * with them (`app/lib/export/own-manifests.server.ts`).
+ * with them (`app/lib/export/own-manifests.server.ts`), and
+ * `recordPageCode` gives the code in a homepage of the form a record's has.
  *
  * `MANIFEST_DESCRIPTION_FIELDS` names the description's fields the
  * block is made from, and `ManifestDescription` is made of exactly
@@ -70,7 +71,7 @@
  * know whether a record's manifest is still the one built from it (the
  * image command's checks before an upload) compares those fields.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
 import type { descriptions, repositories, tenants } from "../../db/schema";
@@ -241,6 +242,18 @@ export function manifestRecordFields(
 }
 
 /**
+ * The code in an address of the form `manifestRecordFields` gives a
+ * homepage: the tenant's public site and one segment, with a slash after
+ * it or none. Null for any other address. Another page of the site can
+ * have that form, so the caller looks the code up.
+ */
+export function recordPageCode(address: unknown, tenant: Pick<ManifestTenant, "publicSiteUrl">): string | null {
+  if (typeof address !== "string" || !nonEmpty(tenant.publicSiteUrl)) return null;
+  const site = `${trimSlashes(tenant.publicSiteUrl)}/`;
+  return address.startsWith(site) ? (/^([^/?#]+)\/?$/.exec(address.slice(site.length))?.[1] ?? null) : null;
+}
+
+/**
  * The manifest block for one volume. `referenceCode` is the volume's,
  * which names the manifest's key; the description supplies everything
  * else.
@@ -311,4 +324,4 @@ export function manifestResolver(baseUrl: string, hosting: FederationHosting | n
   };
 }
 
-// @version v0.9.0
+// @version v0.12.0

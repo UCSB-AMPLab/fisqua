@@ -79,7 +79,7 @@
  * `perFondsMainKey` (`app/lib/export/pipeline.server.ts`), which a Node
  * script cannot import; keep the two in step.
  *
- * @version v0.11.1
+ * @version v0.12.0
  */
 
 import type { DrizzleD1Database } from "drizzle-orm/d1";
@@ -348,7 +348,7 @@ async function readTenant(p: PublishProviders, slug: string): Promise<Row> {
 // ---------------------------------------------------------------------------
 
 const PER_FONDS = /^(descriptions|children|ead|dc):(.+)$/;
-const WHOLE_FILES = new Set(["repositories", "entities", "places", "entity_links", "place_links"]);
+const WHOLE_FILES = new Set(["repositories", "entities", "places", "entity_links", "place_links", "description_links"]);
 
 /**
  * The R2 keys a run wrote. The per-fonds paths are `perFondsMainKey`'s in
@@ -881,4 +881,4 @@ export function publishExitCode(result: PublishResult): number {
   return 1;
 }
 
-// @version v0.11.1
+// @version v0.12.0

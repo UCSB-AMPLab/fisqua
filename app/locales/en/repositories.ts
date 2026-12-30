@@ -9,7 +9,7 @@
  * follow ISAAR(CPF)'s phrasing for archival institutions,
  * and the record's fields follow ISDIAH's element names.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 export default {
   title: "Repositories",
@@ -68,6 +68,7 @@ export default {
     "A short text about reproducing the digitized images. It appears as written on the published site.",
   enabled_help:
     "A disabled repository is hidden from record pickers, import commits, and the published repository index; its existing records stay put.",
+  delete_has_open_thread: "This repository has an open comment thread. You can delete it once the thread is resolved.",
   last_repository_note:
     "The workspace's only repository cannot be deleted — records and imports file under it.",
   "field.country": "Country",
@@ -151,4 +152,4 @@ export default {
   overwrite_cancel: "Cancel",
 } as const;
 
-// @version v0.9.0
+// @version v0.12.0

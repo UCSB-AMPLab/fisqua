@@ -6,14 +6,16 @@
  * is "other"), and submits with the encType that keeps the React Router
  * loader on the other side readable. The role guard on the parent mirrors
  * the server guard so a cataloguer never sees an unauthorised button.
+ * Choosing "Retake requested" says what follows: Fisqua files a request
+ * on Retakes (`capture:afterFlag`), and splitting carries on.
  *
- * @version v0.3.0
+ * @version v0.12.0
  */
 import { useState, useEffect } from "react";
 import { useFetcher } from "react-router";
 import { useTranslation } from "react-i18next";
 import { CheckCircle2, X } from "lucide-react";
-import type { ProjectRole } from "../../lib/validation/enums";
+import type { WorkflowRole } from "../../lib/workflow";
 
 export type QcStatus = "resolved" | "wontfix";
 
@@ -56,7 +58,7 @@ export type ResolveQcFlagDialogProps = {
   open: boolean;
   onClose: () => void;
   flagId: string;
-  userRole: ProjectRole;
+  userRole: WorkflowRole;
   onResolved?: () => void;
   onError?: (message: string) => void;
 };
@@ -204,7 +206,7 @@ export function ResolveQcFlagDialog({
  {/* Status radio group */}
  <div>
  <h3 className="mb-2 text-sm font-medium text-stone-700">
- {t("qc_flags:card.status.open")}
+ {t("qc_flags:resolve.outcome")}
  </h3>
  <div className="space-y-2">
  {STATUSES.map((s) => (
@@ -231,7 +233,7 @@ export function ResolveQcFlagDialog({
  {/* Resolution action radio group */}
  <div>
  <h3 className="mb-2 text-sm font-medium text-stone-700">
- {t("qc_flags:dialog.problem_type_label")}
+ {t("qc_flags:resolve.action")}
  </h3>
  <div className="space-y-2">
  {ACTIONS.map((a) => (
@@ -253,6 +255,11 @@ export function ResolveQcFlagDialog({
  </label>
  ))}
  </div>
+ {resolutionAction === "retake_requested" ? (
+ <p className="mt-2 text-xs text-stone-500">
+ <span className="font-semibold">{t("capture:afterQcLabel")}</span> {t("capture:afterFlag")}
+ </p>
+ ) : null}
  </div>
 
  {/* Resolver note textarea (always visible; required when action = other) */}
@@ -302,3 +309,4 @@ export function ResolveQcFlagDialog({
   );
 }
 
+// @version v0.12.0

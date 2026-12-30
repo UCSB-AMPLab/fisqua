@@ -43,7 +43,7 @@
  * A split backfilled by an authorities file carries its target's
  * creation time, so it flags only a member added before the split.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll } from "vitest";
 import { env } from "cloudflare:test";
@@ -106,7 +106,9 @@ function makeUser(overrides: Partial<User> & Pick<User, "id" | "tenantId">): Use
     isCollabAdmin: false,
     isArchiveUser: false,
     isUserManager: false,
-    isCataloguer: false,
+    standing: null,
+    standingSource: "workspace",
+    pronouns: null,
     isRecordsAdmin: false,
     isAuthoritiesAdmin: false,
     isImportsAdmin: false,
@@ -1434,3 +1436,5 @@ describe("handlists", () => {
     });
   });
 });
+
+// @version v0.12.0

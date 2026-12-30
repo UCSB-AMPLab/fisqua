@@ -41,7 +41,7 @@
  * than cross-federation ones (which the pre-existing
  * entities/places-tenant-isolation suites already cover).
  *
- * @version v0.8.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -91,7 +91,9 @@ function makeUser(
     isCollabAdmin: false,
     isArchiveUser: false,
     isUserManager: false,
-    isCataloguer: false,
+    standing: null,
+    standingSource: "workspace",
+    pronouns: null,
     isRecordsAdmin: false,
     isAuthoritiesAdmin: false,
     isImportsAdmin: false,
@@ -700,3 +702,5 @@ describe("tenant-owned authority spaces", () => {
     });
   });
 });
+
+// @version v0.12.0

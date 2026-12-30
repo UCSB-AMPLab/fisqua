@@ -15,7 +15,10 @@
  * (second accept returns null), and the expired-token rejection
  * (TTL guard returns null).
  *
- * @version v0.4.0
+ * Two invitations of one person to one project, accepted at the same
+ * time, write one membership row and keep the lead an invitation gives.
+ *
+ * @version v0.12.0
  */
 import {
   describe,
@@ -99,9 +102,9 @@ describe("member management and invite flow", () => {
         )
         .all();
 
-      expect(memberships).toHaveLength(2);
-      const roles = memberships.map((m) => m.role).sort();
-      expect(roles).toEqual(["cataloguer", "reviewer"]);
+      // One row per person and project: an invitation that lists
+      // cataloguer and reviewer gives a member row.
+      expect(memberships.map((m) => m.role)).toEqual(["member"]);
     });
 
     it("invites an unregistered email and auto-creates user account", async () => {
@@ -145,7 +148,7 @@ describe("member management and invite flow", () => {
       expect(JSON.parse(invites[0].roles)).toEqual(["cataloguer"]);
     });
 
-    it("adds new roles when inviting an existing member", async () => {
+    it("keeps one row when inviting an existing member again", async () => {
       const db = drizzle(env.DB);
       const lead = await createTestUser({ name: "Lead", isAdmin: false });
       const member = await createTestUser({
@@ -154,7 +157,7 @@ describe("member management and invite flow", () => {
       });
       const projectId = await createTestProject(lead.id);
 
-      // First invite adds member role
+      // First invite adds a member row
       await createInvite(
         db,
         DEFAULT_TEST_TENANT_ID,
@@ -166,7 +169,7 @@ describe("member management and invite flow", () => {
         "fake-resend-key"
       );
 
-      // Second invite adds reviewer role
+      // Second invite lists reviewer too
       const result = await createInvite(
         db,
         DEFAULT_TEST_TENANT_ID,
@@ -180,7 +183,7 @@ describe("member management and invite flow", () => {
 
       expect(result.status).toBe("added");
 
-      // Should have member + reviewer (no duplicates)
+      // Still one member row: an invitation never adds a second row
       const memberships = await db
         .select()
         .from(schema.projectMembers)
@@ -192,8 +195,7 @@ describe("member management and invite flow", () => {
         )
         .all();
 
-      const roles = memberships.map((m) => m.role).sort();
-      expect(roles).toEqual(["cataloguer", "reviewer"]);
+      expect(memberships.map((m) => m.role)).toEqual(["member"]);
     });
   });
 
@@ -246,9 +248,9 @@ describe("member management and invite flow", () => {
         )
         .all();
 
-      expect(memberships).toHaveLength(2);
-      const roles = memberships.map((m) => m.role).sort();
-      expect(roles).toEqual(["cataloguer", "reviewer"]);
+      // One row per person and project: an invitation that lists
+      // cataloguer and reviewer gives a member row.
+      expect(memberships.map((m) => m.role)).toEqual(["member"]);
 
       // Verify invite marked as accepted
       const invite = await db
@@ -334,4 +336,33 @@ describe("member management and invite flow", () => {
       expect(result.success).toBe(false);
     });
   });
+  describe("acceptInvite, concurrently", () => {
+    it("two invitations accepted at once write one row and keep the lead", async () => {
+      const db = drizzle(env.DB);
+      const lead = await createTestUser({ name: "Lead", isAdmin: false });
+      const invited = await createTestUser({ email: "twice@example.com", isAdmin: false });
+      const projectId = await createTestProject(lead.id);
+      const now = Date.now();
+      const invite = async (roles: string[]) => {
+        const token = crypto.randomUUID();
+        await db.insert(schema.projectInvites).values({
+          id: crypto.randomUUID(), projectId, email: "twice@example.com", roles: JSON.stringify(roles),
+          invitedBy: lead.id, token, expiresAt: now + 60_000, createdAt: now,
+        });
+        return token;
+      };
+      const memberToken = await invite(["member"]);
+      const leadToken = await invite(["lead"]);
+      const results = await Promise.all([acceptInvite(db, memberToken), acceptInvite(db, leadToken)]);
+      expect(results.map((r) => r.success)).toEqual([true, true]);
+      const rows = await db
+        .select()
+        .from(schema.projectMembers)
+        .where(and(eq(schema.projectMembers.projectId, projectId), eq(schema.projectMembers.userId, invited.id)))
+        .all();
+      expect(rows.map((r) => r.role)).toEqual(["lead"]);
+    });
+  });
 });
+
+// @version v0.12.0

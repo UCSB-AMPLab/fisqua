@@ -23,7 +23,7 @@
  * `acceptInvite` refuses an invitation to a project of a workspace
  * whose work system is off, as it refuses a used one.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 
 import { eq, and, isNull } from "drizzle-orm";
@@ -118,21 +118,7 @@ export async function createInvite(
       )
       .all();
 
-    const existingRoles: Set<string> = new Set(currentMemberships.map((m) => m.role));
-    const newRoles = roles.filter((r) => !existingRoles.has(r));
-
-    if (newRoles.length > 0) {
-      const now = Date.now();
-      for (const role of newRoles) {
-        await db.insert(projectMembers).values({
-          id: crypto.randomUUID(),
-          projectId,
-          userId: existingUser.id,
-          role: role as ProjectRole,
-          createdAt: now,
-        });
-      }
-    }
+    await writeInvitedMembership(db, projectId, existingUser.id, roles, Date.now());
 
     // Send notification email if they weren't already a member
     if (currentMemberships.length === 0) {
@@ -279,31 +265,7 @@ export async function acceptInvite(
   const roles: string[] = JSON.parse(invite.roles);
   const now = Date.now();
 
-  // Check existing memberships to avoid duplicates
-  const existingMemberships = await db
-    .select()
-    .from(projectMembers)
-    .where(
-      and(
-        eq(projectMembers.projectId, invite.projectId),
-        eq(projectMembers.userId, user.id)
-      )
-    )
-    .all();
-
-  const existingRoles: Set<string> = new Set(existingMemberships.map((m) => m.role));
-
-  for (const role of roles) {
-    if (!existingRoles.has(role)) {
-      await db.insert(projectMembers).values({
-        id: crypto.randomUUID(),
-        projectId: invite.projectId,
-        userId: user.id,
-        role: role as ProjectRole,
-        createdAt: now,
-      });
-    }
-  }
+  await writeInvitedMembership(db, invite.projectId, user.id, roles, now);
 
   return {
     success: true,
@@ -312,4 +274,41 @@ export async function acceptInvite(
   };
 }
 
-// @version v0.10.0
+/**
+ * The one membership row an invitation gives: `lead` when its roles
+ * list `lead`, `member` otherwise. Invitations written before standings
+ * replaced project roles list `cataloguer` and `reviewer`; they give a
+ * member row.
+ */
+export function membershipRoleFromInvite(roles: readonly string[]): ProjectRole {
+  return roles.includes("lead") ? "lead" : "member";
+}
+
+/**
+ * Writes the invited person's membership, keyed by project and person so
+ * that two invitations accepted at the same time cannot collide on the
+ * one-row-per-person index: the insert does nothing when a row exists,
+ * and an invitation that names lead then raises that row to lead. A
+ * lead is never lowered by an invitation.
+ */
+async function writeInvitedMembership(
+  db: DrizzleD1Database<any>,
+  projectId: string,
+  userId: string,
+  roles: readonly string[],
+  now: number,
+): Promise<void> {
+  const role = membershipRoleFromInvite(roles);
+  await db
+    .insert(projectMembers)
+    .values({ id: crypto.randomUUID(), projectId, userId, role, createdAt: now })
+    .onConflictDoNothing({ target: [projectMembers.projectId, projectMembers.userId] });
+  if (role === "lead") {
+    await db
+      .update(projectMembers)
+      .set({ role: "lead" })
+      .where(and(eq(projectMembers.projectId, projectId), eq(projectMembers.userId, userId)));
+  }
+}
+
+// @version v0.12.0

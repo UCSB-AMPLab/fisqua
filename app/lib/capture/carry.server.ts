@@ -19,7 +19,8 @@
  * changed image. Only the images of each delivery's
  * openings are compared (`record_status` `in_review` or `approved`);
  * an image whose record status is unknown is never compared, so it
- * carries nothing. Its decision comes over whole: the note,
+ * carries nothing. Its decision comes over whole: the note, the problem
+ * the reviewer recorded,
  * who decided and when, and the rotations of its images (an exclusion
  * has none). A rejected
  * opening is never carried, nor is an opening the new delivery does not
@@ -59,7 +60,7 @@
  * 95,000 bytes a file delivery's statement may take once its values are
  * written into the text (`file-route.server.ts`).
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
 import { sql, type SQL } from "drizzle-orm";
@@ -136,9 +137,9 @@ export function buildCarryForwardStatements(db: DrizzleD1Database<any>, c: Carry
       rawBatchItem(
         db,
         sql`INSERT INTO capture_qc_decisions (tenant_id, delivery_id, captua_record_id, decision, reason, note,
-            decided_by, decided_by_name, decided_at, set_revision)
+            decided_by, decided_by_name, decided_at, set_revision, problem)
           SELECT s.tenant_id, s.delivery_id, o.captua_record_id, o.decision, NULL, o.note,
-            o.decided_by, o.decided_by_name, o.decided_at, s.revision
+            o.decided_by, o.decided_by_name, o.decided_at, s.revision, o.problem
           FROM json_each(${ids}) j
           JOIN capture_qc_sets s ON s.tenant_id = ${t} AND ${carried("s")}
           JOIN capture_qc_decisions o ON o.tenant_id = ${t} AND o.delivery_id = s.carried_from
@@ -209,4 +210,4 @@ export function buildCarryForwardStatements(db: DrizzleD1Database<any>, c: Carry
   return out;
 }
 
-// @version v0.9.0
+// @version v0.12.0

@@ -1,47 +1,35 @@
 /**
- * Places Admin — Operation history (read-only)
+ * Places Admin — History
  *
- * This route is the per-record ledger history page for places (spec
- * §4), the place counterpart of the entities history route: every
- * ledger operation touching this place as source or target, newest
- * first, with direction-aware titles, the acting user, the reason, and
- * compact link-count summaries. Read-only — no action is exported.
+ * This route deals with the history of a place: one list, newest first,
+ * of the changes to its fields, the merges, splits and separations it was part of
+ * and the tasks that covered it, fifty at a time. It exports no action:
+ * nothing on the page changes the record.
  *
- * Gated on the `authorities` capability; federation-scoped.
+ * Staff who work in authorities may open it, in a workspace with that
+ * capability, for a shared record or one of the workspace's own.
+ * What each entry may name is decided in the read itself.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
-
 import { useTranslation } from "react-i18next";
 import { tenantContext, userContext } from "../context";
-import { requireCapability } from "../lib/tenant";
-import { useFormatters } from "../lib/use-formatters";
-import {
-  OperationHistory,
-  type HistoryEntry,
-} from "~/components/admin/operation-history";
+import { RecordHistory } from "../components/admin/record-history";
+import { heading, pageMeta } from "../lib/page-title";
 import type { Route } from "./+types/_auth.admin.places.$id.history";
-import { pageMeta, heading } from "../lib/page-title";
 
 export function meta(args: Route.MetaArgs) {
-  const data = args.data;
-  return pageMeta(
-    args,
-    data?.place?.displayName,
-    heading("authorities:histHeading"),
-    heading("places:title"),
-  );
+  return pageMeta(args, args.data?.record?.name, heading("history:title"), heading("places:title"));
 }
 
-export async function loader({ params, context }: Route.LoaderArgs) {
-  const { authorityScope } = await import("~/lib/authority-ownership.server");
-  const { requireAreaWork } = await import("~/lib/user-access.server");
+export async function loader({ params, request, context }: Route.LoaderArgs) {
+  const { and, eq } = await import("drizzle-orm");
   const { drizzle } = await import("drizzle-orm/d1");
-  const { and, eq, inArray } = await import("drizzle-orm");
-  const { places } = await import("~/db/schema");
-  const { getOperationHistory } = await import(
-    "~/lib/authority-workbench.server"
-  );
+  const { places } = await import("../db/schema");
+  const { requireAreaWork } = await import("../lib/user-access.server");
+  const { requireCapability } = await import("../lib/tenant");
+  const { authorityScope } = await import("../lib/authority-ownership.server");
+  const { loadRecordHistory } = await import("../lib/record-history.server");
 
   const user = context.get(userContext);
   requireAreaWork(user, "authorities");
@@ -49,125 +37,30 @@ export async function loader({ params, context }: Route.LoaderArgs) {
   requireCapability(tenant, "authorities");
 
   const db = drizzle(context.cloudflare.env.DB);
-  const id = params.id;
-
-  const place = await db
-    .select({
-      id: places.id,
-      displayName: places.displayName,
-      placeCode: places.placeCode,
-    })
+  const record = await db
+    .select({ id: places.id, name: places.displayName, code: places.placeCode })
     .from(places)
-    .where(and(authorityScope(places, tenant.federationId, tenant.id), eq(places.id, id)))
+    .where(and(authorityScope(places, tenant.federationId, tenant.id), eq(places.id, params.id)))
     .get();
-  if (!place) throw new Response("Not found", { status: 404 });
+  if (!record) throw new Response("Not found", { status: 404 });
 
-  const { rows: history, total: historyTotal } = await getOperationHistory(db, {
-    federationId: tenant.federationId,
-    recordType: "place",
-    recordId: id,
-  });
-
-  const counterpartIds = Array.from(
-    new Set(
-      history
-        .map((h) => h.counterpartId)
-        .filter((cid): cid is string => cid != null),
-    ),
-  );
-  const counterpartNames: Record<string, string> = {};
-  if (counterpartIds.length > 0) {
-    const rows = await db
-      .select({ id: places.id, displayName: places.displayName })
-      .from(places)
-      .where(
-        and(
-          authorityScope(places, tenant.federationId, tenant.id),
-          inArray(places.id, counterpartIds),
-        ),
-      )
-      .all();
-    for (const r of rows) counterpartNames[r.id] = r.displayName;
-  }
-
-  return { place, history, historyTotal, counterpartNames };
+  const history = await loadRecordHistory(db, { context, request, recordType: "place", recordId: record.id });
+  return { record, standard: tenant.descriptiveStandard, ...history };
 }
 
 export default function PlaceHistoryPage({ loaderData }: Route.ComponentProps) {
   const { t } = useTranslation("authorities");
-  const { formatIsoDateTime } = useFormatters();
-  const { place, history, historyTotal, counterpartNames } = loaderData;
-
-  const entries: HistoryEntry[] = history.map((h) => {
-    const counterpartName = h.counterpartId
-      ? (counterpartNames[h.counterpartId] ?? t("histUnknownRecord"))
-      : t("histUnknownRecord");
-    const counterpartHref =
-      h.counterpartId && counterpartNames[h.counterpartId]
-        ? `/admin/places/${h.counterpartId}`
-        : null;
-
-    let title: string;
-    switch (h.operation) {
-      case "merge":
-        title =
-          h.direction === "source"
-            ? t("histMergedInto", { name: counterpartName })
-            : t("histMergedFrom", { name: counterpartName });
-        break;
-      case "split":
-        title =
-          h.direction === "source"
-            ? t("histSplitInto", { name: counterpartName })
-            : t("histSplitFrom", { name: counterpartName });
-        break;
-      case "separate":
-        title = t("histSeparate", { name: counterpartName });
-        break;
-      case "delete":
-        title = t("histDeleted");
-        break;
-      case "resolve":
-        title = t("histResolved");
-        break;
-      default:
-        title = h.operation;
-    }
-
-    const detailParts: string[] = [];
-    if (h.movedLinks != null && h.movedLinks > 0) {
-      detailParts.push(t("histDetailMoved", { count: h.movedLinks }));
-    }
-    if (h.droppedLinks != null && h.droppedLinks > 0) {
-      detailParts.push(t("histDetailDropped", { count: h.droppedLinks }));
-    }
-    if (h.leftBehind != null && h.leftBehind > 0) {
-      detailParts.push(t("histDetailLeft", { count: h.leftBehind }));
-    }
-
-    return {
-      id: h.id,
-      operation: h.operation,
-      title,
-      counterpartHref,
-      date: formatIsoDateTime(h.createdAt).slice(0, 10),
-      user: h.userName || t("bandUnknownUser"),
-      reason: h.reason,
-      detailParts,
-    };
-  });
-
+  const { record, standard, ...history } = loaderData;
   return (
-    <OperationHistory
+    <RecordHistory
       eyebrow={t("mergeEyebrowPlaces")}
-      recordName={place.displayName}
-      recordCode={place.placeCode ?? ""}
-      backTo={`/admin/places/${place.id}`}
-      entries={entries}
-      total={historyTotal}
-      t={t}
+      recordType="place"
+      record={record}
+      recordTo={`/admin/places/${record.id}`}
+      standard={standard}
+      history={history}
     />
   );
 }
 
-/* @version v0.9.0 */
+// @version v0.12.0

@@ -20,7 +20,7 @@
  *
  * Every value here is a test value.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach, afterAll } from "vitest";
 import { env } from "cloudflare:test";
@@ -135,7 +135,7 @@ beforeEach(async () => {
   const a = await createTestUser({ isAdmin: true, name: "Test Admin" });
   admin = makeUserContext({ id: a.id, email: a.email, name: a.name, isAdmin: true });
   const c = await createTestUser({ name: "Test Cataloguer" });
-  cataloguer = makeUserContext({ id: c.id, email: c.email, name: c.name, isCataloguer: true });
+  cataloguer = makeUserContext({ id: c.id, email: c.email, name: c.name, standing: "cataloguer" });
   const m = await createTestUser({ name: "Test Manager" });
   userManager = makeUserContext({ id: m.id, email: m.email, name: m.name, isUserManager: true });
   steward = await createGrantUser("steward", { name: "Test Steward" });
@@ -215,4 +215,4 @@ describe("what a workspace admin saves", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.12.0

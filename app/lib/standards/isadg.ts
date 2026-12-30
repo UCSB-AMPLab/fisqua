@@ -33,7 +33,7 @@
  *   AtoM's ISAD(G) data template; mirrors the official ICA-CDS spec
  *   for the 26-element field set and area structure.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 
 import type { DescriptionLevel, StandardConfig } from "./types";
@@ -300,6 +300,10 @@ export const ISADG_CONFIG: StandardConfig = {
           hints: { rows: 4 },
           guidance: "3.5.3",
         },
+        // Links to related descriptions catalogued in Fisqua, beside the
+        // related materials text; a placeholder column like the
+        // linkers' (the links live in `description_links`).
+        { column: "relatedDescriptions", primitive: "description-linker", requiredAt: [] },
         {
           column: "publicationNote",
           primitive: "textarea",
@@ -393,4 +397,4 @@ export const ISADG_CONFIG: StandardConfig = {
   requiredFieldsForLevel: (level) => ISADG_REQUIRED_BY_LEVEL[level] ?? [],
 };
 
-/* @version v0.10.0 */
+/* @version v0.12.0 */

@@ -1,15 +1,16 @@
 /**
  * Description CRUD and Workflow
  *
- * This module deals with every server-side mutation that touches the
- * entry-level description workflow. Saving individual fields from the
- * form, submitting a draft for review, approving or sending back a
- * reviewer's response, reassigning the describer or the reviewer, and
- * promoting a whole volume into the description phase all flow through
- * here so that validation, activity-log writes, and status transitions
- * are consistent across callers. The helpers sit between the route
- * actions (which handle request parsing and permission checks) and the
- * Drizzle queries (which do the actual table writes).
+ * This module deals with the server-side reads and writes of an entry's
+ * description: saving fields from the form (autosave), the check a
+ * submission runs (`descriptionErrors`), loading an entry with its
+ * volume and pages, listing a volume's entries for the editor's
+ * navigation and the assignment table (with the doer and reviewer of
+ * each entry's description task), and promoting a whole volume into
+ * description, which sets only the entries not yet in description and
+ * is refused, inside its batch, while any of its entries has an open
+ * description task. Submitting, approving and sending back are moves of the
+ * entry's description task (`./tasks/kinds/description.server.ts`).
  *
  * Additive-save contract: `saveDescription` writes only the
  * description columns whose keys are present in the incoming `fields`
@@ -42,22 +43,23 @@
  * exactly that basis and fails if the contract stops being stated
  * here.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 
-import { eq, sql } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
+import { composeBatchGuard, isBatchGuardError } from "./batch-guard.server";
+import { currentTasksFor } from "./tasks/subject-task.server";
+import { DESCRIPTION_KIND, OPEN_TASK_STATES } from "./tasks/types";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import { z } from "zod/v4";
-import { entries, volumes, volumePages, comments } from "../db/schema";
+import { entries, volumes, volumePages } from "../db/schema";
 import {
-  canDescriptionTransition,
   DESCRIPTION_FIELD_KEYS,
+  SUBMIT_REQUIRED_FIELDS,
   type DescriptionFields,
-  type DescriptionStatus,
 } from "./description-workflow";
-import type { WorkflowRole } from "./workflow";
-import { logActivity } from "./workflow.server";
-import { createComment } from "./comments.server";
+import { lastPages } from "./pages/entry-ends";
+import { outlineSql, type OutlineRow } from "./pages/entry-ends.server";
 import { RESOURCE_TYPES_ES } from "./validation/enums";
 
 // The field registry (keys + type) lives in the pure, client-safe
@@ -69,55 +71,83 @@ export { DESCRIPTION_FIELD_KEYS, type DescriptionFields };
 
 // Messages are stable i18n tokens, not prose (CR-04): the render
 // boundary (description-form.tsx) maps each token to a locale key.
+// Each token is given for an empty string and for a column with no value.
+const requiredText = (token: string) => z.string(token).min(1, token);
 const submitSchema = z.object({
-  title: z.string().min(1, "required_title"),
-  resourceType: z.enum(RESOURCE_TYPES_ES),
-  dateExpression: z.string().min(1, "required_date_expression"),
-  scopeContent: z.string().min(1, "required_scope"),
-  language: z.string().min(1, "required_language"),
-  extent: z.string().min(1, "required_extent"),
-});
+  title: requiredText("required_title"),
+  resourceType: z.enum(RESOURCE_TYPES_ES, "required_resource_type"),
+  dateExpression: requiredText("required_date_expression"),
+  scopeContent: requiredText("required_scope"),
+  language: requiredText("required_language"),
+  extent: requiredText("required_extent"),
+} satisfies Record<(typeof SUBMIT_REQUIRED_FIELDS)[number], z.ZodType>);
+
+/** The fields `submitSchema` reads, as an entry row holds them. */
+type DescribedFields = {
+  title: string | null;
+  translatedTitle: string | null;
+  resourceType: string | null;
+  dateExpression: string | null;
+  scopeContent: string | null;
+  language: string | null;
+  extent: string | null;
+};
 
 /**
- * Save description fields on an entry (autosave).
- *
- * Additive contract: only keys present in `fields` are written.
- * Absent keys are preserved on disk; an
- * explicit `null` in the payload still clears the column. The
- * `updated_at` timestamp is always bumped when at least one column is
- * being written; an empty payload is a no-op (no UPDATE issued at
- * all) so a stray empty-fields call cannot churn the timestamp.
- *
- * Does NOT change description status.
+ * What the entry still lacks to count as described: one error per
+ * missing required field, none when it is complete. The title may be
+ * the original or the translated one.
  */
-export async function saveDescription(
+export function descriptionErrors(entry: DescribedFields): ValidationError[] {
+  const result = submitSchema.safeParse({
+    title: entry.title || entry.translatedTitle,
+    resourceType: entry.resourceType,
+    dateExpression: entry.dateExpression,
+    scopeContent: entry.scopeContent,
+    language: entry.language,
+    extent: entry.extent,
+  });
+  if (result.success) return [];
+  return result.error.issues.map((issue) => ({ field: String(issue.path[0]), message: issue.message }));
+}
+
+/**
+ * The UPDATE an autosave makes, for a caller's batch: only the keys
+ * present in `fields` (additive contract; an explicit `null` still
+ * clears a column), with `updated_at` bumped. Null when `fields` has no
+ * description key, so an empty save writes nothing.
+ */
+export function composeSaveDescription(
   db: DrizzleD1Database<any>,
   entryId: string,
-  fields: DescriptionFields
-): Promise<void> {
-  // Build the SET payload from only the keys actually present in the
-  // input. `key in fields` distinguishes "absent" from "explicitly
-  // undefined" / "explicitly null"; absent keys are skipped, while
-  // both explicit null and explicit value pass through unchanged.
+  fields: DescriptionFields,
+  now: number,
+) {
+  // `key in fields` distinguishes "absent" from "explicitly undefined" /
+  // "explicitly null"; absent keys are skipped.
   const updateValues: Record<string, unknown> = {};
   for (const key of DESCRIPTION_FIELD_KEYS) {
     if (key in fields) {
       updateValues[key] = fields[key];
     }
   }
+  if (Object.keys(updateValues).length === 0) return null;
+  updateValues.updatedAt = now;
+  return db.update(entries).set(updateValues).where(eq(entries.id, entryId));
+}
 
-  // Empty payload — nothing to write. Skip the UPDATE entirely so
-  // callers cannot accidentally bump `updated_at` with a no-op save.
-  if (Object.keys(updateValues).length === 0) {
-    return;
-  }
-
-  updateValues.updatedAt = Date.now();
-
-  await db
-    .update(entries)
-    .set(updateValues)
-    .where(eq(entries.id, entryId));
+/**
+ * Save description fields on an entry (autosave), on its own.
+ * Additive contract: only keys present in `fields` are written; an
+ * empty payload is a no-op. Does NOT change description status.
+ */
+export async function saveDescription(
+  db: DrizzleD1Database<any>,
+  entryId: string,
+  fields: DescriptionFields
+): Promise<void> {
+  const update = composeSaveDescription(db, entryId, fields, Date.now());
+  if (update) await update;
 }
 
 export type ValidationError = {
@@ -126,206 +156,8 @@ export type ValidationError = {
 };
 
 /**
- * Validate required fields and submit entry for review.
- * Transitions status to "described" if validation passes.
- * Returns validation errors if required fields are missing.
- */
-export async function submitForReview(
-  db: DrizzleD1Database<any>,
-  entryId: string,
-  userId: string,
-  role: WorkflowRole
-): Promise<{ ok: true } | { ok: false; validationErrors: ValidationError[] }> {
-  // Load current entry
-  const [entry] = await db
-    .select({
-      title: entries.title,
-      translatedTitle: entries.translatedTitle,
-      resourceType: entries.resourceType,
-      dateExpression: entries.dateExpression,
-      scopeContent: entries.scopeContent,
-      language: entries.language,
-      extent: entries.extent,
-      descriptionStatus: entries.descriptionStatus,
-    })
-    .from(entries)
-    .where(eq(entries.id, entryId))
-    .limit(1)
-    .all();
-
-  if (!entry) {
-    throw new Response("Entry not found", { status: 404 });
-  }
-
-  // Validate required fields -- use title (original) or translatedTitle
-  const titleValue = entry.title || entry.translatedTitle;
-
-  const result = submitSchema.safeParse({
-    title: titleValue,
-    resourceType: entry.resourceType,
-    dateExpression: entry.dateExpression,
-    scopeContent: entry.scopeContent,
-    language: entry.language,
-    extent: entry.extent,
-  });
-
-  if (!result.success) {
-    const validationErrors: ValidationError[] = result.error.issues.map(
-      (issue) => ({
-        field: String(issue.path[0]),
-        message: issue.message,
-      })
-    );
-    return { ok: false, validationErrors };
-  }
-
-  // Check transition is valid
-  const currentStatus = entry.descriptionStatus as DescriptionStatus;
-  if (!canDescriptionTransition(currentStatus, "described", role)) {
-    throw new Response(
-      `Invalid transition from ${currentStatus} to described for role ${role}`,
-      { status: 400 }
-    );
-  }
-
-  const now = Date.now();
-  await db
-    .update(entries)
-    .set({ descriptionStatus: "described", updatedAt: now })
-    .where(eq(entries.id, entryId));
-
-  return { ok: true };
-}
-
-/**
- * Approve a description entry.
- * Reviewer: described -> reviewed. Lead: reviewed -> approved (or any valid transition).
- */
-export async function approveDescription(
-  db: DrizzleD1Database<any>,
-  entryId: string,
-  userId: string,
-  role: WorkflowRole,
-  projectId: string
-): Promise<void> {
-  const [entry] = await db
-    .select({
-      descriptionStatus: entries.descriptionStatus,
-      volumeId: entries.volumeId,
-    })
-    .from(entries)
-    .where(eq(entries.id, entryId))
-    .limit(1)
-    .all();
-
-  if (!entry) {
-    throw new Response("Entry not found", { status: 404 });
-  }
-
-  const currentStatus = entry.descriptionStatus as DescriptionStatus;
-
-  // Determine target: reviewer approves to "reviewed", lead approves to "approved"
-  let targetStatus: DescriptionStatus;
-  if (role === "reviewer") {
-    targetStatus = "reviewed";
-  } else if (role === "lead" && currentStatus === "reviewed") {
-    targetStatus = "approved";
-  } else if (role === "lead") {
-    targetStatus = "reviewed";
-  } else {
-    throw new Response("Insufficient role for approval", { status: 403 });
-  }
-
-  if (!canDescriptionTransition(currentStatus, targetStatus, role)) {
-    throw new Response(
-      `Invalid transition from ${currentStatus} to ${targetStatus} for role ${role}`,
-      { status: 400 }
-    );
-  }
-
-  const now = Date.now();
-  await db
-    .update(entries)
-    .set({ descriptionStatus: targetStatus, updatedAt: now })
-    .where(eq(entries.id, entryId));
-
-  // The activity row names the project the caller acted through.
-  await logActivity(db, userId, "description_status_changed", {
-    projectId,
-    volumeId: entry.volumeId,
-    detail: JSON.stringify({
-      entryId,
-      from: currentStatus,
-      to: targetStatus,
-    }),
-  });
-}
-
-/**
- * Send back a description entry with reviewer feedback.
- * Creates a comment with the feedback text.
- */
-export async function sendBackDescription(
-  db: DrizzleD1Database<any>,
-  entryId: string,
-  userId: string,
-  role: WorkflowRole,
-  commentText: string,
-  projectId: string
-): Promise<void> {
-  const [entry] = await db
-    .select({
-      descriptionStatus: entries.descriptionStatus,
-      volumeId: entries.volumeId,
-    })
-    .from(entries)
-    .where(eq(entries.id, entryId))
-    .limit(1)
-    .all();
-
-  if (!entry) {
-    throw new Response("Entry not found", { status: 404 });
-  }
-
-  const currentStatus = entry.descriptionStatus as DescriptionStatus;
-
-  if (!canDescriptionTransition(currentStatus, "sent_back", role)) {
-    throw new Response(
-      `Invalid transition from ${currentStatus} to sent_back for role ${role}`,
-      { status: 400 }
-    );
-  }
-
-  const now = Date.now();
-  await db
-    .update(entries)
-    .set({ descriptionStatus: "sent_back", updatedAt: now })
-    .where(eq(entries.id, entryId));
-
-  // Create a comment with the feedback
-  await createComment(db, {
-    target: { kind: "entry", entryId },
-    volumeId: entry.volumeId,
-    parentId: null,
-    authorId: userId,
-    authorRole: role,
-    text: commentText,
-  });
-
-  // The activity row names the project the caller acted through.
-  await logActivity(db, userId, "description_status_changed", {
-    projectId,
-    volumeId: entry.volumeId,
-    detail: JSON.stringify({
-      entryId,
-      from: currentStatus,
-      to: "sent_back",
-    }),
-  });
-}
-
-/**
- * Load an entry with all description fields, its volume info, and ordered pages.
+ * Load an entry with all description fields, its volume info, ordered
+ * pages, and the last of them the entry reaches (`lastPage`).
  */
 export async function loadDescriptionEntry(
   db: DrizzleD1Database<any>,
@@ -356,18 +188,26 @@ export async function loadDescriptionEntry(
     .orderBy(volumePages.position)
     .all();
 
-  return { entry, volume, pages };
+  // The last page the entry reaches, which most entries leave out of their row.
+  const outline = await db.all<OutlineRow>(outlineSql(entry.tenantId, entry.volumeId));
+  const lastPage = lastPages(outline, pages.length).get(entry.id) as number;
+
+  return { entry, volume, pages, lastPage };
 }
 
 /**
- * Load all entries for a volume with their description status,
- * for the entry navigation in the description editor.
+ * Load all entries for a volume with their description status, for the
+ * entry navigation in the description editor and the description
+ * assignment table. `assignedDescriber` and
+ * `assignedDescriptionReviewer` are the doer and reviewer of each
+ * entry's description task (the open one, else the latest done one).
  */
 export async function loadVolumeEntriesForDescription(
   db: DrizzleD1Database<any>,
-  volumeId: string
+  volumeId: string,
+  tenantId: string,
 ) {
-  return db
+  const rows = await db
     .select({
       id: entries.id,
       position: entries.position,
@@ -375,86 +215,31 @@ export async function loadVolumeEntriesForDescription(
       title: entries.title,
       translatedTitle: entries.translatedTitle,
       descriptionStatus: entries.descriptionStatus,
-      assignedDescriber: entries.assignedDescriber,
-      assignedDescriptionReviewer: entries.assignedDescriptionReviewer,
     })
     .from(entries)
-    .where(eq(entries.volumeId, volumeId))
+    .where(and(eq(entries.volumeId, volumeId), eq(entries.tenantId, tenantId)))
     .orderBy(entries.position)
     .all();
+  const tasks = await currentTasksFor(db, tenantId, DESCRIPTION_KIND, "entry", rows.map((r) => r.id));
+  return rows.map((r) => ({
+    ...r,
+    assignedDescriber: tasks.get(r.id)?.assigneeId ?? null,
+    assignedDescriptionReviewer: tasks.get(r.id)?.reviewerId ?? null,
+  }));
 }
 
 /**
- * Assign a describer to an entry.
- * Transitions to "assigned" if currently "unassigned".
- */
-export async function assignDescriber(
-  db: DrizzleD1Database<any>,
-  entryId: string,
-  userId: string,
-  projectId: string
-): Promise<void> {
-  const [entry] = await db
-    .select({
-      descriptionStatus: entries.descriptionStatus,
-      volumeId: entries.volumeId,
-    })
-    .from(entries)
-    .where(eq(entries.id, entryId))
-    .limit(1)
-    .all();
-
-  if (!entry) {
-    throw new Response("Entry not found", { status: 404 });
-  }
-
-  const now = Date.now();
-  const updateData: Record<string, unknown> = {
-    assignedDescriber: userId,
-    updatedAt: now,
-  };
-
-  if (entry.descriptionStatus === "unassigned") {
-    updateData.descriptionStatus = "assigned";
-  }
-
-  await db.update(entries).set(updateData).where(eq(entries.id, entryId));
-
-  // The activity row names the project the caller acted through.
-  await logActivity(db, userId, "description_assignment_changed", {
-    projectId,
-    volumeId: entry.volumeId,
-    detail: JSON.stringify({ entryId, assignedDescriber: userId }),
-  });
-}
-
-/**
- * Assign a description reviewer to an entry.
- */
-export async function assignDescriptionReviewer(
-  db: DrizzleD1Database<any>,
-  entryId: string,
-  userId: string
-): Promise<void> {
-  const now = Date.now();
-
-  await db
-    .update(entries)
-    .set({ assignedDescriptionReviewer: userId, updatedAt: now })
-    .where(eq(entries.id, entryId));
-}
-
-/**
- * Promote all entries in a volume to description phase.
- * Sets descriptionStatus to "unassigned" for all entries.
- * Only works if volume status is "approved".
+ * Promote a volume's entries to the description phase: the entries not
+ * yet in description (NULL) become not started ("unassigned"). Only
+ * for an approved volume, and refused (409) while any entry of the
+ * volume has an open description task.
  */
 export async function promoteVolumeToDescription(
   db: DrizzleD1Database<any>,
   volumeId: string
 ): Promise<void> {
   const [volume] = await db
-    .select({ status: volumes.status })
+    .select({ status: volumes.status, tenantId: volumes.tenantId })
     .from(volumes)
     .where(eq(volumes.id, volumeId))
     .limit(1)
@@ -471,11 +256,30 @@ export async function promoteVolumeToDescription(
     );
   }
 
+  // One batch: a guard that no entry of the volume has an open
+  // description task, asked when the batch runs, then the entries not
+  // yet in description (NULL) set to not started. Entries already in
+  // description, approved or promoted are left as they are.
+  const OPEN = "volume_has_open_tasks";
+  const openStates = sql.join(OPEN_TASK_STATES.map((st) => sql`${st}`), sql`, `);
   const now = Date.now();
-  await db
-    .update(entries)
-    .set({ descriptionStatus: "unassigned", updatedAt: now })
-    .where(eq(entries.volumeId, volumeId));
+  try {
+    await db.batch([
+      composeBatchGuard(
+        db,
+        sql`NOT EXISTS (SELECT 1 FROM tasks t WHERE t.tenant_id = ${volume.tenantId} AND t.kind = ${DESCRIPTION_KIND} AND t.subject_type = 'entry' AND t.state IN (${openStates})
+          AND EXISTS (SELECT 1 FROM task_records r WHERE r.task_id = t.id AND r.record_type = 'volume' AND r.record_id = ${volumeId}))`,
+        OPEN,
+      ),
+      db
+        .update(entries)
+        .set({ descriptionStatus: "unassigned", updatedAt: now })
+        .where(and(eq(entries.volumeId, volumeId), isNull(entries.descriptionStatus))),
+    ]);
+  } catch (err) {
+    if (isBatchGuardError(err, OPEN)) throw new Response(OPEN, { status: 409 });
+    throw err;
+  }
 }
 
 /**
@@ -504,4 +308,4 @@ export async function getVolumeDescriptionProgress(
   return progress;
 }
 
-// @version v0.10.0
+// @version v0.12.0

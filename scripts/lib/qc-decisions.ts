@@ -47,7 +47,9 @@
  * already recorded, so nothing is written and the list can be run
  * again), `revise` (with `revise` only: a different decision is already
  * recorded and the row replaces it), `conflict` (without `revise`, a
- * different decision is already recorded, which is never overwritten; or
+ * different decision is already recorded, which is never overwritten; an
+ * approval of an opening whose retake was sent to the unit from a page
+ * flag, which is approved on the handover that brings it; or
  * Fisqua's record disagrees with the row: another record id or sequence,
  * a rejection's side that does not fit the opening's images, a pair id
  * found on more than one record, a row without a pair id naming a record
@@ -131,7 +133,7 @@
  * most `READ_CHUNK` values, and every statement of the file is checked
  * against `MAX_FILE_STATEMENT_BYTES`.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
 import { drizzle } from "drizzle-orm/d1";
@@ -140,7 +142,8 @@ import type { BatchItem } from "drizzle-orm/batch";
 import { MAX_FILE_STATEMENT_BYTES, renderStatement } from "../../app/lib/capture/file-route.server";
 import { MAX_NOTE_CHARS, readStoredRecords, volumeStillOpen } from "../../app/lib/capture/link.server";
 import { MAX_FIELD_CHARS, isOpeningRecord, type RecordStatusFields } from "../../app/lib/capture/manifest";
-import { buildDecisionStatements, displayName, type PayloadBudget, type PlannedDecision } from "../../app/lib/capture/qc.server";
+import { askedOpeningsSql, buildDecisionStatements, displayName, type PayloadBudget, type PlannedDecision } from "../../app/lib/capture/qc.server";
+import { publishedPagesSql } from "../../app/lib/pages/published-pages.server";
 import { rawBatchItem } from "../../app/lib/pipeline/callback.server";
 import { CAPTURE_QC_REASONS, CAPTURE_QC_SIDES, type CaptureQcReason, type CaptureQcSide } from "../../app/lib/validation/enums";
 import type { CaptureAccess } from "./cli/access-guards";
@@ -971,6 +974,22 @@ export async function planQcDecisions(
     }
   }
 
+  // The openings the volumes with an exclusion were published with: a published volume keeps them.
+  const published = new Set<string>();
+  const excluding = new Set(list.filter((r) => r.decision === "excluded").map((r) => r.stem));
+  for (const d of deliveries.values()) {
+    if (!excluding.has(d.stem) || d.volumeId === "") continue;
+    for (const r of await rows(render(publishedPagesSql(t, d.volumeId)))) published.add(`${d.id}\u0000${Number(r.captua_record_id)}`);
+  }
+
+  // The openings approved whose retake was sent to the unit, which brings it on the next delivery.
+  const asked = new Set<string>();
+  const approving = new Set(list.filter((r) => r.decision === "approved").map((r) => r.stem));
+  for (const d of deliveries.values()) {
+    if (!approving.has(d.stem)) continue;
+    for (const r of await rows(render(askedOpeningsSql(t, d.id, [...d.records.keys()])))) asked.add(`${d.id}\u0000${Number(r.id)}`);
+  }
+
   // Each row's outcome.
   const reports: RowReport[] = list.map((row) => {
     const base: RowReport = {
@@ -1041,6 +1060,12 @@ export async function planQcDecisions(
     const existing = recorded.get(`${d.id}\u0000${recordId}`);
     if (existing && sameDecision(existing, row)) return out("same");
     if (existing && !options.revise) return out("conflict", `record ${recordId} is already decided: ${describe(existing, true)}`);
+    if (row.decision === "excluded" && published.has(`${d.id}\u0000${recordId}`)) {
+      return out("conflict", `record ${recordId} is an opening of the published volume, so it can be rejected and not excluded`);
+    }
+    if (row.decision === "approved" && asked.has(`${d.id}\u0000${recordId}`)) {
+      return out("conflict", `record ${recordId} was sent to the scanner for a retake, so it can be approved once the next handover is registered`);
+    }
     if (!d.open) return out("locked", `a pipeline run has claimed or named the volume ${d.volumeId}`);
     if (existing) return out("revise", `record ${recordId} was ${describe(existing, true)}`, existing);
     return out("decide");
@@ -1202,4 +1227,4 @@ export async function verifyQcWrites(plan: QcDecisionPlan, rows: RowReader, log:
   }
 }
 
-// @version v0.9.0
+// @version v0.12.0

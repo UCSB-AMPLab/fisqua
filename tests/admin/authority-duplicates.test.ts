@@ -1,28 +1,26 @@
 /**
  * Tests — possible-duplicates queue + ledger history
  *
- * This suite covers the possible-duplicates queue and the ledger history:
- * the deterministic candidate computation (pure helpers and the duplicates
- * tab's loader), the tab's two rulings — keep both and merge — the
- * capability gates on loader AND action, the per-record operation-history
- * loader, the sidebar badge counts, and the survivor-name join of the
- * entities list loader's show-merged view. Its harness mirrors
- * `authority-workbench.test.ts`: a `RouterContextProvider` carrying
- * userContext + tenantContext with `cloudflare.env` attached; the acting
- * user is a lead-tenant admin (i.e. a federation steward).
+ * This suite covers the list of possible duplicates and the ledger
+ * history: the deterministic candidate computation (pure helpers and the
+ * page's loader), the pairs closed tasks take off the list and the
+ * answered view that lists them, the capability gates on loader AND
+ * action, the per-record operation-history loader, the sidebar badge
+ * counts, and the survivor-name join of the entities list loader's
+ * show-merged view. Its harness mirrors `authority-workbench.test.ts`: a
+ * `RouterContextProvider` carrying userContext + tenantContext with
+ * `cloudflare.env` attached; the acting user is a lead-tenant admin
+ * (i.e. a federation steward).
  *
- * The two rulings are asserted through their durable trail rather than
- * their return value: keep both must leave a ruled `kept_both` decision
- * row AND a `separate` ledger operation, merge must point the loser at
- * the survivor and rule the same pair `merged`. The reason is optional
- * on both — the card's dialogs say so, and the ruling functions accept
- * null — so the empty-reason rejection the old worklist carried is
- * gone and is asserted gone.
+ * A pair kept apart in a closed task is off the list even when the task
+ * is the only record of the answer, in any workspace of the federation.
+ * The list itself answers no pair: a posted keep both or merge is
+ * refused.
  *
  * A `split` between two records excludes their pair as a `separate`
  * does, from the worklist and from the badge.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -35,12 +33,14 @@ import {
   cleanDatabase,
   DEFAULT_TEST_FEDERATION_ID,
   DEFAULT_TEST_TENANT_ID,
+  SECOND_TEST_TENANT_ID,
 } from "../helpers/db";
 import { createTestUser } from "../helpers/auth";
 import { createTestEntity } from "../helpers/entities";
 import { createTestPlace } from "../helpers/places";
 import { tenantContext, userContext, type User, type Tenant } from "../../app/context";
 import { makeTenantContext, makeUserContext } from "../helpers/context";
+import { seedAnsweredPair } from "../helpers/waiting-tasks";
 import { evidenceFields, evidenceFor } from "../helpers/merge-evidence";
 import {
   normaliseName,
@@ -450,184 +450,62 @@ describe("entities duplicates worklist", () => {
     expect(data.totalPairs).toBe(0);
   });
 
-  it("keep both rules the pair and writes exactly one separate op", async () => {
-    const { ctxUser, a, b } = await seedCollision();
-    const { action } = await import(
-      "../../app/routes/_auth.admin.decisions.duplicates"
-    );
-    const db = drizzle(env.DB);
+  /** The list as `ctxUser` opens it. */
+  async function open(ctxUser: User, search = "") {
+    const { loader } = await import("../../app/routes/_auth.admin.decisions.duplicates");
+    return (await loader({ request: get(`/admin/decisions/duplicates${search}`), context: buildContext(ctxUser), params: {} } as any)) as any;
+  }
 
-    const ok: any = await action({
-      request: form({
-        _action: "keepBoth",
-        idA: a.id,
-        idB: b.id,
-        reason: "different people, same name",
-      }),
-      context: buildContext(ctxUser),
-      params: {},
-    } as any);
-    expect(ok).toEqual({ ok: true, ruling: "kept_both" });
-
-    const ops = await db.select().from(schema.authorityOperations).all();
-    expect(ops).toHaveLength(1);
-    expect(ops[0].operation).toBe("separate");
-    expect(ops[0].sourceId).toBe(a.id);
-    expect(ops[0].targetId).toBe(b.id);
-    expect(JSON.parse(ops[0].detail as string).reason).toBe(
-      "different people, same name",
-    );
-
-    // The decision row the surface reads carries the same judgement.
-    const decisions = await db.select().from(schema.pendingDecisions).all();
-    expect(decisions).toHaveLength(1);
-    expect(decisions[0].kind).toBe("duplicate-pair");
-    expect(decisions[0].status).toBe("ruled");
-    expect(decisions[0].ruling).toBe("kept_both");
-
-    // The pair disappears from the next load.
-    const { loader } = await import(
-      "../../app/routes/_auth.admin.decisions.duplicates"
-    );
-    const data: any = await loader({
-      request: get("/admin/decisions/duplicates"),
-      context: buildContext(ctxUser),
-      params: {},
-    } as any);
-    expect(data.totalPairs).toBe(0);
-
-    // …and reappears, ruled, in the ruled view.
-    const ruledView: any = await loader({
-      request: get("/admin/decisions/duplicates?status=ruled"),
-      context: buildContext(ctxUser),
-      params: {},
-    } as any);
-    expect(ruledView.ruled).toHaveLength(1);
-    expect(ruledView.ruled[0].ruling).toBe("kept_both");
-    expect(ruledView.ruled[0].names.sort()).toEqual(
-      ["Juan Pérez", "Juan Perez"].sort(),
-    );
+  it("a pair kept apart in a closed task is off the list and among the answered pairs", async () => {
+    const { user, ctxUser, a, b } = await seedCollision();
+    // The task is the only record of the answer, as for one given before the ledger had a row for it.
+    await seedAnsweredPair({ id: "t-apart", pair: [a.id, b.id], result: { answer: "apart", note: "namesakes" }, by: user.id });
+    expect((await open(ctxUser)).totalPairs).toBe(0);
+    const { ruled } = await open(ctxUser, "?status=ruled");
+    expect(ruled).toHaveLength(1);
+    expect(ruled[0]).toMatchObject({ id: "t-apart", answer: "apart", survivorCode: null, note: "namesakes" });
+    expect([...ruled[0].names].sort()).toEqual(["Juan Pérez", "Juan Perez"].sort());
   });
 
-  it("keep both accepts an empty reason", async () => {
-    const { ctxUser, a, b } = await seedCollision();
-    const { action } = await import(
-      "../../app/routes/_auth.admin.decisions.duplicates"
-    );
-    const db = drizzle(env.DB);
-
-    const ok: any = await action({
-      request: form({
-        _action: "keepBoth",
-        idA: a.id,
-        idB: b.id,
-        reason: "  ",
-      }),
-      context: buildContext(ctxUser),
-      params: {},
-    } as any);
-    expect(ok).toEqual({ ok: true, ruling: "kept_both" });
-
-    const ops = await db.select().from(schema.authorityOperations).all();
-    expect(ops).toHaveLength(1);
-    expect(JSON.parse(ops[0].detail as string).reason).toBeNull();
+  it("a pair kept apart in another workspace of the federation is off the list, and not among this workspace's answers", async () => {
+    const { user, ctxUser, a, b } = await seedCollision();
+    await env.DB.prepare("UPDATE tenants SET federation_id = ? WHERE id = ?").bind(DEFAULT_TEST_FEDERATION_ID, SECOND_TEST_TENANT_ID).run();
+    await seedAnsweredPair({ id: "t-other", pair: [a.id, b.id], result: { answer: "apart", note: "" }, by: user.id, tenantId: SECOND_TEST_TENANT_ID });
+    expect((await open(ctxUser)).totalPairs).toBe(0);
+    expect((await open(ctxUser, "?status=ruled")).ruled).toEqual([]);
   });
 
-  it("merge rules the pair merged and points the loser at the survivor", async () => {
-    const { ctxUser, a, b } = await seedCollision();
-    const { action, loader } = await import(
-      "../../app/routes/_auth.admin.decisions.duplicates"
-    );
-    const db = drizzle(env.DB);
-
-    const ok: any = await action({
-      request: form({
-        _action: "merge",
-        survivorId: a.id,
-        loserId: b.id,
-        reason: "one man, two spellings",
-      }, evidenceFields(await evidenceFor(b.id, a.id))),
-      context: buildContext(ctxUser),
-      params: {},
-    } as any);
-    expect(ok).toEqual({ ok: true, ruling: "merged" });
-
-    const loser = await db
-      .select()
-      .from(schema.entities)
-      .where(eq(schema.entities.id, b.id))
-      .get();
-    expect(loser?.mergedInto).toBe(a.id);
-
-    const decisions = await db.select().from(schema.pendingDecisions).all();
-    expect(decisions).toHaveLength(1);
-    expect(decisions[0].ruling).toBe("merged");
-    expect(decisions[0].resultId).toBe(a.id);
-
-    const ops = await db.select().from(schema.authorityOperations).all();
-    expect(ops).toHaveLength(1);
-    expect(ops[0].operation).toBe("merge");
-
-    // The survivor's code is what the ruled view reports.
-    const ruledView: any = await loader({
-      request: get("/admin/decisions/duplicates?status=ruled"),
-      context: buildContext(ctxUser),
-      params: {},
-    } as any);
-    expect(ruledView.ruled).toHaveLength(1);
-    expect(ruledView.ruled[0].survivorCode).toBe("ne-dupa01");
+  it("a pair answered \"can't tell yet\" stays on the list", async () => {
+    const { user, ctxUser, a, b } = await seedCollision();
+    await seedAnsweredPair({ id: "t-unsure", pair: [a.id, b.id], result: { answer: "unsure", note: "no dates" }, by: user.id });
+    expect((await open(ctxUser)).totalPairs).toBe(1);
+    expect((await open(ctxUser, "?status=ruled")).ruled).toEqual([]);
   });
 
-  it("a ruling rejects ids that are not live records of this federation", async () => {
-    const { ctxUser, a } = await seedCollision();
-    const { action } = await import(
-      "../../app/routes/_auth.admin.decisions.duplicates"
-    );
-    const db = drizzle(env.DB);
-    const result: any = await action({
-      request: form({
-        _action: "keepBoth",
-        idA: a.id,
-        idB: "not-a-real-id",
-        reason: "bogus",
-      }),
-      context: buildContext(ctxUser),
-      params: {},
-    } as any);
-    expect(result).toEqual({ ok: false, code: "generic" });
-    // Nothing was written on the way to the refusal.
-    expect(
-      await db.select().from(schema.authorityOperations).all(),
-    ).toHaveLength(0);
-    expect(await db.select().from(schema.pendingDecisions).all()).toHaveLength(
-      0,
-    );
+  it("the answered view gives the code of the record a merge kept", async () => {
+    const { user, ctxUser, a, b } = await seedCollision();
+    await env.DB.prepare("UPDATE entities SET merged_into = ? WHERE id = ?").bind(a.id, b.id).run();
+    await seedAnsweredPair({ id: "t-merged", pair: [a.id, b.id], result: { answer: "merge", survivorId: a.id, note: "one man, two spellings" }, by: user.id });
+    const { ruled } = await open(ctxUser, "?status=ruled");
+    expect(ruled).toHaveLength(1);
+    expect(ruled[0]).toMatchObject({ answer: "merge", survivorCode: "ne-dupa01" });
   });
 
-  it("a second ruling on the same pair reports the conflict", async () => {
+  it("the list answers no pair: a posted keep both or merge is refused and nothing is written", async () => {
     const { ctxUser, a, b } = await seedCollision();
-    const { action } = await import(
-      "../../app/routes/_auth.admin.decisions.duplicates"
-    );
-    const fields = {
-      _action: "keepBoth",
-      idA: a.id,
-      idB: b.id,
-      reason: "namesakes",
-    };
-    const first: any = await action({
-      request: form(fields),
-      context: buildContext(ctxUser),
-      params: {},
-    } as any);
-    expect(first).toEqual({ ok: true, ruling: "kept_both" });
-
-    const second: any = await action({
-      request: form(fields),
-      context: buildContext(ctxUser),
-      params: {},
-    } as any);
-    expect(second).toEqual({ ok: false, code: "conflict" });
+    const { action } = await import("../../app/routes/_auth.admin.decisions.duplicates");
+    const fields: Array<Record<string, string>> = [
+      { _action: "keepBoth", idA: a.id, idB: b.id, reason: "namesakes" },
+      { _action: "merge", survivorId: a.id, loserId: b.id, reason: "one man" },
+    ];
+    for (const f of fields) {
+      const extra = f._action === "merge" ? evidenceFields(await evidenceFor(b.id, a.id)) : [];
+      expect(await action({ request: form(f, extra), context: buildContext(ctxUser), params: {} } as any)).toEqual({ ok: false, reason: "invalid" });
+    }
+    const db = drizzle(env.DB);
+    expect(await db.select().from(schema.authorityOperations).all()).toEqual([]);
+    expect((await db.select().from(schema.entities).where(eq(schema.entities.id, b.id)).get())!.mergedInto).toBeNull();
+    expect((await open(ctxUser)).totalPairs).toBe(1);
   });
 
   it("loader and action 404 when the authorities capability is off", async () => {
@@ -666,7 +544,7 @@ describe("places duplicates worklist", () => {
     await cleanDatabase();
   });
 
-  it("loader surfaces place collisions with their codes; keep both rules them", async () => {
+  it("loader surfaces place collisions with their codes, until a task keeps them apart", async () => {
     const user = await createTestUser({ isAdmin: true });
     const ctxUser = makeUserContext({ id: user.id, isAdmin: true });
     const a = await createTestPlace({
@@ -683,7 +561,7 @@ describe("places duplicates worklist", () => {
       tgnId: "7016812",
     });
 
-    const { loader, action } = await import(
+    const { loader } = await import(
       "../../app/routes/_auth.admin.decisions.duplicates"
     );
     const data: any = await loader({
@@ -700,18 +578,7 @@ describe("places duplicates worklist", () => {
     expect(data.pairs[0].a.descriptionCount).toBe(0);
     expect(data.pairs[0].a.entityType).toBeNull();
 
-    const ok: any = await action({
-      request: form({
-        _action: "keepBoth",
-        recordKind: "places",
-        idA: a.id,
-        idB: b.id,
-        reason: "city and province",
-      }),
-      context: buildContext(ctxUser),
-      params: {},
-    } as any);
-    expect(ok).toEqual({ ok: true, ruling: "kept_both" });
+    await seedAnsweredPair({ id: "t-places", pair: [a.id, b.id], result: { answer: "apart", note: "city and province" }, by: user.id, recordType: "place" });
 
     const after: any = await loader({
       request: get("/admin/decisions/duplicates?type=places"),
@@ -719,11 +586,6 @@ describe("places duplicates worklist", () => {
       params: {},
     } as any);
     expect(after.totalPairs).toBe(0);
-
-    const db = drizzle(env.DB);
-    const ops = await db.select().from(schema.authorityOperations).all();
-    expect(ops).toHaveLength(1);
-    expect(ops[0].recordType).toBe("place");
   });
 });
 
@@ -789,19 +651,18 @@ describe("entity operation history", () => {
       params: { id: record.id },
     } as any);
 
-    expect(data.history).toHaveLength(2);
-    expect(data.history[0].id).toBe("op-hist-2");
-    expect(data.history[0].direction).toBe("source");
-    expect(data.history[0].reason).toBe("namesakes");
-    expect(data.history[1].id).toBe("op-hist-1");
-    expect(data.history[1].direction).toBe("target");
-    expect(data.history[1].movedLinks).toBe(3);
-    expect(data.history[1].userName).toBe("Ada Lovelace");
-    expect(data.historyTotal).toBe(2);
-    expect(data.counterpartNames[other.id]).toBe("Counterpart");
+    expect(data.entries).toHaveLength(2);
+    expect(data.entries[0].id).toBe("op-hist-2");
+    expect(data.entries[0].direction).toBe("source");
+    expect(data.entries[0].reason).toBe("namesakes");
+    expect(data.entries[1].id).toBe("op-hist-1");
+    expect(data.entries[1].direction).toBe("target");
+    expect(data.entries[1].movedLinks).toBe(3);
+    expect(data.entries[1].person).toBe("Ada Lovelace");
+    expect(data.entries[0].record.name).toBe("Counterpart");
   });
 
-  it("caps the rendered history at the latest 100 with the true total", async () => {
+  it("gives the latest 50 operations first, with a cursor for the earlier ones", async () => {
     const user = await createTestUser({ isAdmin: true });
     const ctxUser = makeUserContext({ id: user.id, isAdmin: true });
     const record = await createTestEntity({
@@ -841,10 +702,10 @@ describe("entity operation history", () => {
       context: buildContext(ctxUser),
       params: { id: record.id },
     } as any);
-    expect(data.history).toHaveLength(100);
-    expect(data.historyTotal).toBe(105);
+    expect(data.entries).toHaveLength(50);
+    expect(data.earlier).toBe(`${base + 55}_op-busy-55`);
     // Newest first: the latest op leads.
-    expect(data.history[0].id).toBe("op-busy-104");
+    expect(data.entries[0].id).toBe("op-busy-104");
   });
 
   it("404s when the authorities capability is off", async () => {

@@ -14,7 +14,7 @@
  * The Django round import is retired, and `writeSqlFileUnits`, which
  * only its entity-functions step used, was removed with it.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
@@ -64,7 +64,7 @@ export function escapeSql(value: unknown): string {
  * on their own are still emitted (a single-row INSERT over budget is
  * the operator's signal that something needs upstream truncation).
  */
-const STATEMENT_BUDGET_BYTES = 95_000;
+export const STATEMENT_BUDGET_BYTES = 95_000;
 
 export function generateInserts(
   tableName: string,
@@ -159,4 +159,4 @@ export async function writeSqlFiles(
   return files;
 }
 
-// @version v0.9.0
+// @version v0.12.0

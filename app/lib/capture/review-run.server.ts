@@ -40,7 +40,8 @@
  *      page's key and master; a page two such images match is declined
  *      as `spec_invalid` with rule `page_image_ambiguous` at the page's
  *      path, a decline of the delivery's own.
- *   6. The delivery has no review run that is open (`review_open`) or
+ *   6. The delivery's earlier previews are not being deleted
+ *      (`previews_being_deleted`), and it has no review run that is open (`review_open`) or
  *      that finished with its tiles ready (`review_ready`).
  *   7. The review bucket's download address is read with the share key
  *      (`shareKeyImageBaseUrl`; `image_base_unavailable` when it cannot
@@ -158,7 +159,7 @@
  * The token leaves this module only inside the stored spec. Nothing here
  * logs a token, a key or a download address.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
 import { and, asc, desc, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
@@ -177,6 +178,7 @@ import {
 import type { Tenant, User } from "../../context";
 import { hasCapability } from "../tenant";
 import { isQcWorker } from "./qc.server";
+import { ranSinceOpenSql } from "./reopen.server";
 import {
   buildAbandonStatements,
   buildDispatchedStatements,
@@ -260,6 +262,7 @@ export type ReviewSkipReason =
   | "rotate_deg_unsupported"
   | "review_open"
   | "review_ready"
+  | "previews_being_deleted"
   | "image_base_unavailable"
   | "spec_invalid"
   | "review_capacity_full";
@@ -280,6 +283,12 @@ export function scriptVersionAtLeast(version: string, from: readonly [number, nu
     if (parts[i] !== from[i]) return parts[i] > from[i];
   }
   return true;
+}
+
+/** Whether `version` is a later version than `than`; false when either has another form than `vX.Y.Z`. */
+export function scriptVersionAfter(version: string, than: string): boolean {
+  const m = /^v(\d+)\.(\d+)\.(\d+)$/.exec(than.trim());
+  return m !== null && scriptVersionAtLeast(version, [Number(m[1]), Number(m[2]), Number(m[3]) + 1]);
 }
 
 async function sha256Hex(text: string): Promise<string> {
@@ -304,7 +313,7 @@ export interface LatestReviewRun {
   enteredAt: number;
   /** The error the review row recorded, as JSON text, or null. */
   error: string | null;
-  /** A purge of the delivery's review prefix has started, finished or failed: its tiles are gone or going. */
+  /** A purge of the run's tiles has started, finished or failed: they are gone or going. */
   purged: boolean;
 }
 
@@ -361,9 +370,12 @@ export async function readLatestReviewRuns(
       list.push(r);
       byDelivery.set(r.deliveryId, list);
     }
-    for (const [deliveryId, list] of byDelivery) {
-      // A purge names the delivery's prefix, which every run of it shares.
-      const purged = list.some((r) => r.purgeStatus !== null);
+    for (const [deliveryId, all] of byDelivery) {
+      // A purge deletes the prefix, which the delivery's runs share, and is
+      // recorded on those that had ended by then: a later run's tiles stay.
+      const kept = all.filter((r) => r.purgeStatus === null);
+      const purged = kept.length === 0;
+      const list = purged ? all : kept;
       const ready = list.find((r) => r.status === "review_ready");
       if (ready) {
         out.set(deliveryId, {
@@ -414,7 +426,7 @@ function deliveryReadySql(tenantId: string, deliveryId: string, volumeId: string
       AND d.state = 'registered' AND d.pipeline_volume_id = ${volumeId} AND d.openings > 0)
     AND EXISTS (SELECT 1 FROM pipeline_volumes v WHERE v.tenant_id = ${tenantId} AND v.id = ${volumeId}
       AND v.state = 'received' AND v.restricted = 0 AND v.pages_revision = ${pagesRevision})
-    AND NOT EXISTS (SELECT 1 FROM pipeline_run_volumes rv WHERE rv.tenant_id = ${tenantId} AND rv.pipeline_volume_id = ${volumeId})`;
+    AND NOT ${ranSinceOpenSql(tenantId, volumeId)}`;
 }
 
 /**
@@ -444,6 +456,11 @@ function noLiveReviewSql(tenantId: string, deliveryId: string, now: number): SQL
       WHERE c.tenant_id = ${tenantId} AND c.delivery_id = ${deliveryId}
       AND (c.status = 'review_ready' OR ${mayStillReportSql(now)}))`;
 }
+
+/** An open clean-up run names the review prefix. */
+const cleaningPrefixSql = (tenantId: string, prefix: string, now: number): SQL => sql`EXISTS (SELECT 1 FROM capture_preview_cleanups k
+  JOIN json_each(k.volumes) kv JOIN json_each(kv.value, '$.prefixes') kp ON kp.value = ${prefix}
+  WHERE k.tenant_id = ${tenantId} AND k.token_revoked_at IS NULL AND k.token_expires_at > ${now})`;
 
 /** The review runs, of every tenant, that can still report (`mayStillReport`), counted. */
 function activeReviewRunsSql(now: number): SQL {
@@ -601,7 +618,7 @@ export async function startReviewRun(
     .get();
   if (!volume) return declined("not_registered");
   const named = await db.get<{ n: number }>(
-    sql`SELECT COUNT(*) AS n FROM pipeline_run_volumes WHERE tenant_id = ${tenantId} AND pipeline_volume_id = ${volumeId}`,
+    sql`SELECT ${ranSinceOpenSql(tenantId, volumeId)} AS n`,
   );
   if (volume.state !== "received" || volume.kind !== "volume_run" || Number(named?.n ?? 0) > 0) {
     return declined("processing_started");
@@ -647,6 +664,9 @@ export async function startReviewRun(
   // 6. No review run open or ready for the delivery.
   const live = await liveReview(db, tenantId, deliveryId, now);
   if (live) return declined(live);
+  // Nor its earlier previews being deleted: the new ones would be written to the same prefix.
+  const reviewPrefix = `${tenant.slug}/${deliveryId}/`;
+  if (await beingCleaned(db, tenantId, reviewPrefix, now)) return declined("previews_being_deleted");
 
   // 7. The download address.
   const imageBaseUrl = await deps.reviewImageBaseUrl(destination);
@@ -663,7 +683,6 @@ export async function startReviewRun(
   }
   const runId = deps.newId();
   const minted = await mintRunToken();
-  const reviewPrefix = `${tenant.slug}/${deliveryId}/`;
   const spec = buildReviewRunSpec({
     runId,
     tenantId,
@@ -702,7 +721,7 @@ export async function startReviewRun(
 
   // 9. The claim.
   const guard = sql`${deliveryReadySql(tenantId, deliveryId, volumeId, volume.pagesRevision)} AND ${noLiveReviewSql(tenantId, deliveryId, now)}
-    AND ${activeReviewRunsSql(now)} < ${REVIEW_ACTIVE_RUN_CAP}`;
+    AND NOT ${cleaningPrefixSql(tenantId, reviewPrefix, now)} AND ${activeReviewRunsSql(now)} < ${REVIEW_ACTIVE_RUN_CAP}`;
   await runBatch(db, [
     rawBatchItem(
       db,
@@ -732,7 +751,7 @@ export async function startReviewRun(
     .from(pipelineRuns)
     .where(and(eq(pipelineRuns.id, runId), eq(pipelineRuns.tenantId, tenantId)))
     .get();
-  if (!claimed) return declined(await lostClaimReason(db, tenantId, deliveryId, deps.now()));
+  if (!claimed) return declined(await lostClaimReason(db, tenantId, deliveryId, reviewPrefix, deps.now()));
 
   // 10. The spec.
   let specUrl: string;
@@ -844,6 +863,7 @@ const PER_DELIVERY_REASONS: ReadonlySet<string> = new Set<ReviewSkipReason>([
   "rotate_deg_unsupported",
   "review_open",
   "review_ready",
+  "previews_being_deleted",
 ]);
 
 /**
@@ -876,15 +896,23 @@ async function liveReview(
   return latest?.state === "open" ? "review_open" : null;
 }
 
+/** Whether the previews at the prefix are being deleted. */
+async function beingCleaned(db: DrizzleD1Database<any>, tenantId: string, prefix: string, now: number): Promise<boolean> {
+  const row = await db.get<{ yes: number }>(sql`SELECT ${cleaningPrefixSql(tenantId, prefix, now)} AS yes`);
+  return Number(row?.yes) === 1;
+}
+
 /** Why a claim wrote nothing: read again after the batch. */
 async function lostClaimReason(
   db: DrizzleD1Database<any>,
   tenantId: string,
   deliveryId: string,
+  reviewPrefix: string,
   now: number,
 ): Promise<ReviewSkipReason> {
   const live = await liveReview(db, tenantId, deliveryId, now);
   if (live) return live;
+  if (await beingCleaned(db, tenantId, reviewPrefix, now)) return "previews_being_deleted";
   const delivery = await db
     .select({ state: captureDeliveries.state, openings: captureDeliveries.openings })
     .from(captureDeliveries)
@@ -904,7 +932,7 @@ async function lostClaimReason(
     sql`SELECT COUNT(*) AS n FROM capture_deliveries d WHERE d.tenant_id = ${tenantId} AND d.id = ${deliveryId}
       AND (NOT EXISTS (SELECT 1 FROM pipeline_volumes v WHERE v.tenant_id = d.tenant_id AND v.id = d.pipeline_volume_id
           AND v.state = 'received')
-        OR EXISTS (SELECT 1 FROM pipeline_run_volumes rv WHERE rv.tenant_id = d.tenant_id AND rv.pipeline_volume_id = d.pipeline_volume_id))`,
+        OR ${ranSinceOpenSql(sql`d.tenant_id`, sql`d.pipeline_volume_id`)})`,
   );
   return Number(processing?.n ?? 0) > 0 ? "processing_started" : "review_capacity_full";
 }
@@ -1162,7 +1190,7 @@ async function readPendingDeliveries(
         sql`${captureDeliveries.pipelineVolumeId} IS NOT NULL`,
         eq(tenants.digitizationEnabled, true),
         sql`NOT EXISTS (SELECT 1 FROM capture_review_runs c WHERE c.tenant_id = ${captureDeliveries.tenantId} AND c.delivery_id = ${captureDeliveries.id})`,
-        sql`NOT EXISTS (SELECT 1 FROM pipeline_run_volumes rv WHERE rv.tenant_id = ${captureDeliveries.tenantId} AND rv.pipeline_volume_id = ${captureDeliveries.pipelineVolumeId})`,
+        sql`NOT ${ranSinceOpenSql(sql`${captureDeliveries.tenantId}`, sql`${captureDeliveries.pipelineVolumeId}`)}`,
         sql`EXISTS (SELECT 1 FROM pipeline_volumes v WHERE v.tenant_id = ${captureDeliveries.tenantId} AND v.id = ${captureDeliveries.pipelineVolumeId}
           AND v.state = 'received' AND v.kind = 'volume_run' AND v.restricted = 0
           AND v.expected_count = (SELECT COUNT(*) FROM pipeline_volume_pages p WHERE p.tenant_id = ${captureDeliveries.tenantId} AND p.pipeline_volume_id = v.id))`,
@@ -1287,7 +1315,8 @@ const PREFLIGHT_ID = "preflight";
  * which the candidate query's own page check already leaves out), a
  * page rotation the runner does not yet read (`rotate_deg_unsupported`,
  * which the candidate query leaves out while the runner is below
- * `ROTATE_DEG_FROM`, and which clears when the runner is moved), and a
+ * `ROTATE_DEG_FROM`, and which clears when the runner is moved),
+ * earlier previews still being deleted (`previews_being_deleted`), and a
  * review run of the delivery that is open or ready, which the query's
  * "no review run" condition leaves out once it is written.
  */
@@ -1295,6 +1324,7 @@ const RECONSIDERED_REASONS: ReadonlySet<string> = new Set<ReviewSkipReason>([
   "pages_unready",
   "rotate_deg_unsupported",
   "review_open",
+  "previews_being_deleted",
   "review_ready",
 ]);
 
@@ -1320,7 +1350,10 @@ const PENDING_MAX_PASSES = 5;
  * most about 590 (token expiry 1; flag ingest up to 400 insert
  * statements, plus about 3 reads and 1 update for each of its 20 rows;
  * stalled publications 1 read plus about 6 for each of 20 rows), which
- * leaves the notification sweep after it about 223. Declined deliveries
+ * leaves the notification sweep after it about 223. The scheduled
+ * handler counts the statements of all three steps on one D1 binding
+ * and gives the notification sweep what is left
+ * (`countInvocationQueries`). Declined deliveries
  * are recorded (`review_declined_at`), so a backlog of them clears at
  * ten a tick.
  */
@@ -1337,4 +1370,4 @@ export const REVIEW_SWEEP_QUERY_CEILING = REVIEW_ATTEMPTS_PER_TICK * REVIEW_ATTE
 const PENDING_SCAN_FACTOR = 5;
 
 
-// @version v0.9.0
+// @version v0.12.0

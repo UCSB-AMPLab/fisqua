@@ -4,9 +4,10 @@
  * This panel is the inline surface shown when a reviewer rejects a draft
  * record. Captures the rejection reason, lets the reviewer pin the record
  * for a later pass, and forwards the payload to the parent form for
- * commit.
+ * commit. `onSubmit` tells the page a rejection was submitted, so it
+ * can match the result to it.
  *
- * @version v0.3.0
+ * @version v0.12.0
  */
 
 import { Form } from "react-router";
@@ -21,6 +22,8 @@ interface RejectInlinePanelProps {
   termName: string;
   isOpen: boolean;
   onClose: () => void;
+  /** Called as the rejection is submitted, before its result arrives. */
+  onSubmit?: () => void;
 }
 
 // ---------------------------------------------------------------------------
@@ -32,6 +35,7 @@ export function RejectInlinePanel({
   termName,
   isOpen,
   onClose,
+  onSubmit,
 }: RejectInlinePanelProps) {
   const { t } = useTranslation("vocabularies");
 
@@ -42,7 +46,7 @@ export function RejectInlinePanel({
       <p className="mb-2 text-sm text-stone-700">
         {t("reject_confirm", { term: termName })}
       </p>
-      <Form method="post">
+      <Form method="post" onSubmit={() => onSubmit?.()}>
         <input type="hidden" name="_action" value="reject" />
         <input type="hidden" name="termId" value={termId} />
         <textarea
@@ -70,3 +74,5 @@ export function RejectInlinePanel({
     </div>
   );
 }
+
+// @version v0.12.0

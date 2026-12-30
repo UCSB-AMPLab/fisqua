@@ -13,7 +13,8 @@
  * `target_id` NULL and its `detail` `{ snapshot }`, the record's full
  * row by Drizzle key, so the delete can be reconstructed. No changelog
  * row is written, as the page writes none. A deleted entity that held a
- * primary function has the function's term recounted.
+ * primary function has the function's term recounted, over every
+ * entity of the federation.
  *
  * A row names the record by `authority_code` (its code) and
  * `authority_name` (an entity's display name, a place's label, compared
@@ -28,8 +29,10 @@
  * would go without a trace); a place that holds a link to any
  * description (`description_places`), or that another place names as its
  * parent (`parent_id` has no foreign key, and the child would name a
- * place that is gone). The page refuses the links and the survivor; this
- * module refuses the functions and the children besides.
+ * place that is gone); and a record with an open comment thread, of any
+ * tenant (`comments` cascades on delete; the threads that are resolved go
+ * with the record). The page refuses the links, the survivor and the
+ * open thread; this module refuses the functions and the children besides.
  *
  * A record a delete row names may be named by no other row of the file,
  * in any column, and by no second delete row. A file therefore cannot
@@ -50,7 +53,7 @@
  *
  * Guards. The SQL file opens with guards that each record to delete
  * holds every column as read; that it holds no description link, no
- * function row (an entity) and no child (a place) and is no merge's
+ * open comment thread, no function row (an entity) and no child (a place) and is no merge's
  * survivor, all in any tenant; that each ledger id the file writes is
  * absent; and, for a row found done, that its ledger row is as read, and
  * that neither its record's id nor its code is in the table again. Each
@@ -58,7 +61,7 @@
  * tenant) and version as read. The file closes with guards that each
  * record deleted is gone and each ledger row is there.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
 import { getTableColumns } from "drizzle-orm";
@@ -92,6 +95,9 @@ const TABLES = {
   place: { table: "places", drizzle: places, code: "place_code", name: "label", links: "description_places", pointer: "place_id" },
 } as const;
 
+/** True on the first comment of an open thread. */
+const OPEN_THREAD = "parent_id IS NULL AND resolved_at IS NULL AND deleted_at IS NULL";
+
 /** Every column of a table, by Drizzle key: its SQL name, and whether Drizzle reads it as a boolean. */
 function columnsOf(kind: Kind): Array<{ key: string; name: string; boolean: boolean }> {
   return Object.entries(getTableColumns(TABLES[kind].drizzle) as Record<string, { name: string; columnType: string }>)
@@ -124,6 +130,8 @@ export interface DeletesState {
   children: Map<string, number>;
   /** The records read that another names in `merged_into`. */
   survivors: Set<string>;
+  /** The records read that have an open comment thread, of any tenant. */
+  inThread: Set<string>;
   /** `op|code` → the id of the ledger row the row writes. */
   ledgerIds: Map<string, string>;
   /** Of those ids, the ledger rows found, as read (`DELETE_LEDGER_READ`). */
@@ -139,7 +147,7 @@ export async function readDeletesState(
   scope: { tenantId: string; federationId: string },
 ): Promise<DeletesState> {
   const state: DeletesState = {
-    records: { entity: new Map(), place: new Map() }, links: new Map(), functions: new Map(), children: new Map(), survivors: new Set(),
+    records: { entity: new Map(), place: new Map() }, links: new Map(), functions: new Map(), children: new Map(), survivors: new Set(), inThread: new Set(),
     ledgerIds: new Map(), ledger: new Map(), stillThere: new Set(),
   };
   const deletes = input.rows.filter(isDelete);
@@ -159,6 +167,7 @@ export async function readDeletesState(
       count(state.links)(r);
     }
     for (const r of await readIn(rows, ids, (p) => `SELECT DISTINCT merged_into AS id FROM ${t.table} WHERE merged_into IN (${p})`)) state.survivors.add(String(r.id));
+    for (const r of await readIn(rows, ids, (p) => `SELECT DISTINCT ${t.pointer} AS id FROM comments WHERE ${t.pointer} IN (${p}) AND ${OPEN_THREAD}`)) state.inThread.add(String(r.id));
     if (kind === "entity") {
       for (const r of await readIn(rows, ids, (p) => `SELECT entity_id AS id, count(*) AS n FROM entity_functions WHERE entity_id IN (${p}) GROUP BY entity_id`)) {
         count(state.functions)(r);
@@ -323,6 +332,7 @@ export function planDeletes(
     }
     const children = state.children.get(id) ?? 0;
     if (children > 0) { no(`${c.authority_code} is the parent of ${children} place${children === 1 ? "" : "s"}, which would name a place that is gone`); continue; }
+    if (state.inThread.has(id)) { no(`${c.authority_code} has an open comment thread; resolve it on the record's page first`); continue; }
     const status: DeleteStatus = kind === "entity" ? "delete entity" : "delete place";
     statuses.set(r, status);
     plan.rows.push({ row: r, kind, status, id, code: c.authority_code, record: s, ledgerId, snapshot: snapshotOf(kind, s) });
@@ -361,6 +371,7 @@ export function buildDeleteStatements(
     for (const part of chunks(ids, 200)) {
       out.before.push(guard(`NOT EXISTS (SELECT 1 FROM ${t.links} WHERE ${t.pointer} IN (${idList(part)}))`, `a ${kind} the file deletes holds a description link`));
       out.before.push(guard(`NOT EXISTS (SELECT 1 FROM ${t.table} WHERE merged_into IN (${idList(part)}))`, `a ${kind} the file deletes is the survivor of a merge`));
+      out.before.push(guard(`NOT EXISTS (SELECT 1 FROM comments WHERE ${t.pointer} IN (${idList(part)}) AND ${OPEN_THREAD})`, `a ${kind} the file deletes has an open comment thread`));
       out.before.push(kind === "entity"
         ? guard(`NOT EXISTS (SELECT 1 FROM entity_functions WHERE entity_id IN (${idList(part)}))`, "an entity the file deletes holds a function row")
         : guard(`NOT EXISTS (SELECT 1 FROM places WHERE parent_id IN (${idList(part)}))`, "a place the file deletes is the parent of a place"));
@@ -389,7 +400,7 @@ export function buildDeleteStatements(
       })));
       // The term a deleted entity's primary function pointed at counts one record fewer.
       if (kind === "entity" && !blank(p.record.primary_function_id)) {
-        out.writes.push(recountStatement(text(p.record.primary_function_id), opts.federationId, opts.tenantId, opts.now));
+        out.writes.push(recountStatement(text(p.record.primary_function_id), opts.federationId, opts.now));
       }
       if (kind === "entity") out.entitiesDeleted++;
       else out.placesDeleted++;
@@ -412,4 +423,4 @@ export function buildDeleteStatements(
 /** Whether a row deletes a record. */
 export const isDeleteOp = (op: string) => (DELETE_OPS as readonly string[]).includes(op);
 
-// @version v0.9.0
+// @version v0.12.0

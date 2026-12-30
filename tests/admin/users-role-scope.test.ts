@@ -41,7 +41,7 @@
  * each flag, the federation roles and the audit rows are in
  * `users-granting.test.ts`.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -146,26 +146,10 @@ async function seedUser(
     isCollabAdmin: false,
     isArchiveUser: false,
     isUserManager: false,
-    isCataloguer: false,
+    pronouns: null,
     createdAt: now,
     updatedAt: now,
     ...args.flags,
-  });
-  return id;
-}
-
-/** A project owned by the OTHER tenant, for the scoping cases. */
-async function seedForeignProject(db: Db): Promise<string> {
-  const ownerId = await seedUser(db, { tenantId: SECOND_TEST_TENANT_ID });
-  const id = crypto.randomUUID();
-  const now = Date.now();
-  await db.insert(schema.projects).values({
-    id,
-    tenantId: SECOND_TEST_TENANT_ID,
-    name: "Foreign project",
-    createdBy: ownerId,
-    createdAt: now,
-    updatedAt: now,
   });
   return id;
 }
@@ -227,13 +211,12 @@ describe("role-assignment scope helpers", () => {
       ...TENANT_SCOPED_ROLE_FLAGS,
       ...PLATFORM_SCOPED_ROLE_FLAGS,
       "isCollabAdmin",
-      "isCataloguer",
     ] as const) {
       expect(flags).toContain(flag);
     }
   });
 
-  it("a tenant admin may assign the eight tenant-scoped roles and nothing else", () => {
+  it("a tenant admin may assign the seven tenant-scoped roles and nothing else", () => {
     const flags = assignableRoleFlags(tenantAdmin(DEFAULT_TEST_TENANT_ID));
     expect([...flags]).toEqual([...TENANT_SCOPED_ROLE_FLAGS]);
     expect([...flags].sort()).toEqual(
@@ -245,7 +228,6 @@ describe("role-assignment scope helpers", () => {
         "isImportsAdmin",
         "isDigitizationAdmin",
         "isCollabAdmin",
-        "isCataloguer",
       ].sort(),
     );
     for (const flag of PLATFORM_SCOPED_ROLE_FLAGS) {
@@ -579,83 +561,6 @@ describe("user detail action - target scoping", () => {
     const after = await readUser(db, foreignId);
     expect(after!.name).toBe("Untouched");
   });
-
-  it("a project assignment naming another tenant's project 404s and writes no membership", async () => {
-    const db = drizzle(env.DB);
-    const targetId = await seedUser(db, { tenantId: DEFAULT_TEST_TENANT_ID });
-
-    // A project belonging to the OTHER tenant. The loader would never
-    // have offered it; the id arrives in the body.
-    const foreignProjectId = await seedForeignProject(db);
-
-    let thrown: unknown;
-    try {
-      await runAction(
-        postForm({
-          _action: "assignToProject",
-          projectId: foreignProjectId,
-          role: "cataloguer",
-        }),
-        targetId,
-      );
-    } catch (e) {
-      thrown = e;
-    }
-
-    expect(thrown).toBeInstanceOf(Response);
-    expect((thrown as Response).status).toBe(404);
-
-    const rows = await db
-      .select()
-      .from(schema.projectMembers)
-      .where(eq(schema.projectMembers.projectId, foreignProjectId))
-      .all();
-    expect(rows).toEqual([]);
-  });
-
-  it("a membership id from another tenant cannot be re-roled or removed", async () => {
-    const db = drizzle(env.DB);
-    const targetId = await seedUser(db, { tenantId: DEFAULT_TEST_TENANT_ID });
-
-    const foreignProjectId = await seedForeignProject(db);
-    const foreignUserId = await seedUser(db, {
-      tenantId: SECOND_TEST_TENANT_ID,
-    });
-    const foreignMembershipId = crypto.randomUUID();
-    await db.insert(schema.projectMembers).values({
-      id: foreignMembershipId,
-      projectId: foreignProjectId,
-      userId: foreignUserId,
-      role: "cataloguer",
-      createdAt: Math.floor(Date.now() / 1000),
-    });
-
-    for (const intent of ["changeRole", "removeFromProject"]) {
-      let thrown: unknown;
-      try {
-        await runAction(
-          postForm({
-            _action: intent,
-            membershipId: foreignMembershipId,
-            role: "lead",
-          }),
-          targetId,
-        );
-      } catch (e) {
-        thrown = e;
-      }
-      expect(thrown).toBeInstanceOf(Response);
-      expect((thrown as Response).status).toBe(404);
-    }
-
-    const after = await db
-      .select()
-      .from(schema.projectMembers)
-      .where(eq(schema.projectMembers.id, foreignMembershipId))
-      .get();
-    expect(after).toBeTruthy();
-    expect(after!.role).toBe("cataloguer");
-  });
 });
 
 // ---------------------------------------------------------------------------
@@ -750,3 +655,5 @@ describe("user detail loader - editable role set", () => {
     expect((thrown as Response).status).toBe(404);
   });
 });
+
+// @version v0.12.0

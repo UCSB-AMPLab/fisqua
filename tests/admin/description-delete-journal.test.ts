@@ -10,6 +10,10 @@
  *   - each entity and place link the delete removes by the schema's
  *     cascade leaves an `unlink` row with its content, so the record can
  *     be read back whole;
+ *   - each link to a related description, on either side of the pair,
+ *   leaves an `unlink` row against the deleted description, written
+ *   before the cascade removes the pair, and the pairs are gone; a
+ *   delete that does not land leaves the pairs and no row;
  *   - the tree's delete writes the same rows;
  *   - a description with children is not deleted and leaves no row;
  *   - a description edited between the read and the delete is not
@@ -19,7 +23,7 @@
  *
  * Every value here is a test value.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -127,6 +131,46 @@ describe("a description delete is journalled", () => {
     expect(rows.map((r) => r.kind)).toEqual(["unlink", "unlink", "unlink", "delete"]);
     expect(rows.filter((r) => r.kind === "unlink").map((r) => JSON.parse(r.diff)).sort(byId)).toEqual(stored.map(unlinkDiff).sort(byId));
     for (const r of rows) expect(r).toMatchObject({ userId: admin.id, runId: null, recordType: "description" });
+  });
+
+  it("each link to a related description leaves an unlink row against the deleted description, and the pairs go", async () => {
+    const other1 = (await createTestDescription({ id: "00-dd-low", tenantId: A, repositoryId: repoId, referenceCode: "DD-2" })).id;
+    const other2 = (await createTestDescription({ id: "zz-dd-high", tenantId: A, repositoryId: repoId, referenceCode: "DD-3" })).id;
+    const [a1, b1] = [other1, descId].sort();
+    const [a2, b2] = [other2, descId].sort();
+    await db().insert(schema.descriptionLinks).values([
+      { id: "dl-dd-1", tenantId: A, descriptionAId: a1, descriptionBId: b1, createdBy: admin.id, createdAt: 13 },
+      { id: "dl-dd-2", tenantId: A, descriptionAId: a2, descriptionBId: b2, createdBy: null, createdAt: 14 },
+      { id: "dl-dd-3", tenantId: A, descriptionAId: other1, descriptionBId: other2, createdBy: null, createdAt: 15 },
+    ]);
+    const stored = (await db().select().from(schema.descriptionLinks).all()).filter((l) => l.id !== "dl-dd-3") as Record<string, unknown>[];
+    await post(descriptionPage, { id: descId }, { _action: "delete" });
+    const rows = await journalFor(descId);
+    expect(rows.map((r) => r.kind)).toEqual(["unlink", "unlink", "delete"]);
+    expect(rows.slice(0, 2).map((r) => JSON.parse(r.diff)).sort(byId)).toEqual(stored.map(unlinkDiff).sort(byId));
+    expect((await db().select().from(schema.descriptionLinks).all()).map((l) => l.id)).toEqual(["dl-dd-3"]);
+    expect(await journalFor(other1)).toEqual([]);
+  });
+
+  it("a delete that does not land leaves the related description links and no row", async () => {
+    const other = (await createTestDescription({ tenantId: A, repositoryId: repoId, referenceCode: "DD-4" })).id;
+    const [a, b] = [other, descId].sort();
+    await db().insert(schema.descriptionLinks).values({ id: "dl-dd-4", tenantId: A, descriptionAId: a, descriptionBId: b, createdAt: 13 });
+    const raced = new Proxy(env.DB, {
+      get(target, prop) {
+        if (prop === "batch") {
+          return async (statements: D1PreparedStatement[]) => {
+            await target.prepare("UPDATE descriptions SET updated_at = 9 WHERE id = ?").bind(descId).run();
+            return target.batch(statements);
+          };
+        }
+        const value = Reflect.get(target, prop);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    expect(await deleteDescription(drizzle(raced, { schema }), { tenantId: A, descriptionId: descId, userId: admin.id, now: 20 })).toEqual({ ok: false, reason: "changed" });
+    expect(await journalFor(descId)).toEqual([]);
+    expect(await db().select().from(schema.descriptionLinks).all()).toHaveLength(1);
   });
 
   it("the tree's delete writes the same rows", async () => {

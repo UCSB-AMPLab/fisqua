@@ -22,12 +22,12 @@
  * The `changelog` labels and `detail.childrenFilesTotal` follow a
  * number, so they carry `_one` / `_other` forms.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 export default {
   title: "Publicar",
   subtitle: "Exportar datos al sitio público",
-  superadminRequired: "Solo los superadministradores pueden acceder a esta página.",
+  superadminRequired: "Para acceder a esta página necesitas el rol de Superadministrador/a.",
   changelog: {
     title: "Cambios desde la última exportación",
     descriptions: "Descripciones",
@@ -118,6 +118,7 @@ export default {
       index: "Índice de descripciones",
       entity_links: "Vínculos con entidades",
       place_links: "Vínculos con lugares",
+      description_links: "Vínculos entre descripciones",
     },
   },
   history: {

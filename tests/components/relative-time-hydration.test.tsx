@@ -2,10 +2,8 @@
  * Tests — ages rendered across a clock boundary between server and browser
  *
  * This suite checks ages rendered across a clock boundary between server
- * and browser. Five components work out an age while they render: the
- * reviewer dashboard's waiting badge and the description tab's (a count of
- * days), the pipeline card's "N days" label (seconds, not milliseconds),
- * the export history row's remaining-time estimate, and the outline
+ * and browser. Two components work out an age while they render: the
+ * export history row's remaining-time estimate, and the outline
  * comment card's relative timestamp. Reading the clock during render gives
  * the Worker and the browser different text when a page is rendered just
  * before a boundary and hydrated just after it, and React reports a
@@ -20,7 +18,7 @@
  * clock has moved, and must show the post-boundary text, so the cases
  * cannot pass by the boundary simply not being crossed.
  *
- * @version v0.8.0
+ * @version v0.12.0
  */
 import { describe, it, expect, vi, afterEach } from "vitest";
 import React from "react";
@@ -33,13 +31,8 @@ import {
   createStaticRouter,
   StaticRouterProvider,
 } from "react-router";
-import { ReviewerDashboard } from "../../app/components/dashboard/reviewer-dashboard";
-import { ReviewerDescriptionTab } from "../../app/components/dashboard/reviewer-description-tab";
-import { PipelineCard } from "../../app/components/pipeline/pipeline-card";
 import { ExportHistory } from "../../app/components/exports/export-history";
 import { OutlineCommentCard } from "../../app/components/outline/outline-comment-card";
-import { daysSince } from "../../app/components/dashboard/volume-status-card";
-import type { VolumeCardData } from "../../app/components/dashboard/volume-status-card";
 import type { ExportRunView } from "../../app/lib/export/run.server";
 import type { CommentWithAuthor } from "../../app/lib/description-types";
 
@@ -55,18 +48,13 @@ async function i18n() {
   await (inst.init as (opts: unknown) => Promise<unknown>)({
     lng: "en",
     fallbackLng: "en",
-    ns: ["dashboard", "pipeline", "exports", "viewer", "comments"],
+    ns: ["dashboard", "exports", "viewer", "comments"],
     resources: {
       en: {
         dashboard: {
           today: "today",
           days_waiting_one: "{{count}} day waiting",
           days_waiting_other: "{{count}} days waiting",
-        },
-        pipeline: {
-          time_today: "today",
-          time_days_one: "{{count}} day",
-          time_days_other: "{{count}} days",
         },
         exports: {
           rowLeave: "leave",
@@ -136,111 +124,6 @@ async function acrossBoundary(element: React.ReactElement, advanceMs: number) {
 
 afterEach(() => {
   vi.useRealTimers();
-});
-
-function volume(updatedAt: number): VolumeCardData {
-  return {
-    id: "v1",
-    name: "Volume one",
-    pageCount: 10,
-    entryCount: 2,
-    status: "in_review",
-    projectId: "p1",
-    projectName: "Project",
-    updatedAt,
-  };
-}
-
-describe("daysSince", () => {
-  it("measures from an explicit reference time, whatever the clock says", () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(REQUEST_TIME + 2 * DAY);
-    const stamp = REQUEST_TIME - DAY;
-    expect(daysSince(stamp, REQUEST_TIME)).toBe(1);
-    expect(daysSince(stamp)).toBe(3);
-  });
-});
-
-describe("reviewer dashboard waiting badge", () => {
-  it("shows the same day count when the clock crosses a day boundary before hydration", async () => {
-    // A minute short of three days old at the request, three days old
-    // two minutes later, which is where the urgent styling starts.
-    const stamp = REQUEST_TIME - (3 * DAY - MINUTE);
-    const element = (
-      <ReviewerDashboard
-        groups={{ awaitingReview: [volume(stamp)], reviewed: [], approved: [] }}
-      />
-    );
-    const { server, client, control } = await acrossBoundary(element, 2 * MINUTE);
-    expect(server).toContain("2 days waiting");
-    expect(server).toContain("bg-saffron-tint");
-    expect(client).toBe(server);
-    expect(control).toContain("3 days waiting");
-    expect(control).toContain("bg-madder-tint");
-  });
-});
-
-describe("reviewer description tab waiting badge", () => {
-  it("shows the same day count when the clock crosses a day boundary before hydration", async () => {
-    const stamp = REQUEST_TIME - (3 * DAY - MINUTE);
-    const element = (
-      <ReviewerDescriptionTab
-        data={{
-          resegFlags: [],
-          awaitingReview: [
-            {
-              id: "e1",
-              title: "Entry",
-              translatedTitle: null,
-              referenceCode: "AHR-1",
-              volumeTitle: "Volume",
-              volumeId: "v1",
-              projectId: "p1",
-              startPage: 1,
-              endPage: 2,
-              descriptionStatus: "described",
-              updatedAt: stamp,
-            },
-          ],
-          reviewed: [],
-          approved: [],
-        }}
-      />
-    );
-    const { server, client, control } = await acrossBoundary(element, 2 * MINUTE);
-    expect(server).toContain("2 days waiting");
-    expect(client).toBe(server);
-    expect(control).toContain("3 days waiting");
-  });
-});
-
-describe("pipeline card age", () => {
-  it("shows the same label when the clock crosses a day boundary before hydration", async () => {
-    // updatedAt is in seconds. Under a day old at the request; a day
-    // old two minutes later.
-    const updatedAt = Math.floor((REQUEST_TIME - (DAY - MINUTE)) / 1000);
-    const element = (
-      <PipelineCard
-        item={{
-          id: "i1",
-          name: "Item one",
-          assignee: null,
-          projectId: "p1",
-          projectName: "Project",
-          updatedAt,
-          isSentBack: false,
-          type: "volume",
-        }}
-        columnId="unstarted"
-        isSuperAdmin={false}
-      />
-    );
-    const { server, client, control } = await acrossBoundary(element, 2 * MINUTE);
-    expect(server).toContain("today");
-    expect(client).toBe(server);
-    expect(control).toContain("1 day");
-    expect(control).not.toContain("today");
-  });
 });
 
 function runningExport(startedAt: number): ExportRunView {
@@ -326,4 +209,4 @@ describe("outline comment card timestamp", () => {
   });
 });
 
-/* @version v0.8.0 */
+/* @version v0.12.0 */

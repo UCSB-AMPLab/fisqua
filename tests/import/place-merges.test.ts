@@ -36,7 +36,7 @@
  *     apply under D1's expression depth limit of 100, which every
  *     database here enforces.
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 import { describe, it, expect } from "vitest";
 import { DatabaseSync } from "node:sqlite";
@@ -56,6 +56,7 @@ import {
   type StoredPlace,
 } from "../../scripts/lib/place-merges";
 import type { JunctionRow } from "../../app/lib/pair-merge.server";
+import { TASK_TABLES_DDL } from "./task-tables";
 
 const FED = "fed-1";
 /** D1 caps expression depth at 100 (SQLite defaults to 1000); the Node typings in use do not list `limits`. */
@@ -141,15 +142,16 @@ function linksByPlace(links: JunctionRow[]): Map<string, JunctionRow[]> {
   return m;
 }
 
-const DDL = `
+const DDL = `${TASK_TABLES_DDL}
+
 CREATE TABLE places (id TEXT PRIMARY KEY, federation_id TEXT NOT NULL, tenant_id TEXT, place_code TEXT, label TEXT NOT NULL,
   display_name TEXT NOT NULL, name_variants TEXT DEFAULT '[]', merged_into TEXT, tgn_id TEXT, hgis_id TEXT, whg_id TEXT,
   latitude REAL, longitude REAL, coordinate_precision TEXT, legacy_ids TEXT NOT NULL DEFAULT '[]', created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL, created_by TEXT, updated_by TEXT);
+  updated_at INTEGER NOT NULL, created_by TEXT, updated_by TEXT, uncertainty_m REAL, location_text TEXT);
 CREATE TABLE description_places (id TEXT PRIMARY KEY, description_id TEXT NOT NULL, place_id TEXT NOT NULL, role TEXT NOT NULL,
   role_note TEXT, role_raw TEXT, created_at INTEGER NOT NULL, attribution_certainty TEXT CHECK (attribution_certainty IS NULL OR attribution_certainty IN ('probable','possible')), UNIQUE (description_id, place_id, role));
 CREATE TABLE changelog (id TEXT PRIMARY KEY, record_id TEXT NOT NULL, record_type TEXT NOT NULL, user_id TEXT NOT NULL,
-  note TEXT, diff TEXT NOT NULL, run_id TEXT, kind TEXT NOT NULL DEFAULT 'update', created_at INTEGER NOT NULL, acted_as TEXT, decision_id TEXT, task_id TEXT, reviewed_by TEXT);
+  note TEXT, diff TEXT NOT NULL, run_id TEXT, kind TEXT NOT NULL DEFAULT 'update', created_at INTEGER NOT NULL, acted_as TEXT, decision_id TEXT, task_id TEXT, reviewed_by TEXT, cited_task_id TEXT);
 CREATE TABLE authority_operations (id TEXT PRIMARY KEY, federation_id TEXT NOT NULL, record_type TEXT NOT NULL,
   operation TEXT NOT NULL, source_id TEXT NOT NULL, target_id TEXT, user_id TEXT NOT NULL, detail TEXT, created_at INTEGER NOT NULL);
 CREATE TABLE descriptions (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL);
@@ -722,4 +724,4 @@ describe("who merges, on a member workspace", () => {
   });
 });
 
-// @version v0.11.0
+// @version v0.12.0

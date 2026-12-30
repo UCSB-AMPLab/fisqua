@@ -57,7 +57,14 @@
  *   5. A volume whose pipeline volume has left `received`, is held by an
  *      open run, or has ever been named by a run is 409 (`run-started`):
  *      once a run has started or finished, a newer manifest is refused
- *      and an admin decides.
+ *      and an admin decides. A volume reopened after it was published
+ *      keeps the openings it was published with, in their order: a
+ *      manifest that drops one, or moves one past another, is 422
+ *      (`published-opening-missing`, `published-order-changed`, each
+ *      naming the records, `published-openings.ts`), and the volume
+ *      waits for a corrected one. A volume registered here for the first
+ *      time takes the processing settings of the nearest level above it
+ *      that has them (`nearestScopeSql`).
  *   6. Every object the manifest names, the capture as shot (the RAW on
  *      a RAW rig) and the preview alike, is looked for in the
  *      federation's masters bucket with Fisqua's list-only key
@@ -89,7 +96,9 @@
  *      by the state it was planned against: the description exists and
  *      no pipeline volume holds it yet (a new volume), or the volume is
  *      still `received`, a volume run, held by no open run and named by
- *      no run (a replacement). The delivery row is written only when the
+ *      no run since it was last opened to capture (a replacement): a
+ *      published volume reopened for a retake takes a newer manifest
+ *      (`ranSinceOpenSql`, `reopen.server.ts`). The delivery row is written only when the
  *      volume carries this request's write time, page count and pages,
  *      so a volume that changed between the read and the write is left
  *      alone and nothing is recorded; that answer is a 409 without
@@ -97,7 +106,8 @@
  *      of the same volume, if any, becomes `superseded` in the same
  *      batch, and the approvals of the openings whose images the new
  *      manifest did not change come over to the new delivery with it
- *      (`carry.server.ts`). A replacement whose records the registered
+ *      (`carry.server.ts`), while the older delivery's unfinished
+ *      capture QC review is withdrawn (`qc-task-close.ts`). A replacement whose records the registered
  *      delivery holds in another relative order is noted
  *      `sequence-reordered` among the new delivery's problems
  *      (`reorderNotes`), first, before the unlisted objects; it refuses
@@ -117,10 +127,14 @@
  *      delivery has route `link` and names the scanner; the registration
  *      command writes a manifest file's volumes with the same statements
  *      (`buildRegistrationStatements`), as deliveries with route `file`
- *      (`file-route.server.ts`).
+ *      (`file-route.server.ts`). Each delivery keeps the minor version
+ *      of the contract its manifest was written under
+ *      (`contract_minor`, `minorVersionOf`), which says whether capture
+ *      QC may send it missing pages and requests (1.9 and later).
  *   8. A delivery this request registered is handed to `onRegistered`,
  *      when the caller gives one, so the route can start its review run
- *      after answering. A replay of an earlier answer, and a copy of the
+ *      and file its capture QC review (`qc-tasks.server.ts`) after
+ *      answering. A replay of an earlier answer, and a copy of the
  *      same id another request wrote first, are not handed on.
  *
  * Every refusal with an id (400, 409, 422) is recorded as a `refused`
@@ -154,7 +168,11 @@
  * set and its latest review run (`readLatestReviewRuns`), and maps them
  * with `captureLinkState` (`status.ts`). An entry
  * whose holding delivery has decisions also carries their `decisionsId`
- * and `decidedAt`, whatever its state. The delivery that holds the
+ * and `decidedAt`, whatever its state. An entry whose volume has been
+ * published from a delivery carries that delivery's id as
+ * `publishedManifestId` (contract 1.13), read from the volume's current
+ * publication, so it stays the same while a newer manifest is under
+ * review. The delivery that holds the
  * volume is the one `registered` (`statusRows`): `refused` is final for
  * the unit, so a
  * manifest refused after an accepted one must not stop the unit
@@ -174,10 +192,10 @@
  *
  * Nothing here logs a token, a hash or a body.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
-import { and, desc, eq, inArray, ne, or, sql, type SQL } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, ne, or, sql, type SQL } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import {
@@ -185,6 +203,7 @@ import {
   captureQcSets,
   captureScanners,
   descriptions,
+  pipelinePublications,
   pipelineRunChunks,
   pipelineRuns,
   pipelineRunVolumes,
@@ -192,8 +211,10 @@ import {
 } from "../../db/schema";
 import type { Tenant } from "../../context";
 import { getTenantFromRequest } from "../tenant";
+import { readPublishedPages } from "../pages/published-pages.server";
 import { rawBatchItem, readCappedBody } from "../pipeline/callback.server";
 import { runHoldsVolumesSql } from "../pipeline/run-state.server";
+import { nearestScopeSql } from "../pipeline/settings-sql";
 import { readTenantFederation } from "../pipeline/tenant-destination.server";
 import type { CaptureDeliveryRoute, CaptureDeliveryState, CaptureQcSetState } from "../validation/enums";
 import {
@@ -211,6 +232,7 @@ import {
   rejectedRecordCount,
   reorderNotes,
   transferRootProblem,
+  minorVersionOf,
   type CaptureManifest,
   type CaptureProblem,
   type CaptureVolume,
@@ -218,7 +240,10 @@ import {
   type ExistingVolume,
   type PlannedVolume,
 } from "./manifest";
+import { composeCloseReplacedReview } from "./qc-task-close";
 import { buildCarryForwardStatements } from "./carry.server";
+import { publishedOpeningProblems, replacedVolume } from "./published-openings";
+import { openingAskedSql, priorsUsedSql, ranSinceOpenSql, requestsMetSql } from "./reopen.server";
 import { readLatestReviewRuns } from "./review-run.server";
 import { MastersListError, mastersListTarget, scanMasters } from "./masters.server";
 import {
@@ -892,7 +917,7 @@ async function readExisting(
       kind: pipelineVolumes.kind,
       state: pipelineVolumes.state,
       held: sql<number>`EXISTS (SELECT 1 FROM pipeline_runs r WHERE r.id = pipeline_volumes.held_by_run_id AND r.tenant_id = ${tenantId} AND (${runHoldsVolumesSql(now)}))`,
-      ran: sql<number>`EXISTS (SELECT 1 FROM pipeline_run_volumes rv WHERE rv.pipeline_volume_id = pipeline_volumes.id AND rv.tenant_id = ${tenantId})`,
+      ran: sql<number>`${ranSinceOpenSql(tenantId, sql.raw("pipeline_volumes.id"))}`,
     })
     .from(pipelineVolumes)
     .where(
@@ -907,11 +932,12 @@ async function readExisting(
 
 /**
  * The volume, still received, a volume run, held by no open run and
- * named by no run: the state a registration is planned against, and the
- * one capture QC decisions may be recorded in (`qc.server.ts`).
+ * named by no run since it was last opened to capture
+ * (`reopen.server.ts`): the state a registration is planned against, and
+ * the one capture QC decisions may be recorded in (`qc.server.ts`).
  */
 export function volumeStillOpen(tenantId: string, volumeId: string, now: number): SQL {
-  return sql`EXISTS (SELECT 1 FROM pipeline_volumes v WHERE v.tenant_id = ${tenantId} AND v.id = ${volumeId} AND v.state = 'received' AND v.kind = 'volume_run' AND (v.held_by_run_id IS NULL OR NOT EXISTS (SELECT 1 FROM pipeline_runs r WHERE r.tenant_id = ${tenantId} AND r.id = v.held_by_run_id AND (${runHoldsVolumesSql(now)}))) AND NOT EXISTS (SELECT 1 FROM pipeline_run_volumes rv WHERE rv.tenant_id = ${tenantId} AND rv.pipeline_volume_id = v.id))`;
+  return sql`EXISTS (SELECT 1 FROM pipeline_volumes v WHERE v.tenant_id = ${tenantId} AND v.id = ${volumeId} AND v.state = 'received' AND v.kind = 'volume_run' AND (v.held_by_run_id IS NULL OR NOT EXISTS (SELECT 1 FROM pipeline_runs r WHERE r.tenant_id = ${tenantId} AND r.id = v.held_by_run_id AND (${runHoldsVolumesSql(now)}))) AND NOT ${ranSinceOpenSql(tenantId, sql`v.id`)})`;
 }
 
 interface MastersColumns {
@@ -958,6 +984,8 @@ export function buildRegistrationStatements(
     pagesPerStatement?: number;
     /** Images per insert; `IMAGES_PER_STATEMENT` unless given. */
     imagesPerStatement?: number;
+    /** The minor version of the contract the manifest was written under (`minorVersionOf`); null when unreadable. */
+    contractMinor?: number | null;
   },
 ): BatchItem<"sqlite">[] {
   const { tenantId: t, volume: v, now } = w;
@@ -979,7 +1007,7 @@ export function buildRegistrationStatements(
           expected_count, recipe_scope_description_id, restricted, created_at, updated_at)
         SELECT ${volumeId}, ${t}, ${descriptionId}, ${code}, 'volume_run', 'received',
           'b2', ${w.masters.endpoint}, ${w.masters.bucket}, ${v.mastersPrefix as string}, NULL, NULL,
-          ${count}, ${descriptionId}, 0, ${now}, ${now}
+          ${count}, ${nearestScopeSql(t, sql`${descriptionId}`)}, 0, ${now}, ${now}
         WHERE EXISTS (SELECT 1 FROM descriptions d WHERE d.tenant_id = ${t} AND d.id = ${descriptionId} AND d.reference_code = ${code})
           AND NOT EXISTS (SELECT 1 FROM pipeline_volumes pv WHERE pv.tenant_id = ${t} AND (pv.description_id = ${descriptionId} OR pv.reference_code = ${code}))`,
       ),
@@ -1078,17 +1106,20 @@ export function buildRegistrationStatements(
         ),
       ),
   );
+  // The unfinished capture QC review of the delivery just superseded is
+  // withdrawn with it; the new delivery's review is filed after commit.
+  if (v.action !== "register") out.push(...composeCloseReplacedReview(db, { tenantId: t, deliveryId: w.manifestId, now }));
 
   out.push(
     rawBatchItem(
       db,
       sql`INSERT INTO capture_deliveries (tenant_id, id, route, scanner_id, reference_code, pipeline_volume_id, body_sha256,
           state, problems, answer_status, answer_body, records, openings, rejected_records, received_at, superseded_by,
-          superseded_at, seq, write_id, calibration_status, calibration_skipped_reason)
+          superseded_at, seq, write_id, calibration_status, calibration_skipped_reason, contract_minor)
         SELECT ${t}, ${w.manifestId}, ${w.route}, ${w.scannerId}, ${code}, ${volumeId}, ${w.digest},
           'registered', ${w.notes}, 200, ${w.answerBody}, ${w.records}, ${w.openings}, ${w.rejectedRecords}, ${now},
           NULL, NULL, ${nextSeq(t)}, ${writeId}, ${w.calibrationStatus?.status ?? null},
-          ${w.calibrationStatus?.skippedReason ?? null}
+          ${w.calibrationStatus?.skippedReason ?? null}, ${w.contractMinor ?? null}
         WHERE EXISTS (SELECT 1 FROM pipeline_volumes v WHERE v.tenant_id = ${t} AND v.id = ${volumeId})
           AND ${landed}`,
     ),
@@ -1160,6 +1191,9 @@ export function buildRegistrationStatements(
         decisionsId: w.newId(),
         now,
       }),
+      // The new captures asked for before publication that this delivery brings.
+      rawBatchItem(db, requestsMetSql({ tenantId: t, volumeId, deliveryId: w.manifestId, writeId, now })),
+      rawBatchItem(db, priorsUsedSql({ tenantId: t, volumeId, deliveryId: w.manifestId, writeId })),
     );
   }
   return out;
@@ -1272,12 +1306,16 @@ export async function handleManifestDelivery(deps: CaptureLinkDeps, request: Req
     existing,
     newId: deps.newId,
   });
+  // A published volume keeps every opening it was published with, in order.
+  const replaced = replacedVolume(planned, existing);
+  const kept = replaced === null ? [] : publishedOpeningProblems(v, await readPublishedPages(deps.db, tenant.id, replaced));
   if (planned.action === "skip") {
     const status = planned.reason === "not_received" || planned.reason === "held_by_run" ? 409 : 422;
     const problems =
-      status === 409 ? [runStarted(v.externalId, (planned.detail ?? []).join("; ") || "held by a run")] : planned.issues ?? [];
+      status === 409 ? [runStarted(v.externalId, (planned.detail ?? []).join("; ") || "held by a run")] : [...(planned.issues ?? []), ...kept];
     return refuse(ctx, status, problems);
   }
+  if (kept.length > 0) return refuse(ctx, 422, kept);
 
   // 6. The masters bucket.
   const federation = await readTenantFederation(deps.db, tenant);
@@ -1328,6 +1366,7 @@ export async function handleManifestDelivery(deps: CaptureLinkDeps, request: Req
   const minted = new Set<string>();
   const statements = buildRegistrationStatements(deps.db, {
     tenantId: tenant.id,
+    contractMinor: minorVersionOf(manifest.version),
     route: "link",
     scannerId,
     manifestId: id,
@@ -1488,6 +1527,8 @@ export interface StatusEntry {
   /** Present once any opening of the holding delivery is decided. */
   decisionsId?: string;
   decidedAt?: string;
+  /** The manifest the volume's current publication came from; absent when there is none. */
+  publishedManifestId?: string;
 }
 
 /** The light columns status reads of a delivery's decision set. */
@@ -1496,13 +1537,15 @@ interface StatusQcSet {
   decidedAt: number;
   state: CaptureQcSetState;
   stateEnteredAt: number;
+  openingAsked: number;
 }
 
 /**
  * The latest run that named each of `volumeIds`, volumes of the tenant,
  * with the volume's row in it and its dispatch chunk: what
  * `captureLinkState` reads as `run`. A volume no run has named is absent
- * from the map. Read in chunks under D1's 100 bound parameters.
+ * from the map, and so is a volume reopened for a retake that no run has
+ * named since. Read in chunks under D1's 100 bound parameters.
  */
 export async function readLatestRuns(
   db: DrizzleD1Database<any>,
@@ -1540,7 +1583,14 @@ export async function readLatestRuns(
           eq(pipelineRunChunks.tenantId, tenantId),
         ),
       )
-      .where(and(eq(pipelineRunVolumes.tenantId, tenantId), inArray(pipelineRunVolumes.pipelineVolumeId, part)))
+      .where(
+        and(
+          eq(pipelineRunVolumes.tenantId, tenantId),
+          inArray(pipelineRunVolumes.pipelineVolumeId, part),
+          sql`${pipelineRunVolumes.createdAt} > COALESCE((SELECT ov.reopened_at FROM pipeline_volumes ov
+            WHERE ov.tenant_id = ${tenantId} AND ov.id = ${pipelineRunVolumes.pipelineVolumeId}), -1)`,
+        ),
+      )
       .orderBy(desc(pipelineRunVolumes.createdAt), desc(pipelineRuns.createdAt))
       .all();
     for (const r of rows) {
@@ -1632,6 +1682,25 @@ export async function handleVolumeStatus(deps: CaptureLinkDeps, request: Request
     now,
   );
 
+  // The delivery each volume's current publication was made from.
+  const publishedFrom = new Map<string, string>();
+  for (const part of chunks([...volumes.values()].map((v) => v.id), READ_CHUNK)) {
+    const rows = await deps.db
+      .select({ volumeId: pipelinePublications.pipelineVolumeId, deliveryId: pipelinePublications.deliveryId })
+      .from(pipelinePublications)
+      .where(
+        and(
+          // Written out, and with no index for the tenant, so that the partial index of the current
+          // publications, by volume, is the one used whether or not statistics were ever collected.
+          sql`+${pipelinePublications.tenantId} = ${tenantId}`,
+          inArray(pipelinePublications.pipelineVolumeId, part),
+          sql`${pipelinePublications.status} = 'published' AND ${pipelinePublications.supersededAt} IS NULL`,
+        ),
+      )
+      .all();
+    for (const r of rows) if (r.deliveryId !== null) publishedFrom.set(r.volumeId, r.deliveryId);
+  }
+
   // The decision sets of the deliveries that hold a volume: only
   // the holder's set counts, since decisions belong to the delivery they
   // were made on.
@@ -1647,6 +1716,7 @@ export async function handleVolumeStatus(deps: CaptureLinkDeps, request: Request
         decidedAt: captureQcSets.decidedAt,
         state: captureQcSets.state,
         stateEnteredAt: captureQcSets.stateEnteredAt,
+        openingAsked: openingAskedSql(),
       })
       .from(captureQcSets)
       .where(and(eq(captureQcSets.tenantId, tenantId), inArray(captureQcSets.deliveryId, part)))
@@ -1699,7 +1769,11 @@ export async function handleVolumeStatus(deps: CaptureLinkDeps, request: Request
         heldByRunId: v.heldByRunId,
       };
       const set = d && d.state === "registered" ? qcSets.get(d.id) ?? null : null;
-      const captureQc: StatusCaptureQc | null = set && { state: set.state, enteredAt: set.stateEnteredAt };
+      const captureQc: StatusCaptureQc | null = set && {
+        state: set.state,
+        enteredAt: set.stateEnteredAt,
+        openingAsked: Number(set.openingAsked) === 1,
+      };
       const review = d && d.state === "registered" ? reviews.get(d.id) ?? null : null;
       const linked = captureLinkState({ delivery, volume, run: v ? runs.get(v.id) ?? null : null, captureQc, review });
       const entry: StatusEntry = {
@@ -1714,6 +1788,8 @@ export async function handleVolumeStatus(deps: CaptureLinkDeps, request: Request
         entry.decisionsId = set.decisionsId;
         entry.decidedAt = iso(set.decidedAt) as string;
       }
+      const publishedManifestId = v && publishedFrom.get(v.id);
+      if (publishedManifestId) entry.publishedManifestId = publishedManifestId;
       return entry;
     });
 
@@ -1728,4 +1804,4 @@ export async function handleVolumeStatus(deps: CaptureLinkDeps, request: Request
   return new Response(body, { status: 200, headers: JSON_HEADERS });
 }
 
-// @version v0.9.0
+// @version v0.12.0

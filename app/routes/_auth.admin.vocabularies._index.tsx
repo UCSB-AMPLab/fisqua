@@ -13,9 +13,11 @@
  * description (children-table FK chain). Migration 0067 narrowed that scope one level:
  * the filter is now `authorityScope(...)`, the federation plus the
  * ownership arm (shared records, or this tenant's own), spelt out at
- * each query site. Nothing changes while every record is shared.
+ * each query site. Nothing changes while every record is shared. The
+ * role counts include the roles of links from entries in the project
+ * description editor, which carry the tenant.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
 import { Link } from "react-router";
@@ -44,9 +46,6 @@ export async function loader({ context }: Route.LoaderArgs) {
   const {
     vocabularyTerms,
     entities,
-    descriptionEntities,
-    descriptionPlaces,
-    descriptions,
     places,
   } = await import("~/db/schema");
 
@@ -87,12 +86,11 @@ export async function loader({ context }: Route.LoaderArgs) {
   // Entity roles: count distinct values in use within this tenant.
   // description_entities has no tenant_id of its own, so each link is
   // read through its description, which does.
-  const entityRoleCount = await db
-    .select({ count: sql<number>`count(distinct ${descriptionEntities.role})` })
-    .from(descriptionEntities)
-    .innerJoin(descriptions, eq(descriptions.id, descriptionEntities.descriptionId))
-    .where(eq(descriptions.tenantId, tenant.id))
-    .all();
+  // An entry link's role counts too (`entry_entities` carries the tenant).
+  const entityRoleCount = await db.all<{ count: number }>(
+    sql`SELECT count(*) AS count FROM (SELECT de.role FROM description_entities de JOIN descriptions d ON d.id = de.description_id WHERE d.tenant_id = ${tenant.id}
+        UNION SELECT role FROM entry_entities WHERE tenant_id = ${tenant.id})`,
+  );
 
   // Place types: count distinct values in use within this tenant
   const placeTypeCount = await db
@@ -103,12 +101,10 @@ export async function loader({ context }: Route.LoaderArgs) {
 
   // Place roles: count distinct values in use within this tenant, read
   // through each link's description as above.
-  const placeRoleCount = await db
-    .select({ count: sql<number>`count(distinct ${descriptionPlaces.role})` })
-    .from(descriptionPlaces)
-    .innerJoin(descriptions, eq(descriptions.id, descriptionPlaces.descriptionId))
-    .where(eq(descriptions.tenantId, tenant.id))
-    .all();
+  const placeRoleCount = await db.all<{ count: number }>(
+    sql`SELECT count(*) AS count FROM (SELECT dp.role FROM description_places dp JOIN descriptions d ON d.id = dp.description_id WHERE d.tenant_id = ${tenant.id}
+        UNION SELECT role FROM entry_places WHERE tenant_id = ${tenant.id})`,
+  );
 
   return {
     functions: { total: functionTotal, proposed: functionProposed },
@@ -216,4 +212,4 @@ export default function AdminVocabulariesIndex({
   );
 }
 
-// @version v0.9.0
+// @version v0.12.0

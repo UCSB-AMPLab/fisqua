@@ -28,7 +28,7 @@
  *
  * Every value here is a test value.
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll } from "vitest";
 import { env } from "cloudflare:test";
@@ -105,7 +105,13 @@ describe("migration 0142 under D1", () => {
   });
 
   it("leaves the indexes as the test mirror creates them", async () => {
-    expect(await indexes()).toEqual(mirror);
+    // 0163 replaced the first three after this file, and added the last.
+    const later = [
+      "pipeline_publications_published", "pipeline_publications_canonical_key", "pipeline_publications_canonical_published",
+      "pipeline_run_volumes_tile_root_idx",
+    ];
+    const kept = (list: typeof mirror) => list.filter((i) => !later.includes(i.name));
+    expect(kept(await indexes())).toEqual(kept(mirror));
   });
 
   it("keeps every row written before it", async () => {
@@ -173,4 +179,4 @@ describe("migration 0142 under D1", () => {
   });
 });
 
-// @version v0.11.0
+// @version v0.12.0

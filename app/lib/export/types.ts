@@ -22,7 +22,10 @@
  * `app/lib/export/ead/profiles/registry.ts` resolves a tenant's
  * `descriptiveStandard` to the right profile.
  *
- * @version v0.10.0
+ * `ExportPlace` carries `uncertainty_m` and `location_text` (migration
+ * 0153).
+ *
+ * @version v0.12.0
  */
 
 import type { Standard, DescriptionLevel } from "../standards/types";
@@ -62,8 +65,10 @@ export interface ExportDescription {
   local_identifier: string;
   title: string;
   description_level: string;
-  date_expression: string | null;
+  date_expression: string;
   date_start: string | null;
+  /** How certain the dates are, as stored; null when empty. */
+  date_certainty: string | null;
   parent_id: string | null;
   parent_reference_code: string | null;
   has_children: boolean;
@@ -74,21 +79,23 @@ export interface ExportDescription {
   mets_url: string | null;
   /** Reference codes this description was published under before; omitted when none. */
   former_reference_codes?: string[];
-  scope_content: string | null;
-  ocr_text: string | null;
-  extent: string | null;
-  arrangement: string | null;
-  access_conditions: string | null;
-  reproduction_conditions: string | null;
-  language: string | null;
-  location_of_originals: string | null;
-  location_of_copies: string | null;
+  scope_content: string;
+  ocr_text: string;
+  extent: string;
+  arrangement: string;
+  access_conditions: string;
+  reproduction_conditions: string;
+  language: string;
+  location_of_originals: string;
+  location_of_copies: string;
   related_materials: string | null;
-  finding_aids: string | null;
-  notes: string | null;
+  finding_aids: string;
+  notes: string;
   /** Processing information (ISAD(G) 3.7.1); omitted when empty, never null. */
   archivist_note?: string;
   publication_title: string | null;
+  /** Publication note (ISAD(G) 3.5.4), as stored; null when empty. */
+  publication_note: string | null;
   imprint: string | null;
   edition_statement: string | null;
   series_statement: string | null;
@@ -106,19 +113,19 @@ export interface ExportEntity {
   entity_code: string | null;
   display_name: string;
   sort_name: string;
-  given_name: string | null;
+  given_name: string;
   particle: string | null;
-  surname: string | null;
+  surname: string;
   entity_type: string;
-  honorific: string | null;
-  primary_function: string | null;
+  honorific: string;
+  primary_function: string;
   name_variants: string[];
-  dates_of_existence: string | null;
+  dates_of_existence: string;
   date_earliest: string | null;
   date_latest: string | null;
   date_start: string | null;
   date_end: string | null;
-  history: string | null;
+  history: string;
   legal_status: string | null;
   /** Omitted when the entity has none. */
   functions?: Array<Record<string, unknown>>;
@@ -158,6 +165,10 @@ export interface ExportPlace {
   latitude: number | null;
   longitude: number | null;
   coordinate_precision: string | null;
+  /** The radius of uncertainty around the coordinates, in metres; null when none is recorded. */
+  uncertainty_m: number | null;
+  /** Where the place is, in words, when its coordinates are not known; null otherwise. */
+  location_text: string | null;
   tgn_id: string | null;
   hgis_id: string | null;
   whg_id: string | null;
@@ -279,4 +290,4 @@ export type EadRepository = {
   attribution: Bilingual;
 };
 
-// @version v0.10.0
+// @version v0.12.0

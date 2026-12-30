@@ -9,7 +9,7 @@
  * created_at constant, unresolvable pks reported not guessed, and the
  * place merges counted but never built.
  *
- * @version v0.8.0
+ * @version v0.12.0
  */
 import { describe, it, expect } from "vitest";
 import {
@@ -20,7 +20,7 @@ import {
   type DumpDataset,
   type DumpEntity,
 } from "../../scripts/backfill/dump";
-import { PHASE_13_CREATED_AT_MS, uuidv5 } from "../../scripts/backfill/ids";
+import { IMPORT_CREATED_AT_MS, uuidv5 } from "../../scripts/backfill/ids";
 import type { ProductionEntityFields } from "../../scripts/backfill/fingerprint";
 import type { PipelineEntity } from "../../scripts/backfill/types";
 
@@ -107,7 +107,7 @@ describe("backfill/dump redirect merges", () => {
       targetName: "Simón Bolívar",
       reasoning: null,
     });
-    expect(row.created_at).toBe(PHASE_13_CREATED_AT_MS);
+    expect(row.created_at).toBe(IMPORT_CREATED_AT_MS);
     expect(row.id).toBe(uuidv5("django-merge:875249:879476"));
   });
 
@@ -124,4 +124,4 @@ describe("backfill/dump redirect merges", () => {
   });
 });
 
-// Version: v0.8.0
+// Version: v0.12.0

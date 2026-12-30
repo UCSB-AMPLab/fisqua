@@ -21,7 +21,7 @@
  * rows that no description write path edits, so a posted `ocrText` is
  * stripped like any other unknown key.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 
 import { z } from "zod/v4";
@@ -95,7 +95,7 @@ export const descriptionSchema = z.object({
   placeDisplay: z.string().max(500).optional(),
   iiifManifestUrl: z.string().url().optional(),
   hasDigital: z.boolean().default(false),
-  isPublished: z.boolean().default(true),
+  isPublished: z.boolean().default(false),
   createdBy: z.string().uuid().nullable().optional(),
   updatedBy: z.string().uuid().nullable().optional(),
   createdAt: z.number().int(),

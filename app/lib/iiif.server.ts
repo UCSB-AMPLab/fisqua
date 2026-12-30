@@ -18,8 +18,9 @@
  * route reads from D1, so a tenant's own manifests can be fetched
  * without a deploy. `parseManifest` and the URL
  * validation helpers around it pin the shape we expect from
- * Zasqua-style manifests — a Spanish-locale label, a homepage that
- * carries the reference code in the URL, and canvases whose first
+ * Zasqua-style manifests — a Spanish-locale label, a reference code
+ * (in a zasqua.org homepage or, failing that, in the `Reference`
+ * metadata field), and canvases whose first
  * `body` exposes an image service URL — and reject anything that
  * does not match before the import can write to D1. The HTTPS check
  * and the allowlist together close the SSRF surface that an
@@ -34,6 +35,11 @@
  * fetched: `parseManifestDocument` takes the JSON already in hand, and
  * `parseManifestPages` reads only its canvases. A malformed document
  * throws a token there too, never a `TypeError`.
+ *
+ * A fragment on a manifest's address names a place in it, not another
+ * manifest: `withoutFragment` drops it, for an address that is stored or
+ * that a volume is anchored by. Who else names an address is asked in
+ * `manifest-address.ts`.
  *
  * The filing of cataloguing queries reads two more things, to check a
  * crop of a page image before it is stored. `presentationVersion` tells
@@ -53,7 +59,7 @@
  * return plain values, not tokens: their caller is the command line,
  * which words its own refusals.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 
 import type { TileGrid } from "./iiif-region";
@@ -71,6 +77,9 @@ export interface ParsedManifest {
     label: string;
   }>;
 }
+
+/** The address without its fragment (module header). */
+export const withoutFragment = (url: string): string => url.split("#", 1)[0];
 
 const DEFAULT_MANIFEST_HOSTS = ["manifests.zasqua.org"];
 
@@ -167,16 +176,41 @@ function isPlainObject(value: unknown): value is Record<string, any> {
 }
 
 /**
+ * The reference code in a homepage's address, when it is a page of
+ * zasqua.org or a subdomain of it. The code is read from the address as
+ * written, not through `URL`: Fisqua writes it there unescaped, and
+ * `URL` would escape a space in it and cut it at a `?` or a `#`.
+ */
+function zasquaReferenceCode(homepageUrl: unknown): string | undefined {
+  if (typeof homepageUrl !== "string") return undefined;
+  return homepageUrl.match(/^https?:\/\/(?:[\w-]+\.)*zasqua\.org\/([^/]+)\/?$/)?.[1];
+}
+
+/**
+ * The one value of the `Reference` field of a manifest's metadata
+ * (`manifestMetadata`). A manifest with the field more than once, or
+ * with several values in it, names no single record and gives none.
+ */
+function metadataReferenceCode(metadata: unknown): string | undefined {
+  if (!Array.isArray(metadata)) return undefined;
+  const fields = metadata.filter((m) => m?.label?.en?.[0] === "Reference");
+  const values = fields.length === 1 ? fields[0].value?.es : undefined;
+  const code = Array.isArray(values) && values.length === 1 ? values[0] : undefined;
+  return typeof code === "string" ? code.trim() || undefined : undefined;
+}
+
+/**
  * Parses a IIIF v3 manifest that is already in hand as JSON.
  *
  * Extracts:
  * - name from label language map (tries es, none, en in order)
- * - referenceCode from homepage[0].id URL
+ * - referenceCode from a `zasqua.org/<reference_code>` homepage, or
+ *   else from the metadata field Fisqua writes it in (`Reference`), since
+ *   a workspace with no public site has no homepage on its manifests
  * - pages from canvases, through `parseManifestPages`
  *
- * A document that is not an object, or whose homepage id is missing,
- * not a string or not a `zasqua.org/<reference_code>` URL, throws
- * `manifest_ref_code`.
+ * A document that is not an object, or that gives the code in neither
+ * place, throws `manifest_ref_code`.
  */
 export function parseManifestDocument(
   manifest: unknown,
@@ -191,17 +225,10 @@ export function parseManifestDocument(
   const name =
     label?.es?.[0] || label?.none?.[0] || label?.en?.[0] || "Untitled";
 
-  // Extract reference code from homepage URL
-  const homepageUrl = manifest.homepage?.[0]?.id;
-  if (typeof homepageUrl !== "string" || !homepageUrl) {
+  const referenceCode = zasquaReferenceCode(manifest.homepage?.[0]?.id) ?? metadataReferenceCode(manifest.metadata);
+  if (!referenceCode) {
     throw new ManifestError("manifest_ref_code");
   }
-
-  const refMatch = homepageUrl.match(/zasqua\.org\/([^/]+)\/?$/);
-  if (!refMatch) {
-    throw new ManifestError("manifest_ref_code");
-  }
-  const referenceCode = refMatch[1];
 
   const pages = parseManifestPages(manifest);
   return { name, referenceCode, manifestUrl, pageCount: pages.length, pages };
@@ -347,4 +374,4 @@ export function parseImageInfo(info: unknown): ImageInfo | null {
   return { id: typeof id === "string" ? id : "", version, level: levelOf(info.profile), width: info.width, height: info.height, tiles };
 }
 
-// @version v0.10.0
+// @version v0.12.0

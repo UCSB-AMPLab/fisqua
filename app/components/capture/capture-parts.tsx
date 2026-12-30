@@ -15,13 +15,14 @@
  * The badge keeps the one badge shape of the design system
  * (`BADGE_SHAPE`, uppercase, no dot) and its status colour pairs: stone
  * for received, superseded and the other states nothing is happening
- * to, indigo for work under way (preparing review images, processing),
- * saffron for partial progress (in capture QC), madder for what is sent
+ * to (waiting for the sample among them), indigo for work under way
+ * (preparing review images, processing), saffron for partial progress
+ * (in capture QC, pages to check, to process again), madder for what is sent
  * back or has gone wrong (retakes requested, refused, failed, review
  * images failed),
- * verdigris for approved, and sage for published.
+ * verdigris for approved and ready to publish, and sage for published.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
 import type { ReactNode } from "react";
@@ -37,6 +38,10 @@ const STATE_STYLES: Record<ScreenState, string> = {
   retakes_requested: "bg-madder-tint text-madder-deep",
   approved: "bg-verdigris-tint text-verdigris-deep",
   processing: "bg-indigo-tint text-indigo",
+  pages_to_check: "bg-saffron-tint text-saffron-deep",
+  process_again: "bg-saffron-tint text-saffron-deep",
+  waiting_sample: "bg-stone-100 text-stone-600",
+  ready: "bg-verdigris-tint text-verdigris-deep",
   published: "bg-sage-tint text-sage-deep",
   failed: "bg-madder-tint text-madder-deep",
   review_failed: "bg-madder-tint text-madder-deep",
@@ -135,4 +140,4 @@ export function DecisionBar({
   );
 }
 
-// @version v0.9.0
+// @version v0.12.0

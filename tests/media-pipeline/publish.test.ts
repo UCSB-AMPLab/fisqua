@@ -33,7 +33,7 @@
  * concurrent cases, the shared canonical key across tenants, and the
  * query budget for a 734-page volume.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -42,6 +42,8 @@ import * as schema from "../../app/db/schema";
 import { applyMigrations, cleanDatabase, seedTenants, seedFederations } from "../helpers/db";
 import {
   seedReadyVolume,
+  acceptedCheck,
+  seedDelivery,
   insertRow,
   sha256Hex,
   snapshotPipelineTables,
@@ -76,6 +78,8 @@ import {
 } from "../../app/lib/pipeline/publish.server";
 
 const E = env as any;
+/** The final batch's statements when the description changes: two publications, the volume, its page list, the description and its journal row. */
+const FINAL_BATCH = 6;
 const MIN = 60_000;
 
 function deps(over: Partial<PublishDeps> = {}): PublishDeps {
@@ -239,6 +243,25 @@ describe("publish: claim and record", () => {
     expect(await rows(mine.volumeId)).toEqual([]);
   });
 
+  it("publishes a volume without a capture delivery under the settings it was processed with", async () => {
+    const seed = await seedReadyVolume();
+    const old = (await env.DB.prepare(
+      "SELECT d.* FROM pipeline_recipe_declarations d JOIN pipeline_run_volumes r ON r.declaration_id = d.id WHERE r.id = ?",
+    ).bind(seed.runVolumeId).first<Record<string, any>>())!;
+    await insertRow("pipeline_recipe_declarations", { ...old, id: crypto.randomUUID(), version: old.version + 1 });
+    await claimPublication(deps(), await context(seed), Date.now());
+    expect((await rows(seed.volumeId)).map((r: any) => r.status)).toEqual(["claimed"]);
+  });
+
+  it("refuses a volume restricted between the read and the claim", async () => {
+    const code = async (p: Promise<unknown>) => p.then(() => null, (e) => (e instanceof PublishRefusal ? e.code : e));
+    const restricted = await seedReadyVolume();
+    const read = await context(restricted);
+    await env.DB.prepare("UPDATE pipeline_volumes SET restricted = 1 WHERE id = ?").bind(restricted.volumeId).run();
+    expect(await code(claimPublication(deps(), read, Date.now()))).toBe("restricted_material");
+    expect(await rows(restricted.volumeId)).toEqual([]);
+  });
+
   it("claim, record and fail statements stay within the parameter limit", async () => {
     const now = Date.now();
     const seed = await seedReadyVolume();
@@ -265,7 +288,7 @@ describe("publish: claim and record", () => {
       buildFailClaimStatement(db(), { id: ids.publicationId, tenantId: seed.tenantId, claimId: ids.claimId }, { class: "x" }, now),
     ];
     for (const s of statements) expect(params(s).length).toBeLessThanOrEqual(100);
-    expect(params(buildClaimStatements(db(), ctx, ids, now)[1]).length).toBeLessThanOrEqual(25);
+    expect(params(buildClaimStatements(db(), ctx, ids, now)[1]).length).toBeLessThanOrEqual(40);
   });
 });
 
@@ -486,6 +509,48 @@ describe("publish: the sequence", () => {
         `Page text ${k}`,
       ]),
     );
+  });
+
+  it("keeps the page list of the delivery it was processed from, without excluded openings", async () => {
+    const seed = await seedReadyVolume({ pages: 4 });
+    const [k1, k2, k3, k4] = seed.pageKeys;
+    const deliveryId = await seedDelivery(seed, [
+      { recordId: 21, pageKeys: [k1] },
+      { recordId: 22, pageKeys: ["x-out"] },
+      { recordId: 23, pageKeys: [k2, k3] },
+      { recordId: 24, pageKeys: [k4] },
+    ]);
+    await insertRow("capture_qc_sets", {
+      tenant_id: seed.tenantId, delivery_id: deliveryId, pipeline_volume_id: seed.volumeId, decisions_id: "d", decided_at: 1,
+      revision: 1, opening_count: 4, decided_count: 4, approved_count: 3, excluded_count: 1, state: "approved", state_entered_at: 1, write_id: "w",
+    });
+    await insertRow("capture_qc_decisions", {
+      tenant_id: seed.tenantId, delivery_id: deliveryId, captua_record_id: 22, decision: "excluded",
+      decided_by: seed.userId, decided_by_name: "Test", decided_at: 1,
+    });
+    await insertRow("capture_qc_decisions", {
+      tenant_id: seed.tenantId, delivery_id: deliveryId, captua_record_id: 23, decision: "approved",
+      decided_by: seed.userId, decided_by_name: "Test", decided_at: 1,
+    });
+    await insertRow("capture_qc_rotations", {
+      tenant_id: seed.tenantId, delivery_id: deliveryId, captua_record_id: 23, capture_id: "cap-23-a", role: "right", quarter_turns: 2,
+    });
+    await acceptedCheck(seed);
+    const out = await publish(seed, deps());
+    const list = await all("SELECT * FROM pipeline_published_pages WHERE publication_id = ? ORDER BY seq", out.publicationId);
+    expect(list.map((p) => [p.seq, p.page_key, p.captua_record_id, p.role, p.quarter_turns, p.rotate_deg])).toEqual([
+      [1, k1, 21, "single", 0, null],
+      [2, k2, 23, "left", 0, null],
+      [3, k3, 23, "right", 2, null],
+      [4, k4, 24, "single", 0, null],
+    ]);
+    expect(list[0]).toMatchObject({ tenant_id: seed.tenantId, pipeline_volume_id: seed.volumeId, image_sha256: await sha256Hex(`${k1} a`) });
+  });
+
+  it("keeps no page list for a volume registered without a delivery", async () => {
+    const seed = await seedReadyVolume();
+    await publish(seed, deps());
+    expect(await all("SELECT * FROM pipeline_published_pages")).toEqual([]);
   });
 
   it("publishes a volume without OCR and reads no OCR object", async () => {
@@ -737,12 +802,9 @@ describe("publish: the sequence", () => {
   it("leaves the row copying when the final batch fails after the put", async () => {
     const seed = await seedReadyVolume();
     let failed = false;
-    let fours = 0;
     const d1 = wrapD1(env.DB, {
       batch(n) {
-        // The first batch of four is the OCR page batch; the second is
-        // the final batch.
-        if (!failed && n === 4 && ++fours === 2) {
+        if (!failed && n === FINAL_BATCH) {
           failed = true;
           throw new Error("D1 unavailable");
         }
@@ -760,13 +822,12 @@ describe("publish: the sequence", () => {
 
   it("rolls the final batch back when the claim was lost", async () => {
     const seed = await seedReadyVolume();
+    await seedDelivery(seed);
+    await acceptedCheck(seed);
     let failed = false;
-    let fours = 0;
     const d1 = wrapD1(env.DB, {
       batch(n) {
-        // The first batch of four is the OCR page batch; the second is
-        // the final batch.
-        if (!failed && n === 4 && ++fours === 2) {
+        if (!failed && n === FINAL_BATCH) {
           failed = true;
           throw new Error("D1 unavailable");
         }
@@ -784,8 +845,10 @@ describe("publish: the sequence", () => {
       d: await one("SELECT * FROM descriptions WHERE id = ?", seed.descriptionId),
       j: await journal(seed.descriptionId),
       p: await rows(seed.volumeId),
+      l: await all("SELECT * FROM pipeline_published_pages"),
     });
     const before = await snap();
+    expect(before.l).toEqual([]);
     await expect(db().batch(buildFinalStatements(db(), input!, Date.now()) as any)).rejects.toThrow();
     expect(await snap()).toEqual(before);
   });
@@ -793,12 +856,9 @@ describe("publish: the sequence", () => {
   it("rolls the final batch back when the volume was flagged restricted", async () => {
     const seed = await seedReadyVolume();
     let failed = false;
-    let fours = 0;
     const d1 = wrapD1(env.DB, {
       batch(n) {
-        // The first batch of four is the OCR page batch; the second is
-        // the final batch.
-        if (!failed && n === 4 && ++fours === 2) {
+        if (!failed && n === FINAL_BATCH) {
           failed = true;
           throw new Error("D1 unavailable");
         }
@@ -882,7 +942,7 @@ describe("publish: the sequence", () => {
     const sizes: number[] = [];
     const d1 = wrapD1(env.DB, { batch: (n) => sizes.push(n) });
     await publish(seed, deps({ db: drizzle(d1, { schema }) }));
-    expect(sizes[sizes.length - 1]).toBe(2);
+    expect(sizes[sizes.length - 1]).toBe(FINAL_BATCH - 2);
     await expectOnlyVersionMoved(seed.descriptionId, descBefore);
     expect(await journal(seed.descriptionId)).toEqual([]);
     expect((await one("SELECT state FROM pipeline_volumes WHERE id = ?", seed.volumeId)).state).toBe("published");
@@ -977,17 +1037,19 @@ describe("publish: the sequence", () => {
       }),
     );
     expect(out.ocrPagesWritten).toBe(734);
-    // A batch counts as one query, as D1 counts it.
-    expect(counter.n).toBeLessThanOrEqual(14);
-    expect(sizes[sizes.length - 1]).toBe(4);
+    // A batch counts as one query, as D1 counts it. The page list of an
+    // earlier publication is read twice: before the put and for the final
+    // batch, which also reads once whether the volume was reopened.
+    expect(counter.n).toBeLessThanOrEqual(17);
+    expect(sizes[sizes.length - 1]).toBe(FINAL_BATCH);
     const [row] = await rows(seed.volumeId);
     const input = await finalInputFromRow(db(), {
       ...(await db().query.pipelinePublications.findFirst({ where: (p, { eq }) => eq(p.id, row.id) }))!,
     });
     const statements = buildFinalStatements(db(), { ...input!, descriptionBefore: { iiifManifestUrl: null, hasDigital: false } }, Date.now());
-    expect(statements).toHaveLength(4);
+    expect(statements).toHaveLength(FINAL_BATCH);
     for (const s of statements) expect(params(s).length).toBeLessThanOrEqual(100);
   });
 });
 
-// @version v0.9.0
+// @version v0.12.0

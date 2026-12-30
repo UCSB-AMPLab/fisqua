@@ -17,8 +17,14 @@
  * that check what a `staff` or `steward` grant may do use it in place of
  * a hand-built flag set.
  *
- * @version v0.9.0
+ * `storeAccess` writes what a user or a task actor built by hand says
+ * they hold: their standing, their role flags, the projects they lead
+ * and a steward's place in the federation. A write asks for these again
+ * in its batch, so a person who exists only as an object is refused.
+ *
+ * @version v0.12.0
  */
+import { env } from "cloudflare:test";
 import {
   DEFAULT_TEST_FEDERATION_ID,
   DEFAULT_TEST_TENANT_ID,
@@ -29,6 +35,7 @@ import { makeUserContext } from "./context";
 import { federationMemberships, users } from "../../app/db/schema";
 import { applyGrantEffectiveRole, type FederationRole } from "../../app/lib/federation.server";
 import type { User } from "../../app/context";
+import type { TaskActor } from "../../app/lib/tasks/contract";
 
 /**
  * Creates a test user in the database and returns the user record.
@@ -94,4 +101,25 @@ export async function createGrantUser(
   );
 }
 
-// @version v0.9.0
+/** Stores what `person` says they hold, and returns them (module header). */
+export async function storeAccess<P extends User | TaskActor>(person: P): Promise<P> {
+  const { DB } = env;
+  const isUser = "id" in person;
+  const id = isUser ? person.id : person.userId;
+  const flags = isUser
+    ? { is_admin: person.isAdmin, is_super_admin: person.isSuperAdmin, is_collab_admin: person.isCollabAdmin, is_user_manager: person.isUserManager, is_records_admin: person.isRecordsAdmin, is_authorities_admin: person.isAuthoritiesAdmin, is_imports_admin: person.isImportsAdmin, is_digitization_admin: person.isDigitizationAdmin }
+    : { is_admin: person.isWorkspaceAdmin, is_collab_admin: person.areaAdmin.has("cataloguing"), is_records_admin: person.areaAdmin.has("records"), is_authorities_admin: person.areaAdmin.has("authorities"), is_digitization_admin: person.areaAdmin.has("capture") };
+  await DB.prepare(`UPDATE users SET ${Object.keys(flags).map((f) => `${f} = ?`).join(", ")} WHERE id = ?`).bind(...Object.values(flags).map(Number), id).run();
+  await DB.prepare("INSERT INTO workspace_standings (tenant_id, user_id, standing, set_at) VALUES (?, ?, ?, 1) ON CONFLICT (tenant_id, user_id) DO UPDATE SET standing = excluded.standing")
+    .bind(person.tenantId, id, person.standing).run();
+  if (isUser) return person;
+  for (const projectId of person.leadOf) {
+    await DB.prepare("INSERT INTO project_members (id, project_id, user_id, role, created_at) VALUES (?, ?, ?, 'lead', 1) ON CONFLICT (project_id, user_id) DO UPDATE SET role = 'lead'").bind(crypto.randomUUID(), projectId, id).run();
+  }
+  if (person.isSteward) {
+    await DB.prepare("INSERT INTO federation_memberships (id, user_id, federation_id, role, created_at) SELECT ?, ?, federation_id, 'steward', 1 FROM tenants WHERE id = ? ON CONFLICT DO NOTHING").bind(crypto.randomUUID(), id, person.tenantId).run();
+  }
+  return person;
+}
+
+// @version v0.12.0

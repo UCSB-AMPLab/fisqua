@@ -8,18 +8,19 @@
  * a description with none is at `none`.
  *
  * `cataloguingStageOf` is the pure rule. Segmentation runs on the volume:
- * `unstarted`; `segmenting` while it is in progress or sent back;
- * `segmented` once it is segmented or reviewed. Once the segmentation is
+ * `unstarted`; `segmenting` while it is in progress (a send-back
+ * returns it there); `segmented` once it is segmented (its task waits
+ * for review). Once the segmentation is
  * approved, the stage follows the volume's item entries, the entries
  * that are described and promoted: `segmentation_approved` while every
- * one is still unassigned, `describing` once any is assigned, in
- * progress or further on, `described` once all are described,
+ * one is still not started and given to nobody, `describing` once any
+ * has a description task or is in progress or further on, `described` once all are described,
  * `reviewed` once all are approved or promoted, and `promoted` once all
- * are promoted. "Described" counts an entry that is described, reviewed,
- * approved or promoted. Entries of other types (blank pages, front and
+ * are promoted. "Described" counts an entry that is described, approved
+ * or promoted. Entries of other types (blank pages, front and
  * back matter, test images) are never described, so they are not
- * counted. The volume and entry statuses this reads may be narrowed later;
- * the test pins this mapping so that any such change to it is deliberate.
+ * counted. The test pins this mapping so that any change to it is
+ * deliberate.
  *
  * `readCataloguingStages` reads, per chunk of ids: the tenant's
  * descriptions among them, the volumes anchored to those, the projects
@@ -27,12 +28,13 @@
  * per volume. Four statements per chunk, one after another; nothing is
  * written.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { descriptions, entries, projectVolumes, volumes } from "../db/schema";
 import type { VolumeStatus } from "./validation/enums";
 import { chunked, type StageRead } from "./volume-stage";
+import { DESCRIPTION_KIND } from "./tasks/types";
 
 export type CataloguingStage =
   | "none"
@@ -61,10 +63,8 @@ export function cataloguingStageOf(status: VolumeStatus, counts: CataloguingStag
     case "unstarted":
       return "unstarted";
     case "in_progress":
-    case "sent_back":
       return "segmenting";
     case "segmented":
-    case "reviewed":
       return "segmented";
     case "approved": {
       const { total, started, described, approved, promoted } = counts;
@@ -109,8 +109,12 @@ export const readCataloguingStages: StageRead<CataloguingStageRead> = async (db,
         .select({
           volumeId: entries.volumeId,
           total: sql<number>`count(*)`,
-          started: sql<number>`sum(CASE WHEN coalesce(${entries.descriptionStatus}, 'unassigned') != 'unassigned' THEN 1 ELSE 0 END)`,
-          described: sql<number>`sum(CASE WHEN ${entries.descriptionStatus} IN ('described', 'reviewed', 'approved', 'promoted') THEN 1 ELSE 0 END)`,
+          // Started: past not started, or given to someone (a description
+          // task on the entry that was not withdrawn). The entry's columns
+          // are named with their table: inside the subquery a bare `id`
+          // would be the task's.
+          started: sql<number>`sum(CASE WHEN coalesce(${entries.descriptionStatus}, 'unassigned') != 'unassigned' OR EXISTS (SELECT 1 FROM tasks t WHERE t.tenant_id = entries.tenant_id AND t.kind = ${DESCRIPTION_KIND} AND t.subject_type = 'entry' AND t.subject_id = entries.id AND t.state != 'withdrawn') THEN 1 ELSE 0 END)`,
+          described: sql<number>`sum(CASE WHEN ${entries.descriptionStatus} IN ('described', 'approved', 'promoted') THEN 1 ELSE 0 END)`,
           approved: sql<number>`sum(CASE WHEN ${entries.descriptionStatus} IN ('approved', 'promoted') THEN 1 ELSE 0 END)`,
           promoted: sql<number>`sum(CASE WHEN ${entries.descriptionStatus} = 'promoted' THEN 1 ELSE 0 END)`,
         })
@@ -143,4 +147,4 @@ export const readCataloguingStages: StageRead<CataloguingStageRead> = async (db,
   return out;
 };
 
-// @version v0.10.0
+// @version v0.12.0

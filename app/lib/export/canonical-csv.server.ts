@@ -76,7 +76,10 @@
  * entities (`readFunctionsTextByEntity`); the `entities.functions`
  * column is not read.
  *
- * @version v0.11.0
+ * The place block carries the radius of uncertainty in metres and the
+ * written location (migration 0153) after the coordinate precision.
+ *
+ * @version v0.12.0
  */
 
 import { and, eq, inArray } from "drizzle-orm";
@@ -89,6 +92,7 @@ import {
   places,
 } from "../../db/schema";
 import { officeSql } from "../link-attributes.server";
+import { withReadableSources } from "../entity-sources.server";
 import { authorityScope } from "../authority-ownership.server";
 import { generateCanonicalHeaders } from "../import/canonical-template";
 import type { Standard } from "../standards/types";
@@ -153,6 +157,8 @@ export const PLACE_COLUMNS = [
   "placeLatitude",
   "placeLongitude",
   "placeCoordinatePrecision",
+  "placeUncertaintyM",
+  "placeLocationText",
   "placeTgnId",
   "placeHgisId",
   "placeWhgId",
@@ -467,6 +473,8 @@ function placeRow(
     placeLatitude: row.latitude,
     placeLongitude: row.longitude,
     placeCoordinatePrecision: row.coordinatePrecision,
+    placeUncertaintyM: row.uncertaintyM,
+    placeLocationText: row.locationText,
     placeTgnId: row.tgnId,
     placeHgisId: row.hgisId,
     placeWhgId: row.whgId,
@@ -518,7 +526,7 @@ async function readEntities(
   ids: string[],
 ): Promise<(typeof entities.$inferSelect)[]> {
   if (ids.length === 0) return [];
-  return db
+  const rows = await db
     .select()
     .from(entities)
     .where(
@@ -528,6 +536,7 @@ async function readEntities(
       ),
     )
     .all();
+  return withReadableSources(db, tenant.federationId, [tenant.id], rows);
 }
 
 async function readPlaces(
@@ -792,4 +801,4 @@ function sortLinks(rows: Record<string, unknown>[]): Record<string, unknown>[] {
   });
 }
 
-/* @version v0.11.0 */
+/* @version v0.12.0 */

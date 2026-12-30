@@ -7,7 +7,7 @@
  * view surfaces, the dry-run report and its rejects table, the commit act,
  * the run list and run detail, and the revert action.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 export default {
   title: "Imports",
@@ -437,10 +437,10 @@ export default {
 
   runs: {
     link: "Runs",
-    heading: "Import runs",
+    heading: "Runs",
     intro:
-      "Every committed import is recorded here as a reversible run, with its message, author, and counts.",
-    empty: "No runs yet. Commit a dry-run to create one.",
+      "Every committed import is recorded here as a reversible run, with its message, author, and counts. So is every approved name form an admin applies to the records.",
+    empty: "No runs yet. They are listed here once an import is committed or an approved name form is applied to the records.",
     colMessage: "Message",
     colKind: "Kind",
     colStatus: "Status",
@@ -449,10 +449,12 @@ export default {
     countsSummary:
       "{{created}} created · {{updated}} updated · {{unchanged}} unchanged · {{skipped}} skipped · {{rejected}} rejected",
     revertCountsSummary: "{{reverted}} reverted · {{kept}} kept",
+    bulkCountsSummary: "{{changed}} records changed · {{done}} fields already in this form · {{left}} fields left out",
     unchanged: "Unchanged",
     kind: {
       import: "Import",
       revert: "Revert",
+      bulk: "Applied ruling",
     },
     status: {
       pending: "Pending",
@@ -463,6 +465,13 @@ export default {
   },
 
   runDetail: {
+    notStarted: "This run was never started, and no record was changed. Discard it before you try again.",
+    stalled: "This run stopped before it finished, and it may have changed some records. Discard it before you apply or revert the ruling again.",
+    stalledRevert: "This revert stopped before it changed any record. Discard it, and you can then start the revert again.",
+    stalledPartly: "This revert stopped after it had changed some records, so it cannot be discarded. Ask a Fisqua operator to resume it; it continues from where it stopped. Until it finishes, the import cannot be reverted again and its descriptions cannot be added to a cataloguing project as volumes.",
+    discard: "Discard this run",
+    query: "Query",
+    openQuery: "Open the query",
     back: "Back to runs",
     profile: "Mapping profile",
     profileDeleted: "Deleted profile",
@@ -482,15 +491,38 @@ export default {
     acceptedItem: "{{count}} {{level}} rows imported without {{fields}}",
   },
 
+  bulk: {
+    changed: "Records changed",
+    done: "Fields already in this form",
+    left: "Fields left out",
+    leftHeading: "Left out",
+    keptHeading: "Kept as they are",
+    noCode: "No code",
+    moreInReport: "The first {{shown}} of {{total}} are listed. The report has them all.",
+    reason: {
+      gone: "The record or link no longer exists, or it was merged.",
+      no_variant: "The field has none of the variants.",
+      shared: "The whole federation shares this record, and only its stewards can change it.",
+      draft: "Someone has a draft of this record that is not saved yet.",
+      too_long: "The new text is too long for this field.",
+      overlap: "The variants overlap in this text, and Fisqua cannot replace them safely. Correct the field by hand.",
+      changed_since: "The record was edited after the changes were reviewed.",
+      edited: "The field was edited after the run.",
+      no_room: "The record no longer has room for the earlier text.",
+    },
+  },
+
   revert: {
     heading: "Revert this run",
     help: "Reverting undoes this run's changes as a new, recorded run. Records it created are deleted; records it updated are restored to their previous values. Records edited since the run are kept untouched, never overwritten.",
+    helpBulk: "Reverting puts back the earlier text in every field that still has what this run wrote, as a new, recorded run. Fields edited since the run are kept as they are and listed.",
     helpRevertOfRevert: "Reverting a revert re-applies the run it undid. Those changes return as a new, recorded run; records edited since are kept untouched.",
     messageLabel: "Revert message",
     messagePlaceholder: "e.g. Reverting the ACC diezmos import — wrong profile",
     messageHelp: "Required. Say why you are reverting — it is recorded with the revert run.",
     justificationLabel: "Justification (optional)",
     confirm: "I understand this reverts the run's changes and keeps records edited since",
+    confirmFields: "I understand this reverts the run's changes and keeps the fields edited since",
     submit: "Revert run",
     note: "Nothing is forced — records edited since the run are kept and reported, never overwritten.",
     revertsLabel: "Reverts:",
@@ -502,14 +534,24 @@ export default {
     reinserted: "Re-created",
     skippedEdited: "Kept · edited since",
     skippedForeignChildren: "Kept · new child units",
+    skippedOpenThread: "Kept · open comment thread",
+    skippedOpenQuery: "Kept · open query",
+    skippedPreservationObject: "Kept · linked preservation object",
     skippedConflict: "Kept · reference in use",
+    skippedGone: "Kept · record no longer there, or merged",
+    skippedShared: "Kept · shared by the federation",
+    skippedNoRoom: "Kept · no room for the earlier text",
+    alreadyEarlier: "Fields that already had the earlier text",
     downloadReport: "Download revert report",
     errors: {
       revertFailed: "The revert could not be started. Try again.",
       notRevertable: "This run cannot be reverted.",
       notComplete: "This run has not finished, so it cannot be reverted yet.",
       alreadyReverted: "This run has already been reverted.",
+      rulingRunning: "This ruling is being applied or reverted in another run. Wait until that run is finished.",
       hasVolumes: "The following descriptions have volumes in cataloguing: {{codes}}. Remove each volume from its projects before reverting this run.",
+      stewardsOnly: "This run changed records the whole federation shares. Only the federation's stewards can revert it.",
+      discardFailed: "This run could not be discarded. It may have started or ended already, or have been created less than five minutes ago.",
       messageRequired: "Enter a message describing this revert.",
     },
   },
@@ -523,3 +565,5 @@ export default {
     uploadFailed: "The upload could not be staged. Try again.",
   },
 } as const;
+
+// @version v0.12.0

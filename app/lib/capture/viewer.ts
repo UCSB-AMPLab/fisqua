@@ -14,7 +14,9 @@
  * among the volume's handovers, the openings in manifest `sequence`
  * order with their images, decisions and rotations, the set's counts,
  * whether the user may decide and whether a run has locked the
- * decisions, and `tiles`, the state of the review images. An image is
+ * decisions, `review`, the capture QC review holding the delivery
+ * (`ViewerReview`; a decision that is one of its drafts carries
+ * `draft`), and `tiles`, the state of the review images. An image is
  * named by its capture id and its role together, as the decisions
  * route names it, since both halves of a spread carry one capture id.
  * A decision carries `sentAt`, when the unit first fetched a decision
@@ -46,7 +48,7 @@
  * The shortcuts. `shortcutFor` maps a key event to an action: A
  * approve, R reject, X exclude, `[` and `]` turn the left (or single) and right
  * image a quarter clockwise, J and K next and previous, G the contact
- * sheet, Escape closes the reject form, Ctrl or Cmd with Z undoes and
+ * sheet, Escape closes the problem form, Ctrl or Cmd with Z undoes and
  * with Shift and Z redoes. While focus is in an input, a select or a
  * textarea every shortcut but Escape is ignored, so typing a note
  * never decides an opening, and while a modal is open (the leave
@@ -86,10 +88,12 @@
  * and reported (`conflictedOpenings`). `hasUnsavedWork` counts held rotations with the queue's own unsaved
  * changes, and `blocksNavigation` decides when leaving must ask first.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
-import type { CaptureQcDecision, CaptureQcReason, CaptureQcSide } from "../validation/enums";
+import type { CaptureQcDecision, CaptureQcReason, CaptureQcSide, PageAnswer, PageCheckOutcome, QcProblem } from "../validation/enums";
+import { decisionClass } from "../qc-problems";
+import type { ReviewerChange } from "../tasks/cards";
 
 // ---------------------------------------------------------------------------
 // The data
@@ -124,6 +128,22 @@ export interface ViewerDecision {
    * be cleared.
    */
   sentAt?: number | null;
+  /** A draft of the review that holds the delivery, not yet sent to the scanner. */
+  draft?: boolean;
+  /** The problem the reviewer chose (shared QC vocabulary); null, or absent, when none was recorded. */
+  problem?: QcProblem | null;
+}
+
+/** A request for openings never captured (contract §10.4), as the viewer lists it. */
+export interface ViewerRequest {
+  id: string;
+  afterRecordId: number;
+  count: number | null;
+  expected: string | null;
+  note: string;
+  requestedBy: string;
+  /** A draft of the review, not yet sent to the scanner; a draft can be removed. */
+  draft: boolean;
 }
 
 /**
@@ -150,6 +170,8 @@ export interface ViewerOpening {
   images: ViewerImage[];
   decision: ViewerDecision | null;
   rotations: ViewerRotation[];
+  /** The sides the volume was published with: the opening is not excluded, nor any of them marked missing. */
+  published?: string[];
   /** The latest earlier handover's rejection, when this handover's images are new; null otherwise. */
   earlier: ViewerEarlier | null;
 }
@@ -191,8 +213,90 @@ export type TilesState =
   | { state: "ready" }
   | { state: "purged" };
 
+/** One page's answer in a page check. */
+export interface PageCheckAnswer {
+  answer: PageAnswer;
+  reason: CaptureQcReason | null;
+  note: string | null;
+}
+
+export interface PageCheckPage {
+  pageKey: string;
+  /** Its place in the volume, from 1. */
+  position: number;
+  role: ImageRole;
+  /** The turn the capture review gave the original. */
+  quarterTurns: number;
+  /** The runner's codes of its flags. */
+  flags: string[];
+  answer: PageCheckAnswer | null;
+  /** Its full image was kept, for the master it has now. */
+  fullImage: boolean;
+  /** Whether the check asks for it; the others have not changed since the last check. */
+  mustLook: boolean;
+}
+
+/** The flags on a page that is not in the volume, which are closed and not answered. */
+export interface PageCheckOutside {
+  pageKey: string;
+  flags: string[];
+  closed: boolean;
+}
+
+/** A processed volume's page check, for `page-check-viewer.tsx`. */
+export interface PageCheckView {
+  /** For whoever may change who reviews the check's task, while it waits for review. */
+  reviewerChange?: ReviewerChange | null;
+  /** The write id of the finished check's task, for whoever may approve it, while it waits for review. */
+  approve?: string | null;
+  volume: { id: string; referenceCode: string; title: string };
+  /** Whether the person works in capture, and so may open Volumes. */
+  worker: boolean;
+  /** The delivery the original captures are in. */
+  deliveryId: string | null;
+  /** Whether it was registered from a file, so no new capture can be asked for; absent reads as no. */
+  fromFile?: boolean;
+  /** Whether its previews can be read. */
+  previews: boolean;
+  /** `{image address}/{tile root}/`, under which each processed page sits; null while the workspace has no image address. */
+  imageBase: string | null;
+  check: {
+    id: string;
+    revision: number;
+    finished: boolean;
+    outcome: PageCheckOutcome | null;
+    superseded: boolean;
+    /** It is not the volume's last check, or the volume has another handover: its pages have no images. */
+    earlier: boolean;
+    /** The run's flags are not all stored yet. */
+    flagsPending: boolean;
+    /** The runner looked for the fold in the volume and did not find it. */
+    foldNotFound?: boolean;
+    mayAnswer: boolean;
+  };
+  pages: PageCheckPage[];
+  outside: PageCheckOutside[];
+  /** How many of them the check does not ask for. */
+  unchanged: number;
+}
+
+export interface ViewerReview {
+  taskId: string;
+  state: "assigned" | "in_progress" | "sent_back" | "in_review";
+  writeId: string;
+  assignee: { id: string; name: string } | null;
+  isDoer: boolean;
+  mayReview: boolean;
+  /** For whoever may change who reviews it, while it waits for review. */
+  reviewerChange?: ReviewerChange | null;
+}
+
 export interface CaptureQcVolume {
   volume: { id: string; referenceCode: string; title: string | null };
+  /** Whether the person works in capture, and so may open the volume's page; absent reads as no. */
+  worker?: boolean;
+  /** Whether the volume's images are published and it has not been reopened; absent reads as no. */
+  published?: boolean;
   reviewer: { id: string; name: string } | null;
   delivery: {
     /** The current delivery's id, posted as `manifestId`. */
@@ -217,9 +321,25 @@ export interface CaptureQcVolume {
   /** The decision set's revision, 0 before any decision: sent back as `expectedRevision`. */
   revision: number;
   canDecide: boolean;
+  /**
+   * The capture QC review holding the delivery, or null when none does:
+   * its task, state and write id, its doer, whether the reader is the
+   * doer, and whether the reader may approve or send it back. The loader
+   * always gives it; absent reads as none.
+   */
+  review?: ViewerReview | null;
   /** A run has started on the volume; its decisions are fixed. */
   locked: boolean;
   tiles: TilesState;
+  /**
+   * Whether missing pages and requests can be sent for the current
+   * handover (contract §10.4), and why not: a handover made under a
+   * contract older than 1.9 (`contract`), or a run started (`locked`).
+   * Absent reads as not offered, for the contract.
+   */
+  missing?: { offered: boolean; why: "contract" | "locked" | null };
+  /** The current delivery's requests, drafts and sent. Absent reads as none. */
+  requests?: ViewerRequest[];
 }
 
 // ---------------------------------------------------------------------------
@@ -320,9 +440,20 @@ export function hasUnsavedWork(status: "saved" | "unsaved" | "saving" | "error",
   return false;
 }
 
-/** Whether leaving for `to` must ask first: work not saved, and another page (not just other search parameters). */
-export function blocksNavigation(unsaved: boolean, from: { pathname: string }, to: { pathname: string }): boolean {
-  return unsaved && from.pathname !== to.pathname;
+/**
+ * Whether the viewer's address, by its search parameters, is that of the
+ * check of the processed pages: `view=check`, which is none of the
+ * layouts of capture QC (`VIEW_MODES`).
+ */
+export const showsPages = (search: string | undefined): boolean => new URLSearchParams(search).get("view") === "check";
+
+/**
+ * Whether going to `to` must ask first: work not saved, and another page
+ * or the other of the two viewers this address has (`showsPages`). Other
+ * search parameters stay within the same viewer.
+ */
+export function blocksNavigation(unsaved: boolean, from: { pathname: string; search?: string }, to: { pathname: string; search?: string }): boolean {
+  return unsaved && (from.pathname !== to.pathname || showsPages(from.search) !== showsPages(to.search));
 }
 
 /** One record of the decisions route's body; a null decision clears the opening's. */
@@ -332,6 +463,7 @@ export interface DecisionEntry {
   reason?: CaptureQcReason;
   side?: CaptureQcSide;
   note?: string;
+  problem?: QcProblem;
   rotations: ViewerRotation[];
 }
 
@@ -347,7 +479,7 @@ export function entryFor(opening: ViewerOpening, state: OpeningState, from?: Ope
   }
   // An excluded opening is not a page: there is nothing to turn.
   const rotations: ViewerRotation[] = [];
-  for (const image of state.decision.decision === "excluded" ? [] : opening.images) {
+  for (const image of state.decision.decision === "excluded" || state.decision.decision === "missing_page" ? [] : opening.images) {
     const turns = state.turns[imageKey(image)] ?? 0;
     if (turns > 0) rotations.push({ captureId: image.captureId, role: image.role, quarterTurns: turns });
   }
@@ -356,8 +488,9 @@ export function entryFor(opening: ViewerOpening, state: OpeningState, from?: Ope
     captuaRecordId: opening.captuaRecordId,
     decision: d.decision,
     ...(d.decision === "rejected" && d.reason !== null ? { reason: d.reason } : {}),
-    ...(d.decision === "rejected" && d.side !== null ? { side: d.side } : {}),
+    ...((d.decision === "rejected" || d.decision === "missing_page") && d.side !== null ? { side: d.side } : {}),
     ...(d.note !== null && d.note.length > 0 ? { note: d.note } : {}),
+    ...(d.problem ? { problem: d.problem } : {}),
     rotations,
   };
 }
@@ -373,6 +506,7 @@ export function stateFromEntry(entry: DecisionEntry): OpeningState {
       reason: entry.reason ?? null,
       side: entry.side ?? null,
       note: entry.note ?? null,
+      problem: entry.problem ?? null,
       decidedBy: null,
       decidedAt: null,
     },
@@ -391,7 +525,8 @@ export function sameState(a: OpeningState, b: OpeningState): boolean {
     (da.decision !== db.decision ||
       da.reason !== db.reason ||
       (da.side ?? null) !== (db.side ?? null) ||
-      (da.note ?? null) !== (db.note ?? null))
+      (da.note ?? null) !== (db.note ?? null) ||
+      (da.problem ?? null) !== (db.problem ?? null))
   ) {
     return false;
   }
@@ -643,28 +778,11 @@ export function canApply(step: OpeningChange[], direction: "undo" | "redo", show
 }
 
 // ---------------------------------------------------------------------------
-// The reject form
+// Notes
 // ---------------------------------------------------------------------------
 
 /** The longest note the decisions route accepts, in characters (`MAX_NOTE_CHARS` in `link.server.ts`). */
 export const MAX_NOTE_CHARS = 2000;
-
-/**
- * Whether the reject form can be sent: a reason, a note for `other`, and
- * for an opening with two images (`needsSide`) the side to retake.
- */
-export function canSubmitReject(
-  reason: CaptureQcReason | null,
-  note: string,
-  needsSide = false,
-  side: CaptureQcSide | null = null,
-): boolean {
-  if (reason === null) return false;
-  if (needsSide && side === null) return false;
-  const length = Array.from(note.trim()).length;
-  if (length > MAX_NOTE_CHARS) return false;
-  return reason !== "other" || length > 0;
-}
 
 // ---------------------------------------------------------------------------
 // Filtering
@@ -672,8 +790,8 @@ export function canSubmitReject(
 
 export function matchesShow(decision: ViewerDecision | null, show: ShowFilter): boolean {
   if (show === "undecided") return decision === null;
-  if (show === "rejected") return decision?.decision === "rejected";
-  if (show === "excluded") return decision?.decision === "excluded";
+  if (show === "rejected") return decisionClass(decision?.decision) === "rejected";
+  if (show === "excluded") return decisionClass(decision?.decision) === "excluded";
   return true;
 }
 
@@ -911,4 +1029,4 @@ export function shortcutFor(e: KeyLike, context: { modalOpen?: boolean } = {}): 
   return PLAIN_KEYS[e.key.length === 1 ? e.key.toLowerCase() : e.key] ?? null;
 }
 
-// @version v0.9.0
+// @version v0.12.0

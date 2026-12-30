@@ -44,9 +44,10 @@
  * Schema-coverage note: `descriptionsArchivists`, `revisionHistory`,
  * `languageOfDescription` and a descriptions-level `dbeId` do not
  * exist on `descriptions` in `app/db/schema.ts` (`dbeId` is on
- * `entities`), so the config uses only existing schema columns, and
- * standard_number falls back to `publicationTitle` (the closest
- * existing analogue).
+ * `entities`), so the config uses only existing schema columns. RAD's
+ * standard number area has no section: no column holds a standard
+ * number. A column is declared once, because the edit action reads one
+ * input per column.
  *
  * Two fields carry no RAD element. RAD (revised 2008) has no rule for
  * a publication note or for an archivist's note on who described the
@@ -62,7 +63,7 @@
  * [CITED: https://archivescanada.ca/wp-content/uploads/2022/08/RADComplete_July2008.pdf]
  *   Canadian Council of Archives — RAD complete 2008 (canonical PDF).
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 
 import type { DescriptionLevel, StandardConfig } from "./types";
@@ -347,6 +348,10 @@ export const RAD_CONFIG: StandardConfig = {
           hints: { rows: 4 },
           guidance: "1.8B20",
         },
+        // Links to related descriptions catalogued in Fisqua, beside the
+        // related materials text; a placeholder column like the
+        // linkers' (the links live in `description_links`).
+        { column: "relatedDescriptions", primitive: "description-linker", requiredAt: [] },
         {
           column: "notes",
           primitive: "textarea",
@@ -367,17 +372,6 @@ export const RAD_CONFIG: StandardConfig = {
           requiredAt: [],
           hints: { rows: 4 },
         },
-      ],
-    },
-    {
-      // RAD — Standard number area.
-      // Schema-coverage deviation (see header): `dbeId` is on
-      // `entities`, not `descriptions`. `publicationTitle` is the
-      // closest existing analogue (used as a proxy for source-edition
-      // standard numbers in the v0.3 form).
-      id: "standard_number",
-      fields: [
-        { column: "publicationTitle", primitive: "text", requiredAt: [] },
       ],
     },
     {
@@ -426,4 +420,4 @@ export const RAD_CONFIG: StandardConfig = {
   requiredFieldsForLevel: (level) => RAD_REQUIRED_BY_LEVEL[level] ?? [],
 };
 
-/* @version v0.10.0 */
+/* @version v0.12.0 */

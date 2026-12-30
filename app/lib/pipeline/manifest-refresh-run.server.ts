@@ -188,12 +188,16 @@
  * The catalogue publish (`app/lib/export/own-manifests.server.ts`)
  * reads and writes a description's own manifest with the same store,
  * retries (`withRetry`), byte comparison (`sameBytes`), failure
- * reasons (`storeReason`) and shared-URL check (`sharedUrlsAmong`).
+ * reasons (`storeReason`). It asks who else names a manifest in
+ * `../manifest-address.ts`, however the address is written. The check
+ * here is narrower: only the same text twice in the federation stops a
+ * run, since an address with a fragment or a query is refused as a key
+ * (`manifestKeyOf`) and its description decides nothing.
  *
  * Nothing here names an archive, a site or a federation; every value
  * comes from rows.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
 import { and, asc, eq, gt, isNotNull, ne, or, sql } from "drizzle-orm";
@@ -205,19 +209,24 @@ import { resolveManifestInputs } from "./manifest-inputs";
 import {
   ManifestSpliceError,
   REFRESH_FIELDS,
+  REFRESH_REPORT_PREFIX,
   checkSplice,
   currentValuesOf,
   differingFields,
   manifestKeyOf,
+  refreshLockKey,
   refreshValuesOf,
   spliceRefreshFields,
   type RefreshField,
+  type RefreshLock,
   type RefreshValues,
 } from "./manifest-refresh";
 import { ManifestInputsError } from "./run-spec";
 import { s3Client, s3ObjectUrl, s3Send, unquote, type S3BucketTarget } from "./canonical.server";
 import { destinationSecretNames, readSecret, SECRET_PREFIX_PATTERN } from "./tenant-destination.server";
 import { sha256Hex } from "./publish.server";
+
+export { REFRESH_REPORT_PREFIX, refreshLockKey, type RefreshLock };
 
 export type RefreshMode = "dry_run" | "apply";
 
@@ -1101,7 +1110,7 @@ export async function refreshBatch(
   // Every URL this batch is about to touch must name one description of
   // the federation, as it is now, not as it was when the run began.
   if (rows.length > 0) {
-    const shared = await sharedUrlsAmong(deps.db, config.federationId, rows.map((r) => r.manifestUrl as string));
+    const shared = await duplicateManifestUrls(deps.db, config.federationId, rows.map((r) => r.manifestUrl as string));
     if (shared.length > 0) throw new RefreshPreconditionError("duplicate_manifest_url", shared);
   }
   // The run's records, listed once per batch: one listing per 1,000.
@@ -1294,20 +1303,6 @@ export async function foldRefreshRecords(report: RefreshReport, records: Refresh
   return next;
 }
 
-export const REFRESH_REPORT_PREFIX = "reports/manifest-refresh/";
-
-/** The lock an apply run of a federation holds while it runs. */
-export function refreshLockKey(federationSlug: string): string {
-  return `${REFRESH_REPORT_PREFIX}${federationSlug}/apply.lock`;
-}
-
-export interface RefreshLock {
-  instance_id: string;
-  started_at: number;
-  /** Set when the holder released it; a released lock is free. */
-  released_at?: number;
-}
-
 /** What can be said of a lock holder's instance. */
 export type LockHolderState = "running" | "terminal" | "unverified";
 
@@ -1379,10 +1374,11 @@ export async function releaseRefreshLock(bucket: R2Bucket, federationSlug: strin
   });
 }
 
-/** The manifest URLs that more than one of the federation's descriptions name, up to `max`. */
+/** The manifest URLs that more than one of the federation's descriptions name, up to `max`: among `urls`, or among all of them. */
 export async function duplicateManifestUrls(
   db: DrizzleD1Database<any>,
   federationId: string,
+  urls: string[] | null = null,
   max = 50,
 ): Promise<string[]> {
   const rows = await db
@@ -1394,35 +1390,7 @@ export async function duplicateManifestUrls(
         eq(tenants.federationId, federationId),
         isNotNull(descriptions.iiifManifestUrl),
         ne(descriptions.iiifManifestUrl, ""),
-      ),
-    )
-    .groupBy(descriptions.iiifManifestUrl)
-    .having(sql`count(*) > 1`)
-    .orderBy(asc(descriptions.iiifManifestUrl))
-    .limit(max)
-    .all();
-  return rows.map((r) => r.url as string);
-}
-
-/**
- * Those of `urls` that more than one of the federation's descriptions
- * name, in one query, up to `max` (50 unless given). A caller that must
- * know every one passes at least the number of distinct URLs.
- */
-export async function sharedUrlsAmong(
-  db: DrizzleD1Database<any>,
-  federationId: string,
-  urls: string[],
-  max = 50,
-): Promise<string[]> {
-  const rows = await db
-    .select({ url: descriptions.iiifManifestUrl })
-    .from(descriptions)
-    .innerJoin(tenants, eq(tenants.id, descriptions.tenantId))
-    .where(
-      and(
-        eq(tenants.federationId, federationId),
-        sql`${descriptions.iiifManifestUrl} IN (SELECT value FROM json_each(${JSON.stringify([...new Set(urls)])}))`,
+        urls === null ? undefined : sql`${descriptions.iiifManifestUrl} IN (SELECT value FROM json_each(${JSON.stringify([...new Set(urls)])}))`,
       ),
     )
     .groupBy(descriptions.iiifManifestUrl)
@@ -1477,4 +1445,4 @@ export async function writeRefreshReport(
   return key;
 }
 
-// @version v0.9.0
+// @version v0.12.0

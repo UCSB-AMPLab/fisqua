@@ -8,8 +8,8 @@
  * `reviewed_by`, no task tables), puts a tenant and a journal row in
  * place with 0063's triggers, runs the file, and pins that:
  *
- *   - the file runs, writes no row, and, with migration 0145's triggers
- *     after it, leaves every table, index and trigger it touches word for
+ *   - the file runs, writes no row, and, with the triggers of migrations
+ *     0145 and 0166 after it, leaves every table, index and trigger it touches word for
  *     word as the mirror in `tests/helpers/db.ts` creates it, so the
  *     mirror the other suites use cannot drift from the file;
  *   - a workspace cannot have volunteers without the work system;
@@ -25,7 +25,7 @@
  *
  * Every value here is a test value.
  *
- * @version v0.11.1
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll } from "vitest";
 import { env } from "cloudflare:test";
@@ -38,6 +38,7 @@ import { runMigrationFile } from "../helpers/migration-file";
 const TASK_TABLES = ["tasks", "task_records", "task_events"] as const;
 const COMPARED = ["tenants", "changelog", ...TASK_TABLES] as const;
 const CHANGELOG_COLUMNS = ", task_id TEXT, reviewed_by TEXT REFERENCES users(id)";
+const CITED_COLUMN = ", cited_task_id TEXT";
 
 const run = (sql: string, ...binds: unknown[]) => env.DB.prepare(sql).bind(...binds).run();
 const norm = (s: string) => s.replace(/\s+/g, " ").trim();
@@ -94,10 +95,12 @@ describe("migration 0140 under D1", () => {
     // The task tables, as before 0140: none.
     for (const t of [...TASK_TABLES].reverse()) await run(`DROP TABLE ${t}`);
     // changelog as the mirror had it before 0140, with its indexes and triggers.
-    if (!mirror.changelog.sql.endsWith(`${CHANGELOG_COLUMNS})`)) throw new Error("The changelog mirror does not end with the task columns");
+    // The mirror also carries 0151's cited task column, last; it is added
+    // back after 0140 runs, as 0151 adds it.
+    if (!mirror.changelog.sql.endsWith(`${CHANGELOG_COLUMNS}${CITED_COLUMN})`)) throw new Error("The changelog mirror does not end with the task columns");
     await run("DROP TABLE changelog");
-    await run(mirror.changelog.sql.replace(CHANGELOG_COLUMNS, ""));
-    for (const d of mirror.changelog.dependents) if (d.name !== "changelog_task_idx" && d.name !== "changelog_no_replace") await run(d.sql);
+    await run(mirror.changelog.sql.replace(`${CHANGELOG_COLUMNS}${CITED_COLUMN}`, ""));
+    for (const d of mirror.changelog.dependents) if (!["changelog_task_idx", "changelog_cited_task_idx", "changelog_no_replace"].includes(d.name)) await run(d.sql);
     // tenants as before 0140: the last column, volunteers_enabled, dropped.
     await run("ALTER TABLE tenants DROP COLUMN volunteers_enabled");
 
@@ -108,6 +111,12 @@ describe("migration 0140 under D1", () => {
     // 0145's triggers on changelog and the task tables follow 0140's in
     // the mirror; the file adds them again.
     await runMigrationFile("0145_append_only_no_replace.sql");
+    // 0166 writes the closed task trigger again.
+    await runMigrationFile("0166_closed_tasks_release_volume.sql");
+    // 0174 adds a query's description to the records of a task.
+    await runMigrationFile("0174_task_record_description.sql");
+    await run("ALTER TABLE changelog ADD COLUMN cited_task_id TEXT");
+    await run("CREATE INDEX changelog_cited_task_idx ON changelog(cited_task_id)");
 
     await createTestRepository({ id: "repo-test" });
     volumeDescId = (await createTestDescription({ repositoryId: "repo-test" })).id;
@@ -116,7 +125,7 @@ describe("migration 0140 under D1", () => {
   });
 
   it("runs on the tables as the mirror had them before 0140 and writes no row", async () => {
-    expect(await rows("changelog")).toEqual(before.changelog.map((r) => ({ ...r, task_id: null, reviewed_by: null })));
+    expect(await rows("changelog")).toEqual(before.changelog.map((r) => ({ ...r, task_id: null, reviewed_by: null, cited_task_id: null })));
     expect(await rows("tenants")).toEqual(before.tenants.map((r) => ({ ...r, volunteers_enabled: 0 })));
     for (const t of TASK_TABLES) expect(await count(t)).toBe(0);
   });
@@ -255,4 +264,4 @@ describe("migration 0140 under D1", () => {
   });
 });
 
-// @version v0.11.1
+// @version v0.12.0

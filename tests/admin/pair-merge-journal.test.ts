@@ -2,7 +2,7 @@
  * Tests — the pair merge's link moves, guarded and journalled from the stored row
  *
  * This suite pins, against the test D1, how the pair merge
- * (`rulePairMerge`, which the duplicates worklist and the pair page rule
+ * (`mergePair`, which the duplicates worklist and the pair page rule
  * through) moves and drops the loser's links:
  *
  *   - a collision drop runs only while the kept link and the dropped
@@ -22,7 +22,7 @@
  *
  * Every value here is a test value.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -244,4 +244,4 @@ describe("a place pair merge", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.12.0

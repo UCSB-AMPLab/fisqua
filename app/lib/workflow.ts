@@ -1,29 +1,25 @@
 /**
  * Volume Status Workflow State Machine
  *
- * This module deals with the pure state machine that governs how a
- * volume moves through its segmentation lifecycle —
- * `unstarted → in_progress → segmented → reviewed → approved`, with
- * `sent_back` as the bounce path a reviewer triggers when a volume
- * needs more work. Each role (cataloguer, reviewer, lead) sees its
- * own allowed transitions, so the same status can permit different
- * moves depending on who is asking; this is the canonical place that
- * decision lives, and the server-side helpers in
- * `./workflow.server.ts` route every mutation through here before
- * touching D1.
+ * This module deals with the volume's own segmentation status —
+ * `unstarted → in_progress → segmented → approved` — and the one move
+ * that is not a task's: a lead's direct override between any two of
+ * them, from the volume's manage page (`transitionVolumeStatus` in
+ * `./workflow.server.ts`). Everyday moves are the volume's segmentation
+ * task's (`./tasks/kinds/segmentation.server.ts`): starting work,
+ * submitting it, approving it or sending it back, each moving the
+ * status through the kind's hooks. Review is a phase of that task, not
+ * a status of the volume.
  *
  * The functions exported here are pure — no DB reads, no React, no
- * side effects — so the pipeline board, the volume header, and the
- * action that actually writes the new status can all call the same
- * predicate and agree on the answer. The description-side analogue
- * lives in `./description-workflow.ts` and follows the same shape;
- * keeping the two state machines separate reflects the fact that
- * segmentation and description proceed at different cadences.
+ * side effects — so the manage page and the action that writes the new
+ * status agree on the answer. The description-side analogue lives in
+ * `./description-workflow.ts`.
  *
- * @version v0.4.1
+ * @version v0.12.0
  */
 
-import type { ProjectRole, VolumeStatus } from "./validation/enums";
+import type { VolumeStatus } from "./validation/enums";
 
 // VolumeStatus is derived from the canonical `VOLUME_STATUSES` array
 // (app/lib/validation/enums.ts). Imported locally for the state machine
@@ -31,14 +27,13 @@ import type { ProjectRole, VolumeStatus } from "./validation/enums";
 // from here keep working.
 export type { VolumeStatus };
 
-// Project roles, viewed through the workflow lens. Aliased to the
-// canonical `ProjectRole` so the role vocabulary has one source.
-export type WorkflowRole = ProjectRole;
+// The roles the state machine knows. A project membership is `lead` or
+// `member`; a member's workflow roles come from their standing in the
+// workspace (`heldWorkflowRoles` in `./people.ts`), until tasks replace
+// volume and entry assignment.
+export type WorkflowRole = "lead" | "cataloguer" | "reviewer";
 
-// Workflow-role precedence, highest first. This is NOT the same as
-// PROJECT_ROLES from validation/enums, whose declaration order
-// (lead, cataloguer, reviewer) is arbitrary — deriving precedence
-// from it would rank cataloguer above reviewer.
+// Workflow-role precedence, highest first.
 export const WORKFLOW_ROLE_PRECEDENCE = [
   "lead",
   "reviewer",
@@ -46,44 +41,26 @@ export const WORKFLOW_ROLE_PRECEDENCE = [
 ] as const satisfies readonly WorkflowRole[];
 
 /**
- * The user's highest workflow role among the given membership rows,
- * or null with no memberships. A user can hold several roles on one
- * project (project_members has no (project, user) uniqueness), so
- * callers must never read a single row's role — row order is not
- * precedence. Pure and client-safe; the server-side permission
- * helpers re-export it.
+ * The highest of the workflow roles a person holds, or null when they
+ * hold none. Pure and client-safe; the server-side permission helpers
+ * re-export it.
  */
 export function highestProjectRole(
-  memberships: { role: string }[],
+  roles: readonly WorkflowRole[],
 ): WorkflowRole | null {
-  return (
-    WORKFLOW_ROLE_PRECEDENCE.find((r) =>
-      memberships.some((m) => m.role === r),
-    ) ?? null
-  );
+  return WORKFLOW_ROLE_PRECEDENCE.find((r) => roles.includes(r)) ?? null;
 }
 
-const TRANSITIONS: Record<
-  WorkflowRole,
-  Partial<Record<VolumeStatus, VolumeStatus[]>>
-> = {
-  cataloguer: {
-    unstarted: ["in_progress"],
-    in_progress: ["segmented"],
-    sent_back: ["in_progress"],
-  },
-  reviewer: {
-    segmented: ["reviewed"],
-    reviewed: ["approved", "sent_back"],
-  },
-  lead: {
-    unstarted: ["in_progress", "segmented", "sent_back", "reviewed", "approved"],
-    in_progress: ["unstarted", "segmented", "sent_back", "reviewed", "approved"],
-    segmented: ["unstarted", "in_progress", "sent_back", "reviewed", "approved"],
-    sent_back: ["unstarted", "in_progress", "segmented", "reviewed", "approved"],
-    reviewed: ["unstarted", "in_progress", "segmented", "sent_back", "approved"],
-    approved: ["unstarted", "in_progress", "segmented", "sent_back", "reviewed"],
-  },
+// Who does and reviews a volume's segmentation lives on its task; the
+// task's moves drive the volume's status through the segmentation
+// kind's hooks. What stays here is a lead's direct override between the
+// four statuses, from the volume's manage page. A cataloguer or a
+// reviewer has no direct move.
+const STATUSES: readonly VolumeStatus[] = ["unstarted", "in_progress", "segmented", "approved"];
+const TRANSITIONS: Record<WorkflowRole, Partial<Record<VolumeStatus, VolumeStatus[]>>> = {
+  cataloguer: {},
+  reviewer: {},
+  lead: Object.fromEntries(STATUSES.map((from) => [from, STATUSES.filter((to) => to !== from)])),
 };
 
 /**
@@ -106,3 +83,5 @@ export function canTransition(
 ): boolean {
   return getValidTransitions(currentStatus, role).includes(targetStatus);
 }
+
+// @version v0.12.0

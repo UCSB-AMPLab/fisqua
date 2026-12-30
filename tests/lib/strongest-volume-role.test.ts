@@ -6,14 +6,13 @@
  * project that holds it, not the role in whichever holding project comes
  * first or in the project the request names. The person here is a
  * cataloguer in the volume's first project and a lead in its second,
- * and is not assigned to the volume, so only the lead role lets them
- * write. Saving the outline, accepting corrections, moving the volume's
- * status through the first project, and opening the viewer or the
- * description page through the first project all act as a lead.
+ * and holds no task on the volume, so only the lead role lets them
+ * write. Saving the outline, and opening the viewer or the description
+ * page through the first project, all act as a lead.
  *
  * Every value here is a test value.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -84,22 +83,6 @@ describe("the strongest role across the projects that hold a volume", () => {
     expect(await statusOf(() => save.action({ request: form({ volumeId: v, entries }), context: ctx, params: {} } as any))).toBe(200);
   });
 
-  it("accepting corrections by a lead of the second project is accepted", async () => {
-    await env.DB.prepare("UPDATE volumes SET status = 'sent_back' WHERE id = ?").bind(v).run();
-    const save = await import("../../app/routes/api.entries.save");
-    const ctx = await buildContext(makeUserContext({ id: u }));
-    expect(await statusOf(() => save.action({ request: form({ _action: "accept-corrections", volumeId: v }), context: ctx, params: {} } as any))).toBe(200);
-    expect((await env.DB.prepare("SELECT status FROM volumes WHERE id = ?").bind(v).first<{ status: string }>())?.status).toBe("in_progress");
-  });
-
-  it("a status move only a lead may make, asked through the first project, is accepted", async () => {
-    const workflow = await import("../../app/routes/api.workflow");
-    const ctx = await buildContext(makeUserContext({ id: u }));
-    expect(
-      await statusOf(() => workflow.action({ request: form({ volumeId: v, projectId: pA, targetStatus: "approved" }), context: ctx, params: {} } as any)),
-    ).toBe(200);
-  });
-
   it("the viewer and the description page, opened through the first project, give the lead role", async () => {
     const ctx = await buildContext(makeUserContext({ id: u }));
     const viewer = await import("../../app/routes/_auth.viewer.$projectId.$volumeId");
@@ -111,4 +94,4 @@ describe("the strongest role across the projects that hold a volume", () => {
   });
 });
 
-// @version v0.10.0
+// @version v0.12.0

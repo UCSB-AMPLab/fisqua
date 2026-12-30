@@ -40,7 +40,7 @@
  *     function row added to or taken from a loser after the read fails
  *     the file.
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 import { describe, it, expect } from "vitest";
 import { DatabaseSync } from "node:sqlite";
@@ -64,6 +64,7 @@ import {
 import { STATEMENT_BUDGET, inTenantDescriptions, parseMergeArgs, typed } from "../../scripts/lib/authority-merges";
 import type { EntityFunctionRow } from "../../app/lib/entity-functions.server";
 import type { JunctionRow } from "../../app/lib/pair-merge.server";
+import { TASK_TABLES_DDL } from "./task-tables";
 
 const FED = "fed-1";
 /** D1 caps expression depth at 100 (SQLite defaults to 1000); the Node typings in use do not list `limits`. */
@@ -146,7 +147,8 @@ function byEntity(links: JunctionRow[]): Map<string, JunctionRow[]> {
   return m;
 }
 
-const DDL = `
+const DDL = `${TASK_TABLES_DDL}
+
 PRAGMA foreign_keys = ON;
 CREATE TABLE entities (id TEXT PRIMARY KEY, federation_id TEXT NOT NULL, tenant_id TEXT, entity_code TEXT,
   display_name TEXT NOT NULL, sort_name TEXT NOT NULL, name_variants TEXT DEFAULT '[]', merged_into TEXT, wikidata_id TEXT,
@@ -158,7 +160,7 @@ CREATE TABLE description_entities (id TEXT PRIMARY KEY, description_id TEXT NOT 
   attributes TEXT NOT NULL DEFAULT '{}', attribution_certainty TEXT CHECK (attribution_certainty IS NULL OR attribution_certainty IN ('probable','possible')));
 CREATE UNIQUE INDEX de_unique_idx ON description_entities (description_id, entity_id, role, COALESCE(related_to, ''));
 CREATE TABLE changelog (id TEXT PRIMARY KEY, record_id TEXT NOT NULL, record_type TEXT NOT NULL, user_id TEXT NOT NULL,
-  note TEXT, diff TEXT NOT NULL, run_id TEXT, kind TEXT NOT NULL DEFAULT 'update', created_at INTEGER NOT NULL, acted_as TEXT, decision_id TEXT, task_id TEXT, reviewed_by TEXT);
+  note TEXT, diff TEXT NOT NULL, run_id TEXT, kind TEXT NOT NULL DEFAULT 'update', created_at INTEGER NOT NULL, acted_as TEXT, decision_id TEXT, task_id TEXT, reviewed_by TEXT, cited_task_id TEXT);
 CREATE TABLE authority_operations (id TEXT PRIMARY KEY, federation_id TEXT NOT NULL, record_type TEXT NOT NULL,
   operation TEXT NOT NULL, source_id TEXT NOT NULL, target_id TEXT, user_id TEXT NOT NULL, detail TEXT, created_at INTEGER NOT NULL);
 CREATE TABLE descriptions (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL);
@@ -844,4 +846,4 @@ describe("who merges, on a member workspace", () => {
   });
 });
 
-// @version v0.11.0
+// @version v0.12.0

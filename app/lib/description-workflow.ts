@@ -1,37 +1,33 @@
 /**
  * Description Workflow State Machine
  *
- * This module deals with the per-entry workflow that governs how a
- * description moves from `unassigned` through cataloguing, review, and
- * approval — the description-side analogue of the volume-level
- * segmentation workflow in `./workflow.ts`. Where segmentation tracks
- * whole volumes through their digitisation lifecycle, this state
- * machine tracks each individual entry inside a volume as a cataloguer
- * drafts a description, hands it to a reviewer, and either lands it as
- * approved or bounces it back for another pass.
+ * This module deals with an entry's own description status —
+ * `unassigned` (not started) `→ in_progress → described → approved`,
+ * then `promoted` once promoted — and the one move that is not a
+ * task's: a lead's direct override between the first four. Everyday
+ * moves are the entry's description task's
+ * (`./tasks/kinds/description.server.ts`): submitting the
+ * description, approving it or sending it back, each moving the status
+ * through the kind's hooks. Review is a phase of that task, not a
+ * status of the entry.
  *
- * The functions exported here are pure: they decide whether a given
- * role may move an entry from one `DescriptionStatus` to another, and
- * enumerate the legal next states for the workflow UI. They do not
- * touch the database — server-side transition execution (audit
- * writes, denormalised-field updates, notification triggers) lives in
- * `./description.server.ts`, which calls into this module for the
- * validity decision before mutating any rows.
+ * It also holds the description field registry the editor's payload
+ * builder and the server's autosave share, the fields a submission
+ * requires, and the status badge styles
+ * and label keys. The functions exported here are pure.
  *
- * @version v0.4.1
+ * @version v0.12.0
  */
 
 import type { WorkflowRole } from "./workflow";
 import type { ResourceTypeEs } from "./validation/enums";
 
-export type DescriptionStatus =
-  | "unassigned"
-  | "assigned"
-  | "in_progress"
-  | "described"
-  | "reviewed"
-  | "approved"
-  | "sent_back";
+/**
+ * An entry's description status. `promoted` is set when Fisqua creates
+ * the entry's catalogue description from it; no transition leads out of
+ * it, and the editor shows the entry read-only.
+ */
+export type DescriptionStatus = "unassigned" | "in_progress" | "described" | "approved" | "promoted";
 
 /**
  * The description-form fields an autosave may carry. This is the
@@ -86,27 +82,25 @@ export type _AllDescriptionFieldsListed = _AssertNever<
   Exclude<keyof DescriptionFields, (typeof DESCRIPTION_FIELD_KEYS)[number]>
 >;
 
-const DESC_TRANSITIONS: Record<
-  WorkflowRole,
-  Partial<Record<DescriptionStatus, DescriptionStatus[]>>
-> = {
-  cataloguer: {
-    assigned: ["in_progress"],
-    in_progress: ["described"],
-    sent_back: ["in_progress"],
-  },
-  reviewer: {
-    described: ["reviewed", "sent_back"],
-  },
-  lead: {
-    unassigned: ["assigned"],
-    assigned: ["in_progress", "described", "reviewed", "approved"],
-    in_progress: ["assigned", "described", "reviewed", "approved"],
-    described: ["in_progress", "reviewed", "approved", "sent_back"],
-    reviewed: ["described", "approved", "sent_back"],
-    approved: ["reviewed", "described"],
-    sent_back: ["in_progress", "described"],
-  },
+/** The fields a description cannot be submitted without, which the form marks and `descriptionErrors` checks. */
+export const SUBMIT_REQUIRED_FIELDS = [
+  "title",
+  "resourceType",
+  "dateExpression",
+  "scopeContent",
+  "language",
+  "extent",
+] as const satisfies ReadonlyArray<keyof DescriptionFields>;
+
+// Who describes and reviews an entry lives on its description task;
+// the task's moves drive the entry's status through the description
+// kind's hooks. What stays here is a lead's direct override between the
+// four statuses. A cataloguer or a reviewer has no direct move.
+const DESC_STATUSES: readonly DescriptionStatus[] = ["unassigned", "in_progress", "described", "approved"];
+const DESC_TRANSITIONS: Record<WorkflowRole, Partial<Record<DescriptionStatus, DescriptionStatus[]>>> = {
+  cataloguer: {},
+  reviewer: {},
+  lead: Object.fromEntries(DESC_STATUSES.map((from) => [from, DESC_STATUSES.filter((to) => to !== from)])),
 };
 
 /**
@@ -141,12 +135,10 @@ export const DESCRIPTION_STATUS_STYLES: Record<
   { bg: string; text: string }
 > = {
   unassigned: { bg: "bg-[#E7E5E4]", text: "text-[#78716C]" },
-  assigned: { bg: "bg-[#DDE3EE]", text: "text-[#1F2E4D]" },
   in_progress: { bg: "bg-[#F5E6C7]", text: "text-[#8B5E14]" },
   described: { bg: "bg-[#E1ECDF]", text: "text-[#3E5C45]" },
-  reviewed: { bg: "bg-[#DCEAE6]", text: "text-[#3E7A6E]" },
   approved: { bg: "bg-[#DCEAE6]", text: "text-[#3E7A6E]" },
-  sent_back: { bg: "bg-[#DDE3EE]", text: "text-[#1F2E4D]" },
+  promoted: { bg: "bg-[#E4E6F0]", text: "text-[#3B4A7A]" },
 };
 
 /**
@@ -154,10 +146,10 @@ export const DESCRIPTION_STATUS_STYLES: Record<
  */
 export const DESCRIPTION_STATUS_LABELS: Record<DescriptionStatus, string> = {
   unassigned: "status.unassigned",
-  assigned: "status.assigned",
   in_progress: "status.in_progress",
   described: "status.described",
-  reviewed: "status.reviewed",
   approved: "status.approved",
-  sent_back: "status.sent_back",
+  promoted: "status.promoted",
 };
+
+// @version v0.12.0

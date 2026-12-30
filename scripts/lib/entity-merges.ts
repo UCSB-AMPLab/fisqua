@@ -16,7 +16,7 @@
  * whose label depends on a split). NOT-MATCH and DOUBTFUL rows are
  * counted and left alone; held rows are reported.
  *
- * A merge is the decisions surface's merge (`rulePairMerge`) for an
+ * A merge is a possible duplicate's merge (`composePairMerge`) for an
  * entity: every link moves, a link the survivor already holds on the
  * same description in the same role is dropped, the loser's display name
  * and variants fold into the survivor's `name_variants`, the loser gets
@@ -98,7 +98,7 @@
  *
  * Survivor and loser take the actor as `updated_by` (migration 0137).
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 
 import { and, eq } from "drizzle-orm";
@@ -927,4 +927,4 @@ export function buildEntityStatements(
 }
 
 
-// @version v0.11.0
+// @version v0.12.0

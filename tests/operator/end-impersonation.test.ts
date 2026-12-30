@@ -20,8 +20,10 @@
  *   2. POST is a no-op for a non-impersonating session; userId
  *      preserved; still 302s back to platform.
  *   3. POST without a session cookie → 302 to /login.
+ *   4. On staging the redirect goes to staging's platform host, and on
+ *      production to production's.
  *
- * @version v0.5.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -160,6 +162,15 @@ describe("/end-impersonation — POST action", () => {
     );
   });
 
+  it.each([
+    ["ampl.staging.fisqua.org", "platform.staging.fisqua.org"],
+    ["ampl.fisqua.org", "platform.fisqua.org"],
+  ])("from %s, back to %s", async (host, platform) => {
+    const cookie = await buildSessionCookie({ userId: OPERATOR_TEST_USER_ID });
+    const r = await runAction(makeActionArgs(`https://${host}/end-impersonation`, cookie.split(";")[0]));
+    expect(r.headers.get("Location")).toBe(`https://${platform}/operator/tenants`);
+  });
+
   it("no session cookie → 302 to /login", async () => {
     const r = await runAction(
       makeActionArgs(
@@ -171,3 +182,5 @@ describe("/end-impersonation — POST action", () => {
     expect(r.headers.get("Location")).toBe("/login");
   });
 });
+
+// @version v0.12.0

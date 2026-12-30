@@ -30,14 +30,14 @@
  *   - places routes: one merge and one split action test drive the
  *     place workbenches end-to-end.
  *   - old-intent regression: `_action=merge` against the detail routes
- *     no longer merges (DEFECT 1 — the workbenches are the only merge
+ *     no longer merges (the workbenches are the only merge
  *     path and the only writers of reasoned ledger rows).
  *   - superseded derivation: `getOperationActor` resolves the merge
  *     actor + date from the ledger.
  *   - show-merged: the list loader excludes merged-away rows by default
  *     and includes them when `showMerged=true`.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -555,7 +555,7 @@ describe("superseded derivation + show-merged filter", () => {
   });
 });
 
-describe("split full-assignment + exactly-one-side enforcement (review round 1)", () => {
+describe("split full-assignment + exactly-one-side enforcement", () => {
   beforeAll(async () => {
     await applyMigrations();
   });
@@ -679,7 +679,7 @@ describe("split full-assignment + exactly-one-side enforcement (review round 1)"
   });
 });
 
-describe("merge link ownership + droppedLinks capture (review round 1)", () => {
+describe("merge link ownership + droppedLinks capture", () => {
   beforeAll(async () => {
     await applyMigrations();
   });
@@ -687,7 +687,7 @@ describe("merge link ownership + droppedLinks capture (review round 1)", () => {
     await cleanDatabase();
   });
 
-  it("skips a linkId belonging to a different record and accounts leftBehind from actual moves", async () => {
+  it("refuses a merge naming a linkId of a different record, and writes nothing", async () => {
     const { ctxUser, source, target } = await setupPair();
     const db = drizzle(env.DB);
 
@@ -731,7 +731,7 @@ describe("merge link ownership + droppedLinks capture (review round 1)", () => {
     });
 
     const action = withEvidence((await import("../../app/routes/_auth.admin.entities.$id.merge")).action);
-    await action({
+    const out = await action({
       request: form({
         _action: "merge",
         reason: "merge with smuggled link id",
@@ -752,16 +752,14 @@ describe("merge link ownership + droppedLinks capture (review round 1)", () => {
       .get();
     expect(foreignLink!.entityId).toBe(bystander.id);
 
-    // The ledger row accounts from what actually happened: nothing
-    // moved, and the loser's one real link was left behind.
+    // A link the form names that is not the loser's refuses the merge whole: nothing moves, no ledger row.
+    expect(out).toMatchObject({ ok: false, error: "conflict" });
     const op = await db
       .select()
       .from(schema.authorityOperations)
       .where(eq(schema.authorityOperations.sourceId, source.id))
       .get();
-    const detail = JSON.parse(op!.detail as string);
-    expect(detail.movedLinks).toBe(0);
-    expect(detail.leftBehind).toBe(1);
+    expect(op).toBeUndefined();
   });
 
   it("captures a junction collision in detail.droppedLinks and deletes the loser's row", async () => {
@@ -819,7 +817,7 @@ describe("merge link ownership + droppedLinks capture (review round 1)", () => {
   });
 });
 
-describe("places workbench actions (review round 1)", () => {
+describe("places workbench actions", () => {
   beforeAll(async () => {
     await applyMigrations();
   });
@@ -998,7 +996,7 @@ describe("places workbench actions (review round 1)", () => {
   });
 });
 
-describe("old detail-route merge/split intents are gone (DEFECT 1 regression)", () => {
+describe("old detail-route merge/split intents are gone", () => {
   beforeAll(async () => {
     await applyMigrations();
   });
@@ -1100,4 +1098,4 @@ describe("old detail-route merge/split intents are gone (DEFECT 1 regression)", 
   });
 });
 
-/* @version v0.9.0 */
+/* @version v0.12.0 */

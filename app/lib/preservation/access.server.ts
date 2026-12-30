@@ -26,7 +26,7 @@
  * rows only when the capability is on; the dashboard leaves its count
  * out when the policy is null.
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 
 import { eq } from "drizzle-orm";
@@ -35,7 +35,7 @@ import { federations } from "../../db/schema";
 import type { Tenant, User } from "../../context";
 import { isFederationSteward } from "../federation.server";
 import { retryD1Read, type D1Site } from "../d1-overload";
-import { readPreservationPolicy, type PreservationPolicy } from "./policy";
+import { tryPreservationPolicy, type PreservationPolicy } from "./policy";
 
 export interface PreservationFederation {
   id: string;
@@ -71,14 +71,7 @@ export async function readPreservationFederation(
   );
   if (!row) return null;
   const enabled = row.enabled === true;
-  let policy: PreservationPolicy | null = null;
-  if (enabled) {
-    try {
-      policy = readPreservationPolicy(row.stored);
-    } catch (err) {
-      console.error(`preservation policy of federation ${row.id} does not parse (${err instanceof Error ? err.name : "error"})`);
-    }
-  }
+  const policy = enabled ? tryPreservationPolicy(row.id, row.stored) : null;
   return { id: row.id, name: row.name, enabled, policy, policyIsDefault: row.stored === null };
 }
 
@@ -107,4 +100,4 @@ export async function canOpenPreservation(
   return (await isFederationSteward(db, user, tenant, site)) ? federation : null;
 }
 
-// @version v0.11.0
+// @version v0.12.0

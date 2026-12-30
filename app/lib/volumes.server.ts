@@ -16,9 +16,9 @@
  * flags" badge can render without the caller having to fan out a
  * second query.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
-import { eq, and, inArray, sql, type SQL } from "drizzle-orm";
+import { eq, and, inArray, isNull, or, sql, type AnyColumn, type SQL } from "drizzle-orm";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import type { BatchItem } from "drizzle-orm/batch";
 import {
@@ -32,11 +32,19 @@ import {
   resegmentationFlags,
   activityLog,
   qcFlags,
+  tasks,
 } from "../db/schema";
-import type { ParsedManifest } from "./iiif.server";
+import { withoutFragment, type ParsedManifest } from "./iiif.server";
 import { composeBatchGuard, isBatchGuardError } from "./batch-guard.server";
+import { composeEntriesUncitedGuard, ENTRY_CITED, EntryCitedError, openCitingProposals } from "./entry-citations.server";
 import { descriptionNotRevertLockedSql } from "./import/revert-lock.server";
 import { composeAddToProject, composeRepointHome, holdingProjects, volumeInProjectSql } from "./project-volumes.server";
+import { openTasksFor } from "./tasks/subject-task.server";
+import { composeProgramWithdrawWhere } from "./tasks/envelope.server";
+import { openTasksOnVolumeSql } from "./tasks/subject-guard.server";
+
+export { openTasksOnVolumeSql };
+import { DESCRIPTION_KIND, OPEN_TASK_STATES, PROMOTION_KIND, SEGMENTATION_KIND } from "./tasks/types";
 
 /**
  * Number of page rows per INSERT statement.
@@ -56,6 +64,8 @@ export interface VolumeListItem {
   status: string;
   assignedTo: string | null;
   assignedReviewer: string | null;
+  /** The volume, or one of its entries, has an open task, so it cannot be deleted. */
+  hasOpenTasks: boolean;
   firstPageImageUrl: string | null;
   openQcFlagCount: number;
 }
@@ -126,7 +136,7 @@ export async function addVolumeToProject(
   for (let attempt = 0; attempt < ADD_ATTEMPTS; attempt++) {
     const anchored = await anchoredVolume(db, tenantId, description.id);
     if (anchored) {
-      if (anchored.manifestUrl !== manifest.manifestUrl) return { ok: false, reason: "other_manifest" };
+      if (withoutFragment(anchored.manifestUrl) !== withoutFragment(manifest.manifestUrl)) return { ok: false, reason: "other_manifest" };
       if (await holds(db, tenantId, projectId, anchored.id)) return { ok: false, reason: "already_in_project" };
       const [added] = await db.batch([composeAddToProject(db, { tenantId, projectId, volumeId: anchored.id, addedBy: userId, now })]);
       if (rowsWritten(added) > 0) return { ok: true, volumeId: anchored.id, shared: true };
@@ -196,7 +206,7 @@ async function insertVolume(
       descriptionId,
       name: manifest.name,
       referenceCode: manifest.referenceCode,
-      manifestUrl: manifest.manifestUrl,
+      manifestUrl: withoutFragment(manifest.manifestUrl),
       pageCount: manifest.pageCount,
       status: "unstarted",
       createdAt: now,
@@ -238,15 +248,36 @@ async function insertVolume(
  */
 export async function getProjectVolumes(
   db: DrizzleD1Database<any>,
-  projectId: string
+  projectId: string,
+  tenantId: string,
 ): Promise<VolumeListItem[]> {
   const volumeRows = await db
     .select()
     .from(volumes)
-    .where(volumeInProjectSql(projectId))
+    .where(and(eq(volumes.tenantId, tenantId), volumeInProjectSql(projectId)))
     .all();
 
   const volumeIds = volumeRows.map((v) => v.id);
+  // The people of each volume's open segmentation task, and the volumes
+  // with an open task on themselves or on one of their entries.
+  const segTasks = await openTasksFor(db, tenantId, SEGMENTATION_KIND, "volume", volumeIds);
+  const withOpenTasks = new Set<string>(segTasks.keys());
+  for (let i = 0; i < volumeIds.length; i += 90) {
+    const rows = await db
+      .selectDistinct({ volumeId: entries.volumeId })
+      .from(entries)
+      .innerJoin(tasks, and(eq(tasks.tenantId, entries.tenantId), eq(tasks.subjectType, "entry"), eq(tasks.subjectId, entries.id)))
+      .where(
+        and(
+          eq(entries.tenantId, tenantId),
+          inArray(entries.volumeId, volumeIds.slice(i, i + 90)),
+          eq(tasks.kind, DESCRIPTION_KIND),
+          inArray(tasks.state, [...OPEN_TASK_STATES]),
+        ),
+      )
+      .all();
+    for (const r of rows) withOpenTasks.add(r.volumeId);
+  }
 
   // Build a volumeId -> openQcFlagCount map in a single grouped query.
   // `inArray` on an empty list is an error in D1, so guard it.
@@ -260,6 +291,7 @@ export async function getProjectVolumes(
       .from(qcFlags)
       .where(
         and(
+          eq(qcFlags.tenantId, tenantId),
           inArray(qcFlags.volumeId, volumeIds),
           eq(qcFlags.status, "open")
         )
@@ -280,6 +312,7 @@ export async function getProjectVolumes(
       .from(volumePages)
       .where(
         and(
+          eq(volumePages.tenantId, tenantId),
           eq(volumePages.volumeId, vol.id),
           eq(volumePages.position, 1)
         )
@@ -292,8 +325,9 @@ export async function getProjectVolumes(
       referenceCode: vol.referenceCode,
       pageCount: vol.pageCount,
       status: vol.status,
-      assignedTo: vol.assignedTo,
-      assignedReviewer: vol.assignedReviewer,
+      assignedTo: segTasks.get(vol.id)?.assigneeId ?? null,
+      assignedReviewer: segTasks.get(vol.id)?.reviewerId ?? null,
+      hasOpenTasks: withOpenTasks.has(vol.id),
       firstPageImageUrl: firstPage?.imageUrl || null,
       openQcFlagCount: openFlagCountByVolume.get(vol.id) ?? 0,
     });
@@ -302,24 +336,40 @@ export async function getProjectVolumes(
   return result;
 }
 
+/** The note and program label of a task withdrawn because its volume was force-deleted. */
+export const VOLUME_DELETED_NOTE = "Volume deleted";
+export const VOLUME_DELETED_LABEL = "Fisqua (deletion)";
+
+/** Whether the volume, or one of its entries, has an open task (`openTasksOnVolumeSql`). */
+export async function volumeHasOpenTasks(db: DrizzleD1Database<any>, tenantId: string, volumeId: string): Promise<boolean> {
+  const row = await db.select({ yes: sql<number>`CASE WHEN ${openTasksOnVolumeSql(tenantId, volumeId)} THEN 1 ELSE 0 END` }).from(sql`(SELECT 1)`).get();
+  return Number(row?.yes ?? 0) === 1;
+}
+
 /**
- * Deletes a volume. Only volumes with status "unstarted" can be deleted.
+ * Deletes a volume. Only volumes with status "unstarted" and no open
+ * task (`volume_has_open_tasks`, a 409) can be deleted.
  * Cascades through all dependent rows (entries, comments, flags, activity
  * log, volume pages) in case the volume was demoted to "unstarted" after
  * accumulating work.
  */
 export async function deleteVolume(
   db: DrizzleD1Database<any>,
-  volumeId: string
+  volumeId: string,
+  tenantId: string,
 ): Promise<void> {
   const volume = await db
-    .select({ status: volumes.status })
+    .select({ status: volumes.status, tenantId: volumes.tenantId })
     .from(volumes)
-    .where(eq(volumes.id, volumeId))
+    .where(and(eq(volumes.tenantId, tenantId), eq(volumes.id, volumeId)))
     .get();
 
   if (!volume) {
     throw new Response("Volume not found", { status: 404 });
+  }
+
+  if (await volumeHasOpenTasks(db, volume.tenantId, volumeId)) {
+    throw new Response("volume_has_open_tasks", { status: 409 });
   }
 
   if (volume.status !== "unstarted") {
@@ -329,7 +379,7 @@ export async function deleteVolume(
     );
   }
 
-  await forceDeleteVolume(db, volumeId);
+  await forceDeleteVolume(db, volumeId, tenantId);
 }
 
 /**
@@ -352,20 +402,29 @@ export async function deleteVolume(
  * cannot leave a volume with no holder, or delete one another project
  * has just taken; the removal is refused with `changed` and writes
  * nothing.
+ *
+ * Either way, a volume that has an open task, on itself or on one of
+ * its entries, is not given up (`volume_has_open_tasks`): the task
+ * belongs to a project and would be left on a volume it no longer
+ * holds, or on nothing. The guard asks that again at write time. A
+ * volume deleted with its rows also keeps an entry an open record
+ * proposal cites (`entry_cited`, with the names proposed).
  */
 export async function removeVolumeFromProject(
   db: DrizzleD1Database<any>,
   args: { tenantId: string; projectId: string; volumeId: string },
-): Promise<{ ok: true; volumeDeleted: boolean } | { ok: false; reason: "not_in_project" | "not_unstarted" | "changed" }> {
+): Promise<{ ok: true; volumeDeleted: boolean } | { ok: false; reason: "not_in_project" | "not_unstarted" | "changed" | "volume_has_open_tasks" } | { ok: false; reason: "entry_cited"; names: string[] }> {
   const { tenantId, projectId, volumeId } = args;
   const holders = await holdingProjects(db, tenantId, volumeId);
   if (!holders.some((h) => h.projectId === projectId)) return { ok: false, reason: "not_in_project" };
+  if (await volumeHasOpenTasks(db, tenantId, volumeId)) return { ok: false, reason: "volume_has_open_tasks" };
+  const noTasks = sql`NOT ${openTasksOnVolumeSql(tenantId, volumeId)}`;
 
   const holds = sql`EXISTS (SELECT 1 FROM project_volumes pv WHERE pv.tenant_id = ${tenantId} AND pv.volume_id = ${volumeId} AND pv.project_id = ${projectId})`;
   const othersHold = sql`EXISTS (SELECT 1 FROM project_volumes pv WHERE pv.tenant_id = ${tenantId} AND pv.volume_id = ${volumeId} AND pv.project_id != ${projectId})`;
 
   if (holders.some((h) => h.projectId !== projectId)) {
-    const when = sql`${holds} AND ${othersHold}`;
+    const when = sql`${holds} AND ${othersHold} AND ${noTasks}`;
     const ok = await guardedBatch(db, when, [
       composeRepointHome(db, tenantId, volumeId, projectId),
       db
@@ -388,8 +447,17 @@ export async function removeVolumeFromProject(
     .get();
   if (!volume) return { ok: false, reason: "changed" };
   if (volume.status !== "unstarted") return { ok: false, reason: "not_unstarted" };
-  const when = sql`${holds} AND NOT ${othersHold} AND EXISTS (SELECT 1 FROM volumes v WHERE v.tenant_id = ${tenantId} AND v.id = ${volumeId} AND v.status = 'unstarted')`;
-  const ok = await guardedBatch(db, when, composeVolumeRowsDelete(db, tenantId, sql`(${volumeId})`));
+  const ofVolume = sql`SELECT id FROM entries WHERE tenant_id = ${tenantId} AND volume_id = ${volumeId}`;
+  const cited = await openCitingProposals(db, ofVolume);
+  if (cited.length > 0) return { ok: false, reason: "entry_cited", names: cited };
+  const when = sql`${holds} AND NOT ${othersHold} AND ${noTasks} AND EXISTS (SELECT 1 FROM volumes v WHERE v.tenant_id = ${tenantId} AND v.id = ${volumeId} AND v.status = 'unstarted')`;
+  let ok: boolean;
+  try {
+    ok = await guardedBatch(db, when, composeVolumeRowsDelete(db, tenantId, sql`(${volumeId})`));
+  } catch (err) {
+    if (isBatchGuardError(err, ENTRY_CITED)) return { ok: false, reason: "entry_cited", names: await openCitingProposals(db, ofVolume) };
+    throw err;
+  }
   return ok ? { ok: true, volumeDeleted: true } : { ok: false, reason: "changed" };
 }
 
@@ -405,7 +473,7 @@ async function guardedBatch(db: DrizzleD1Database<any>, when: SQL, statements: B
     await db.batch([
       db.select({ ok: sql<number>`CASE WHEN ${when} THEN 1 ELSE json(${CHANGED}) END` }).from(sql`(SELECT 1)`),
       ...statements,
-    ] as [BatchItem<"sqlite">, ...BatchItem<"sqlite">[]]);
+    ] as unknown as [BatchItem<"sqlite">, ...BatchItem<"sqlite">[]]);
     return true;
   } catch (err) {
     const now = await db.select({ ok: sql<number>`CASE WHEN ${when} THEN 1 ELSE 0 END` }).from(sql`(SELECT 1)`).get();
@@ -420,10 +488,14 @@ async function guardedBatch(db: DrizzleD1Database<any>, when: SQL, statements: B
  * flags, activity rows, entries (their comments go by cascade), pages,
  * and the volume itself (its join rows, QC flags and comments go by
  * cascade). Every statement names the volumes through `ids`, so a
- * subquery over `project_volumes` is evaluated again by each one.
+ * subquery over `project_volumes` is evaluated again by each one. The
+ * first is a guard that fails the batch when an open record proposal
+ * cites one of the entries (`ENTRY_CITED`).
  */
 export function composeVolumeRowsDelete(db: DrizzleD1Database<any>, tenantId: string, ids: SQL): BatchItem<"sqlite">[] {
   return [
+    // An entry an open record proposal cites keeps its volume.
+    composeEntriesUncitedGuard(db, sql`SELECT e.id FROM entries e WHERE e.tenant_id = ${tenantId} AND e.volume_id IN ${ids}`),
     db
       .delete(resegmentationFlags)
       .where(
@@ -442,60 +514,67 @@ export function composeVolumeRowsDelete(db: DrizzleD1Database<any>, tenantId: st
 /**
  * Force-deletes a volume and all dependent rows (pages, entries, comments,
  * flags, activity log rows, description_entities links). Superadmin-only.
+ * Open tasks on the volume and its entries are withdrawn, by the
+ * program label `Fisqua (deletion)` with the note "Volume deleted", in
+ * the same batch as the final deletes of the entries, pages and volume;
+ * tasks cannot be deleted, so they stay, closed.
+ *
+ * A volume with an entry an open record proposal cites is not deleted
+ * (`EntryCitedError`, with the names proposed).
  *
  * WARNING: this bypasses the status check and will destroy cataloguing work.
  * Callers must confirm before invoking.
  */
 export async function forceDeleteVolume(
   db: DrizzleD1Database<any>,
-  volumeId: string
+  volumeId: string,
+  tenantId: string,
 ): Promise<void> {
   const volume = await db
-    .select({ id: volumes.id })
+    .select({ id: volumes.id, tenantId: volumes.tenantId })
     .from(volumes)
-    .where(eq(volumes.id, volumeId))
+    .where(and(eq(volumes.tenantId, tenantId), eq(volumes.id, volumeId)))
     .get();
 
   if (!volume) {
     throw new Response("Volume not found", { status: 404 });
   }
 
-  // Collect entry IDs for downstream cascades
-  const entryRows = await db
-    .select({ id: entries.id })
-    .from(entries)
-    .where(eq(entries.volumeId, volumeId))
-    .all();
-  const entryIds = entryRows.map((r) => r.id);
+  // An entry an open record proposal cites keeps the volume: refused
+  // before anything is deleted, and asked again by the batch.
+  const ofVolume = sql`SELECT id FROM entries WHERE tenant_id = ${tenantId} AND volume_id = ${volumeId}`;
+  const cited = await openCitingProposals(db, ofVolume);
+  if (cited.length > 0) throw new EntryCitedError(cited);
 
-  if (entryIds.length > 0) {
-    // D1 limits bound params — chunk in batches of 50
-    const CHUNK = 50;
-    for (let i = 0; i < entryIds.length; i += CHUNK) {
-      const batch = entryIds.slice(i, i + CHUNK);
-      await db.delete(comments).where(inArray(comments.entryId, batch));
-      await db
-        .delete(resegmentationFlags)
-        .where(inArray(resegmentationFlags.entryId, batch));
-    }
-  }
-
-  // Activity log: scope by volume
-  await db.delete(activityLog).where(eq(activityLog.volumeId, volumeId));
-
-  // Resegmentation flags scoped by volume (covers any not tied to an entry)
-  await db
-    .delete(resegmentationFlags)
-    .where(eq(resegmentationFlags.volumeId, volumeId));
-
-  // Entries
-  await db.delete(entries).where(eq(entries.volumeId, volumeId));
-
-  // Volume pages
-  await db.delete(volumePages).where(eq(volumePages.volumeId, volumeId));
-
-  // Finally the volume itself
-  await db.delete(volumes).where(eq(volumes.id, volumeId));
+  // One batch, behind the citation guard, so a proposal filed while this
+  // ran keeps everything: the entries' comments and flags, the volume's
+  // activity and flags, then the open tasks on the volume and its entries,
+  // withdrawn (found when the batch runs, so a task filed meanwhile is
+  // withdrawn too), then the entries, the pages and the volume. Every
+  // list is a subquery, so the batch binds no list of ids.
+  const now = Date.now();
+  const entryOfVolume = (column: AnyColumn) => sql`${column} IN (${ofVolume})`;
+  await db.batch([
+    composeEntriesUncitedGuard(db, ofVolume),
+    // A comment written before comments carried a tenant has none; it is the volume's by its entry.
+    db.delete(comments).where(and(or(eq(comments.tenantId, tenantId), isNull(comments.tenantId)), entryOfVolume(comments.entryId))),
+    db.delete(resegmentationFlags).where(and(eq(resegmentationFlags.tenantId, tenantId), entryOfVolume(resegmentationFlags.entryId))),
+    db.delete(activityLog).where(and(eq(activityLog.tenantId, tenantId), eq(activityLog.volumeId, volumeId))),
+    // Flags scoped by volume, any not tied to an entry included.
+    db.delete(resegmentationFlags).where(and(eq(resegmentationFlags.tenantId, tenantId), eq(resegmentationFlags.volumeId, volumeId))),
+    ...composeProgramWithdrawWhere(db, {
+      which: sql`tasks.tenant_id = ${tenantId} AND (
+        (tasks.kind IN (${SEGMENTATION_KIND}, ${PROMOTION_KIND}) AND tasks.subject_type = 'volume' AND tasks.subject_id = ${volumeId})
+        OR (tasks.kind = ${DESCRIPTION_KIND} AND tasks.subject_type = 'entry'
+          AND EXISTS (SELECT 1 FROM task_records r WHERE r.task_id = tasks.id AND r.record_type = 'volume' AND r.record_id = ${volumeId})))`,
+      note: VOLUME_DELETED_NOTE,
+      actorLabel: VOLUME_DELETED_LABEL,
+      now,
+    }),
+    db.delete(entries).where(and(eq(entries.tenantId, tenantId), eq(entries.volumeId, volumeId))),
+    db.delete(volumePages).where(and(eq(volumePages.tenantId, tenantId), eq(volumePages.volumeId, volumeId))),
+    db.delete(volumes).where(and(eq(volumes.tenantId, tenantId), eq(volumes.id, volumeId))),
+  ] as unknown as [BatchItem<"sqlite">, ...BatchItem<"sqlite">[]]);
 }
 
-// @version v0.10.0
+// @version v0.12.0

@@ -2,11 +2,11 @@
  * Tests — drafts and changelog
  *
  * This suite pins the autosave-draft substrate plus the post-save
- * changelog computation. The draft side covers `saveDraft` (upsert on
- * `tenantId + recordId + recordType`), `getDraft` (per-tenant fetch by
- * record pair), `getConflictDraft` (same-tenant any-user fetch
- * surfacing concurrent edits), and `deleteDraft` (per-tenant cleanup
- * on successful save), plus the two-tenant isolation cases: entities
+ * changelog computation. The draft side covers `saveDraft` (one draft
+ * per person, record and workspace), `getDraft` (the person's own),
+ * `getConflictDraft` (the latest of the other people's in the
+ * workspace), and `composeDraftDelete` (the person's own, when it is not
+ * newer than the save), plus the two-tenant isolation cases: entities
  * and places are federation-SHARED records, so two tenants must be
  * able to hold independent drafts on the SAME (recordId, recordType)
  * without reading, clobbering, or deleting each other's (migration
@@ -20,12 +20,12 @@
  * clears the draft. The end-to-end ordering is implicit in the test
  * sequence here even though each describe block is independent.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
 import { drizzle } from "drizzle-orm/d1";
-import { eq, and } from "drizzle-orm";
+import { eq, and, sql } from "drizzle-orm";
 import * as schema from "../../app/db/schema";
 import {
   applyMigrations,
@@ -39,7 +39,7 @@ import {
   saveDraft,
   getDraft,
   getConflictDraft,
-  deleteDraft,
+  composeDraftDelete,
 } from "../../app/lib/drafts.server";
 import {
   computeDiff,
@@ -104,7 +104,7 @@ describe("drafts and changelog", () => {
   describe("getDraft", () => {
     it("returns null when no draft exists", async () => {
       const db = drizzle(env.DB);
-      const result = await getDraft(db, DEFAULT_TEST_TENANT_ID, "nonexistent", "description");
+      const result = await getDraft(db, DEFAULT_TEST_TENANT_ID, "nonexistent", "description", "no-one");
       expect(result).toBeNull();
     });
 
@@ -113,7 +113,7 @@ describe("drafts and changelog", () => {
       const user = await createTestUser({ isAdmin: true });
       await saveDraft(db, DEFAULT_TEST_TENANT_ID, "rec-2", "entity", user.id, '{"name":"X"}');
 
-      const result = await getDraft(db, DEFAULT_TEST_TENANT_ID, "rec-2", "entity");
+      const result = await getDraft(db, DEFAULT_TEST_TENANT_ID, "rec-2", "entity", user.id);
       expect(result).toBeTruthy();
       expect(result!.userId).toBe(user.id);
       expect(result!.snapshot).toBe('{"name":"X"}');
@@ -153,20 +153,54 @@ describe("drafts and changelog", () => {
     });
   });
 
-  describe("deleteDraft", () => {
-    it("removes the draft for a record", async () => {
+  describe("two people on one record", () => {
+    it("keeps the draft of each, and names the latest of the others", async () => {
       const db = drizzle(env.DB);
-      const user = await createTestUser({ isAdmin: true });
-      await saveDraft(db, DEFAULT_TEST_TENANT_ID, "rec-5", "description", user.id, '{"title":"Z"}');
+      const [ana, blas, cruz] = await Promise.all([1, 2, 3].map(() => createTestUser({ isAdmin: true })));
+      for (const [who, at] of [[ana, 10], [blas, 30], [cruz, 20]] as const) {
+        await saveDraft(db, DEFAULT_TEST_TENANT_ID, "rec-6", "place", who.id, JSON.stringify({ by: who.id }));
+        await env.DB.prepare("UPDATE drafts SET updated_at = ? WHERE user_id = ?").bind(at, who.id).run();
+      }
+      for (const who of [ana, blas, cruz]) {
+        expect((await getDraft(db, DEFAULT_TEST_TENANT_ID, "rec-6", "place", who.id))!.snapshot).toBe(JSON.stringify({ by: who.id }));
+      }
+      expect(await getConflictDraft(db, DEFAULT_TEST_TENANT_ID, "rec-6", "place", ana.id)).toEqual({ userId: blas.id, updatedAt: 30 });
+      expect(await getConflictDraft(db, DEFAULT_TEST_TENANT_ID, "rec-6", "place", blas.id)).toEqual({ userId: cruz.id, updatedAt: 20 });
+    });
+  });
 
-      // Verify draft exists
-      const before = await getDraft(db, DEFAULT_TEST_TENANT_ID, "rec-5", "description");
-      expect(before).toBeTruthy();
+  describe("composeDraftDelete", () => {
+    it("deletes the person's own draft when it is not newer than the save, and only then", async () => {
+      const db = drizzle(env.DB);
+      const [ana, blas] = await Promise.all([1, 2].map(() => createTestUser({ isAdmin: true })));
+      for (const who of [ana, blas]) await saveDraft(db, DEFAULT_TEST_TENANT_ID, "rec-5", "description", who.id, "{}");
+      const { updatedAt } = (await getDraft(db, DEFAULT_TEST_TENANT_ID, "rec-5", "description", ana.id))!;
+      const drop = (upTo: number, when = sql`1`) => db.batch([composeDraftDelete(db, { tenantId: DEFAULT_TEST_TENANT_ID, recordId: "rec-5", recordType: "description", userId: ana.id, upTo, when })]);
+      const held = async (id: string) => (await getDraft(db, DEFAULT_TEST_TENANT_ID, "rec-5", "description", id)) !== null;
+      await drop(updatedAt - 1);
+      expect(await held(ana.id)).toBe(true);
+      await drop(updatedAt, sql`0`);
+      expect(await held(ana.id)).toBe(true);
+      await drop(updatedAt);
+      expect([await held(ana.id), await held(blas.id)]).toEqual([false, true]);
+    });
 
-      await deleteDraft(db, DEFAULT_TEST_TENANT_ID, "rec-5", "description");
-
-      const after = await getDraft(db, DEFAULT_TEST_TENANT_ID, "rec-5", "description");
-      expect(after).toBeNull();
+    it("leaves the draft of a tab opened after the one saved, and deletes that of an earlier one or of no known tab", async () => {
+      const db = drizzle(env.DB);
+      const ana = await createTestUser({ isAdmin: true });
+      const draftFrom = (openedAt: number | null) => saveDraft(db, DEFAULT_TEST_TENANT_ID, "rec-7", "description", ana.id, "{}", openedAt);
+      /** Whether the draft is there after a save from a form opened at `openedAt`. */
+      const heldAfter = async (openedAt: number | null) => {
+        await db.batch([composeDraftDelete(db, { tenantId: DEFAULT_TEST_TENANT_ID, recordId: "rec-7", recordType: "description", userId: ana.id, upTo: Date.now(), formOpenedAt: openedAt, when: sql`1` })]);
+        return (await getDraft(db, DEFAULT_TEST_TENANT_ID, "rec-7", "description", ana.id)) !== null;
+      };
+      await draftFrom(200);
+      expect(await heldAfter(100)).toBe(true);
+      expect(await heldAfter(200)).toBe(false);
+      for (const [draft, save] of [[100, 200], [null, 100], [200, null]]) {
+        await draftFrom(draft);
+        expect(await heldAfter(save), `${draft} ${save}`).toBe(false);
+      }
     });
   });
 
@@ -210,8 +244,8 @@ describe("drafts and changelog", () => {
       expect(all).toHaveLength(2);
 
       // Neither tenant reads the other's in-progress edits.
-      const draftA = await getDraft(db, DEFAULT_TEST_TENANT_ID, SHARED_ENTITY_ID, "entity");
-      const draftB = await getDraft(db, SECOND_TEST_TENANT_ID, SHARED_ENTITY_ID, "entity");
+      const draftA = await getDraft(db, DEFAULT_TEST_TENANT_ID, SHARED_ENTITY_ID, "entity", userA.id);
+      const draftB = await getDraft(db, SECOND_TEST_TENANT_ID, SHARED_ENTITY_ID, "entity", userB.id);
       expect(draftA!.snapshot).toBe('{"name":"lead edit"}');
       expect(draftA!.userId).toBe(userA.id);
       expect(draftB!.snapshot).toBe('{"name":"member edit"}');
@@ -220,7 +254,7 @@ describe("drafts and changelog", () => {
       // Tenant B's upsert (the step-6 clobber shape) touches only its own
       // row: tenant A's snapshot, author, and tenant are unchanged.
       await saveDraft(db, SECOND_TEST_TENANT_ID, SHARED_ENTITY_ID, "entity", userB.id, '{"name":"member edit v2"}');
-      const draftAAfter = await getDraft(db, DEFAULT_TEST_TENANT_ID, SHARED_ENTITY_ID, "entity");
+      const draftAAfter = await getDraft(db, DEFAULT_TEST_TENANT_ID, SHARED_ENTITY_ID, "entity", userA.id);
       expect(draftAAfter!.snapshot).toBe('{"name":"lead edit"}');
       expect(draftAAfter!.userId).toBe(userA.id);
       const rowA = await db
@@ -254,9 +288,9 @@ describe("drafts and changelog", () => {
       expect(conflictForA).toBeNull();
 
       // Tenant A's post-save cleanup deletes only tenant A's draft.
-      await deleteDraft(db, DEFAULT_TEST_TENANT_ID, SHARED_ENTITY_ID, "entity");
-      expect(await getDraft(db, DEFAULT_TEST_TENANT_ID, SHARED_ENTITY_ID, "entity")).toBeNull();
-      const draftB = await getDraft(db, SECOND_TEST_TENANT_ID, SHARED_ENTITY_ID, "entity");
+      await db.batch([composeDraftDelete(db, { tenantId: DEFAULT_TEST_TENANT_ID, recordId: SHARED_ENTITY_ID, recordType: "entity", userId: userA.id, upTo: Date.now(), when: sql`1` })]);
+      expect(await getDraft(db, DEFAULT_TEST_TENANT_ID, SHARED_ENTITY_ID, "entity", userA.id)).toBeNull();
+      const draftB = await getDraft(db, SECOND_TEST_TENANT_ID, SHARED_ENTITY_ID, "entity", userB.id);
       expect(draftB!.snapshot).toBe('{"name":"member edit"}');
     });
   });
@@ -294,3 +328,5 @@ describe("drafts and changelog", () => {
     });
   });
 });
+
+// @version v0.12.0

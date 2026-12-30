@@ -1,143 +1,54 @@
 /**
  * Spanish translations — decisions namespace
  *
- * This module deals with the Spanish strings for the Pending decisions
- * surface (Decisiones pendientes): chrome and tab bar, the
- * authority-proposal queue with its rulings, the duplicates toggle, and
- * the ruling feedback lines. Colombian Spanish, tú-form, composed from
- * meaning rather than translated phrase-by-phrase; type labels and "Nombre
- * para ordenar" follow the entities module's established terminology.
+ * This module deals with the Spanish strings for the Duplicates and
+ * Vocabulary pages of the Authorities section (Duplicados, Términos propuestos),
+ * for the page of a possible duplicate's task, for the merge and
+ * confirmation windows they share, and for the comments on tasks and
+ * records. Colombian Spanish, tú-form, composed from meaning rather than
+ * translated phrase-by-phrase; type labels follow the entities module's
+ * established terminology.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 export default {
-  // Surface chrome
-  surfaceName: "Decisiones pendientes",
-  surfaceIntro:
-    "Preguntas que este espacio de trabajo aún no ha resuelto: registros de autoridad propuestos por una importación, registros que podrían ser el mismo y términos de vocabulario en espera de revisión.",
+  // The two pages of the Authorities section
+  duplicatesIntro: "Pares de registros que podrían corresponder a la misma persona, familia o entidad corporativa, o al mismo lugar. Cada par se resuelve en una tarea.",
+  duplicatesTasksOff: "Las tareas están desactivadas en este espacio de trabajo, así que por ahora nadie puede resolver estos pares.",
+  vocabularyIntro: "Estos términos se propusieron para el vocabulario y esperan revisión. Puedes aprobar cada uno, rechazarlo o fusionarlo con un término ya aprobado.",
 
-  // Tabs
-  tabProposals: "Propuestas",
-  tabDuplicates: "Posibles duplicados",
-  tabVocabulary: "Vocabulario",
+  // Duplicates: the filter, and the pairs answered in a closed task
+  filterOpen: "Sin resolver",
+  filterRuled: "Resueltos",
+  countAnswered_one: "{{count}} par resuelto en esta página",
+  countAnswered_other: "{{count}} pares resueltos en esta página",
+  emptyRuledHeading: "Aún no hay pares resueltos",
+  ruledOn: "Resuelto el {{date}}",
 
-  // Proposals — status filter
-  filterOpen: "Abiertas",
-  filterRuled: "Resueltas",
-  countOpen_one: "{{count}} propuesta abierta",
-  countOpen_other: "{{count}} propuestas abiertas",
-  countRuled_one: "{{count}} propuesta resuelta en esta página",
-  countRuled_other: "{{count}} propuestas resueltas en esta página",
-
-  // Proposals — empty states
-  emptyOpenHeading: "Nada en espera",
-  emptyOpenBody:
-    "No hay propuestas abiertas. Las importaciones y las cargas masivas dejan aquí los nombres que no logran resolver por su cuenta.",
-  emptyRuledHeading: "Aún no hay decisiones",
-  emptyRuledBody:
-    "Las propuestas que aceptes, modifiques o rechaces aparecerán aquí.",
-
-  // Proposals — card body
-  sortNameLabel: "Nombre para ordenar",
-
-  // Proposal types
+  // Record types
   typePerson: "Persona",
   typeFamily: "Familia",
   typeCorporate: "Entidad corporativa",
   typePlace: "Lugar",
-  typeTopic: "Tema",
 
-  // Proposals — card anatomy: object, then the ask panel ("Acción
-  // sugerida" eyebrow over the recommendation), the comment thread,
-  // and the options row
-  inTheIndexAs: "En el índice figura como",
+  // The ask panel and the comment thread of a card
   suggestedActionEyebrow: "Acción sugerida",
-  recommendCreate: "Crear un registro de {{type}}",
-  recommendLink: "Vincular con un registro existente",
-  recommendTopic: "Ninguna — es una materia, no un nombre; no hay nada que crear",
-  recommendUndetermined: "Ninguna — esta requiere tu criterio",
   commentsHeading: "Comentarios",
-  optCreate: "Crear registro",
-  optConfirmTopic: "Confirmar como materia",
-  optNoCreate: "No crear",
-  reviewAndDecide: "Revisar y decidir",
-  optNoRecord: "Descartar",
 
-  // Evidencia y vínculos. Cuando la propuesta salió de un registro, lo
-  // nombra: la tarjeta dice qué se vincularía al aceptar y la página de
-  // detalle lista las descripciones donde aparece el encabezado. Cuando
-  // salió solo del encabezado, lo dice en vez de callar. El bloque
-  // externo es informativo hasta que confirmes una coincidencia: las
-  // candidatas del proceso nunca se registran por su cuenta.
-  mentionCount_one: "Se menciona en {{count}} registro",
-  mentionCount_other: "Se menciona en {{count}} registros",
-  classifiedFromHeading:
-    "Clasificado solo a partir del encabezado; no se propone vínculo con ningún registro.",
-  wouldLinkAs: "Se vincularía como {{role}} a {{ref}}",
-  evidenceHeading: "Registros que mencionan este encabezado",
-  evidenceRelatedHeading: "Registros que mencionan términos relacionados",
+  // The page of a heading's task
   evidenceSeeAll: "Ver todos en la búsqueda",
-  linkRoleLabel: "Vincular como",
-  skipLinkLabel: "No crear este vínculo",
   externalHeading: "Coincidencias externas",
-  externalNone: "No registrar ninguna coincidencia",
-  externalConfirmHint: "La coincidencia seleccionada se registra al aceptar.",
-  linkCreated: "Vinculado a {{ref}} como {{role}}.",
 
   // Comment attribution pills
   pillSystem: "Sistema",
-  pill_admin: "Admin",
-  pill_lead: "Coordinador",
-  pill_reviewer: "Revisor",
-  pill_cataloguer: "Catalogador",
   quoteSource: "Citado del catálogo de este espacio de trabajo",
 
-  // Proposals — ruling controls
+  // Windows
   cancel: "Cancelar",
-  amendTypeLabel: "Tipo de registro",
-  amendNameLabel: "Nombre",
-  amendSortNameLabel: "Nombre para ordenar",
-  amendSortNamePlaceholder:
-    "Forma para ordenar (si se deja vacía, se usa el nombre)",
-  rejectReasonPlaceholder: "Por qué no debería crearse",
 
-  // Proposals — ruled rows
-  ruledAccepted: "Aceptada",
-  ruledAmended: "Modificada",
-  ruledRejected: "Rechazada",
-  ruledOn: "Resuelta el {{date}}",
-  ruledResult: "Registro creado",
-
-  // Proposals — feedback
-  feedbackAccepted: "Propuesta aceptada.",
-  feedbackAmended: "Propuesta modificada y aceptada.",
-  feedbackRejected: "Propuesta rechazada.",
-  errorConflict: "Esta propuesta ya fue resuelta.",
-  errorInvalid:
-    "No se pudo guardar la decisión. Revisa el nombre e intenta de nuevo.",
   errorGeneric: "La decisión no se guardó.",
 
-  // Detail page — the considered lane
-  backToQueue: "Volver a decisiones pendientes",
-  recordToCreate: "Registro por crear",
-
-  detailPlaceType: "Tipo de lugar",
-  detailPlaceTypeNone: "Sin especificar",
-  detailVariants: "Variantes del nombre",
-  detailVariantsPlaceholder: "Una grafía por línea",
-  detailInternalNote: "Nota interna",
-  detailInternalNotePlaceholder: "Se conserva en el registro, después de la línea de procedencia",
-  detailEditorHint:
-    "Las coordenadas, los identificadores externos, las fechas y todo lo demás pueden agregarse en el editor del registro una vez que este exista.",
-  detailCreatedHeading: "Registro creado",
-  detailTopicHeading: "Registrado como tema",
-  detailRejectedHeading: "Propuesta rechazada",
-  detailAlreadyRuled: "Esta pregunta ya fue resuelta.",
-  viewRecord: "Ver registro",
-
   addComment: "Agregar un comentario",
-  addCommentPlaceholder: "Para quien consulte esta decisión más adelante",
-  postComment: "Publicar comentario",
 
   // Acciones sobre comentarios: editar es solo del autor, eliminar es
   // del autor o de un admin, y el botón de eliminar pide un segundo
@@ -151,25 +62,13 @@ export default {
   commentError: "El comentario no se guardó.",
   commentDeleteError: "El comentario no se eliminó.",
 
-  optAcceptRecommendation: "Aceptar recomendación",
-  optDismiss: "Descartar",
-  dismissModalTitle: "¿Descartar la propuesta para {{name}}?",
-  // States the consequence plainly, without softening it.
-  dismissModalBody:
-    "No se creará nada. La pregunta queda cerrada y se conserva en la lista de resueltas, con tu nombre y la fecha de hoy.",
-  dismissConfirm: "Descartar propuesta",
   rejectReasonLabel: "Motivo (opcional)",
 
-  // Pagination
-  previous: "Anterior",
-  next: "Siguiente",
-  pageOf: "Página {{page}}",
-
-  // Duplicates tab
+  // Duplicates
   dupTypeEntities: "Entidades",
   dupTypePlaces: "Lugares",
   dupDismissedNote:
-    "Los pares que marcaste como registros distintos no vuelven a aparecer en esta lista.",
+    "Los pares que se resolvieron como registros distintos no vuelven a esta lista.",
 
   // Tarjeta de par duplicado. El escaneo pregunta — nunca recomienda
   // sobre identidad — así que el panel usa la ceja de pregunta, no
@@ -180,9 +79,6 @@ export default {
   pairLoad_one: "{{formattedCount}} descripción nombra esta forma",
   pairLoad_other: "{{formattedCount}} descripciones nombran esta forma",
   pairLoadNone: "Aún no hay descripciones asociadas",
-  lookCloser: "Ver en detalle",
-  keepBoth: "Conservar ambos",
-  mergeIntoOne: "Fusionar en un solo registro",
 
   // Tarjeta de término de vocabulario: dos paneles para leer las dos
   // formas lado a lado; la línea de carga lleva el uso por entidades,
@@ -230,24 +126,8 @@ export default {
   dirUneven_other:
     "Fusionar conservaría <0>{{code}}</0>: {{formattedCount}} descripciones apuntan a él.",
 
-  // Conservar ambos: la confirmación en tono neutro. Definitiva, no
-  // destructiva: nada se fusiona, la pregunta se cierra.
-  keepBothModalTitle: "¿Conservar ambos registros de {{name}}?",
-  keepBothModalBody:
-    "Los dos registros quedan tal como están y nada se fusiona. La pregunta se cierra y queda en la lista de resueltas: se puede consultar, no revertir.",
-  whyDifferent_person: "Por qué son personas distintas",
-  whyDifferent_family: "Por qué son familias distintas",
-  whyDifferent_corporate: "Por qué son entidades distintas",
-  whyDifferent_place: "Por qué son lugares distintos",
-  whyDifferent_generic: "Por qué son registros distintos",
-
   // Fusión: título del diálogo y textos guía del motivo por tipo.
   mergeModalTitle: "¿Fusionar los dos registros de {{name}}?",
-  whySame_person: "Por qué son la misma persona",
-  whySame_family: "Por qué son la misma familia",
-  whySame_corporate: "Por qué son la misma entidad",
-  whySame_place: "Por qué son el mismo lugar",
-  whySame_generic: "Por qué son el mismo registro",
 
   // Filas de pares resueltos
   ruledPairMerged: "Fusionados: sobrevivió {{code}}",
@@ -255,11 +135,6 @@ export default {
 
   // Procedencia ausente en el panel y mensajes del par
   pairProvNone: "Sin procedencia registrada.",
-  pairErrorConflict: "Este par ya fue resuelto.",
-  pairErrorRelationCollision:
-    "No se fusionó nada. Si se hiciera la fusión, {{entity}} tendría dos vínculos con {{description}} como {{role}}, y los dos apuntarían al mismo lado de una relación.",
-  feedbackPairMerged: "Registros fusionados.",
-  feedbackPairKeptBoth: "Se conservaron ambos registros.",
 
   // Filas de contexto de la página del par: las descripciones que
   // nombran cada registro, a quién y qué más nombran, y de dónde salió
@@ -303,6 +178,53 @@ export default {
   vocabMergeModalBody:
     "Una forma sobrevive como el término de materia. La otra se retira: todas las entidades clasificadas con ella pasan a la forma que sobrevive. Esto no se puede deshacer.",
   whySameSubject: "Por qué son la misma materia",
+
+  // Posibles duplicados como tareas: la selección de la lista, la línea
+  // de la tarea y la página de la tarea de un par (`pairTask`).
+  selectedPairs_one: "{{count}} par seleccionado",
+  selectedPairs_other: "{{count}} pares seleccionados",
+  clearSelection: "Limpiar selección",
+  makeTasks_one: "Crear {{count}} tarea",
+  makeTasks_other: "Crear {{count}} tareas",
+  makeATask: "Crear una tarea",
+  openTask: "Abrir la tarea",
+  pairTask: {
+    goneMergedInto: "El registro {{code}} se fusionó con {{survivor}}.",
+    goneMerged: "El registro {{code}} se fusionó con otro.",
+    goneDeleted: "Se eliminó el registro {{code}}.",
+    sourcesWithheld: "Las fuentes no se muestran porque es posible que mencionen un registro que no puedes abrir.",
+    madeBy: "Tarea creada por",
+    sectFacts: "Hechos que respaldan este par",
+    sectRecords: "Los dos registros",
+    sectAnswer: "Tu respuesta",
+    outMerge_person: "La misma persona: fusionar",
+    outMerge_place: "El mismo lugar: fusionar",
+    outMerge_generic: "El mismo registro: fusionar",
+    outMergeHelp: "Fisqua conserva uno de los registros y le pasa las descripciones del otro. Para cada registro, indica un hecho y cita una descripción.",
+    outMergeHelpPlace: "Fisqua conserva uno de los registros y le pasa las descripciones del otro.",
+    outApart_person: "Personas distintas: conservar ambos",
+    outApart_place: "Lugares distintos: conservar ambos",
+    outApart_generic: "Registros distintos: conservar ambos",
+    outApartHelp: "Fisqua deja los dos registros como están y saca el par de la lista.",
+    outUnsure: "Todavía no está claro",
+    outUnsureHelp: "Fisqua deja el par en la lista. En la nota, explica qué haría falta para resolverlo.",
+    survivor: "El registro que sobrevive",
+    evidence: "Evidencia",
+    noteLabel: "Nota para quien revisa",
+    reviewFirst: "Fisqua solo modifica los registros cuando la administración de la federación aprueba tu respuesta.",
+    reviewFirstWorkspace: "Fisqua solo modifica los registros cuando se aprueba tu respuesta.",
+    proposed: "Respuesta propuesta",
+    submittedBy: "Enviada por",
+    approveLine: "Al aprobar, confirmas la fusión en una ventana y Fisqua fusiona los dos registros.",
+    makeSplitTask: "Crear una tarea de división",
+    refused_already_merged: "Mientras tanto, uno de los registros se fusionó con otro. Devuelve la tarea o retírala.",
+    refused_already_ruled: "Mientras tanto, en otra tarea se resolvió conservar ambos registros. Devuelve la tarea o retírala.",
+    notFound: "par no encontrado",
+    refused_evidence_refused: "La evidencia ya no es válida: una de las descripciones citadas dejó de estar vinculada a su registro.",
+    refused_link_collision: "Si se hiciera la fusión, una descripción quedaría vinculada dos veces a la misma persona con el mismo rol.",
+    refused_record_changed: "Los registros cambiaron después de que se envió la respuesta. Devuelve la tarea para que se vuelva a responder.",
+    refused_not_allowed: "Solo pueden aprobar una fusión o una división las personas con el rol de Administrador/a de autoridades o de Administrador/a del espacio de trabajo o, si los registros son compartidos, la administración de la federación.",
+  },
 } as const;
 
-/* @version v0.9.0 */
+/* @version v0.12.0 */

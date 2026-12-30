@@ -98,7 +98,7 @@
  *     for operator actions touching tenant data; URL hits on
  *     disabled capabilities are not operator actions.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 
 import { eq } from "drizzle-orm";
@@ -265,6 +265,17 @@ export const RESERVED_NON_TENANT_SUBDOMAINS: ReadonlySet<string> = new Set([
   "staging.fisqua.org",
   "staging.fisqua.test",
 ]);
+
+/**
+ * Whether the request is on the staging deploy: its apex or one of its
+ * workspaces. Staging has its own database and sessions, and GitHub
+ * sign-in completes on the production apex only, so the sign-in page
+ * leaves that button out there and the pages are marked as a test site.
+ */
+export function isStagingHost(request: Request): boolean {
+  const host = new URL(request.url).hostname.toLowerCase();
+  return host === "staging.fisqua.org" || host.endsWith(".staging.fisqua.org");
+}
 
 /**
  * Legacy literal allowlist of pathnames reachable on the platform-
@@ -765,4 +776,4 @@ export function buildTenantOriginUrl(
   return null;
 }
 
-// @version v0.10.0
+// @version v0.12.0

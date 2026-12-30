@@ -5,9 +5,7 @@
  * this volume at", for a list of volume descriptions (`../volume-stage.ts`
  * gives the contract). A description's pipeline volume is the
  * `pipeline_volumes` row anchored to it (`description_id`, unique in the
- * workspace); a description with none is at `none`. (The cataloguing
- * kanban in `pipeline.server.ts` is another thing; this is the media
- * pipeline.)
+ * workspace); a description with none is at `none`.
  *
  * `pipelineStageOf` maps a pipeline volume's state to the stage:
  * `received` stays itself; `prepared` and `ready` are `processed`;
@@ -23,7 +21,7 @@
  * Per chunk of ids it reads the tenant's descriptions among them, their
  * pipeline volumes, and those volumes' latest runs; nothing is written.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { and, eq, inArray } from "drizzle-orm";
 import { descriptions, pipelineVolumes } from "../../db/schema";
@@ -104,4 +102,4 @@ export const readPipelineStages: StageRead<PipelineStageRead> = async (db, tenan
   return out;
 };
 
-// @version v0.10.0
+// @version v0.12.0

@@ -214,12 +214,12 @@
  * code of `target_codes`, both resolved here) and may not name a pair
  * the moves record.
  *
- * A row may name, in `decision`, the cataloguing query whose ruling it
- * carries out. No decision can be cited until cataloguing queries return
- * as tasks: once every row is planned, `planAuthorityCitations`
- * (`./decisions.ts`) refuses every row whose `decision` is not empty,
- * and no decision is read. A file whose `decision` cells are all empty
- * plans as before, and its changelog rows carry no decision.
+ * A row may name, in `task`, the reading or name-form query task whose
+ * approved ruling it carries out. The tasks the rows cite are read once
+ * (`readCitedTasks`), and once every row is planned,
+ * `planAuthorityCitations` (`./decisions.ts`) checks each citing row
+ * against its task. A file whose `task` cells are all empty plans as
+ * before, and its changelog rows cite no task.
  *
  * The rerun contract. A file is applied whole or not at all, so a run of
  * the same file again finds every row done (or "same", which is
@@ -263,7 +263,7 @@
  * among that record's rows changed between the two reads, and is
  * refused; the later read stands for every row both found.
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 
 import { functionKey } from "../../../app/lib/export/entities.server";
@@ -327,7 +327,7 @@ import { isAttributionCertainty, lessCertainAttribution, type AttributionCertain
 
 /** A stored attribution certainty, or null for none. */
 const certaintyOf = (v: unknown): AttributionCertainty | null => (isAttributionCertainty(v) ? v : null);
-import { DECISION_COLUMN, noCitedDecisions, type CitedDecision } from "../cli/decision-citations";
+import { TASK_COLUMN, citedIds, readCitedTasks, type CitedTask } from "../cli/task-citations";
 import { planAuthorityCitations, type AuthorityCitations } from "./decisions";
 
 /** The namespace of the ids `functionRowId` makes. */
@@ -448,9 +448,9 @@ export interface AuthoritiesState {
   ledger: LedgerState;
   /** The tenant's slug, for the refusals that name it. */
   tenantSlug?: string;
-  /** The decisions the rows cite, by id: those found (`../cli/decision-citations.ts`). */
-  decisions: Map<string, CitedDecision>;
-  /** For each existing entity a citing move names: the decisions its create changelog row cites. */
+  /** The tasks the rows cite, by id: those found in the workspace (`../cli/task-citations.ts`). */
+  decisions: Map<string, CitedTask>;
+  /** For each existing entity a citing move names: the tasks its create changelog row cites. */
   createdCiting: Map<string, Set<string>>;
 }
 
@@ -480,18 +480,18 @@ const FUNCTION_SELECT = `${typed(FUNCTION_COLUMNS)}, rowid AS rid`;
 /** The moves a split may cite: their existing targets' creation rows are read. */
 const CITING_MOVES = ["move-link", "move-function", "copy-function"];
 
-/** For each existing entity a citing move names as its target: the decisions its create changelog row cites. */
+/** For each existing entity a citing move names as its target: the tasks its create changelog row cites. */
 async function readCreatedCiting(rows: RowReader, input: ChangeRow[], byCode: Map<string, StoredRecord>): Promise<Map<string, Set<string>>> {
   const ids = input
-    .filter((r) => r.cells.decision !== "" && CITING_MOVES.includes(r.cells.op))
+    .filter((r) => r.cells.task !== "" && CITING_MOVES.includes(r.cells.op))
     .flatMap((r) => targetCodes(r).filter((c) => !c.startsWith("new:")).map((c) => text(byCode.get(c)?.id)))
     .filter(Boolean);
   const out = new Map<string, Set<string>>();
   for (const r of await readIn(rows, ids, 100, (p) =>
-    `SELECT record_id, decision_id FROM changelog WHERE record_type = 'entity' AND kind = 'create' AND decision_id IS NOT NULL AND record_id IN (${p})`,
+    `SELECT record_id, cited_task_id FROM changelog WHERE record_type = 'entity' AND kind = 'create' AND cited_task_id IS NOT NULL AND record_id IN (${p})`,
   )) {
     const id = text(r.record_id);
-    out.set(id, (out.get(id) ?? new Set()).add(text(r.decision_id)));
+    out.set(id, (out.get(id) ?? new Set()).add(text(r.cited_task_id)));
   }
   return out;
 }
@@ -678,8 +678,8 @@ export async function readAuthoritiesState(
   return {
     tenantId: scope.tenantId, federationId: F, byCode, byId, functions, fullSets, mergeTargetSets, derived, terms, updateJournalIds, links, pointing, evidenceDescriptions, staleNamed, linkCodes, journalIds, journalFound,
     unsettled, additions, places, linkMoves, deletes, ledger, tenantSlug: scope.tenantSlug,
-    // None is read, as none can be cited (`../cli/decision-citations.ts`).
-    decisions: noCitedDecisions(),
+    // The query tasks the rows cite, in the workspace (`../cli/task-citations.ts`).
+    decisions: await readCitedTasks(rows, scope.tenantId, citedIds(input.rows)),
     createdCiting: await readCreatedCiting(rows, input.rows, byCode),
   };
 }
@@ -882,7 +882,7 @@ export function planAuthorities(input: { file: string; rows: ChangeRow[] }, stat
     // a candidate, so a column no operation fills (a document link's certainty) refuses the row too.
     // A link addition may carry authority_name as a check of the record it names (`./additions.ts`).
     const authorityColumns = KEYED_OPS.includes(op) ? (NAME_CHECKED_OPS.includes(op) ? ["authority_name"] : []) : ["authority_code", "authority_name"];
-    const kept = new Set<string>(["op", "changelog_note", DECISION_COLUMN, ...REVIEWER_COLUMNS, ...authorityColumns]);
+    const kept = new Set<string>(["op", "changelog_note", TASK_COLUMN, ...REVIEWER_COLUMNS, ...authorityColumns]);
     const stray = Object.keys(c).filter((k) => !kept.has(k)).filter((k, i, a) => {
       if (a.indexOf(k) !== i || allowed.has(k) || c[k] === "") return false;
       const side = ATTRIBUTE_COLUMN.exec(k)?.[1];
@@ -1716,4 +1716,4 @@ export function functionFieldsOf(f: StoredFunction): ComparedFields {
 /** The functions of a record as text, one per line in entry order, as the editor's changelog gives them. */
 export const functionsTextOf = (rows: Array<{ function: unknown }>) => functionsText(rows.map((r) => ({ function: text(r.function) })));
 
-// @version v0.11.0
+// @version v0.12.0

@@ -32,12 +32,20 @@
  * view. The selected point renders a distinct verdigris highlight layer
  * above the madder cluster/point layers.
  *
- * @version v0.8.0
+ * The coordinate editor has two modes. In "pin" mode a click sets the
+ * point and a draggable marker shows it. In "centre" mode a pin is fixed
+ * at the middle of the map and the point is wherever the map's centre is
+ * when it stops moving, so dragging the map, a search pick and a typed
+ * coordinate all set it (`./map-centre.ts`); a radius of uncertainty, in
+ * metres, is drawn as a circle around it.
+ *
+ * @version v0.12.0
  */
 
 import { useEffect, useRef, useState, useCallback } from "react";
 import { Link } from "react-router";
-import { Plus, Minus, MousePointerClick, MapPinOff } from "lucide-react";
+import { Plus, Minus, MousePointerClick, MapPin, MapPinOff } from "lucide-react";
+import { bindCentrePin, circlePolygon, moveCentreTo } from "./map-centre";
 
 /** MapTiler style id — swappable behind MapLibre (spec §5). */
 const MAPTILER_STYLE = "dataviz";
@@ -646,10 +654,12 @@ export function CoordinateMapEditor({
   maptilerKey,
   flyTo,
   t,
+  mode = "pin",
+  radiusM = null,
 }: {
   lat: number | null;
   lng: number | null;
-  /** Fires with 6-decimal-rounded coordinates on click or drag. */
+  /** Fires with 6-decimal-rounded coordinates on click or drag (pin mode), or when the map stops moving (centre mode). */
   onChange: (lat: number, lng: number) => void;
   maptilerKey: string;
   /** A geocode pick: fly the camera there. The token distinguishes a
@@ -657,7 +667,19 @@ export function CoordinateMapEditor({
    * (typed inputs, pin drags), which must never move the camera. */
   flyTo?: { lat: number; lng: number; token: number } | null;
   t: (key: string, opts?: Record<string, unknown>) => string;
+  /**
+   * "pin": a click sets the point and a draggable marker shows it.
+   * "centre": a pin is fixed at the middle of the map and the point is
+   * the map's centre when it stops moving (`./map-centre.ts`); typed
+   * coordinates move the map there.
+   */
+  mode?: "pin" | "centre";
+  /** The radius of uncertainty in metres, drawn as a circle around the point; null draws none. */
+  radiusM?: number | null;
 }) {
+  if (mode === "centre") {
+    return <CentrePinMapEditor lat={lat} lng={lng} onChange={onChange} maptilerKey={maptilerKey} flyTo={flyTo} t={t} radiusM={radiusM} />;
+  }
   const containerRef = useRef<HTMLDivElement | null>(null);
   const hasCoords = lat != null && lng != null;
   const { mapRef, ready } = useMapLibre(containerRef, {
@@ -749,6 +771,92 @@ export function CoordinateMapEditor({
   );
 }
 
+/**
+ * The centre-pin mode of the coordinate editor: the point is the map's
+ * centre, and a circle of the radius of uncertainty is drawn around it.
+ */
+function CentrePinMapEditor({
+  lat,
+  lng,
+  onChange,
+  maptilerKey,
+  flyTo,
+  t,
+  radiusM,
+}: {
+  lat: number | null;
+  lng: number | null;
+  onChange: (lat: number, lng: number) => void;
+  maptilerKey: string;
+  flyTo?: { lat: number; lng: number; token: number } | null;
+  t: (key: string, opts?: Record<string, unknown>) => string;
+  radiusM: number | null;
+}) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const hasCoords = lat != null && lng != null;
+  const { mapRef, ready } = useMapLibre(containerRef, {
+    maptilerKey,
+    center: hasCoords ? [lng!, lat!] : DEFAULT_CENTER,
+    zoom: hasCoords ? 10 : 5,
+  });
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
+
+  // The map's centre, when it stops moving, is the point.
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || ready === 0) return;
+    return bindCentrePin(map, (a, b) => onChangeRef.current(a, b));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ready]);
+
+  // A search pick flies there; the move's end sets the point.
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || ready === 0 || !flyTo) return;
+    map.flyTo({ center: [flyTo.lng, flyTo.lat], zoom: Math.max(map.getZoom(), 12) });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ready, flyTo?.token]);
+
+  // Typed coordinates move the map to them.
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || ready === 0 || lat == null || lng == null) return;
+    moveCentreTo(map, lat, lng);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ready, lat, lng]);
+
+  // The circle of the radius of uncertainty.
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || ready === 0) return;
+    const data = lat != null && lng != null && radiusM ? { type: "FeatureCollection" as const, features: [circlePolygon(lat, lng, radiusM)] } : EMPTY_FC;
+    const source = map.getSource("uncertainty");
+    if (source) {
+      source.setData(data);
+      return;
+    }
+    map.addSource("uncertainty", { type: "geojson", data });
+    map.addLayer({ id: "uncertainty-fill", type: "fill", source: "uncertainty", paint: { "fill-color": INDIGO, "fill-opacity": 0.12 } });
+    map.addLayer({ id: "uncertainty-line", type: "line", source: "uncertainty", paint: { "line-color": INDIGO, "line-width": 1.5 } });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ready, lat, lng, radiusM]);
+
+  return (
+    <div className={MAP_FRAME_CLASSES.editor}>
+      <div ref={containerRef} className={MAP_MOUNT_CLASSES} />
+      {/* The pin fixed at the centre; the map moves under it. */}
+      <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+        <MapPin className="-mt-6 h-7 w-7 text-indigo" strokeWidth={2} aria-hidden="true" />
+      </div>
+      <p className="absolute left-3 top-3 rounded-full border border-stone-200 bg-white px-3 py-1 text-11 text-stone-600 shadow-sm">
+        {t("proposals:centrePinHint")}
+      </p>
+      <MapAttribution />
+    </div>
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Shared empty-state tile (map surfaces without coordinates)
 // ---------------------------------------------------------------------------
@@ -771,3 +879,5 @@ export function NoCoordinatesWell({
     </div>
   );
 }
+
+// @version v0.12.0

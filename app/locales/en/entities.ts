@@ -6,7 +6,7 @@
  * primary call-to-action. Entities follow ISAAR(CPF), so the labels
  * stay close to the standard's preferred phrasing.
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 export default {
   // Page
@@ -27,7 +27,10 @@ export default {
   deleteBody:
     "Are you sure you want to delete {{name}}? This action cannot be undone.",
   deleteBlocked: "Cannot delete — {{count}} linked descriptions",
+  deleteBlockedEntries_one: "Cannot delete — 1 linked entry",
+  deleteBlockedEntries_other: "Cannot delete — {{count}} linked entries",
   deleteBlockedMergeSurvivor: "This record can't be deleted because other records were merged into it.",
+  deleteBlockedOpenThread: "This entity has an open comment thread. You can delete it once the thread is resolved.",
   cascadeWarning: "This entity has {{count}} linked descriptions.",
   cascadeExamples: "Examples:",
 
@@ -125,6 +128,7 @@ export default {
   "field.functions": "Functions",
   "field.mergedInto": "Merged into",
   "field.sources": "Sources",
+  sourcesNotEditable: "You can't edit the sources because they name a record you can't open.",
   "field.wikidataId": "Wikidata",
   "field.viafId": "VIAF",
   "field.dbeId": "DBE",
@@ -238,4 +242,4 @@ export default {
   sectionLod: "Linked open data",
 } as const;
 
-// @version v0.11.0
+// @version v0.12.0

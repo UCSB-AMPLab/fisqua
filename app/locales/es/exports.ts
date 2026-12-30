@@ -24,7 +24,7 @@
  * (para que i18next escoja el plural) y `formatted` (el número ya
  * agrupado con la coma y el punto de es-CO).
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 export default {
   // ── La superficie ────────────────────────────────────────────────
@@ -348,7 +348,7 @@ export default {
   failureWorkspaceStandardUnset:
     "Este espacio de trabajo no tiene una norma descriptiva definida, así que una exportación no tiene forma que tomar.",
   failureFormatRequiresAdmin:
-    "Ese formato es solo para los administradores del espacio de trabajo.",
+    "Ese formato es solo para quienes administran el espacio de trabajo.",
   failureHandlistNeedsReview:
     "Esta lista de trabajo tiene miembros pendientes de una decisión. Resuélvelos en la página de la lista y después exporta.",
   failureHandlistEmpty: "No hay nada en esta lista de trabajo que se pueda exportar.",
@@ -383,8 +383,8 @@ export default {
   // ── Cuando no hay nada que ofrecer ───────────────────────────────
   nothingHeading: "Aquí no hay nada que puedas llevarte",
   nothingBody:
-    "Los registros de autoridad salen como datos, no como instrumento de descripción, y los formatos legibles por máquina son de los administradores del espacio de trabajo. Pídele a un administrador de este espacio que exporte este alcance.",
+    "Los registros de autoridad salen como datos, no como instrumento de descripción, y los formatos legibles por máquina son de quienes administran el espacio de trabajo. Pídele a alguien que administre este espacio que exporte este alcance.",
   standardUnsetHeading: "Este espacio de trabajo no tiene norma descriptiva",
   standardUnsetBody:
-    "Una exportación toma la forma de una norma descriptiva, así que un espacio de trabajo sin norma no tiene forma en la cual salir. Un administrador puede definirla en la configuración del espacio de trabajo.",
+    "Una exportación toma la forma de una norma descriptiva, así que un espacio de trabajo sin norma no tiene forma en la cual salir. Quien administra el espacio de trabajo puede definirla en la configuración del espacio.",
 } as const;

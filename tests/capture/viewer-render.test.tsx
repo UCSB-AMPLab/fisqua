@@ -21,12 +21,13 @@
  *     no decision controls), a new handover, and a filter that matches
  *     nothing; and, for ready review images, a banner only when access
  *     to them could not be had;
- *   - the reject form: every reason with its gloss, and a note required
- *     for Other, with Reject for retake disabled until it has one; on an
- *     opening with two images, the image to retake, required, with none
- *     chosen, or the saved one when the opening was rejected (Both for a
- *     rejection recorded without a side); none on an opening with one
- *     image;
+ *   - the problem form: the shared vocabulary in two groups; each
+ *     problem's decision (a rejection, asking which image on a pair, an
+ *     exclusion, an approval with the problem noted, a missing page as
+ *     verso or recto, or a request); a note required for Other; missing
+ *     pages and requests offered only when the handover allows them,
+ *     and why not otherwise; a pair's rejection recorded without a side
+ *     opening with Both;
  *   - clearing a decision: Clear decision in the margin and the rail of
  *     a decided opening the unit has not fetched, none once it has or
  *     for someone who may not decide, and "Decision cleared." in the
@@ -47,7 +48,7 @@
  *
  * Every value here is a test value.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 import { describe, it, expect } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -63,12 +64,13 @@ import enCommon from "../../app/locales/en/common";
 import esCommon from "../../app/locales/es/common";
 import ViewerPage from "../../app/routes/_auth.admin.capture.qc.$volumeId";
 import { CaptureQcBanners } from "../../app/components/capture/viewer/capture-qc-viewer";
-import { RejectForm } from "../../app/components/capture/viewer/reject-form";
+import { ProblemForm } from "../../app/components/capture/viewer/problem-form";
 import { CaptureQcRail } from "../../app/components/capture/viewer/capture-qc-rail";
 import { OpeningRow } from "../../app/components/capture/viewer/opening-row";
 import { ContactSheet } from "../../app/components/capture/viewer/contact-sheet";
 import { ViewerTopBar } from "../../app/components/viewer/viewer-top-bar";
 import { initialState, type CaptureQcVolume, type TilesState, type ViewerOpening } from "../../app/lib/capture/viewer";
+import type { QueueRefusal } from "../../app/lib/capture/use-decision-queue";
 import type { ReviewAccessState } from "../../app/lib/capture/use-review-access";
 
 const T0 = Date.UTC(2026, 9, 20, 12);
@@ -174,20 +176,20 @@ describe("the openings", () => {
     expect(html).toContain('aria-label="Opening 4, Undecided"');
     expect(html).toContain("co-test-img_2_c1 / co-test-img_2_c2");
     expect(html).toContain(">Glare/reflection</span>");
-    expect(html).toMatch(/>Glare\/reflection<\/span><span class="[^"]*">Left<\/span>/);
+    expect(html).toMatch(/>Glare\/reflection<\/span><span class="[^"]*">Verso<\/span>/);
     expect(html).toMatch(/aria-pressed="true"[^>]*aria-label="Approve opening 1"/);
     expect(html).toMatch(/aria-pressed="false"[^>]*aria-label="Approve opening 4"/);
     expect(html).toContain('aria-label="Reject opening 2 for retake"');
-    expect(html).toContain('aria-label="Rotate the left page of opening 1"');
-    expect(html).toContain('aria-label="Rotate the right page of opening 1"');
+    expect(html).toContain('aria-label="Rotate the verso of opening 1"');
+    expect(html).toContain('aria-label="Rotate the recto of opening 1"');
     expect(html).toContain('aria-label="Rotate the single page of opening 3"');
-    expect(html).not.toContain('aria-label="Rotate the right page of opening 3"');
-    expect(html).toContain('aria-label="Left page of opening 1, unprocessed preview"');
+    expect(html).not.toContain('aria-label="Rotate the recto of opening 3"');
+    expect(html).toContain('aria-label="Verso of opening 1, unprocessed preview"');
   });
 
   it("shows the current opening in the rail, with the hold and the live region, and no processing button", async () => {
     const html = await renderPage(volume(4), "?opening=1");
-    expect(html).toContain("Left: none · Right: 90° right");
+    expect(html).toContain("Verso: none · Recto: 90° right");
     expect(html).toContain("by Test Reviewer · ");
     expect(html).toContain("Received from the scanner in handover 1.");
     expect(html).toContain("Processing waits until every opening is approved or excluded.");
@@ -221,10 +223,10 @@ describe("the openings", () => {
 
   it("shows a rejection's image to retake in the rail and its history", async () => {
     const html = await renderPage(volume(4), "?opening=2");
-    expect(html).toMatch(/>Glare\/reflection<\/b> · <b class="[^"]*">Left<\/b> · by Test Reviewer/);
-    expect(html).toContain("Rejected for retake. Reason: Glare/reflection. Side: Left. Lamp");
+    expect(html).toMatch(/>Glare\/reflection<\/b> · <b class="[^"]*">Verso<\/b> · by Test Reviewer/);
+    expect(html).toContain("Rejected for retake. Reason: Glare/reflection. Side: Verso. Lamp");
     const es = await renderPage(volume(4), "?opening=2", "es");
-    expect(es).toContain("Rechazado para repetir. Motivo: Reflejo/Brillo. Lado: Izquierdo. Lamp");
+    expect(es).toContain("Rechazado para repetir. Motivo: Reflejo/Brillo. Lado: Verso. Lamp");
   });
 
   it("keeps the history sentence without an image for a single image's rejection", async () => {
@@ -238,7 +240,7 @@ describe("the openings", () => {
 
   it("shows a rejection's image to retake on the contact sheet", async () => {
     const html = await renderPage(volume(4), "?view=sheet");
-    expect(html).toMatch(/>Glare\/reflection<\/span><span class="text-madder-deep">Left<\/span>/);
+    expect(html).toMatch(/>Glare\/reflection<\/span><span class="text-madder-deep">Verso<\/span>/);
   });
 
   it("draws an excluded opening with its badge and Exclude pressed, with no turn, and says why in the rail", async () => {
@@ -253,9 +255,9 @@ describe("the openings", () => {
     expect(html).toMatch(/aria-pressed="true"[^>]*aria-label="Exclude opening 1"/);
     expect(html).toMatch(/aria-pressed="false"[^>]*aria-label="Exclude opening 4"/);
     expect(html).toMatch(/aria-pressed="false"[^>]*aria-label="Approve opening 1"/);
-    expect(html).not.toContain('aria-label="Rotate the left page of opening 1"');
-    expect(html).not.toContain('aria-label="Rotate the right page of opening 1"');
-    expect(html).toContain('aria-label="Rotate the left page of opening 4"');
+    expect(html).not.toContain('aria-label="Rotate the verso of opening 1"');
+    expect(html).not.toContain('aria-label="Rotate the recto of opening 1"');
+    expect(html).toContain('aria-label="Rotate the verso of opening 4"');
     expect(html).toMatch(/>Excluded<\/span><span class="[^"]*rounded-full bg-stone-500/);
     expect(html).toContain("Not a page. It is left out of processing and publication.");
     expect(html).toContain("Excluded: not a page. Test shot");
@@ -378,53 +380,125 @@ describe("banners", () => {
   });
 });
 
-describe("the reject form", () => {
-  const form = (reason: "other" | "blur" | null) =>
-    renderNode(React.createElement(RejectForm, { n: 7, initialReason: reason, onSubmit: () => {}, onCancel: () => {} }));
+describe("the way to the volume's page", () => {
+  const link = /<a[^>]*href="\/admin\/capture\/volumes\/v-1"[^>]*>Open the volume<\/a>/;
 
-  it("lists every reason with its gloss", async () => {
-    const html = await form(null);
-    expect(html.match(/type="radio"/g)).toHaveLength(9);
-    expect(html).toContain("Reason for retake");
-    expect(html).toContain("Motion blur");
-    expect(html).toContain("The camera or the page moved during the shot, so the image is smeared.");
-    expect(html).toMatch(/<button type="submit" disabled=""/);
+  it("is offered to those who work in capture", async () => {
+    expect(await renderPage(volume(2, { worker: true }))).toMatch(link);
+    expect(await renderPage(volume(2))).not.toMatch(link);
   });
 
-  it("requires a note for Other, and keeps Reject for retake disabled until it has one", async () => {
-    const html = await form("other");
-    expect(html).toContain('aria-required="true"');
-    expect(html).toContain("(required for Other)");
-    expect(html).toMatch(/<button type="submit" disabled=""[^>]*>Reject for retake<\/button>/);
+  it("comes with a line saying that nothing is left to do, once the images are published", async () => {
+    const left = "There is nothing left to do here. The images of this volume are published.";
+    const decided = volume(2, { published: true, worker: true, locked: true, canDecide: false });
+    const html = await renderPage(decided, "?show=undecided");
+    expect(html).toContain(left);
+    expect(html).toMatch(link);
+    expect(html).not.toContain("No openings match this filter.");
+    expect(html).not.toContain("Processing has started on this volume.");
+    const reviewer = await renderPage({ ...decided, worker: false }, "?show=undecided");
+    expect(reviewer).toContain(left);
+    expect(reviewer).not.toMatch(link);
+    expect(await renderPage(decided, "?show=undecided", "es")).toContain("Aquí no queda nada por hacer.");
+    // The decisions can still be looked at, under the same line.
+    const all = await renderPage(decided);
+    expect(all).toContain(left);
+    expect(mounted(all)).toEqual([1, 2]);
+    expect(await renderPage(decided, "?show=excluded")).toContain("No openings match this filter.");
+  });
+});
+
+describe("the problem form", () => {
+  const form = (props: Record<string, unknown> = {}) =>
+    renderNode(React.createElement(ProblemForm, { n: 7, onDecide: () => {}, onCancel: () => {}, ...props }));
+  const decided = (problem: string, extra: Partial<ViewerOpening["decision"] & object> = {}) => ({
+    decision: "approved" as const,
+    reason: null,
+    side: null,
+    note: null,
+    decidedBy: null,
+    decidedAt: null,
+    problem: problem as never,
+    ...extra,
   });
 
-  const pairForm = (initialSide: "left" | "right" | "both" | null) =>
-    renderNode(
-      React.createElement(RejectForm, { n: 7, pair: true, initialSide, initialReason: "blur", onSubmit: () => {}, onCancel: () => {} }),
-    );
+  it("offers the shared vocabulary in two groups, with other at the end, and nothing to record before a choice", async () => {
+    const html = await form();
+    expect(html).toContain("What&#x27;s wrong with this image?");
+    expect(html).toContain("Image quality");
+    expect(html).toContain("Sequence or content");
+    expect(html.match(/type="radio"/g)).toHaveLength(14);
+    expect(html.indexOf("Motion blur")).toBeLessThan(html.indexOf("Damaged"));
+    expect(html.indexOf("Blank")).toBeLessThan(html.indexOf(">Other<"));
+    expect(html).not.toContain("Reject for retake</button>");
+  });
 
-  it("asks which image to retake on an opening with two images, with none chosen, and stays disabled until one is", async () => {
-    const html = await pairForm(null);
-    expect(html).toContain("<legend");
+  it("turns an image-quality problem into a rejection, asking which image on a pair", async () => {
+    const html = await form({ pair: true, initial: decided("glare", { decision: "rejected", reason: "glare" }) });
     expect(html).toContain("Side to retake");
-    expect(html.match(/type="radio"/g)).toHaveLength(12);
-    for (const label of ["Left", "Right", "Both"]) expect(html).toContain(`>${label}</label>`);
-    const sides = html.match(/<input id="[^"]*-side-[a-z]+"[^>]*>/g) ?? [];
-    expect(sides).toHaveLength(3);
-    for (const input of sides) {
-      expect(input).toContain('required=""');
-      expect(input).not.toContain('checked=""');
-    }
-    expect(html.indexOf("Side to retake")).toBeLessThan(html.indexOf("Reason for retake"));
-    expect(html).toMatch(/<button type="submit" disabled=""[^>]*>Reject for retake<\/button>/);
+    expect(html).toMatch(/<button type="button" disabled=""[^>]*>Reject for retake<\/button>/);
+    expect(html).toContain("the rejection joins this pass");
+    const single = await form({ initial: decided("glare", { decision: "rejected", reason: "glare" }) });
+    expect(single).not.toContain("Side to retake");
+    expect(single).toMatch(/<button type="button" class="[^"]*">Reject for retake<\/button>/);
   });
 
-  it("starts from the saved image to retake, and can then be sent", async () => {
-    const html = await pairForm("right");
-    const checked = (html.match(/<input id="[^"]*-side-[a-z]+"[^>]*>/g) ?? []).filter((i) => i.includes('checked=""'));
-    expect(checked).toHaveLength(1);
-    expect(checked[0]).toContain('value="right"');
-    expect(html).toMatch(/<button type="submit" class="[^"]*">Reject for retake<\/button>/);
+  it("requires a note for Other", async () => {
+    const html = await form({ initial: decided("other", { decision: "rejected", reason: "other" }) });
+    expect(html).toContain('aria-required="true"');
+    expect(html).toMatch(/<button type="button" disabled=""[^>]*>Reject for retake<\/button>/);
+  });
+
+  it("turns repeated into an exclusion, and damaged, out of order and blank into approvals with the problem noted", async () => {
+    expect(await form({ initial: decided("repeated", { decision: "excluded" }) })).toMatch(/>Exclude<\/button>/);
+    for (const p of ["damaged", "out_of_order", "blank"]) {
+      expect(await form({ initial: decided(p) })).toMatch(/>Approve, noting the problem<\/button>/);
+    }
+  });
+
+  it("offers a missing page (verso or recto) and a request on a pair when the handover allows them", async () => {
+    const html = await form({ pair: true, initial: decided("missing", { decision: "missing_page", side: "left" }), missing: { offered: true, why: null }, onRequest: () => {} });
+    expect(html).toContain("Which page is missing?");
+    expect(html).toContain(">Verso</label>");
+    expect(html).toContain(">Recto</label>");
+    expect(html).not.toMatch(/>Left<|>Right</);
+    expect(html).toMatch(/>Mark the page missing<\/button>/);
+    expect(html).toContain("Request openings that were never captured");
+    expect(html).toContain("After opening 7");
+  });
+
+  it("offers only the request on an opening with one image", async () => {
+    const html = await form({ initial: decided("missing", { decision: "missing_page" }), missing: { offered: true, why: null }, onRequest: () => {} });
+    expect(html).not.toContain("Mark the page missing");
+    expect(html).toContain("This opening has one image");
+    expect(html).toContain("Request openings that were never captured");
+  });
+
+  it("offers no exclusion of a published opening, and only a side of it that is not published as missing", async () => {
+    const missing = { offered: true, why: null };
+    const both = await form({ pair: true, published: ["left", "right"], initial: decided("missing", { decision: "missing_page", side: "left" }), missing, onRequest: () => {} });
+    expect(both).not.toContain('value="repeated"');
+    expect(both).not.toContain("Mark the page missing");
+    expect(both).toContain("Both pages of this opening are already published");
+    expect(both).toContain("Request openings that were never captured");
+    const one = await form({ pair: true, published: ["right"], initial: decided("missing", { decision: "missing_page", side: "right" }), missing, onRequest: () => {} });
+    expect(one).toContain(">Verso</label>");
+    expect(one).not.toContain(">Recto</label>");
+    expect(one).toMatch(/<button type="button" disabled=""[^>]*>Mark the page missing<\/button>/);
+  });
+
+  it("says why missing pages and requests are not offered", async () => {
+    const old = await form({ pair: true, initial: decided("missing", { decision: "missing_page", side: "left" }), missing: { offered: false, why: "contract" } });
+    expect(old).toContain("older than 1.9");
+    expect(old).not.toContain("Mark the page missing");
+    const locked = await form({ pair: true, initial: decided("missing", { decision: "missing_page", side: "left" }), missing: { offered: false, why: "locked" } });
+    expect(locked).toContain("Processing has started on this volume");
+  });
+
+  it("starts from a rejection recorded before problems were, by its reason", async () => {
+    const html = await form({ initial: { decision: "rejected", reason: "blur", side: null, note: "Lamp", decidedBy: null, decidedAt: null } });
+    expect(html).toMatch(/checked="" value="blur"/);
+    expect(html).toMatch(/>Lamp<\/textarea>/);
   });
 
   it("opens on a pair's rejection recorded without a side with Both chosen, and shows Both", async () => {
@@ -442,7 +516,7 @@ describe("the reject form", () => {
         receivedAt: T0,
         canDecide: true,
         rejectOpen: true,
-        onReject: () => {},
+        onDecide: () => {},
         onCancelReject: () => {},
         refusal: null,
         announcement: "",
@@ -453,20 +527,32 @@ describe("the reject form", () => {
     const checked = (html.match(/<input id="[^"]*-side-[a-z]+"[^>]*>/g) ?? []).filter((i) => i.includes('checked=""'));
     expect(checked).toHaveLength(1);
     expect(checked[0]).toContain('value="both"');
-    expect(html).toContain("Rejected for retake. Reason: Glare/reflection. Side: Both. Lamp");
+    expect(html).toContain("Rejected for retake. Reason: Glare/reflection. Side: Both pages. Lamp");
   });
+});
 
-  it("does not ask which image on an opening with one image", async () => {
-    const html = await form("blur");
-    expect(html).not.toContain("Side to retake");
-    expect(html.match(/type="radio"/g)).toHaveLength(9);
-  });
+describe("a decision refused while the opening's new image is still to come", () => {
+  const rail = (refusal: QueueRefusal, lang?: "en" | "es") =>
+    renderNode(
+      inRouter(
+        React.createElement(CaptureQcRail, {
+          referenceCode: "co-test-0001", reviewerName: "Test Reviewer", imageCount: 2, openingCount: 3,
+          counts: { approved: 0, rejected: 1, excluded: 0, undecided: 2 }, opening: opening(1), state: initialState(opening(1)), handover: 1, receivedAt: T0,
+          canDecide: true, rejectOpen: false, onDecide: () => {}, onCancelReject: () => {}, refusal, announcement: "", collapsed: false, onToggle: () => {},
+        }),
+      ),
+      lang,
+    );
 
-  it("takes any other reason with or without a note", async () => {
-    const html = await form("blur");
-    expect(html).not.toContain("aria-required");
-    expect(html).toContain("(optional)");
-    expect(html).toMatch(/<button type="submit" class="[^"]*">Reject for retake<\/button>/);
+  it("names the opening by its number, for an approval and for a clearing, in both languages", async () => {
+    const approval: QueueRefusal = { kind: "awaiting_retake", opening: 2, clearing: false };
+    expect(await rail(approval)).toContain("A new image has been requested for opening 2, so it cannot be approved until the next handover arrives. The approval was not saved.");
+    expect(await rail(approval, "es")).toContain(
+      "Ya se solicitó una imagen nueva del par de páginas 2, así que no podrás aprobarlo hasta que llegue la siguiente entrega. No se guardó la aprobación.",
+    );
+    const clearing: QueueRefusal = { ...approval, clearing: true };
+    expect(await rail(clearing)).toMatch(/A new image has been requested for opening 2, so its decision cannot be cleared until the next handover arrives\.</);
+    expect(await rail(clearing, "es")).toMatch(/Ya se solicitó una imagen nueva del par de páginas 2, así que no podrás elegir “Dejar sin resolver” hasta que llegue la siguiente entrega\.</);
   });
 });
 
@@ -512,7 +598,7 @@ describe("clearing a decision", () => {
           rejectOpen: false,
           cleared: true,
           onClear: () => {},
-          onReject: () => {},
+          onDecide: () => {},
           onCancelReject: () => {},
           refusal: null,
           announcement: "",
@@ -524,6 +610,41 @@ describe("clearing a decision", () => {
     expect(html).toContain("Decision cleared.");
     expect(html).toContain("Not saved yet. The rotation is sent with this opening");
     expect(html).not.toMatch(/<\/svg>Clear decision<\/button>/);
+  });
+});
+
+describe("an earlier handover's missing page", () => {
+  it("names the missing page in the comparison caption, with its side", async () => {
+    const earlier: ViewerOpening["earlier"] = {
+      deliveryId: "delivery-0",
+      handover: 1,
+      images: [
+        { captureId: "cap-old", role: "left", pageKey: "co-test-old_2_c1" },
+        { captureId: "cap-old", role: "right", pageKey: "co-test-old_2_c2" },
+      ],
+      decision: { decision: "missing_page", reason: null, side: "left", note: null, decidedBy: "Test Reviewer", decidedAt: T0 },
+    };
+    const shown = await renderNode(
+      React.createElement(OpeningRow, {
+        opening: { ...opening(2), decision: null, earlier },
+        state: { decision: null, turns: {} },
+        view: "spreads",
+        pw: 300,
+        width: 712,
+        height: 440,
+        current: true,
+        canDecide: true,
+        comparing: true,
+        onCurrent: () => {},
+        onApprove: () => {},
+        onReject: () => {},
+        onRotate: () => {},
+        onCompare: () => {},
+      }),
+      "en",
+    );
+    expect(shown).toContain("Handover 1, rejected: Missing");
+    expect(shown).toMatch(/data-earlier-caption=""[\s\S]*>Verso<\/span>/);
   });
 });
 
@@ -574,7 +695,7 @@ describe("an earlier handover's images", () => {
     expect(shown).toContain('data-page-key="co-test-old_2_c2"');
     expect(shown).not.toContain('data-page-key="co-test-img_2_c1"');
     expect(shown).toContain("Handover 1, rejected: Motion blur");
-    expect(shown).toMatch(/data-earlier-caption=""[\s\S]*>Right<\/span>/);
+    expect(shown).toMatch(/data-earlier-caption=""[\s\S]*>Recto<\/span>/);
     // The row keeps its size, and each image its page's.
     expect(shown).toContain('style="width:712px;height:440px"');
     expect(shown.match(/style="width:300px;height:420px"/g)).toHaveLength(4);
@@ -722,4 +843,4 @@ describe("a handover without calibration shots", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.12.0

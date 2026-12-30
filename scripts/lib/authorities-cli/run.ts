@@ -46,7 +46,7 @@
  *
  * The report and the console count the split and separate ledger rows
  * the file writes (`./ledger.ts`), and the backfill rows among them.
- * The report counts, per decision the rows cite, the rows that cite it,
+ * The report counts, per query task the rows cite, the rows that cite it,
  * and lists apart the rows citing a ruling that is not settled
  * (`./decisions.ts`).
  *
@@ -62,7 +62,7 @@
  * user acts there, the tenant not disabled, the area flags, the tenant's
  * federation, authorities on and the steward test.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 
 import { canWorkInArea } from "../../../app/lib/user-access.server";
@@ -99,7 +99,7 @@ import {
 import { buildAuthorityStatements, type BuildResult } from "./statements";
 import { entityIdentity } from "./additions";
 import { maxOf } from "../arrays";
-import { decisionsMarkdown, type DecisionTally, type UnsettledRow } from "../cli/decision-citations";
+import { tasksMarkdown, type TaskTally, type UnsettledRow } from "../cli/task-citations";
 
 export { functionRowId } from "./plan";
 export { AuthoritiesStop } from "./change-file";
@@ -210,7 +210,7 @@ export interface AuthoritiesReport {
    */
   minted: Array<{ line: number; op: string; newKey: string; status: RowStatus; code: string }>;
   /** Per decision the file cites: how many rows cite it. */
-  decisions: DecisionTally[];
+  decisions: TaskTally[];
   /** The rows citing a ruling that is not settled, for the operator. */
   unsettled: UnsettledRow[];
 }
@@ -387,7 +387,7 @@ function markdownOf(r: AuthoritiesReport): string {
       ...Object.entries(u.changes).map(([k, c]) => `  - ${k}: ${JSON.stringify(c.old)} → ${JSON.stringify(c.new)}`),
     ])),
     "",
-    ...decisionsMarkdown(r.decisions, r.unsettled, cell),
+    ...tasksMarkdown(r.decisions, r.unsettled, cell),
     "## Rows",
     "",
     "| Line | Op | Authority | Function row | Function | Targets | Status |",
@@ -533,4 +533,4 @@ export async function runAuthorities(
   return finish();
 }
 
-// @version v0.10.0
+// @version v0.12.0

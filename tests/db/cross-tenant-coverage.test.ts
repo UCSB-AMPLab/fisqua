@@ -179,7 +179,7 @@
  * tenant-scoped tables (users/repositories/descriptions). See the
  * TENANT_TABLES / FEDERATION_TABLES split below.
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 import { describe, it, expect } from "vitest";
 
@@ -254,7 +254,7 @@ const memberRouteFiles = import.meta.glob(
 ) as Record<string, string>;
 
 // Lib subsystems the member surface calls that the v0.4 keystone
-// scoped out: the kanban pipeline, the description reader/writer, and
+// scoped out: the media pipeline, the description reader/writer, and
 // the activity feeds.
 const memberLibFiles = import.meta.glob(
   [
@@ -350,6 +350,9 @@ const TENANT_TABLES = [
   // The pairing codes of the same migration are left out: they are looked
   // up by the code's hash across tenants by design.
   "captureScannerKeys",
+  // Links between related descriptions — migration 0157, NOT NULL
+  // tenant_id, which both descriptions of the pair belong to.
+  "descriptionLinks",
 ] as const;
 const FEDERATION_TABLES = [
   "entities",
@@ -432,7 +435,7 @@ const STATEMENT_EXEMPTIONS: ReadonlyArray<StatementExemption> = [
   {
     file: "../../app/lib/pipeline/run-state.server.ts",
     match: "where(and(...sweepConditions))",
-    why: "the scheduled sweep's token expiry (and preservation intake's, of its own run kind) runs with no tenant and closes every tenant's expired open runs; it changes only the run rows themselves, by the same rule a tenant-scoped expiry applies",
+    why: "the scheduled sweep's token expiry (expireRun for every kind but preservation runs, expirePreservationRuns for those, which the intake tick also runs) runs with no tenant and closes every tenant's expired open runs; it changes only the run rows themselves, by the same rule a tenant-scoped expiry applies",
   },
   {
     file: "../../app/lib/pipeline/publish.server.ts",
@@ -461,16 +464,6 @@ const STATEMENT_EXEMPTIONS: ReadonlyArray<StatementExemption> = [
     why: "mutators fetch-then-write by comment PK after their own checks (404 on absent or decision comments, author/lead gate, deleted gate); the anchor was guard-resolved at the route",
   },
   {
-    file: "../../app/lib/comments.server.ts",
-    match: "deletedBy: userId",
-    why: "soft-delete cascade UPDATE keys on the guarded root comment's PK and its replies' parent_id, captured in the `where` built above it",
-  },
-  {
-    file: "../../app/lib/qc-flags.server.ts",
-    match: "eq(qcFlags.id, flagId)",
-    why: "resolveQcFlag fetch-then-write by flag PK; the route resolved the flag's volume through its page/project guard first",
-  },
-  {
     file: "../../app/lib/qc-flags.server.ts",
     match: "eq(qcFlags.volumeId, volumeId)",
     why: "flag reads key on the parent volumeId the calling route resolved through its access guard",
@@ -484,56 +477,6 @@ const STATEMENT_EXEMPTIONS: ReadonlyArray<StatementExemption> = [
     file: "../../app/lib/resegmentation.server.ts",
     match: "eq(resegmentationFlags.volumeId, volumeId)",
     why: "flag reads key on the parent volumeId the calling route resolved through its access guard",
-  },
-  {
-    file: "../../app/lib/volumes.server.ts",
-    match: "volumeInProjectSql(projectId)",
-    why: "getProjectVolumes keys on the project_volumes rows of the projectId the calling route resolved through the project-role guard",
-  },
-  {
-    file: "../../app/lib/volumes.server.ts",
-    match: "inArray(qcFlags.volumeId, volumeIds)",
-    why: "open-flag sidecar count keys on volume ids selected from the guarded project's own volumes",
-  },
-  {
-    file: "../../app/lib/volumes.server.ts",
-    match: "eq(volumePages.volumeId, vol.id)",
-    why: "thumbnail read keys on a volume id selected from the guarded project's own volumes",
-  },
-  {
-    file: "../../app/lib/volumes.server.ts",
-    match: "eq(volumes.id, volumeId)",
-    why: "delete paths fetch and finally delete the volume by the PK the admin route guard resolved",
-  },
-  {
-    file: "../../app/lib/volumes.server.ts",
-    match: "eq(entries.volumeId, volumeId)",
-    why: "forceDelete cascade: entry collection and deletion key on the guarded volume id",
-  },
-  {
-    file: "../../app/lib/volumes.server.ts",
-    match: "inArray(comments.entryId, batch)",
-    why: "forceDelete cascade: comment deletion keys on entry ids selected from the guarded volume",
-  },
-  {
-    file: "../../app/lib/volumes.server.ts",
-    match: "inArray(resegmentationFlags.entryId, batch)",
-    why: "forceDelete cascade: flag deletion keys on entry ids selected from the guarded volume",
-  },
-  {
-    file: "../../app/lib/volumes.server.ts",
-    match: "eq(activityLog.volumeId, volumeId)",
-    why: "forceDelete cascade: activity-log deletion keys on the guarded volume id",
-  },
-  {
-    file: "../../app/lib/volumes.server.ts",
-    match: "eq(resegmentationFlags.volumeId, volumeId)",
-    why: "forceDelete cascade: volume-scoped flag deletion keys on the guarded volume id",
-  },
-  {
-    file: "../../app/lib/volumes.server.ts",
-    match: "eq(volumePages.volumeId, volumeId)",
-    why: "forceDelete cascade: page deletion keys on the guarded volume id",
   },
 ];
 
@@ -584,29 +527,9 @@ const PARENT_FK_EXEMPTIONS: ReadonlyArray<ParentFkExemption> = [
     requires: "requireEntryAccess",
   },
   {
-    file: "../../app/routes/api.comments.$id.tsx",
-    why: "the comment read resolves the target's volume for requireVolumeRole, which checks it against the request tenant",
-    requires: "requireVolumeRole(",
-  },
-  {
-    file: "../../app/routes/api.comments.$id.resolve.tsx",
-    why: "the comment read resolves the target's volume for requireVolumeRole, which checks it against the request tenant",
-    requires: "requireVolumeRole(",
-  },
-  {
     file: "../../app/routes/api.qc-flags.tsx",
     why: "page, flag and volume reads resolve the flag's anchor for the page/project guards that follow",
     requires: "requirePageAccess",
-  },
-  {
-    file: "../../app/routes/api.resegmentation.tsx",
-    why: "flag reads resolve the flag's anchor for the entry and volume guards that follow",
-    requires: "requireVolumeRole(",
-  },
-  {
-    file: "../../app/routes/api.entries.save.tsx",
-    why: "the volume reads and the status bump key on a volumeId that requireVolumeRole resolved inside the request tenant",
-    requires: "requireVolumeRole(",
   },
   {
     file: "../../app/lib/description.server.ts",
@@ -1047,6 +970,7 @@ describe("cross-tenant coverage", () => {
       "captureQcReviewers",
       "captureQcFetches",
       "captureScannerKeys",
+      "descriptionLinks",
     ]);
     expect(FEDERATION_TABLES).toEqual([
       "entities",
@@ -1091,6 +1015,7 @@ describe("cross-tenant coverage", () => {
       "captureQcReviewers",
       "captureQcFetches",
       "captureScannerKeys",
+      "descriptionLinks",
       "entities",
       "places",
       "vocabularyTerms",
@@ -1102,4 +1027,4 @@ describe("cross-tenant coverage", () => {
   });
 });
 
-// @version v0.11.0
+// @version v0.12.0

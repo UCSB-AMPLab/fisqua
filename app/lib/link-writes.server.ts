@@ -24,6 +24,19 @@
  *     move's `unlink` row records, so the two move together or not at all. A sequence is document order: the swap writes no other
  *     column, and a relation side keeps its relation. Answers whether
  *     both moved.
+ *   - `composeLinkNameChange`: the batch items that change only the name
+ *     as recorded of one entity link, for the run that applies a
+ *     name-form ruling and for its revert: a guard that the link still
+ *     holds the name read, which stops the batch when it does not
+ *     (`LINK_NAME_CHANGED`), an `unlink` row, the UPDATE and a `link`
+ *     row. The link's role and its relation are left as they are.
+ *   - `composeLinksStillOn` guards, at the head of a batch, that every
+ *     link chosen still points at the record it leaves, so a move never
+ *     touches fewer links than were chosen.
+ *   - `composeLinksMove` moves a set of links from one record to
+ *     another in four statements, however many: the guard above, an
+ *     `unlink` row per link, one UPDATE and a `link` row per link. The
+ *     merge and split workbenches and the split task use it.
  *   - `composeLinkRepoint` and `composeLinkDrop` are for the merge and
  *     split workbenches, which move a link from one record to another or
  *     drop it: they return the batch items, for the caller's batch, each
@@ -42,15 +55,17 @@
  *     read as one chain, and a link moved off the record before the
  *     batch is neither moved nor journalled.
  *
- * Hand edits carry no run, so every row's `run_id` is NULL.
+ * Hand edits carry no run, so their rows' `run_id` is NULL; a run's
+ * link rows carry its id.
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 import { and, eq, sql, type SQL } from "drizzle-orm";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import type { BatchItem } from "drizzle-orm/batch";
 import { descriptionEntities, descriptionPlaces } from "../db/schema";
 import { composeStoredLinkJournal, type LinkJournal, type LinkJunction } from "./stewardship.server";
+import { composeBatchGuard, isBatchGuardError } from "./batch-guard.server";
 
 /** Update one place link where `where` holds, journalled as `unlink` + `link`. */
 export async function updatePlaceLink(
@@ -75,6 +90,37 @@ export async function updatePlaceLink(
     }),
   ]);
   return updated.length === 1;
+}
+
+/** The code of the guard that stops a batch when a link no longer holds the name read, or has moved or changed role. */
+export const LINK_NAME_CHANGED = "link_name_changed";
+
+/** The batch items that write `name` as an entity link's name as recorded while it still holds `read` and still joins the description and the person `on` names, in its role (module header). */
+export function composeLinkNameChange(
+  db: DrizzleD1Database<any>,
+  p: { linkId: string; on: { descriptionId: string; entityId: string; role: string }; read: string; name: string; journal: LinkJournal },
+): BatchItem<"sqlite">[] {
+  const holds = and(
+    eq(descriptionEntities.id, p.linkId),
+    eq(descriptionEntities.descriptionId, p.on.descriptionId),
+    eq(descriptionEntities.entityId, p.on.entityId),
+    sql`${descriptionEntities.role} = ${p.on.role}`,
+    eq(descriptionEntities.nameAsRecorded, p.read),
+  )!;
+  const before = crypto.randomUUID();
+  return [
+    composeBatchGuard(db, sql`EXISTS (SELECT 1 FROM ${descriptionEntities} WHERE ${holds})`, LINK_NAME_CHANGED),
+    composeStoredLinkJournal(db, { ...p.journal, junction: "entity", where: holds, kind: "unlink", id: before }),
+    db.update(descriptionEntities).set({ nameAsRecorded: p.name }).where(holds),
+    composeStoredLinkJournal(db, {
+      ...p.journal,
+      junction: "entity",
+      where: eq(descriptionEntities.id, p.linkId),
+      kind: "link",
+      id: crypto.randomUUID(),
+      onlyIfJournal: before,
+    }),
+  ];
 }
 
 /** Delete one place link where `where` holds, journalled as `unlink`. */
@@ -158,6 +204,36 @@ export function composeLinkRepoint(
       id: crypto.randomUUID(),
       onlyIfJournal: before,
     }),
+  ];
+}
+
+/**
+ * Move every link in `ids` from `fromId` to `toId` as a set, for the
+ * caller's batch: the guard that every one still points at `fromId`
+ * (`composeLinksStillOn`), one `unlink` row per link with its content
+ * before, one UPDATE, and one `link` row per link with its content
+ * after. Four statements however many links move; nothing for none.
+ */
+export function composeLinksMove(
+  db: DrizzleD1Database<any>,
+  l: { junction: LinkJunction; ids: readonly string[]; fromId: string; toId: string },
+  journal: LinkJournal,
+): BatchItem<"sqlite">[] {
+  if (l.ids.length === 0) return [];
+  const ids = JSON.stringify([...new Set(l.ids)]);
+  const table = l.junction === "entity" ? descriptionEntities : descriptionPlaces;
+  const pointer = l.junction === "entity" ? descriptionEntities.entityId : descriptionPlaces.placeId;
+  const chosen = sql`${table.id} IN (SELECT value FROM json_each(${ids}))`;
+  const on = (recordId: string) => and(chosen, eq(pointer, recordId))!;
+  const update =
+    l.junction === "entity"
+      ? db.update(descriptionEntities).set({ entityId: l.toId }).where(on(l.fromId))
+      : db.update(descriptionPlaces).set({ placeId: l.toId }).where(on(l.fromId));
+  return [
+    composeLinksStillOn(db, l.junction, l.ids, l.fromId),
+    composeStoredLinkJournal(db, { ...journal, junction: l.junction, where: on(l.fromId), kind: "unlink" }),
+    update,
+    composeStoredLinkJournal(db, { ...journal, junction: l.junction, where: on(l.toId), kind: "link" }),
   ];
 }
 
@@ -354,15 +430,36 @@ export function deferForeignKeys(db: DrizzleD1Database<any>): BatchItem<"sqlite"
   return db.run(sql.raw("PRAGMA defer_foreign_keys = ON")) as unknown as BatchItem<"sqlite">;
 }
 
+/** The code of the guard that a selection of links still points at its record. */
+export const LINKS_NOT_ON_RECORD = "links_not_on_record";
+
+/**
+ * The guard that every link in `ids` still points at `recordId`, for the
+ * head of a batch that moves them: a link removed or repointed since the
+ * read fails the batch, so a move never touches fewer links than were
+ * chosen (`LINKS_NOT_ON_RECORD`). The ids go as one JSON parameter.
+ */
+export function composeLinksStillOn(db: DrizzleD1Database<any>, junction: LinkJunction, ids: readonly string[], recordId: string): BatchItem<"sqlite"> {
+  const table = sql.raw(junction === "entity" ? "description_entities" : "description_places");
+  const column = sql.raw(junction === "entity" ? "entity_id" : "place_id");
+  const unique = [...new Set(ids)];
+  return composeBatchGuard(
+    db,
+    sql`(SELECT count(*) FROM ${table} WHERE id IN (SELECT value FROM json_each(${JSON.stringify(unique)})) AND ${column} = ${recordId}) = ${unique.length}`,
+    LINKS_NOT_ON_RECORD,
+  );
+}
+
 /**
  * Whether `err` is a batch refused by one of the guards that fail by
- * `json()` of text that is not JSON. A caller that finds nothing else
+ * `json()` of text that is not JSON, or by the guard that the chosen
+ * links still point at their record. A caller that finds nothing else
  * changed answers such a refusal as changed since read, never with the
  * raw error.
  */
 export function isGuardRefusal(err: unknown): boolean {
   const text = (e: unknown): string => (e instanceof Error ? `${e.message} ${text((e as { cause?: unknown }).cause)}` : String(e ?? ""));
-  return /malformed JSON/i.test(text(err));
+  return /malformed JSON/i.test(text(err)) || isBatchGuardError(err, LINKS_NOT_ON_RECORD);
 }
 
-// @version v0.11.0
+// @version v0.12.0

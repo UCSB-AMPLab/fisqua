@@ -6,7 +6,7 @@
  * visibility in sync with the server-side guard so a cataloguer never sees
  * the resolver affordance even briefly.
  *
- * @version v0.3.0
+ * @version v0.12.0
  */
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -14,13 +14,13 @@ import { ChevronDown } from "lucide-react";
 import { QcFlagCard, type QcFlagCardData, type QcStatus } from "./qc-flag-card";
 import { CommentThread } from "../comments/comment-thread";
 import type { CommentWithAuthor } from "../../lib/description-types";
-import type { ProjectRole } from "../../lib/validation/enums";
+import type { WorkflowRole } from "../../lib/workflow";
 
 export type QCFlagCardExpandableProps = {
   flag: QcFlagCardData;
   volumeId: string;
   comments: CommentWithAuthor[];
-  userRole: ProjectRole;
+  userRole: WorkflowRole;
   onResolveClick?: (flagId: string) => void;
   onCommentAdded?: () => void;
 };
@@ -35,7 +35,7 @@ export type QCFlagCardExpandableProps = {
  * body calls this helper to decide whether to forward `onResolveClick`.
  */
 export function shouldForwardResolve(
-  userRole: ProjectRole,
+  userRole: WorkflowRole,
   flagStatus: QcStatus,
 ): boolean {
   return userRole === "lead" && flagStatus === "open";
@@ -93,3 +93,4 @@ export function QCFlagCardExpandable({
   );
 }
 
+// @version v0.12.0

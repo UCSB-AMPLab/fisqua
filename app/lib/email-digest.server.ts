@@ -31,33 +31,71 @@
  * that leaves the message. The footer closes with the unlinked
  * attribution colophon.
  *
- * Items are grouped by kind in a fixed order — rulings first, then
- * comment threads, then proposals awaiting a ruling — and only
- * non-empty groups render. The heading's plural form comes from
+ * Items are grouped by kind in a fixed order — the four task groups
+ * first (waiting for your review, sent back, assigned, approved), then the
+ * rulings on record proposals, then
+ * the comments on tasks, then the replies in comment threads on records — and only non-empty groups render. The heading's plural form comes from
  * i18next's `_one`/`_other` selection on `count`; the count lives
  * inside the locked heading string and is never extracted.
  *
+ * A comment thread's item is its label, its record's name, as the link. A task item is the kind's
+ * name, a middle dot and the subject's label as the link, then, in
+ * stone, "with changes" when the reviewer approved it with a changed
+ * result, and a middle dot and the name (else the email) of the person
+ * who acted, with the pronouns they chose in the email's language; a
+ * move a program made has no actor part. No reviewer's note appears:
+ * the link leads to the task. The one exception is a record proposal
+ * told to its proposer (`proposal_ruled`), who cannot open the task in
+ * the lead workspace: its item names the outcome (approved, approved
+ * with changes, declined, sent back), shows the steward's note on a
+ * line of its own, and links to the cited description in the
+ * proposer's own workspace.
+ *
  * LABELS ARE UNTRUSTED. A digest item's label is archival data — a
- * proposed heading pulled off an index page, or a pair of authority
- * display names — so every label and every URL goes through
- * `escapeHtml` before it reaches the template. The translated copy
+ * record's name, a task's subject label or the name of the person who
+ * acted — so every label and every URL goes through `escapeHtml`
+ * before it reaches the template. The translated copy
  * around them is our own and interpolates nothing but a count and the
  * app name.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import type { TFunction } from "i18next";
-import type { NOTIFICATION_KINDS } from "../db/schema";
+import type { NotificationKind, TaskNotificationKind, ThreadNotificationKind } from "../db/schema";
 import type { AppConfig } from "./config.server";
+import { personLabel, type Pronouns } from "./people";
 
-export interface DigestItem {
-  kind: (typeof NOTIFICATION_KINDS)[number];
-  decisionId: string;
-  /** Human label: proposal name, or "A · B" pair names. Unescaped. */
-  label: string;
-  /** Absolute URL to the decision on its tenant host. */
-  url: string;
-}
+/** The person who acted on a task. Unescaped. */
+export type DigestActor = { name: string | null; email: string; pronouns: Pronouns | null };
+
+export type DigestItem =
+  | {
+      kind: ThreadNotificationKind;
+      /** The thread's first comment. */
+      commentId: string;
+      /** The name of the thread's record. Unescaped. */
+      label: string;
+      /** Absolute URL to the thread, on its workspace's host. */
+      url: string;
+    }
+  | {
+      kind: TaskNotificationKind;
+      taskId: string;
+      /** The i18n key of the kind's name (`namespace:key`). */
+      kindLabelKey: string;
+      /** The subject's label (`SubjectFacts.label`), unescaped; null when the reader cannot open the record, which is then not named. */
+      subjectLabel: string | null;
+      /** Absolute URL to where the task's work happens, on its tenant host; null when the reader reaches no page for it, and the item is named as plain text. */
+      url: string | null;
+      /** null when a program made the move. */
+      actor: DigestActor | null;
+      /** The reviewer approved the task with a changed result. */
+      edited: boolean;
+      /** For a record proposal told to its proposer: how it was ruled. */
+      outcome?: "approved" | "edited" | "declined" | "sent_back";
+      /** For a record proposal told to its proposer: the ruling's note. Unescaped. */
+      note?: string | null;
+    };
 
 /**
  * The order groups appear in, and the heading key each one uses. Fixed
@@ -65,12 +103,16 @@ export interface DigestItem {
  * depend on the order events happened to be enqueued in.
  */
 const GROUPS: ReadonlyArray<{
-  kind: (typeof NOTIFICATION_KINDS)[number];
+  kind: NotificationKind;
   headingKey: string;
 }> = [
-  { kind: "decision_ruled", headingKey: "emails:ruledHeading" },
-  { kind: "decision_comment", headingKey: "emails:commentHeading" },
-  { kind: "proposal_filed", headingKey: "emails:filedHeading" },
+  { kind: "task_in_review", headingKey: "emails:taskInReviewHeading" },
+  { kind: "task_sent_back", headingKey: "emails:taskSentBackHeading" },
+  { kind: "task_assigned", headingKey: "emails:taskAssignedHeading" },
+  { kind: "task_approved", headingKey: "emails:taskApprovedHeading" },
+  { kind: "proposal_ruled", headingKey: "emails:proposalRuledHeading" },
+  { kind: "task_comment", headingKey: "emails:taskCommentHeading" },
+  { kind: "thread_reply", headingKey: "emails:threadReplyHeading" },
 ];
 
 // The design round's token values, hardcoded by necessity: no
@@ -103,16 +145,41 @@ function escapeHtml(value: string): string {
     .replace(/'/g, "&#39;");
 }
 
+/** The linked part of an item, escaped. */
+function itemText(t: TFunction, item: DigestItem): string {
+  if (!("taskId" in item)) return escapeHtml(item.label);
+  return `${escapeHtml(t(item.kindLabelKey) as string)} · ${escapeHtml(item.subjectLabel ?? (t("history:unknownRecord") as string))}`;
+}
+
+/** What follows a task item's link, in stone: "with changes", then who acted. */
+function itemTrail(t: TFunction, item: DigestItem): string {
+  if (!("taskId" in item)) return "";
+  let trail = "";
+  if (item.outcome) trail += `<span style="color:${STONE_500};"> · ${escapeHtml(t(`emails:proposalOutcome_${item.outcome}`) as string)}</span>`;
+  if (item.edited) trail += `<span style="color:${STONE_500};"> ${t("emails:taskEditedSuffix")}</span>`;
+  if (item.actor) trail += `<span style="color:${STONE_500};"> · ${escapeHtml(personLabel(t, item.actor))}</span>`;
+  return trail;
+}
+
+/** A record proposal's ruling note, on its own line in stone, escaped; nothing for any other item. */
+function itemNote(item: DigestItem): string {
+  if (!("taskId" in item) || !item.outcome || !item.note) return "";
+  return `<br><span style="color:${STONE_500};font-size:0.875rem;">${escapeHtml(item.note)}</span>`;
+}
+
 /**
  * Renders one recipient's digest. `t` must already be fixed to the
  * recipient's language; this function never negotiates a locale.
  * `markUrl` is the hosted 48×52 mark PNG, drawn at 24×26.
+ * With a null `accountUrl` the line on changing how often digests are
+ * sent is left out whole, since the settings it names cannot be opened,
+ * and the colophon takes the footer's rule.
  */
 export function renderDigestEmail(
   t: TFunction,
   appConfig: AppConfig,
   items: DigestItem[],
-  accountUrl: string,
+  accountUrl: string | null,
   locale: "en" | "es",
   markUrl: string,
 ): { subject: string; html: string } {
@@ -133,7 +200,7 @@ export function renderDigestEmail(
         (item, i) =>
           `<li style="margin:0;padding:7px 0;font-family:${SERIF};font-size:0.9375rem;line-height:1.45;color:${STONE_700};${
             i > 0 ? `border-top:1px solid ${STONE_100};` : ""
-          }"><a href="${escapeHtml(item.url)}" style="color:${VERDIGRIS_DEEP};text-decoration:none;">${escapeHtml(item.label)}</a></li>`,
+          }">${item.url ? `<a href="${escapeHtml(item.url)}" style="color:${VERDIGRIS_DEEP};text-decoration:none;">${itemText(t, item)}</a>` : `<span style="color:${STONE_700};">${itemText(t, item)}</span>`}${itemTrail(t, item)}${itemNote(item)}</li>`,
       )
       .join("");
     // The short verdigris bar IS the group divider: a table cell rather
@@ -156,8 +223,10 @@ export function renderDigestEmail(
     // Two structural rules only: this one closing the preamble, and the
     // footer's. Groups carry their own bars.
     `<div style="margin-top:20px;padding-top:4px;border-top:1px solid ${STONE_200};">${groups.join("")}</div>` +
-    `<p style="margin:22px 0 0;padding-top:14px;border-top:1px solid ${STONE_200};font-family:${SANS};font-size:0.75rem;line-height:1.65;color:${STONE_500};">${t("emails:manageLine")} <a href="${escapeHtml(accountUrl)}" style="color:${VERDIGRIS_DEEP};text-decoration:underline;">${t("emails:accountLinkLabel")}</a></p>` +
-    `<p style="margin:9px 0 0;font-family:${SANS};font-size:0.6875rem;line-height:1.6;color:${STONE_400};">${t("emails:colophon")}</p>`;
+    (accountUrl === null
+      ? ""
+      : `<p style="margin:22px 0 0;padding-top:14px;border-top:1px solid ${STONE_200};font-family:${SANS};font-size:0.75rem;line-height:1.65;color:${STONE_500};">${t("emails:manageLine")} <a href="${escapeHtml(accountUrl)}" style="color:${VERDIGRIS_DEEP};text-decoration:underline;">${t("emails:accountLinkLabel")}</a></p>`) +
+    `<p style="${accountUrl === null ? `margin:22px 0 0;padding-top:14px;border-top:1px solid ${STONE_200};` : "margin:9px 0 0;"}font-family:${SANS};font-size:0.6875rem;line-height:1.6;color:${STONE_400};">${t("emails:colophon")}</p>`;
 
   // Fixed-width table shell: Outlook's Word engine ignores max-width on
   // divs, so the 560px column is a real table width. lang drives
@@ -175,4 +244,4 @@ export function renderDigestEmail(
   return { subject, html };
 }
 
-// @version v0.10.0
+// @version v0.12.0

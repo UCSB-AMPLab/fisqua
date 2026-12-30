@@ -25,7 +25,7 @@
  *
  * `shape` words the facts heading by what the records are (the same
  * person, family, corporate body, or record when their types differ),
- * as the pair page words its question; `evidenceErrorKey` words the
+ * as the pair's task words its question; `evidenceErrorKey` words the
  * refusal for a missing fact the same way.
  *
  * `loading` shows a line in place of the description lists while the
@@ -48,7 +48,7 @@
  * description choices are a separate list, so choosing a description as
  * evidence never moves or keeps a link.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
 import { useEffect, useState } from "react";
@@ -57,7 +57,7 @@ import { MERGE_FACTS, type EvidenceError, type MergeFact } from "~/lib/merge-fac
 
 /**
  * What the two records are, for the wording of the facts heading and of
- * the no-fact refusal, as the pair page words its question: the type
+ * the no-fact refusal, as the pair's task words its question: the type
  * both records share, or `generic` when they differ.
  */
 export type EvidenceShape = "person" | "family" | "corporate" | "generic";
@@ -127,12 +127,16 @@ export function evidenceFormEntries(value: EvidenceValue): Array<[string, string
 
 /**
  * The evidence state of a caller, kept to the descriptions `sides`
- * offers. The value returned is pruned on every render, so the Merge
+ * offers, starting from `initial` (a doer's evidence a reviewer
+ * confirms). The value returned is pruned on every render, so the Merge
  * button and the posted fields never count a citation the sides no
  * longer offer; the state itself is pruned when the sides change.
  */
-export function usePrunedEvidence(sides: readonly EvidenceSide[] | null | undefined): [EvidenceValue, (next: EvidenceValue) => void] {
-  const [value, setValue] = useState<EvidenceValue>(EMPTY_EVIDENCE);
+export function usePrunedEvidence(
+  sides: readonly EvidenceSide[] | null | undefined,
+  initial: EvidenceValue = EMPTY_EVIDENCE,
+): [EvidenceValue, (next: EvidenceValue) => void] {
+  const [value, setValue] = useState<EvidenceValue>(initial);
   useEffect(() => {
     if (sides) setValue((prev) => pruneEvidence(prev, sides));
   }, [sides]);
@@ -289,4 +293,4 @@ export function MergeEvidencePanel({
   );
 }
 
-/* @version v0.9.0 */
+// @version v0.12.0

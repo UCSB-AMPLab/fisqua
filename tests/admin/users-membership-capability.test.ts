@@ -1,17 +1,17 @@
 /**
- * Tests — project memberships on the user page need the work system
+ * Tests — the user page's cataloguing writes and the work system
  *
- * This suite pins that the user page's action checks the work system
- * itself before it changes a person's project memberships. It does so
- * through three intents: `assignToProject`, `changeRole` and
- * `removeFromProject`. Projects belong to the work system, and the
- * loader only hides the section when it is off. With the work system
- * off, each intent answers 404 and leaves the memberships as they were;
- * with it on, each one still does its work.
+ * The user page sets a person's standing (`setStanding`) and no longer
+ * changes project memberships: those are managed on the Team page and
+ * a project's members page. This suite pins that the action checks the
+ * work system itself before it sets a standing (404 with it off, and
+ * nothing written), and that the old membership intents
+ * (`assignToProject`, `changeRole`, `removeFromProject`) change nothing
+ * whether the work system is on or off.
  *
  * Every value here is a test value.
  *
- * @version v0.10.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -27,7 +27,7 @@ const run = (sql: string, ...binds: unknown[]) => env.DB.prepare(sql).bind(...bi
 const memberships = async (userId: string) =>
   (await env.DB.prepare("SELECT project_id, role FROM project_members WHERE user_id = ? ORDER BY project_id").bind(userId).all()).results;
 
-describe("project memberships on the user page", () => {
+describe("the user page's cataloguing writes", () => {
   let adminId: string;
   let targetId: string;
   let projectA: string;
@@ -48,7 +48,7 @@ describe("project memberships on the user page", () => {
       await run("INSERT INTO projects (id, tenant_id, name, created_by, created_at, updated_at) VALUES (?, ?, 'Proyecto', ?, 1, 1)", id, DEFAULT_TEST_TENANT_ID, adminId);
     }
     membershipId = crypto.randomUUID();
-    await run("INSERT INTO project_members (id, project_id, user_id, role, created_at) VALUES (?, ?, ?, 'cataloguer', 1)", membershipId, projectA, targetId);
+    await run("INSERT INTO project_members (id, project_id, user_id, role, created_at) VALUES (?, ?, ?, 'member', 1)", membershipId, projectA, targetId);
   });
 
   async function post(fields: Record<string, string>, workSystem: boolean): Promise<unknown> {
@@ -68,31 +68,33 @@ describe("project memberships on the user page", () => {
   }
 
   const INTENTS = () => ({
-    assignToProject: { _action: "assignToProject", projectId: projectB, role: "reviewer" },
-    changeRole: { _action: "changeRole", membershipId, role: "reviewer", shown_role: "cataloguer" },
-    removeFromProject: { _action: "removeFromProject", membershipId, shown_role: "cataloguer" },
+    assignToProject: { _action: "assignToProject", projectId: projectB, role: "member" },
+    changeRole: { _action: "changeRole", membershipId, role: "lead", shown_role: "member" },
+    removeFromProject: { _action: "removeFromProject", membershipId, shown_role: "member" },
+  });
+  const standingOf = async () =>
+    (await env.DB.prepare("SELECT standing FROM workspace_standings WHERE user_id = ?").bind(targetId).first<{ standing: string }>())?.standing;
+
+  it("with the work system off, setStanding answers 404 and writes nothing", async () => {
+    const out = await post({ _action: "setStanding", standing: "reviewer", standingShown: "unset" }, false);
+    expect(out instanceof Response ? out.status : out).toBe(404);
+    expect(await standingOf()).toBeUndefined();
   });
 
-  it("with the work system off, each membership intent answers 404 and changes nothing", async () => {
+  it("with the work system on, setStanding writes the standing", async () => {
+    expect(await post({ _action: "setStanding", standing: "reviewer", standingShown: "unset" }, true)).toMatchObject({ ok: true });
+    expect(await standingOf()).toBe("reviewer");
+  });
+
+  it("the old membership intents change nothing, with the work system on or off", async () => {
     const before = await memberships(targetId);
-    for (const [intent, fields] of Object.entries(INTENTS())) {
-      const out = await post(fields, false);
-      expect(out instanceof Response ? out.status : out, intent).toBe(404);
-      expect(await memberships(targetId), intent).toEqual(before);
+    for (const workSystem of [false, true]) {
+      for (const [intent, fields] of Object.entries(INTENTS())) {
+        expect(await post(fields, workSystem), intent).toMatchObject({ ok: false });
+        expect(await memberships(targetId), intent).toEqual(before);
+      }
     }
-  });
-
-  it("with the work system on, each membership intent does its work", async () => {
-    const { assignToProject, changeRole, removeFromProject } = INTENTS();
-    expect(await post(assignToProject, true)).toMatchObject({ ok: true });
-    expect(await post(changeRole, true)).toMatchObject({ ok: true });
-    expect(await memberships(targetId)).toEqual([
-      { project_id: [projectA, projectB].sort()[0], role: "reviewer" },
-      { project_id: [projectA, projectB].sort()[1], role: "reviewer" },
-    ]);
-    expect(await post({ ...removeFromProject, shown_role: "reviewer" }, true)).toMatchObject({ ok: true });
-    expect(await memberships(targetId)).toEqual([{ project_id: projectB, role: "reviewer" }]);
   });
 });
 
-// @version v0.10.0
+// @version v0.12.0

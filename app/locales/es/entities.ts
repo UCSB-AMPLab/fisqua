@@ -6,7 +6,7 @@
  * primary call-to-action. Entities follow ISAAR(CPF), so the labels
  * stay close to the standard's preferred Spanish phrasing.
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 export default {
   // Page
@@ -25,9 +25,12 @@ export default {
   deleteButton: "Eliminar entidad",
   deleteTitle: "Eliminar entidad",
   deleteBody:
-    "¿Estás seguro de que deseas eliminar {{name}}? Esta acción no se puede deshacer.",
+    "¿Eliminar {{name}}? Esta acción no se puede deshacer.",
   deleteBlocked: "No se puede eliminar — {{count}} descripciones vinculadas",
+  deleteBlockedEntries_one: "No se puede eliminar — 1 entrada vinculada",
+  deleteBlockedEntries_other: "No se puede eliminar — {{count}} entradas vinculadas",
   deleteBlockedMergeSurvivor: "Este registro no se puede eliminar porque otros registros se fusionaron con él.",
+  deleteBlockedOpenThread: "Esta entidad tiene un hilo de comentarios abierto. Podrás eliminarla cuando el hilo esté resuelto.",
   cascadeWarning: "Esta entidad tiene {{count}} descripciones vinculadas.",
   cascadeExamples: "Ejemplos:",
 
@@ -125,6 +128,7 @@ export default {
   "field.functions": "Funciones",
   "field.mergedInto": "Fusionado con",
   "field.sources": "Fuentes",
+  sourcesNotEditable: "No puedes editar las fuentes porque mencionan un registro que no puedes abrir.",
   "field.wikidataId": "Wikidata",
   "field.viafId": "VIAF",
   "field.dbeId": "DBE",
@@ -238,4 +242,4 @@ export default {
   sectionLod: "Datos abiertos enlazados",
 } as const;
 
-// @version v0.11.0
+// @version v0.12.0

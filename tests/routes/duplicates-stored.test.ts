@@ -12,7 +12,7 @@
  * pairs, and the facts block of the card, rendered with
  * `renderToStaticMarkup`.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach, vi, afterEach } from "vitest";
 import React from "react";
@@ -33,6 +33,7 @@ import {
 } from "../helpers/db";
 import { createTestUser } from "../helpers/auth";
 import { createTestEntity } from "../helpers/entities";
+import { seedAnsweredPair } from "../helpers/waiting-tasks";
 import { createTestPlace } from "../helpers/places";
 import { createTestDescription } from "../helpers/descriptions";
 import { createTestRepository } from "../helpers/repositories";
@@ -132,17 +133,7 @@ describe("the entity worklist reads stored pairs", () => {
     await person("e1");
     await person("e2");
     await store("e1", "e2", 5);
-    const { action } = await import("../../app/routes/_auth.admin.decisions.duplicates");
-    const ok: any = await action({
-      request: new Request("http://neogranadina.fisqua.test/admin/decisions/duplicates", {
-        method: "POST",
-        body: new URLSearchParams({ _action: "keepBoth", idA: "e1", idB: "e2", reason: "namesakes" }),
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      }),
-      context: ctx(),
-      params: {},
-    } as any);
-    expect(ok).toEqual({ ok: true, ruling: "kept_both" });
+    await seedAnsweredPair({ id: "t-1", pair: ["e1", "e2"], result: { answer: "apart", note: "namesakes" }, by: "u-admin" });
     const data = await load();
     expect(data.pairs).toHaveLength(0);
     expect(data.totalPairs).toBe(0);
@@ -268,18 +259,48 @@ describe("the entity worklist reads stored pairs", () => {
     expect(await badge()).toBe(2);
     expect((await load()).totalPairs).toBe(2);
 
-    const { action } = await import("../../app/routes/_auth.admin.decisions.duplicates");
-    await action({
-      request: new Request("http://neogranadina.fisqua.test/admin/decisions/duplicates", {
-        method: "POST",
-        body: new URLSearchParams({ _action: "keepBoth", idA: "e3", idB: "e4", reason: "namesakes" }),
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      }),
-      context: ctx(),
-      params: {},
-    } as any);
+    await seedAnsweredPair({ id: "t-2", pair: ["e3", "e4"], result: { answer: "apart", note: "namesakes" }, by: "u-admin" });
     expect(await badge()).toBe(1);
     expect((await load()).totalPairs).toBe(1);
+  });
+
+  it("a stored pair merged in a closed task leaves the badge and the count before the recheck", async () => {
+    for (const id of ["e1", "e2", "e3", "e4"]) await person(id);
+    await store("e1", "e2", 5);
+    await store("e3", "e4", 6);
+    await env.DB.prepare("UPDATE entities SET merged_into = 'e1' WHERE id = 'e2'").run();
+    await seedAnsweredPair({ id: "t-m", pair: ["e1", "e2"], result: { answer: "merge", survivorId: "e1", note: "" }, by: "u-admin" });
+    expect((await getDuplicateBadgeCounts(drizzle(env.DB), FED, DEFAULT_TEST_TENANT_ID)).entities).toBe(1);
+    const data = await load();
+    expect(data.totalPairs).toBe(1);
+    expect(data.pairs.map((p: any) => p.key)).toEqual(["e3|e4"]);
+  });
+
+  it("the place badge leaves out the pairs the list leaves out, each once", async () => {
+    for (const id of ["p1", "p2", "p3"]) await createTestPlace({ id, displayName: "Popayán", placeCode: `nl-pop${id}` });
+    await createTestPlace({ id: "p4", displayName: "Tunja", placeCode: "nl-tun1" });
+    const both = async () => [(await getDuplicateBadgeCounts(drizzle(env.DB), FED, DEFAULT_TEST_TENANT_ID)).places, (await load("/admin/decisions/duplicates?type=places")).totalPairs];
+    expect(await both()).toEqual([3, 3]);
+    // Kept apart in a task alone, with no operation in the ledger.
+    await seedAnsweredPair({ id: "t-p", pair: ["p1", "p2"], recordType: "place", result: { answer: "apart", note: "" }, by: "u-admin" });
+    expect(await both()).toEqual([2, 2]);
+    // The same pair in the ledger too counts once, and a pair of two names is none of the count's.
+    const separate = (id: string, a: string, b: string) => ({ id, federationId: FED, recordType: "place" as const, operation: "separate" as const, sourceId: a, targetId: b, userId: "u-admin", detail: null, createdAt: 1 });
+    await drizzle(env.DB).insert(schema.authorityOperations).values([separate("o1", "p2", "p1"), separate("o2", "p1", "p4")]);
+    expect(await both()).toEqual([2, 2]);
+    await drizzle(env.DB).insert(schema.authorityOperations).values(separate("o3", "p3", "p1"));
+    expect(await both()).toEqual([1, 1]);
+  });
+
+  it("the answered list names fifty pairs of a hundred different records", async () => {
+    for (let i = 0; i < 50; i++) {
+      await person(`l${i}`, `Izquierda ${i}`);
+      await person(`r${i}`, `Derecha ${i}`);
+      await seedAnsweredPair({ id: `t-${i}`, pair: [`l${i}`, `r${i}`], result: { answer: "apart", note: "" }, by: "u-admin" });
+    }
+    const data = await load("/admin/decisions/duplicates?status=ruled");
+    expect(data.ruled).toHaveLength(50);
+    expect(data.ruled.every((r: any) => r.names[0].startsWith("Izquierda") && r.names[1].startsWith("Derecha"))).toBe(true);
   });
 
   it("the place worklist still computes its pairs", async () => {
@@ -333,4 +354,4 @@ describe("the card's facts block", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.12.0

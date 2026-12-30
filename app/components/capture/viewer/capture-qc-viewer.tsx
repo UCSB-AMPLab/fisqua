@@ -13,8 +13,18 @@
  * in its decision's colour, and its controls sit in the margins
  * (`OpeningRow`). The contact sheet is a mode of the same viewer
  * (`ContactSheet`), and the rail (`CaptureQcRail`) holds the opening's
- * details and the reject form, and says when the handover's
- * calibration shots were skipped.
+ * details and the problem form, and says when the handover's
+ * calibration shots were skipped. The problem form's choice becomes the
+ * opening's decision (`decide`); a request for openings never captured,
+ * and the removal of a draft one, go through the decision queue
+ * (`enqueueRequest`) with the decisions, so Send waits for them. A
+ * request keeps the id the viewer minted for it until it is saved, so a
+ * second press or a retry saves it once; its button is disabled while
+ * it waits, and the page reads again once it is saved. The drafts
+ * route's answers carry the review's write id after the write; the
+ * viewer keeps the latest and the review bar moves the review with it,
+ * so the first Send after the review started, or after a send-back,
+ * names the write id the start gave the task.
  *
  * The page's state is in its search parameters where a link should
  * carry it: `opening` (the current opening's manifest sequence), `view`
@@ -26,6 +36,11 @@
  * by spacers of their size (`layoutRows`, `visibleRange`,
  * `mountedRange`). Scrolling away from the current opening makes the
  * first one on screen current once the scroll settles.
+ *
+ * While a capture QC review holds the delivery, the review bar
+ * (`QcReviewBar`) sits under the top bar, the queue posts the doer's
+ * decisions to the drafts route (`setDecisionRoute`), and only the doer
+ * decides (`canDecide` from the loader).
  *
  * Every decision is sent by the decision queue (`useDecisionQueue`) to
  * the decisions route, in batches, with the save state in the top bar.
@@ -47,7 +62,9 @@
  * openings still undecided. When another write has moved the decision
  * set on, the queue asks for the volume to be read again; a read older
  * than a revision the queue has seen land is set aside (`staleRead`) and
- * read again, and undo steps on openings a read changed are dropped. A
+ * read again, a wanted read that a navigation cancelled is started again
+ * once all is idle (`useRereadWhenIdle`), and undo steps on openings a
+ * read changed are dropped. A
  * save answered after a newer read was installed stays off the screen
  * (`saveOvertaken`), and after a final conflict the refused openings
  * take no change until a fresh read has been applied. Undo and redo walk
@@ -79,6 +96,10 @@
  * load while the current ones are still being prepared; ready tiles of
  * the current delivery missing from the answer count as unavailable.
  *
+ * Those who work in capture have a link to the volume's own page. Once
+ * the images are published, a line says that nothing is left to do here,
+ * with that link; the openings and their decisions are still shown.
+ *
  * Banners say what limits the page: no review images yet, images being
  * prepared or failed, or ready images whose access could not be had,
  * all of which still allow decisions; images deleted after processing,
@@ -88,11 +109,12 @@
  * learns from the route and which asks for a reload; and a filter that
  * matches nothing.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { useBlocker, useRevalidator, useSearchParams } from "react-router";
+import { decisionClass } from "../../../lib/qc-problems";
+import { Link, useBlocker, useRevalidator, useSearchParams } from "react-router";
 import { useTranslation } from "react-i18next";
 import {
   Check,
@@ -157,10 +179,13 @@ import {
   type TilesState,
   type ViewMode,
 } from "../../../lib/capture/viewer";
+import { volumeAddress } from "../../../lib/capture/volume-page";
 import { awaitingRetakes } from "../../../lib/capture/status";
-import { useDecisionQueue, type DecisionQueueDeps, type SavedEntry } from "../../../lib/capture/use-decision-queue";
+import { setDecisionRoute, useDecisionQueue, type DecisionQueueDeps, type SavedEntry } from "../../../lib/capture/use-decision-queue";
+import type { ProblemDecision, ProblemRequest } from "./problem-form";
+import { QcReviewBar } from "./qc-review-bar";
+import { useRereadWhenIdle } from "./use-reread-when-idle";
 import { useReviewAccess, type ReviewAccessState } from "../../../lib/capture/use-review-access";
-import type { CaptureQcReason, CaptureQcSide } from "../../../lib/validation/enums";
 import { OpeningRow, decisionKey } from "./opening-row";
 import { ContactSheet } from "./contact-sheet";
 import { CaptureQcRail } from "./capture-qc-rail";
@@ -244,9 +269,10 @@ export function CaptureQcViewer({ data, send }: CaptureQcViewerProps) {
     outstanding: () => DecisionEntry[];
     saved: () => SavedEntry[];
     knownRevision: () => number | null;
+    bases: () => Map<number, OpeningState>;
     accepts: (id: number) => boolean;
     readApplied: (revision?: number, drop?: Iterable<number>) => void;
-  }>({ outstanding: () => [], saved: () => [], knownRevision: () => null, accepts: () => true, readApplied: () => {} });
+  }>({ outstanding: () => [], saved: () => [], knownRevision: () => null, bases: () => new Map(), accepts: () => true, readApplied: () => {} });
   const rereadWanted = useRef(false);
   // The revision of the read the screen was last built from.
   const readRevision = useRef(data.revision);
@@ -275,7 +301,8 @@ export function CaptureQcViewer({ data, send }: CaptureQcViewerProps) {
     [display],
   );
   // What each opening's unsaved work was based on: what was confirmed
-  // when the reviewer first changed it.
+  // when the reviewer first changed it. It is the queue's own map, so it
+  // outlasts this viewer with the changes still waiting.
   const baseRef = useRef(new Map<number, OpeningState>());
   const [changedByOther, setChangedByOther] = useState<number[]>([]);
   /**
@@ -311,6 +338,10 @@ export function CaptureQcViewer({ data, send }: CaptureQcViewerProps) {
   dataRef.current = data;
   const onAttach = useCallback(
     (entries: DecisionEntry[], saved: SavedEntry[]) => {
+      baseRef.current = queueApi.current.bases();
+      // Rotations held by an earlier viewer are gone with it, and so is what they were based on.
+      const pending = new Set(entries.map((e) => e.captuaRecordId));
+      for (const id of [...baseRef.current.keys()]) if (!pending.has(id)) baseRef.current.delete(id);
       if (!staleRead(dataRef.current.revision, queueApi.current.knownRevision())) {
         applyRead(dataRef.current, saved, entries);
       } else {
@@ -326,20 +357,20 @@ export function CaptureQcViewer({ data, send }: CaptureQcViewerProps) {
   );
 
   // A fresh read of the volume (after another write moved the set on).
-  // A read older than a revision the queue has seen land is set aside,
-  // and read again if a fresh read was asked for.
+  // A read older than a revision the queue has seen land is set aside;
+  // if a fresh read is still wanted, `useRereadWhenIdle` alone reads again.
   const firstData = useRef(data);
   useEffect(() => {
     if (data === firstData.current) return;
     firstData.current = data;
-    if (staleRead(data.revision, queueApi.current.knownRevision())) {
-      if (rereadWanted.current) revalidator.revalidate();
-      return;
-    }
+    if (staleRead(data.revision, queueApi.current.knownRevision())) return;
     rereadWanted.current = false;
     // Frozen openings take changes again, and a batch held after a conflict is sent.
     applyRead(data, queueApi.current.saved(), queueApi.current.outstanding());
-  }, [data, applyRead, revalidator]);
+  }, [data, applyRead]);
+
+  // A wanted read that a navigation cancelled, or that came back stale, is started again once all is idle.
+  useRereadWhenIdle(rereadWanted, data);
 
   const onSaved = useCallback(
     (entries: DecisionEntry[], _id: string | null, revision: number | null) => {
@@ -384,6 +415,15 @@ export function CaptureQcViewer({ data, send }: CaptureQcViewerProps) {
     },
     [display],
   );
+  // While a review holds the delivery, its doer's decisions are drafts.
+  setDecisionRoute(data.volume.id, data.review?.isDoer ? "drafts" : "decisions");
+  // The review's write id and state as the drafts route last answered
+  // them, kept until the page reads the review again.
+  const [answeredTask, setAnsweredTask] = useState<{ writeId: string; state: string } | null>(null);
+  useEffect(() => setAnsweredTask(null), [data.review?.writeId]);
+  const [requestError, setRequestError] = useState<string | null>(null);
+  // The id of the request being made, minted once and kept until it is saved.
+  const requestIdRef = useRef<string | null>(null);
   const queue = useDecisionQueue({
     volumeId: data.volume.id,
     manifestId: data.delivery.manifestId,
@@ -394,6 +434,24 @@ export function CaptureQcViewer({ data, send }: CaptureQcViewerProps) {
       rereadWanted.current = true;
       revalidator.revalidate();
     },
+    onAnswer: (body) => {
+      const task = (body as { task?: { writeId?: unknown; state?: unknown } | null } | null)?.task;
+      if (task && typeof task.writeId === "string" && typeof task.state === "string") {
+        setAnsweredTask({ writeId: task.writeId, state: task.state });
+      }
+    },
+    onRequestsSaved: (ops) => {
+      if (ops.some((op) => op.kind === "add" && op.request.id === requestIdRef.current)) {
+        requestIdRef.current = null;
+        setRejectOpen(false);
+      }
+      setRequestError(null);
+      revalidator.revalidate();
+    },
+    onRequestsRefused: (ops, _refusal, error) => {
+      if (ops.some((op) => op.kind === "add" && op.request.id === requestIdRef.current)) requestIdRef.current = null;
+      setRequestError(error ?? "unknown");
+    },
     revision: data.revision,
     send,
   });
@@ -401,6 +459,7 @@ export function CaptureQcViewer({ data, send }: CaptureQcViewerProps) {
     outstanding: queue.outstanding,
     saved: queue.saved,
     knownRevision: queue.knownRevision,
+    bases: queue.bases,
     accepts: queue.accepts,
     readApplied: queue.readApplied,
   };
@@ -582,21 +641,54 @@ export function CaptureQcViewer({ data, send }: CaptureQcViewerProps) {
     ]);
   };
 
-  const reject = (id: number | null, reason: CaptureQcReason, note: string | null, side: CaptureQcSide | null) => {
+  // The decision a chosen problem becomes (`ProblemForm`). An excluded
+  // opening or a missing page is not a page to turn: its rotations go.
+  const decide = (id: number | null, d: ProblemDecision) => {
     if (id === null) return;
     const state = statesRef.current.get(id);
     if (!state) return;
+    const keepTurns = d.decision !== "excluded" && d.decision !== "missing_page";
     commit([
-      { id, after: { decision: { decision: "rejected", reason, side, note, decidedBy: null, decidedAt: null }, turns: state.turns } },
+      {
+        id,
+        after: {
+          decision: { decision: d.decision, reason: d.reason, side: d.side, note: d.note, problem: d.problem, decidedBy: null, decidedAt: null },
+          turns: keepTurns ? state.turns : {},
+        },
+      },
     ]);
     setRejectOpen(false);
   };
 
+  // Requests for openings never captured go through the decision queue
+  // with the decisions, under an id minted once per request.
+  const request = (id: number | null, r: ProblemRequest) => {
+    if (id === null) return;
+    requestIdRef.current ??= crypto.randomUUID();
+    setRequestError(null);
+    queue.enqueueRequest({
+      kind: "add",
+      request: {
+        id: requestIdRef.current,
+        afterRecordId: id,
+        ...(r.count === null ? {} : { count: r.count }),
+        ...(r.expected ? { expected: r.expected } : {}),
+        note: r.note,
+      },
+    });
+  };
+  const clearRequest = (requestId: string) => {
+    setRequestError(null);
+    queue.enqueueRequest({ kind: "clear", id: requestId });
+  };
+
+  // An opening the volume was published with stays in it, and is not excluded.
+  const isPublished = (id: number) => (byId.get(id)?.published ?? []).length > 0;
   // An excluded opening is not a page: its rotations go with the exclusion.
   const exclude = (id: number | null) => {
     if (id === null) return;
     const state = statesRef.current.get(id);
-    if (!state || state.decision?.decision === "excluded") return;
+    if (!state || state.decision?.decision === "excluded" || isPublished(id)) return;
     commit([
       {
         id,
@@ -758,9 +850,10 @@ export function CaptureQcViewer({ data, send }: CaptureQcViewerProps) {
     let rejected = 0;
     let excluded = 0;
     for (const s of states.values()) {
-      if (s.decision?.decision === "approved") approved += 1;
-      else if (s.decision?.decision === "rejected") rejected += 1;
-      else if (s.decision?.decision === "excluded") excluded += 1;
+      const c = decisionClass(s.decision?.decision);
+      if (c === "approved") approved += 1;
+      else if (c === "rejected") rejected += 1;
+      else if (c === "excluded") excluded += 1;
     }
     return { approved, rejected, excluded, undecided: total - approved - rejected - excluded };
   }, [states, total]);
@@ -790,6 +883,20 @@ export function CaptureQcViewer({ data, send }: CaptureQcViewerProps) {
         onRedo={() => travel("redo")}
         onRetrySave={() => void queue.retry()}
       />
+
+      {data.review ? (
+        <QcReviewBar
+          volumeId={data.volume.id}
+          review={answeredTask ? { ...data.review, writeId: answeredTask.writeId, state: answeredTask.state as typeof data.review.state } : data.review}
+          counts={counts}
+          saved={saveStatus === "saved"}
+          settle={async () => {
+            await queue.settle();
+            return queue.isSaved();
+          }}
+          onShowRejected={() => setParam("show", "rejected")}
+        />
+      ) : null}
 
       <div className="flex min-h-10 shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-stone-200 bg-white px-3 py-1 font-sans text-xs">
         <div className="flex items-center gap-1">
@@ -860,6 +967,11 @@ export function CaptureQcViewer({ data, send }: CaptureQcViewerProps) {
             <Maximize size={14} aria-hidden="true" />
             {t("viewer:toolbar.fullscreen")}
           </button>
+          {data.worker && !data.published ? (
+            <Link to={volumeAddress(data.volume.id)} className="ml-2 inline-flex h-7 items-center rounded border border-stone-200 bg-white px-2 font-semibold text-indigo hover:bg-stone-50">
+              {t("volume.open")}
+            </Link>
+          ) : null}
         </div>
       </div>
 
@@ -868,7 +980,8 @@ export function CaptureQcViewer({ data, send }: CaptureQcViewerProps) {
         images={reviewAccess.state.status === "ready" && reviewBase === null ? "unavailable" : reviewAccess.state.status}
         locked={locked}
         deliveryChanged={deliveryChanged}
-        emptyFilter={visible.length === 0}
+        published={data.published ? { to: data.worker ? volumeAddress(data.volume.id) : null } : null}
+        emptyFilter={visible.length === 0 && !(data.published && show === "undecided")}
       />
 
       <div className="flex min-h-0 flex-1">
@@ -918,7 +1031,7 @@ export function CaptureQcViewer({ data, send }: CaptureQcViewerProps) {
                     onCurrent={() => makeCurrent(o.captuaRecordId)}
                     onApprove={() => approve(o.captuaRecordId)}
                     onReject={openReject}
-                    onExclude={() => exclude(o.captuaRecordId)}
+                    onExclude={isPublished(o.captuaRecordId) ? undefined : () => exclude(o.captuaRecordId)}
                     onRotate={(side) => rotate(o.captuaRecordId, side)}
                     onClear={() => clear(o.captuaRecordId)}
                     onCompare={() => toggleCompare(o.captuaRecordId)}
@@ -951,8 +1064,14 @@ export function CaptureQcViewer({ data, send }: CaptureQcViewerProps) {
           rejectOpen={rejectOpen}
           onClear={() => clear(current)}
           cleared={current !== null && cleared.has(current) && currentState?.decision === null}
-          onReject={(reason, note, side) => reject(current, reason, note, side)}
+          onDecide={(d) => decide(current, d)}
+          onRequest={canDecide ? (r) => request(current, r) : undefined}
+          requestPending={queue.requestPending === true}
           onCancelReject={() => setRejectOpen(false)}
+          missing={data.missing}
+          requestError={requestError}
+          requests={(data.requests ?? []).filter((q) => q.afterRecordId === current)}
+          onClearRequest={canDecide && data.review ? clearRequest : undefined}
           refusal={queue.refusal}
           changedByOther={changedByOther}
           announcement={announcement}
@@ -1044,10 +1163,12 @@ export interface CaptureQcBannersProps {
   locked: boolean;
   deliveryChanged: boolean;
   emptyFilter: boolean;
+  /** Set once the volume's images are published, with the address of its page for those who may open it. */
+  published?: { to: string | null } | null;
 }
 
 /** The banners under the toolbar: what limits the page (see the file header). */
-export function CaptureQcBanners({ tiles, images, locked, deliveryChanged, emptyFilter }: CaptureQcBannersProps) {
+export function CaptureQcBanners({ tiles, images, locked, deliveryChanged, emptyFilter, published = null }: CaptureQcBannersProps) {
   const { t } = useTranslation("capture");
   const banners: Array<{ key: string; tone: string; icon: ReactNode }> = [];
   const info = <Info className="h-4 w-4 shrink-0" strokeWidth={1.5} aria-hidden="true" />;
@@ -1057,6 +1178,8 @@ export function CaptureQcBanners({ tiles, images, locked, deliveryChanged, empty
       tone: "bg-saffron-tint text-saffron-deep",
       icon: <RefreshCw className="h-4 w-4 shrink-0" strokeWidth={1.5} aria-hidden="true" />,
     });
+  } else if (published) {
+    banners.push({ key: "volume.nothing_left", tone: "bg-stone-100 text-stone-600", icon: info });
   } else if (locked) {
     banners.push({
       key: "viewer.banner_locked",
@@ -1094,6 +1217,9 @@ export function CaptureQcBanners({ tiles, images, locked, deliveryChanged, empty
         >
           {b.icon}
           {t(b.key)}
+          {b.key === "volume.nothing_left" && published?.to ? (
+            <Link to={published.to} className="font-semibold text-indigo hover:underline">{t("volume.open")}</Link>
+          ) : null}
         </p>
       ))}
     </div>
@@ -1139,4 +1265,4 @@ function IconButton({
   );
 }
 
-// @version v0.9.0
+// @version v0.12.0

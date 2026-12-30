@@ -84,7 +84,7 @@
  * Refusals are thrown as `QueueError` with a code the routes map to a
  * status and the screen to a sentence.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
 import { and, asc, eq, inArray, sql, type SQL } from "drizzle-orm";
@@ -103,6 +103,7 @@ import packageJson from "../../../package.json";
 import type { Tenant, User } from "../../context";
 import type { CaptureQueueAction } from "../validation/enums";
 import { readStoredRecords } from "./link.server";
+import { ranSinceOpenSql } from "./reopen.server";
 import { qcStatusOf } from "./manifest";
 import { loadReferenceScreenStates } from "./screens.server";
 import { containerLevelOf, queueStateOf, type ContainerLevel, type QueueState } from "./queue";
@@ -171,13 +172,13 @@ interface RetakeVolume {
 
 /**
  * The volumes the Retakes screen lists, as a SQL condition on the
- * registered delivery `d`: no run has named its volume, and its own
+ * registered delivery `d`: no run has named its volume since it was last
+ * opened to capture, and its own
  * decision set, or a superseded delivery's, rejected an opening.
  */
 function retakeCandidate(tenantId: string, only: SQL = sql``): SQL {
   return sql`d.tenant_id = ${tenantId} AND d.state = 'registered' AND d.pipeline_volume_id IS NOT NULL ${only}
-    AND NOT EXISTS (SELECT 1 FROM pipeline_run_volumes rv WHERE rv.tenant_id = ${tenantId}
-      AND rv.pipeline_volume_id = d.pipeline_volume_id)
+    AND NOT ${ranSinceOpenSql(tenantId, sql`d.pipeline_volume_id`)}
     AND (EXISTS (SELECT 1 FROM capture_qc_sets rs WHERE rs.tenant_id = ${tenantId}
           AND rs.delivery_id = d.id AND rs.rejected_count > 0)
       OR EXISTS (SELECT 1 FROM capture_qc_sets es JOIN capture_deliveries ed ON ed.tenant_id = ${tenantId}
@@ -1114,4 +1115,4 @@ export async function digitisationList(
   };
 }
 
-// @version v0.9.0
+// @version v0.12.0

@@ -38,9 +38,10 @@
  *
  * The opening is a `role="group"` named by its number and decision.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
+import { decisionClass } from "../../../lib/qc-problems";
 import { useTranslation } from "react-i18next";
 import { Ban, Check, Eraser, History, RotateCw, X } from "lucide-react";
 import { BADGE_SHAPE } from "../../workflow/status-badge";
@@ -63,20 +64,20 @@ import { ReviewImage, type ReviewImageProps } from "./review-image";
 
 /** One opening's decision as a word, under `capture:viewer.decision_*`. */
 export function decisionKey(decision: ViewerDecision | null): string {
-  if (decision?.decision === "approved") return "viewer.decision_approved";
-  if (decision?.decision === "rejected") return "viewer.decision_rejected";
-  if (decision?.decision === "excluded") return "viewer.decision_excluded";
+  if (decisionClass(decision?.decision) === "approved") return "viewer.decision_approved";
+  if (decisionClass(decision?.decision) === "rejected") return "viewer.decision_rejected";
+  if (decisionClass(decision?.decision) === "excluded") return "viewer.decision_excluded";
   return "viewer.decision_undecided";
 }
 
 /** The line's colour and weight: thicker for the current opening, thinnest for an undecided one. */
 export function ruleClass(decision: ViewerDecision | null, current: boolean): string {
   const colour =
-    decision?.decision === "approved"
+    decisionClass(decision?.decision) === "approved"
       ? "bg-verdigris"
-      : decision?.decision === "rejected"
+      : decisionClass(decision?.decision) === "rejected"
         ? "bg-madder"
-        : decision?.decision === "excluded"
+        : decisionClass(decision?.decision) === "excluded"
           ? "bg-stone-500"
           : "bg-stone-300";
   const weight = current ? "h-[3px]" : decision ? "h-0.5" : "h-px";
@@ -136,7 +137,7 @@ export function OpeningRow({
   const actions = showsActions(pw);
   const ph = pageHeight(pw);
   const pair = isPair(opening);
-  const excluded = decision?.decision === "excluded";
+  const excluded = decisionClass(decision?.decision) === "excluded";
   // An excluded opening is not a page, so it has nothing to turn.
   const leftImage = excluded ? null : imageForSide(opening, "left");
   const rightImage = pair && !excluded ? imageForSide(opening, "right") : null;
@@ -211,7 +212,12 @@ export function OpeningRow({
             <span className="truncate">
               {t("viewer.compare.caption", {
                 n: earlier.handover,
-                reason: earlierDecision?.reason ? t(`reason.${earlierDecision.reason}`) : "",
+                reason:
+                  earlierDecision?.decision === "missing_page"
+                    ? t("missing")
+                    : earlierDecision?.reason
+                      ? t(`reason.${earlierDecision.reason}`)
+                      : "",
               })}
             </span>
             {earlierDecision?.side ? (
@@ -219,10 +225,10 @@ export function OpeningRow({
             ) : null}
           </span>
         ) : null}
-        {!showEarlier && decision?.decision === "rejected" && decision.reason ? (
+        {!showEarlier && decision && decisionClass(decision.decision) === "rejected" && decision.reason ? (
           <span className={`${BADGE_SHAPE} shrink-0 bg-madder-tint text-madder-deep`}>{t(`reason.${decision.reason}`)}</span>
         ) : null}
-        {!showEarlier && decision?.decision === "rejected" && decision.side ? (
+        {!showEarlier && decision && decisionClass(decision.decision) === "rejected" && decision.side ? (
           <span className={`${BADGE_SHAPE} shrink-0 bg-madder-tint text-madder-deep`}>{t(`side.${decision.side}`)}</span>
         ) : null}
         {!showEarlier && excluded ? (
@@ -255,10 +261,10 @@ export function OpeningRow({
                       onCurrent();
                       onApprove();
                     }}
-                    aria-pressed={decision?.decision === "approved"}
+                    aria-pressed={decisionClass(decision?.decision) === "approved"}
                     aria-label={t("viewer.approve_opening", { n })}
                     className={`${roundButton} ${
-                      decision?.decision === "approved" ? "bg-verdigris text-parchment ring-verdigris" : idle
+                      decisionClass(decision?.decision) === "approved" ? "bg-verdigris text-parchment ring-verdigris" : idle
                     }`}
                   >
                     <Check className="h-5 w-5" strokeWidth={1.5} aria-hidden="true" />
@@ -271,7 +277,7 @@ export function OpeningRow({
                     }}
                     aria-label={t("viewer.reject_opening", { n })}
                     className={`${roundButton} ${
-                      decision?.decision === "rejected" ? "bg-madder text-parchment ring-madder" : idle
+                      decisionClass(decision?.decision) === "rejected" ? "bg-madder text-parchment ring-madder" : idle
                     }`}
                   >
                     <X className="h-5 w-5" strokeWidth={1.5} aria-hidden="true" />
@@ -360,4 +366,4 @@ export function OpeningRow({
   );
 }
 
-// @version v0.9.0
+// @version v0.12.0

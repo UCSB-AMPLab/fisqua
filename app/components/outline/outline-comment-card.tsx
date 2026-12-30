@@ -5,7 +5,7 @@
  * entry. Shares the card chrome with `CommentCard` but adapts spacing and
  * truncation to the narrower outline column.
  *
- * @version v0.8.0
+ * @version v0.12.0
  */
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -18,6 +18,9 @@ import {
   CommentKebabMenu,
   type CommentKebabAction,
 } from "../comments/comment-kebab-menu";
+import { PeoplePill } from "../people/people-pill";
+import { PersonName } from "../people/person-name";
+import { isPillKind } from "../../lib/people";
 
 /**
  * Input shape: the top-level comment plus any flat list of replies
@@ -115,6 +118,31 @@ export function formatCommentHeader(
   return {
  kindKey: hasRegion ? "comment_kind_annotation" : "comment_kind_comment",
   };
+}
+
+/**
+ * A reply's author as the thread shows it: the name with pronouns (the
+ * email without a name), and the pill of the role held when posting, in
+ * the author's current form. No pill when the reply snapshotted none.
+ */
+export function OutlineReplyAuthor({
+  reply,
+}: {
+  reply: Pick<CommentWithAuthor, "authorName" | "authorEmail" | "authorPronouns" | "authorRole">;
+}) {
+  const { t } = useTranslation("comments");
+  return (
+    <div className="flex items-baseline gap-2 min-w-0">
+      <span className="font-sans text-xs font-medium text-stone-800 truncate">
+        <PersonName name={reply.authorName ?? null} email={reply.authorEmail ?? ""} pronouns={reply.authorPronouns ?? null} />
+      </span>
+      {isPillKind(reply.authorRole) && (
+        <span className="shrink-0">
+          <PeoplePill kind={reply.authorRole} pronouns={reply.authorPronouns ?? null} size="house" title={t("comments:posted_as")} />
+        </span>
+      )}
+    </div>
+  );
 }
 
 /**
@@ -332,7 +360,7 @@ export function OutlineCommentCard({
  </div>
  {/* Author name — dominant element in the reading order. */}
  <span className="min-w-0 truncate font-sans text-xs font-medium text-stone-800">
- {comment.authorName ?? comment.authorEmail ?? ""}
+ <PersonName name={comment.authorName ?? null} email={comment.authorEmail ?? ""} pronouns={comment.authorPronouns ?? null} />
  </span>
  {/* Kind · anchor caption: Annotations reference the image
  , comments reference the owning entry's Doc sequence. */}
@@ -459,24 +487,7 @@ export function OutlineCommentCard({
  smaller caption beside. Same flip as the main
  card header (2026-04-18 afternoon). */}
  <div className="mb-1 flex items-baseline justify-between gap-2">
- <div className="flex items-baseline gap-2 min-w-0">
- <span className="font-sans text-xs font-medium text-stone-800 truncate">
- {reply.authorName ?? reply.authorEmail ?? ""}
- </span>
- <span
- className={`font-sans text-10 font-bold uppercase tracking-wider shrink-0 ${
- reply.authorRole === "reviewer"
- ? "text-verdigris"
- : "text-indigo"
- }`}
- >
- {t(
- reply.authorRole === "reviewer"
- ? "comments:roles.revisor"
- : "comments:roles.catalogador",
- )}
- </span>
- </div>
+ <OutlineReplyAuthor reply={reply} />
  <span className="font-sans text-10 font-medium text-stone-400 shrink-0">
  {formatRelativeTime(reply.createdAt, locale, now)}
  </span>
@@ -511,6 +522,7 @@ export function OutlineCommentCard({
  region={null}
  entryId={ownerEntryId}
  parentId={comment.id}
+ parentPageId={comment.pageId}
  volumeId={volumeId}
  onCreated={() => {
  setIsReplying(false);
@@ -581,4 +593,4 @@ export function OutlineCommentCard({
   );
 }
 
-/* @version v0.8.0 */
+/* @version v0.12.0 */

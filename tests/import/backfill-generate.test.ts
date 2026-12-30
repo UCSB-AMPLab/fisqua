@@ -10,14 +10,14 @@
  * FROM users WHERE email = …)`), with `user_id` never hard-coded. Also checks JSON detail is
  * single-quote-escaped and NULL targets render as SQL NULL.
  *
- * @version v0.11.1
+ * @version v0.12.0
  */
 import { readFileSync } from "node:fs";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it, expect } from "vitest";
 import { generateStatements, partitionRows } from "../../scripts/backfill/generate";
-import { BACKFILL_USER_EMAIL, PHASE_13_CREATED_AT_MS } from "../../scripts/backfill/ids";
+import { BACKFILL_USER_EMAIL, IMPORT_CREATED_AT_MS } from "../../scripts/backfill/ids";
 import type { AuthorityOperationRow } from "../../scripts/backfill/types";
 
 const row = (o: Partial<AuthorityOperationRow>): AuthorityOperationRow => ({
@@ -28,7 +28,7 @@ const row = (o: Partial<AuthorityOperationRow>): AuthorityOperationRow => ({
   source_id: "uuid-1",
   target_id: null,
   detail: { origin: "pipeline-backfill" },
-  created_at: PHASE_13_CREATED_AT_MS,
+  created_at: IMPORT_CREATED_AT_MS,
   ...o,
 });
 
@@ -108,7 +108,7 @@ describe("backfill/generate generateStatements", () => {
 
   it("carries the import-date constant, not a run date", () => {
     const [sql] = generateStatements([row({})]);
-    expect(sql).toContain(String(PHASE_13_CREATED_AT_MS));
+    expect(sql).toContain(String(IMPORT_CREATED_AT_MS));
   });
 
   it("splits on the 64 KB headroom budget (D1 cap is ~100 KB)", () => {
@@ -153,4 +153,4 @@ describe("backfill/generate partitionRows", () => {
   });
 });
 
-// Version: v0.11.1
+// Version: v0.12.0

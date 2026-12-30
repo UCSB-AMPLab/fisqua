@@ -32,7 +32,18 @@
  * expired open run of every tenant (the scheduled sweep, which runs with
  * no tenant), optionally of the given kinds only (preservation intake
  * closes its own runs and leaves the others to the sweep). All three use
- * the same `SET` clause.
+ * the same `SET` clause. It closes every kind but preservation runs
+ * (`preserve_volume`), and its statement never names the preservation
+ * hold, so processing and review runs close whatever becomes of the
+ * hold's table. `expirePreservationRuns` closes preservation runs alone,
+ * in the same scopes, and only while the hold is off
+ * (`app/lib/preservation/hold.server.ts`), in the statement itself: a
+ * hold set while a tick or a callback is under way closes none, and a
+ * hold that cannot be read fails that statement and no other. The
+ * intake tick closes expired preservation runs; the scheduled sweep and
+ * a start-run request close the other kinds. An optional `guard`
+ * fragment is a further condition of either update, so a caller can tie
+ * the closure to a state read in the same batch.
  *
  * `closeRunIfChunksDone` closes an open run once none of its dispatch
  * chunks is pending, dispatched or failed. A pending, dispatched or
@@ -45,12 +56,13 @@
  * Both closing functions return a builder statement, so a caller can
  * run it on its own or put it inside a batch.
  *
- * @version v0.11.0
+ * @version v0.12.0
  */
 
-import { and, eq, inArray, isNull, lte, sql, type SQL } from "drizzle-orm";
+import { and, eq, inArray, isNull, lte, ne, sql, type SQL } from "drizzle-orm";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import { pipelineRuns } from "../../db/schema";
+import { preservationHeldSql } from "../preservation/hold.server";
 import type { PipelineLedgerRunKind } from "../validation/enums";
 
 /** The hold predicate over a run aliased `r`. */
@@ -78,23 +90,70 @@ function expirySet(now: number) {
   };
 }
 
-export function expireRun(db: DrizzleD1Database<any>, scope: ExpireRunScope, now: number) {
+/** The kind of run whose closure waits on the preservation hold. */
+const PRESERVE_KIND = "preserve_volume";
+
+/** Open, with its token expired, and, for the sweep, of the kinds given: the conditions every scope shares. */
+function expiredConditions(now: number, kinds?: readonly PipelineLedgerRunKind[]): SQL[] {
+  const conditions: SQL[] = [isNull(pipelineRuns.tokenRevokedAt), lte(pipelineRuns.tokenExpiresAt, now)];
+  if (kinds !== undefined) conditions.push(inArray(pipelineRuns.kind, [...kinds]));
+  return conditions;
+}
+
+/**
+ * Closes the expired open runs of `scope` other than preservation runs
+ * (module header). The statement never names the preservation hold, so
+ * it runs whatever becomes of the hold's table.
+ */
+export function expireRun(db: DrizzleD1Database<any>, scope: ExpireRunScope, now: number, guard?: SQL) {
+  const kind = ne(pipelineRuns.kind, PRESERVE_KIND);
   if ("allTenants" in scope) {
     // The scheduled sweep runs with no tenant: every tenant's expired
     // open runs close here, of the kinds given or of every kind.
-    const sweepConditions: SQL[] = [isNull(pipelineRuns.tokenRevokedAt), lte(pipelineRuns.tokenExpiresAt, now)];
-    if (scope.kinds !== undefined) sweepConditions.push(inArray(pipelineRuns.kind, [...scope.kinds]));
+    const sweepConditions = [...expiredConditions(now, scope.kinds), kind, ...(guard ? [guard] : [])];
     return db
       .update(pipelineRuns)
       .set(expirySet(now))
       .where(and(...sweepConditions));
   }
-  const conditions: SQL[] = [
-    eq(pipelineRuns.tenantId, scope.tenantId),
-    isNull(pipelineRuns.tokenRevokedAt),
-    lte(pipelineRuns.tokenExpiresAt, now),
-  ];
+  const conditions: SQL[] = [eq(pipelineRuns.tenantId, scope.tenantId), ...expiredConditions(now), kind];
   if (scope.runId !== undefined) conditions.unshift(eq(pipelineRuns.id, scope.runId));
+  if (guard) conditions.push(guard);
+  return db
+    .update(pipelineRuns)
+    .set(expirySet(now))
+    .where(and(...conditions));
+}
+
+/**
+ * Closes the expired open preservation runs of `scope`, only while the
+ * preservation hold is off (module header): `off` is that condition, the
+ * hold off now by default, or the hold off at the generation an
+ * operation started at (`holdOffAt`) for a caller whose operation spans
+ * more than this statement. The only expiry statement
+ * that reads the hold: when the hold cannot be read, it fails, and
+ * nothing else does.
+ */
+export function expirePreservationRuns(
+  db: DrizzleD1Database<any>,
+  scope: ExpireRunScope,
+  now: number,
+  off: SQL = sql`NOT ${preservationHeldSql}`,
+  guard?: SQL,
+) {
+  const kind = sql`${eq(pipelineRuns.kind, PRESERVE_KIND)} AND ${off}`;
+  if ("allTenants" in scope) {
+    // The scheduled sweep and the intake tick run with no tenant: every
+    // tenant's expired open preservation runs close here.
+    const sweepConditions = [...expiredConditions(now, scope.kinds), kind, ...(guard ? [guard] : [])];
+    return db
+      .update(pipelineRuns)
+      .set(expirySet(now))
+      .where(and(...sweepConditions));
+  }
+  const conditions: SQL[] = [eq(pipelineRuns.tenantId, scope.tenantId), ...expiredConditions(now), kind];
+  if (scope.runId !== undefined) conditions.unshift(eq(pipelineRuns.id, scope.runId));
+  if (guard) conditions.push(guard);
   return db
     .update(pipelineRuns)
     .set(expirySet(now))
@@ -122,4 +181,4 @@ export function closeRunIfChunksDone(
     .where(and(...conditions));
 }
 
-// @version v0.11.0
+// @version v0.12.0

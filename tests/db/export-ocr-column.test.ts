@@ -15,7 +15,7 @@
  * The Workers pool rolls back each test's writes, so every test seeds
  * what it reads.
  *
- * @version v0.8.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -51,7 +51,9 @@ const owner: User = {
   isCollabAdmin: false,
   isArchiveUser: false,
   isUserManager: false,
-  isCataloguer: false,
+  standing: null,
+  standingSource: "workspace",
+  pronouns: null,
   isRecordsAdmin: false,
   isAuthoritiesAdmin: false,
   isImportsAdmin: false,
@@ -173,3 +175,5 @@ describe("JSON, ISAD(G) form", () => {
     expect(Object.keys(doc.records[0])).toContain("ocrText");
   });
 });
+
+// @version v0.12.0

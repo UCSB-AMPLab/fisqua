@@ -26,7 +26,7 @@
  * `cloudflare.env` attached, plus a real users row so the changelog FK
  * (`user_id NOT NULL REFERENCES users(id)`) is satisfiable.
  *
- * @version v0.4.2
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -129,6 +129,8 @@ describe("vocabulary functions detail action — merge", () => {
       await action({
         request: form({
           intent: "merge",
+          statusAsRead: "approved",
+          targetStatusAsRead: "approved",
           targetId: "term-tgt",
           linkIds: JSON.stringify([entity.id]),
         }),
@@ -187,6 +189,8 @@ describe("vocabulary functions detail action — merge", () => {
       await action({
         request: form({
           _action: "merge",
+          statusAsRead: "approved",
+          targetStatusAsRead: "approved",
           targetId: "term-tgt",
           linkIds: JSON.stringify([entity.id]),
         }),
@@ -264,6 +268,7 @@ describe("vocabulary functions detail action — split", () => {
       await action({
         request: form({
           intent: "split",
+          statusAsRead: "approved",
           newName: "Alcalde de primer voto",
           linkIds: JSON.stringify([e1.id]),
         }),
@@ -316,6 +321,7 @@ describe("vocabulary functions detail action — split", () => {
       await action({
         request: form({
           _action: "split",
+          statusAsRead: "approved",
           newName: "Alcalde de segundo voto",
           linkIds: JSON.stringify([e1.id]),
         }),
@@ -344,6 +350,7 @@ describe("vocabulary functions detail action — split", () => {
     const result = (await action({
       request: form({
         intent: "split",
+        statusAsRead: "approved",
         newName: "",
         linkIds: JSON.stringify([e1.id]),
       }),
@@ -408,3 +415,5 @@ describe("vocabulary functions search loader", () => {
     expect(rows.some((r) => r.displayName === "Escribano")).toBe(false);
   });
 });
+
+// @version v0.12.0

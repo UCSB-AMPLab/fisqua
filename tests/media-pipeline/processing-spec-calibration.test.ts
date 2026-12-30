@@ -28,7 +28,7 @@
  *
  * Every value here is a test value.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -49,13 +49,14 @@ import {
 } from "../helpers/media-pipeline";
 import { clearGitHubAppCaches } from "../../app/lib/pipeline/github-app.server";
 import {
-  startPipelineRun,
   StartRunRefusal,
   CALIBRATION_FROM,
   type PipelineRunConfig,
   type StartRunDeps,
   type StartRunInput,
 } from "../../app/lib/pipeline/dispatch.server";
+// The starter behind the media route, which puts captured volumes in their sample.
+import { startSampledRun as startPipelineRun } from "../../app/lib/pipeline/process.server";
 import { getPipelineSpecStore, pipelineKey } from "../../app/lib/pipeline/store.server";
 import { TONAL_DEFAULT_PRESET } from "../../app/lib/pipeline/recipe";
 import { REVIEW_RUN_LIFETIME_CONSTANTS } from "../../app/lib/pipeline/run-config";
@@ -368,4 +369,4 @@ describe("processing specs with calibration shots", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.12.0

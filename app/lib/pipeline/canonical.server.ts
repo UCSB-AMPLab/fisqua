@@ -39,11 +39,17 @@
  * as the binding does, so a condition recorded by one store is read the
  * same by the other.
  *
- * Promotion writes a manifest unconditionally, as it always has;
+ * Description creation writes a manifest unconditionally (it serializes
+ * its own writes per key with a lease in D1);
  * `s3ManifestWriter(target, fetchImpl, keyPrefix)` gives it the one
  * `put` it uses, in the shape of an R2 binding's, over the same signed
  * requests, with every key it is given put under `keyPrefix` (the
- * tenant's `{slug}/`).
+ * tenant's `{slug}/`). A `signal` passed to `put` aborts the request; a
+ * `deadline` passed to it is checked once the request is signed, just
+ * before it is sent, and a request that could not finish in time
+ * (`needMs` from now would pass `at`) is not sent: `put` throws
+ * `ManifestNotSentError`. A refusal that storage answers with a status
+ * throws `CanonicalStoreError` carrying it.
  *
  * The locator maps a canonical URL to an object key. Publishing uses
  * `prefixLocator(base, keyPrefix)` with the federation's manifest address
@@ -65,11 +71,11 @@
  * writes the same bucket with the same key and keeps each object's
  * metadata, which these stores do not.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
 import { AwsClient } from "aws4fetch";
-import { manifestObjectPath } from "../promote/manifest-builder";
+import { ownManifestSegment } from "../promote/manifest-builder";
 import { s3Region } from "./tenant-destination.server";
 
 export type CanonicalExpect = { absent: true } | { etag: string };
@@ -162,7 +168,7 @@ export async function s3Send(
   client: AwsClient,
   fetchImpl: typeof fetch,
   url: string,
-  init: { method: string; headers?: Record<string, string>; body?: BodyInit },
+  init: { method: string; headers?: Record<string, string>; body?: BodyInit; signal?: AbortSignal },
 ): Promise<Response> {
   const signed = await client.sign(url, init);
   return fetchImpl(signed);
@@ -213,9 +219,27 @@ export function s3CanonicalManifestStore(
   };
 }
 
-/** The one call promotion makes on its manifest bucket. An R2 binding has this shape. */
+/**
+ * The one call promotion makes on its manifest bucket. An R2 binding has
+ * this shape. `signal` aborts the write; an S3 writer passes it to its
+ * request. `deadline` is when the write must be over: `at`, in epoch
+ * milliseconds, and `needMs`, how long the write may take; a writer that
+ * honours it does not send a write that could not finish by `at`.
+ */
 export interface ManifestWriter {
-  put(key: string, body: string, options: { httpMetadata: { contentType: string } }): Promise<unknown>;
+  put(
+    key: string,
+    body: string,
+    options: { httpMetadata: { contentType: string }; signal?: AbortSignal; deadline?: { at: number; needMs: number } },
+  ): Promise<unknown>;
+}
+
+/** A manifest write not sent, because it could not have finished by its deadline: nothing was written. */
+export class ManifestNotSentError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ManifestNotSentError";
+  }
 }
 
 export function s3ManifestWriter(
@@ -227,11 +251,17 @@ export function s3ManifestWriter(
   return {
     async put(relativeKey, body, options) {
       const key = `${keyPrefix}${relativeKey}`;
-      const res = await s3Send(client, fetchImpl, s3ObjectUrl(target, key), {
+      const signed = await client.sign(s3ObjectUrl(target, key), {
         method: "PUT",
         headers: { "Content-Type": options.httpMetadata.contentType },
         body,
+        ...(options.signal ? { signal: options.signal } : {}),
       });
+      // Signing may take a while: the deadline is checked now, just before the request is sent.
+      if (options.deadline && options.deadline.at - Date.now() < options.deadline.needMs) {
+        throw new ManifestNotSentError(`PUT ${key} not sent: too close to its deadline`);
+      }
+      const res = await fetchImpl(signed);
       if (!res.ok) throw new CanonicalStoreError(`PUT ${key} answered ${res.status}`, res.status);
       return null;
     },
@@ -262,7 +292,7 @@ export function prefixLocator(baseUrl: string, keyPrefix = ""): CanonicalManifes
     if (/[%\\?#]/.test(key) || key.split("/").includes("..")) {
       throw new CanonicalLocatorError("The canonical URL names a key that is not allowed");
     }
-    if (key !== `${keyPrefix}${manifestObjectPath(referenceCode)}`) {
+    if (!key.startsWith(keyPrefix) || ownManifestSegment(key.slice(keyPrefix.length), referenceCode) === null) {
       throw new CanonicalLocatorError("The canonical URL does not name the volume's manifest key");
     }
     return key;

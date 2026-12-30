@@ -5,9 +5,10 @@
  * dialog cataloguers open from the viewer to report a problem with a
  * scanned image — the problem-type radio group (deteriorada,
  * ilegible, mal ordenada, fuera de alcance, otra) plus their
- * explanatory subtitles.
+ * explanatory subtitles, and the headings of the dialog that closes a
+ * flag (`resolve`).
  *
- * @version v0.4.0
+ * @version v0.12.0
  */
 export default {
   dialog: {
@@ -67,9 +68,13 @@ export default {
       reordered: "Página reordenada",
       marked_duplicate: "Marcada como duplicada",
       ignored: "Ignorada",
-      other: "Otro",
+      other: "Otra cosa",
     },
     resolve_button: "Resolver",
+  },
+  resolve: {
+    outcome: "Resultado",
+    action: "Qué se hizo",
   },
   feed: {
     raised:
@@ -77,6 +82,7 @@ export default {
     resolved:
       "resolvió una marca de calidad en img {{pageLabel}}",
   },
+  pageFlag: "Marca de control",
 } as const;
 
-// Version: v0.3.1 (2026-04-18) — cleanup
+// @version v0.12.0

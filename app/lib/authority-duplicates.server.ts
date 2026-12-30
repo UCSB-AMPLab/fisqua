@@ -67,7 +67,7 @@
  *     shared-prefix-plus-suffix-set check catches pairs edit distance
  *     alone would miss without opening the door to unrelated terms.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 
 import type { DrizzleD1Database } from "drizzle-orm/d1";
@@ -420,7 +420,7 @@ export async function getSeparatePairs(
 }
 
 /**
- * Whether a request's page shows the pending-decisions badge, and so
+ * Whether a request's page shows the count beside Duplicates, and so
  * pays for `getDuplicateBadgeCounts`: only the duplicates worklist
  * itself, since each count scans every entity and place.
  */
@@ -442,8 +442,9 @@ export function showsDuplicateBadge(pathname: string): boolean {
  * Sidebar-badge counts. Entities: the rows of `duplicate_candidates`
  * for the request tenant (for the whole federation when no tenant is
  * passed), minus the pairs separated or ruled since they were stored. Places: exact lowercase-name collision
- * pairs, minus dismissed pairs whose records still collide — one GROUP
- * BY scan + one indexed join, an approximation (no accent
+ * pairs, minus the pairs the worklist leaves out (the ledger's and those
+ * answered in closed tasks, each once) whose records still collide — one
+ * GROUP BY scan + one indexed join, an approximation (no accent
  * normalisation), never the worklist's exact number.
  *
  * `ownerTenantId` narrows the count to what the request tenant can
@@ -489,19 +490,26 @@ export async function getDuplicateBadgeCounts(
     for (const g of groups) pairs += (g.c * (g.c - 1)) / 2;
     if (pairs === 0) return 0;
 
+    const { ruledPairsSql } = await import("./pair-rulings.server");
     const dismissed = (await read("duplicate_badge_place_dismissed", () => db.all(sql`
-      SELECT COUNT(DISTINCT CASE
-        WHEN ao.source_id < ao.target_id
-          THEN ao.source_id || '|' || ao.target_id
-        ELSE ao.target_id || '|' || ao.source_id
-      END) AS c
-      FROM authority_operations ao
-      JOIN ${sql.raw(table)} a ON a.id = ao.source_id
-      JOIN ${sql.raw(table)} b ON b.id = ao.target_id
-      WHERE ao.federation_id = ${federationId}
-        AND ao.record_type = ${recordType}
-        AND ao.operation IN ('separate', 'split')
-        AND a.merged_into IS NULL AND b.merged_into IS NULL
+      SELECT COUNT(*) AS c
+      FROM (
+        SELECT CASE
+          WHEN ao.source_id < ao.target_id
+            THEN ao.source_id || '|' || ao.target_id
+          ELSE ao.target_id || '|' || ao.source_id
+        END AS key
+        FROM authority_operations ao
+        WHERE ao.federation_id = ${federationId}
+          AND ao.record_type = ${recordType}
+          AND ao.operation IN ('separate', 'split')
+          AND ao.target_id IS NOT NULL
+        UNION
+        SELECT key FROM (${ruledPairsSql(federationId, recordType)})
+      ) k
+      JOIN ${sql.raw(table)} a ON a.id = substr(k.key, 1, instr(k.key, '|') - 1)
+      JOIN ${sql.raw(table)} b ON b.id = substr(k.key, instr(k.key, '|') + 1)
+      WHERE a.merged_into IS NULL AND b.merged_into IS NULL
         AND ${owned("a")} AND ${owned("b")}
         AND lower(a.display_name) = lower(b.display_name)
     `))) as Array<{ c: number }>;
@@ -521,13 +529,13 @@ export async function getDuplicateBadgeCounts(
     if (ownerTenantId === undefined || stored === 0) return stored;
     // The same subtraction the worklist's total makes: pairs separated
     // or ruled since they were stored are not open.
-    const { ruledPairKeys } = await import("./pending-decisions.server");
+    const { ruledPairKeys } = await import("./pair-rulings.server");
     const { countDismissedStored } = await import("./duplicate-stored.server");
     const dismissed = await read("duplicate_badge_separated", () =>
       getSeparatePairs(db, federationId, "entity"),
     );
     const ruled = await read("duplicate_badge_ruled", () =>
-      ruledPairKeys(db, { id: ownerTenantId, federationId } as any, "entity"),
+      ruledPairKeys(db, { federationId }, "entity"),
     );
     for (const key of ruled) {
       dismissed.add(key);

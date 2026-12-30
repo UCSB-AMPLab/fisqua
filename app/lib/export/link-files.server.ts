@@ -1,9 +1,10 @@
 /**
  * Link-File Export
  *
- * This module deals with the two link files, `entity_links.json` and
+ * This module deals with the three link files: `entity_links.json` and
  * `place_links.json`, which tie published descriptions to the entities
- * and places named in them. They are split out of `pipeline.server.ts`
+ * and places named in them, and `description_links.json`, the pairs of
+ * related descriptions. They are split out of `pipeline.server.ts`
  * because they are the one export that is not a single object per
  * Workflow step.
  *
@@ -42,9 +43,39 @@
  * source states the link, otherwise `probable` or `possible` as stored
  * (migration 0143). It is a different fact from `relation_certainty`,
  * which only a relation side carries. The key is written on every row
- * and is never the empty string.
+ * and is never the empty string. Both also carry the description's
+ * `date_certainty`, copied from it as `title` and `date_start` are:
+ * the stored value, null when NULL or empty.
  *
- * @version v0.11.0
+ * `description_links.json` (`exportDescriptionLinks`) is an array of
+ * `{"a", "b"}` pairs of reference codes, one per stored pair
+ * (`description_links`, migration 0157) whose two descriptions are
+ * published and in a published fonds, in any member tenant. A
+ * description is in the fonds its `root_description_id` names, by
+ * equality, as the descriptions exporter selects a fonds' rows, so a
+ * root is in its own fonds only when its root id names itself; the fonds
+ * has no parent and `is_published = 1`, the rule by which the
+ * descriptions index lists a fonds. Two members holding the same pair under the same codes give
+ * one object. Fisqua stores a pair by id; the file orders it by code,
+ * `a` before `b`, and the array by `a`, then `b`. Both orders compare
+ * code units, JavaScript's default sort; SQLite's BINARY collation,
+ * which compares UTF-8 bytes, gives the same order for every code
+ * without a character outside the Basic Multilingual Plane, and the
+ * query sorts by it. No reference code uses such a character; a code
+ * that did could be placed out of order. Pages are read by keyset on
+ * `(a, b)`; the state's `linkCursor` holds the last pair, and the window
+ * fields are unused. The member tenants are bound once, as a JSON array
+ * read through `json_each`. The file is written whatever the authorities
+ * capability, and is `[]` when there are no pairs.
+ *
+ * The file names a pair whose descriptions were published when it was
+ * read. A description published since its fonds' descriptions file was
+ * last written (by a scoped publish that did not select that fonds), or
+ * a change between the descriptions steps and this step, can leave a
+ * code with no page on the site; Zasqua's validator drops a pair it
+ * cannot resolve.
+ *
+ * @version v0.12.0
  */
 
 import {
@@ -54,12 +85,12 @@ import {
   gt,
   lte,
   isNull,
-  isNotNull,
   sql,
   type SQLWrapper,
 } from "drizzle-orm";
 import { alias } from "drizzle-orm/sqlite-core";
 import { authorityScope } from "../authority-ownership.server";
+import { hasCode } from "./authority-code.server";
 import type { DrizzleD1Database } from "drizzle-orm/d1";
 import {
   descriptions,
@@ -134,6 +165,8 @@ export interface ExportEntityLink {
   title: string;
   date_expression: string;
   date_start: string | null;
+  /** The description's date certainty as stored; null when empty. */
+  date_certainty: string | null;
   repository_code: string;
   entity_code: string;
   role: string;
@@ -182,6 +215,8 @@ export interface ExportPlaceLink {
   title: string;
   date_expression: string;
   date_start: string | null;
+  /** The description's date certainty as stored; null when empty. */
+  date_certainty: string | null;
   repository_code: string;
   place_code: string;
   place_label: string;
@@ -408,6 +443,7 @@ export async function exportEntityLinks(
         title: descriptions.title,
         dateExpression: descriptions.dateExpression,
         dateStart: descriptions.dateStart,
+        dateCertainty: descriptions.dateCertainty,
         repositoryCode: repositories.code,
         entityCode: entities.entityCode,
         role: descriptionEntities.role,
@@ -443,7 +479,7 @@ export async function exportEntityLinks(
           // `authorityScope` reads only those columns.
           authorityScope(relatedEntity as unknown as typeof entities, tenant.federationId, tenantIds),
           isNull(relatedEntity.mergedInto),
-          isNotNull(relatedEntity.entityCode)
+          hasCode(relatedEntity.entityCode)
         )
       )
       .where(
@@ -452,7 +488,7 @@ export async function exportEntityLinks(
           // Same entity predicates as exportEntities.
           authorityScope(entities, tenant.federationId, tenantIds),
           isNull(entities.mergedInto),
-          isNotNull(entities.entityCode)
+          hasCode(entities.entityCode)
         )
       )
       .orderBy(
@@ -471,6 +507,7 @@ export async function exportEntityLinks(
           title: r.title,
           date_expression: r.dateExpression ?? "",
           date_start: r.dateStart ?? null,
+          date_certainty: r.dateCertainty || null,
           repository_code: r.repositoryCode ?? "",
           entity_code: r.entityCode as string,
           role: r.role,
@@ -532,6 +569,7 @@ export async function exportPlaceLinks(
         title: descriptions.title,
         dateExpression: descriptions.dateExpression,
         dateStart: descriptions.dateStart,
+        dateCertainty: descriptions.dateCertainty,
         repositoryCode: repositories.code,
         placeCode: places.placeCode,
         placeLabel: places.label,
@@ -549,7 +587,7 @@ export async function exportPlaceLinks(
           // Same place predicates as exportPlaces.
           authorityScope(places, tenant.federationId, tenantIds),
           isNull(places.mergedInto),
-          isNotNull(places.placeCode)
+          hasCode(places.placeCode)
         )
       )
       .orderBy(
@@ -568,6 +606,7 @@ export async function exportPlaceLinks(
           title: r.title,
           date_expression: r.dateExpression ?? "",
           date_start: r.dateStart ?? null,
+          date_certainty: r.dateCertainty || null,
           repository_code: r.repositoryCode ?? "",
           place_code: r.placeCode as string,
           place_label: r.placeLabel,
@@ -590,6 +629,112 @@ export async function exportPlaceLinks(
   );
 }
 
+/** One `description_links.json` row: two reference codes, `a` before `b` in code-unit order. */
+export interface ExportDescriptionLink {
+  a: string;
+  b: string;
+}
+
+/**
+ * Export description_links.json (module header): every stored pair of
+ * the member tenants whose two descriptions are published, as reference
+ * codes, `a` before `b`, sorted by `a`, then `b`.
+ *
+ * Driven like `exportEntityLinks`: call once with no `state`, then again
+ * with each returned state until `done` is true. Each query reads at most
+ * `linkPageSize` pairs after the last one written; a step hands over
+ * after `rowsPerStep` pairs or `queriesPerStep` queries.
+ */
+export async function exportDescriptionLinks(
+  db: DrizzleD1Database<any>,
+  storage: ExportStorage,
+  tenant: ExportTenant,
+  memberTenantIds?: string[],
+  options: LinkExportOptions = {}
+): Promise<LinkExportState> {
+  const tenantIds = [...(memberTenantIds ?? [tenant.id])].sort();
+  const linkPageSize = options.linkPageSize ?? LINK_PAGE_SIZE;
+  const rowsPerStep = options.rowsPerStep ?? LINK_ROWS_PER_STEP;
+  const queriesPerStep = options.queriesPerStep ?? LINK_QUERIES_PER_STEP;
+  const partSize = options.partSize ?? DEFAULT_PART_SIZE;
+  const prior = options.state;
+  if (prior?.done) return prior;
+
+  const upload = prior
+    ? await JsonArrayUpload.resume(storage, prior.upload, partSize)
+    : JsonArrayUpload.start(storage, `${tenant.slug}/description_links.json`, partSize);
+  let cursor = prior?.linkCursor ?? null;
+  let writtenThisStep = 0;
+  let queriesThisStep = 0;
+  const state = (done: boolean, uploadState: JsonArrayUploadState, count: number): LinkExportState => ({
+    upload: uploadState,
+    tenantIndex: 0,
+    windowAfterRef: null,
+    windowUpToRef: null,
+    windowIsLast: false,
+    linkCursor: done ? null : cursor,
+    done,
+    count,
+  });
+
+  for (;;) {
+    if (queriesThisStep > 0 && (writtenThisStep >= rowsPerStep || queriesThisStep >= queriesPerStep)) {
+      return state(false, await upload.pause(), upload.rowCount);
+    }
+    // The member tenants are bound once, as a JSON array, so their number
+    // never counts against D1's limit of bound parameters.
+    const members = JSON.stringify(tenantIds);
+    const rows = await db.all<ExportDescriptionLink>(descriptionLinksPageQuery(members, cursor, linkPageSize));
+    queriesThisStep++;
+    const page = rows.map((r): ExportDescriptionLink => ({ a: r.a, b: r.b }));
+    await upload.writeRows(page);
+    writtenThisStep += page.length;
+    if (page.length > 0) {
+      const last = page[page.length - 1];
+      cursor = [last.a, last.b, "", ""];
+    }
+    if (page.length < linkPageSize) break;
+  }
+
+  const { rowCount } = await upload.finish();
+  return state(true, { ...upload.snapshot(), rowCount }, rowCount);
+}
+
+/**
+ * The query for one page of `description_links.json`: the pairs after
+ * `cursor`, at most `limit` of them. `CROSS JOIN` keeps the written join
+ * order, so the links table drives the query and each description is
+ * found by its id. Left to its own choice, SQLite started from the
+ * published fonds and walked every description of the workspace, which
+ * took D1 past its CPU limit on a workspace of a hundred thousand
+ * descriptions.
+ */
+export function descriptionLinksPageQuery(members: string, cursor: string[] | null, limit: number) {
+  return sql`
+      SELECT a, b FROM (
+        SELECT DISTINCT
+          CASE WHEN side_a.reference_code < side_b.reference_code THEN side_a.reference_code ELSE side_b.reference_code END AS a,
+          CASE WHEN side_a.reference_code < side_b.reference_code THEN side_b.reference_code ELSE side_a.reference_code END AS b
+        FROM description_links l
+        CROSS JOIN descriptions side_a ON side_a.id = l.description_a_id AND side_a.tenant_id = l.tenant_id
+        CROSS JOIN descriptions side_b ON side_b.id = l.description_b_id AND side_b.tenant_id = l.tenant_id
+        -- Each side's fonds, published, found by equality on the side's root
+        -- id, as the descriptions exporter selects a fonds' rows: a root
+        -- counts only when its root id names itself.
+        CROSS JOIN descriptions fonds_a ON fonds_a.id = side_a.root_description_id
+          AND fonds_a.tenant_id = l.tenant_id AND fonds_a.parent_id IS NULL AND fonds_a.is_published = 1
+        CROSS JOIN descriptions fonds_b ON fonds_b.id = side_b.root_description_id
+          AND fonds_b.tenant_id = l.tenant_id AND fonds_b.parent_id IS NULL AND fonds_b.is_published = 1
+        WHERE l.tenant_id IN (SELECT value FROM json_each(${members}))
+          AND side_a.is_published = 1 AND side_b.is_published = 1
+          AND side_a.reference_code <> side_b.reference_code
+      )
+      ${cursor === null ? sql`` : sql`WHERE (a, b) > (${cursor[0]}, ${cursor[1]})`}
+      ORDER BY a, b
+      LIMIT ${limit}
+    `;
+}
+
 /**
  * Clean up after a publish that failed for good: for each link file
  * whose last returned state is not done, delete its staging objects
@@ -606,4 +751,4 @@ export async function abandonLinkExports(
   }
 }
 
-// @version v0.11.0
+// @version v0.12.0

@@ -30,7 +30,8 @@
  * does NOT iterate `config.sections` directly because doing so would
  * render mostly-empty admin-style sections (the entry shape can't
  * populate them). The form IS still config-aware: required-field
- * marks come from `config.requiredFieldsForLevel(level)`, and labels
+ * marks come from `config.requiredFieldsForLevel(level)` and from the
+ * fields a submission requires (`SUBMIT_REQUIRED_FIELDS`), and labels
  * resolve via `tStd` so per-standard label overrides apply.
  *
  * Namespace contract: the cataloguing namespace alias is `description`
@@ -43,12 +44,25 @@
  * impersonated tenant; this form reads `descriptiveStandard` from the
  * loader transparently — impersonation requires no change here.
  *
+ * People and places: when the workspace uses shared records, the last
+ * section lists the people and places linked to the entry (`links`),
+ * with the description editor's linkers (`EntityLinker`, `PlaceLinker`)
+ * scoped to the entry (`entryId`): whoever may edit the entry's links
+ * adds, changes, reorders and removes them there, and proposes a new
+ * record from the search when none matches (`onPropose`); everyone else
+ * reads them. The proposals citing the entry that wait for review are
+ * listed with «Por aprobar» (`pending`), and a sent-back one is reopened
+ * by its proposer (`onResend`). On an approved entry, an admin or a
+ * lead also gets the links to records no longer available in the workspace,
+ * unnamed, with a removal (`hidden`, `HiddenEntryLinks`). Without shared
+ * records the section is not shown.
+ *
  * Standard literals: NO `'isadg'` / `'dacs'` / `'rad'` literal appears
  * in this file (a grep test enforces this invariant). Resolution
  * flows through the typed `Standard` prop into `getStandardConfig`
  * and `tStd`.
  *
- * @version v0.4.2
+ * @version v0.12.0
  */
 
 import { useState, useCallback, useMemo } from "react";
@@ -56,6 +70,7 @@ import { useTranslation } from "react-i18next";
 import { DescriptionSection } from "./description-section";
 import { getStandardConfig } from "../../lib/standards/registry";
 import { tStd } from "../../lib/i18n/standard-aware";
+import { SUBMIT_REQUIRED_FIELDS } from "../../lib/description-workflow";
 import type {
   DescriptionLevel,
   Standard,
@@ -64,6 +79,30 @@ import type {
   DescriptionEntry,
   SectionCompletion,
 } from "../../lib/description-types";
+import { EntityLinker, type DescriptionEntityLink } from "../descriptions/entity-linker";
+import { PlaceLinker, type DescriptionPlaceLink } from "../descriptions/place-linker";
+import { HiddenEntryLinks, type HiddenEntryLinkRow } from "../descriptions/hidden-entry-links";
+import type { RolePickers } from "../../lib/role-options";
+import type { PendingItem } from "../authorities/pending-proposals";
+
+/** An entry's people and places, as the project description editor's loader reads them. */
+export interface EntryLinksSection {
+  entryId: string;
+  entities: Array<Omit<DescriptionEntityLink, "descriptionId"> & { entryId: string }>;
+  places: Array<Omit<DescriptionPlaceLink, "descriptionId" | "placeLabel"> & { entryId: string; placeLabel: string | null; placeDisplayName: string }>;
+  roles: RolePickers;
+  canEdit: boolean;
+  /** On an approved entry, the links an admin or a lead may give an approved role (`EntityLinker`). */
+  roleFixIds?: readonly string[];
+  /** On an approved entry, for an admin or a lead: the links to records no longer available in the workspace, which they may remove. */
+  hidden?: { entities: HiddenEntryLinkRow[]; places: HiddenEntryLinkRow[] };
+  /** The proposals citing the entry that wait on someone, by record type. */
+  pending?: { entity: PendingItem[]; place: PendingItem[] };
+  /** Offered in the search when no record matches: opens the proposal window citing the entry. */
+  onPropose?: (recordType: "entity" | "place", name: string) => void;
+  /** Reopens a sent-back proposal for its proposer. */
+  onResend?: (taskId: string) => void;
+}
 
 type DescriptionFormProps = {
   entry: DescriptionEntry;
@@ -80,6 +119,8 @@ type DescriptionFormProps = {
    * label overrides (via `tStd`).
    */
   standard: Standard;
+  /** The people and places linked to the entry; absent when the workspace does not use shared records. */
+  links?: EntryLinksSection;
 };
 
 /**
@@ -104,6 +145,7 @@ type SectionId = (typeof SECTION_IDS)[number];
 // `description`-namespace keys, resolved in the CR-04 map below.
 const SUBMIT_ERROR_KEYS: Record<string, string> = {
   required_title: "error_required_title",
+  required_resource_type: "error_required_resource_type",
   required_date_expression: "error_required_date_expression",
   required_scope: "error_required_scope",
   required_language: "error_required_language",
@@ -119,13 +161,14 @@ function FieldLabel({
   optional?: boolean;
   required?: boolean;
 }) {
+  const { t } = useTranslation("description");
   return (
     <label className="mb-1 block font-sans text-sm font-medium text-indigo">
       {label}
       {required && <span className="ml-1 text-madder">*</span>}
       {optional && (
         <span className="ml-1.5 text-xs font-normal text-stone-400">
-          Opcional
+          {t("fields.optional")}
         </span>
       )}
     </label>
@@ -148,6 +191,7 @@ export function DescriptionForm({
   onSubmitForReview,
   validationErrors = {},
   standard,
+  links,
 }: DescriptionFormProps) {
   const { t } = useTranslation("description");
 
@@ -155,11 +199,12 @@ export function DescriptionForm({
   // structure is hardcoded (domain difference from admin form — see
   // file header) but required marks per field route through the active
   // standard's config so a DACS or RAD tenant sees the correct
-  // mandatoriness for the level the entry was assigned.
+  // mandatoriness for the level the entry was assigned. The fields a
+  // submission requires are marked whatever the standard says.
   const config = getStandardConfig(standard);
   const level = (entry.descriptionLevel ?? "item") as DescriptionLevel;
   const requiredCols = useMemo(
-    () => new Set(config.requiredFieldsForLevel(level)),
+    () => new Set<string>([...config.requiredFieldsForLevel(level), ...SUBMIT_REQUIRED_FIELDS]),
     [config, level],
   );
   const isRequired = useCallback(
@@ -229,11 +274,8 @@ export function DescriptionForm({
   const selectClass =
     "w-full rounded border border-stone-200 bg-white px-3 py-2 font-sans text-sm text-stone-700 focus:border-indigo focus:outline-none focus:ring-1 focus:ring-indigo disabled:bg-stone-100 disabled:cursor-not-allowed";
 
-  // Show submit button only when status is in_progress or sent_back
-  const showSubmit =
-    !isReadOnly &&
-    (entry.descriptionStatus === "in_progress" ||
-      entry.descriptionStatus === "sent_back");
+  // Show the submit button while the entry is being described.
+  const showSubmit = !isReadOnly && entry.descriptionStatus === "in_progress";
 
   return (
     <div className="space-y-3">
@@ -475,18 +517,54 @@ export function DescriptionForm({
         </div>
       </DescriptionSection>
 
-      {/* 5. Entities and places (locked) */}
-      <DescriptionSection
-        title={tStd(t, "sections.entities_places", standard)}
-        isExpanded={false}
-        isComplete={false}
-        isDisabled
-        onToggle={() => {}}
-      >
-        <p className="font-sans text-sm text-stone-500">
-          {t("locked.entities_places")}
-        </p>
-      </DescriptionSection>
+      {/* 5. People and places named in the entry */}
+      {links && (
+        <DescriptionSection
+          title={tStd(t, "sections.entities_places", standard)}
+          isExpanded={expandedSections.has("entities_places")}
+          isComplete={links.entities.length + links.places.length > 0}
+          onToggle={() => toggleSection("entities_places")}
+        >
+          <div className="space-y-6">
+            <div>
+              <h4 className="mb-2 font-sans text-sm font-medium text-indigo">{t("links.people")}</h4>
+              {!links.canEdit && links.entities.length === 0 && !links.hidden?.entities.length && (
+                <p className="font-sans text-sm text-stone-500">{t("links.no_people")}</p>
+              )}
+              <EntityLinker
+                descriptionId={links.entryId}
+                entryId={links.entryId}
+                links={links.entities.map((l) => ({ ...l, descriptionId: l.entryId }))}
+                roles={links.roles}
+                isEditing={links.canEdit}
+                roleFixIds={links.roleFixIds}
+                pending={links.pending?.entity}
+                onPropose={links.onPropose ? (name) => links.onPropose!("entity", name) : undefined}
+                onResend={links.onResend}
+              />
+              {links.hidden && <HiddenEntryLinks kind="entity" links={links.hidden.entities} />}
+            </div>
+            <div>
+              <h4 className="mb-2 font-sans text-sm font-medium text-indigo">{t("links.places")}</h4>
+              {!links.canEdit && links.places.length === 0 && !links.hidden?.places.length && (
+                <p className="font-sans text-sm text-stone-500">{t("links.no_places")}</p>
+              )}
+              <PlaceLinker
+                descriptionId={links.entryId}
+                entryId={links.entryId}
+                links={links.places.map((l) => ({ ...l, descriptionId: l.entryId, placeLabel: l.placeLabel ?? l.placeDisplayName }))}
+                roles={links.roles}
+                isEditing={links.canEdit}
+                roleFixIds={links.roleFixIds}
+                pending={links.pending?.place}
+                onPropose={links.onPropose ? (name) => links.onPropose!("place", name) : undefined}
+                onResend={links.onResend}
+              />
+              {links.hidden && <HiddenEntryLinks kind="place" links={links.hidden.places} />}
+            </div>
+          </div>
+        </DescriptionSection>
+      )}
 
       {/* Submit for review button */}
       {showSubmit && (
@@ -504,4 +582,4 @@ export function DescriptionForm({
   );
 }
 
-/* @version v0.4.2 */
+/* @version v0.12.0 */

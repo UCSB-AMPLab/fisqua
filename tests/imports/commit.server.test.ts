@@ -37,7 +37,7 @@
  * archival metadata (placeholder container codes only). The OCR column's
  * cells are synthetic placeholders.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -63,6 +63,7 @@ import { stagingKey, type StagingStore } from "../../app/lib/import/staging.serv
 import { parseCsv } from "../../app/lib/import/csv";
 import {
   finalizeRun,
+  failRun,
   loadCommitConfig,
   mintImportRun,
   processCreateBatch,
@@ -220,6 +221,26 @@ async function driveCommit(
   await finalizeRun(db(), ctx.runId, executed);
   return { config, executed };
 }
+
+describe("import commit — an import that was never started", () => {
+  beforeAll(applyMigrations);
+  beforeEach(cleanDatabase);
+
+  it.each([false, true])("is discarded after a while, and a Workflow that takes it up later, or meanwhile, writes nothing (meanwhile: %s)", async (meanwhile) => {
+    const { DISCARDED, discardRun, UNSTARTED_MS } = await import("../../app/lib/import/ruling-runs.server");
+    const s = await setup({ csv: makeSbmalCsv(SBMAL_REAL_ROWS), bindings: SBMAL_DACS_BINDINGS, updateExisting: false });
+    expect(await discardRun(db(), s.tenantId, s.runId)).toBe(false);
+    const discard = async () => expect(await discardRun(db(), s.tenantId, s.runId, Date.now() + UNSTARTED_MS + 1000)).toBe(true);
+    if (!meanwhile) await discard();
+    const store = !meanwhile ? s.store : new Proxy(s.store, {
+      get: (target, prop) => (prop === "getBytes" ? async (key: string) => (await discard(), target.getBytes(key)) : (target as any)[prop].bind(target)),
+    });
+    await expect(loadCommitConfig(db(), store, { runId: s.runId, uploadId: s.uploadId, repositoryId: s.repositoryId, updateExisting: false })).rejects.toThrow(/discarded/);
+    // The Workflow records its own failure afterwards, and the run stays discarded.
+    await failRun(db(), s.runId, "the file could not be read");
+    expect(await env.DB.prepare("SELECT status, error_message FROM stewardship_runs WHERE id = ?").bind(s.runId).first()).toEqual({ status: "error", error_message: DISCARDED });
+  });
+});
 
 describe("import commit — create round-trip", () => {
   beforeAll(async () => {
@@ -1493,4 +1514,4 @@ describe("import commit — bound OCR text becomes a page-1 row", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.12.0

@@ -15,14 +15,23 @@
  * each transition writes to the activity log so the lead's
  * dashboard reflects the request without a separate write path.
  *
+ * POST refuses (400) unless the entry belongs to the volume named and
+ * both to the request's workspace, before a flag is written or the
+ * volume's description paused.
+ *
  * PATCH takes only a flag id, which proves nothing about the caller,
  * so it resolves the flag to its entry and runs the same guard the
- * other branches run. This header claimed that gating before the
- * PATCH branch actually did it (fixed in 0.7.0): the guard must be
- * reachable from the identifier the request supplies, not assumed
- * from the identifier the caller happens to have used elsewhere.
+ * other branches run: the guard is reached from the identifier the
+ * request supplies.
  *
- * @version v0.10.0
+ * PATCH refuses (404) a flag whose entry is not of the flag's volume, or
+ * that is not of the request's workspace, before resolving it.
+ *
+ * For a volunteer, each branch also checks, on the entry or volume it
+ * has resolved, that one of their tasks covers it
+ * (`requireVolunteerTaskAccess`).
+ *
+ * @version v0.12.0
  */
 
 import { userContext, tenantContext } from "../context";
@@ -72,13 +81,20 @@ export async function action({ request, context }: Route.ActionArgs) {
 
     try {
       // Verify entry access
-      const { volume } = await requireEntryAccess(
+      const { entry, volume } = await requireEntryAccess(
         db,
         tenant,
         entryId,
         user.id,
         user.isAdmin
       );
+      // The entry must be of the volume named, and both of this
+      // workspace, before a flag is written or description paused.
+      if (volume.id !== volumeId || entry.tenantId !== tenant.id || volume.tenantId !== tenant.id) {
+        return Response.json({ error: "volumeId does not match entry's volume" }, { status: 400 });
+      }
+      const { requireVolunteerTaskAccess } = await import("../lib/volunteer.server");
+      await requireVolunteerTaskAccess(db, context, [{ type: "entry", id: entryId, needed: "read" }]);
 
       const result = await createResegmentationFlag(db, {
         volumeId,
@@ -138,17 +154,27 @@ export async function action({ request, context }: Route.ActionArgs) {
       // membership check on the owning project — without this, any
       // authenticated user could resolve any flag in any tenant.
       const [flag] = await db
-        .select({ entryId: resegmentationFlags.entryId })
+        .select({ entryId: resegmentationFlags.entryId, volumeId: resegmentationFlags.volumeId, tenantId: resegmentationFlags.tenantId })
         .from(resegmentationFlags)
         .where(eq(resegmentationFlags.id, flagId))
         .limit(1)
         .all();
 
-      if (!flag) {
+      if (!flag || flag.tenantId !== tenant.id) {
         throw new Response("Not Found", { status: 404 });
       }
 
-      await requireEntryAccess(db, tenant, flag.entryId, user.id, user.isAdmin);
+      // The flag's entry must be of the flag's volume, and both of this
+      // workspace, before anything is resolved or unpaused.
+      const { entry, volume } = await requireEntryAccess(db, tenant, flag.entryId, user.id, user.isAdmin);
+      if (entry.tenantId !== tenant.id || entry.volumeId !== flag.volumeId || volume.tenantId !== tenant.id) {
+        throw new Response("Not Found", { status: 404 });
+      }
+      const { requireVolunteerTaskAccess } = await import("../lib/volunteer.server");
+      await requireVolunteerTaskAccess(db, context, [
+        { type: "volume", id: flag.volumeId, needed: "read" },
+        { type: "entry", id: flag.entryId, needed: "read" },
+      ]);
 
       await resolveResegmentationFlag(db, flagId, user.id);
       return Response.json({ ok: true });
@@ -206,6 +232,8 @@ export async function loader({ request, context }: Route.LoaderArgs) {
       [...PROJECT_ROLES],
       user.isAdmin
     );
+    const { requireVolunteerTaskAccess } = await import("../lib/volunteer.server");
+    await requireVolunteerTaskAccess(db, context, [{ type: "volume", id: volumeId, needed: "read" }]);
 
     const flags = await getOpenFlags(db, volumeId);
     const isPaused = flags.length > 0;
@@ -224,4 +252,4 @@ export async function loader({ request, context }: Route.LoaderArgs) {
   }
 }
 
-// @version v0.10.0
+// @version v0.12.0

@@ -21,7 +21,7 @@
  *
  * Every value here is a test value: no real tenant or person.
  *
- * @version v0.9.0
+ * @version v0.12.0
  */
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { env } from "cloudflare:test";
@@ -106,7 +106,7 @@ beforeEach(async () => {
   const adminRow = await createTestUser({ isAdmin: true, name: "Test Admin" });
   admin = makeUserContext({ id: adminRow.id, email: adminRow.email, name: adminRow.name, isAdmin: true });
   const memberRow = await createTestUser({ name: "Test Member" });
-  member = makeUserContext({ id: memberRow.id, email: memberRow.email, name: memberRow.name, isCataloguer: true });
+  member = makeUserContext({ id: memberRow.id, email: memberRow.email, name: memberRow.name, standing: "cataloguer" });
 });
 
 describe("a federation staff grant in the working areas", () => {
@@ -138,4 +138,4 @@ describe("a federation staff grant on the administration surfaces", () => {
   });
 });
 
-// @version v0.9.0
+// @version v0.12.0
